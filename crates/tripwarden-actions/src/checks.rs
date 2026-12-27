@@ -1,7 +1,7 @@
 //! Why an action must not run, judged only from what the finding itself says.
 
 use tripwarden_core::{
-    Action, FileFacts, Finding, ProcessKey, Sha256, Signature, Subject, WinPath,
+    Action, FileFacts, Finding, ProcessKey, Program, Sha256, Signature, Subject, WinPath,
 };
 
 /// Why a chosen action was left out of the plan.
@@ -129,7 +129,7 @@ fn quarantine(
     if path.starts_with_folder(windows) {
         return Some(Refusal::InWindows);
     }
-    if only_suspected(finding, path) {
+    if only_suspected(finding, path, sha256) {
         return Some(Refusal::Suspected);
     }
 
@@ -155,23 +155,31 @@ fn quarantine(
     }
 }
 
-/// Whether the finding knows the file only through programs that are merely suspected.
-fn only_suspected(finding: &Finding, path: &WinPath) -> bool {
-    let mut programs = finding
-        .programs
-        .iter()
-        .filter(|program| {
-            program.image.as_ref() == Some(path)
-                || program.facts.as_ref().is_some_and(|f| f.path == *path)
-        })
-        .peekable();
-    let named_elsewhere = finding.files.iter().any(|facts| facts.path == *path)
+/// Whether this content is tied to the finding only through programs that are merely suspected.
+/// Facts about another or an unread content of the file cannot lift the suspicion; a clue can,
+/// because it names the path and no content.
+fn only_suspected(finding: &Finding, path: &WinPath, sha256: &Sha256) -> bool {
+    let of_file = |program: &&Program| {
+        program.image.as_ref() == Some(path)
+            || program.facts.as_ref().is_some_and(|f| f.path == *path)
+    };
+    let same = |facts: &FileFacts| facts.path == *path && facts.sha256 == Some(*sha256);
+    let cited = finding.files.iter().any(same)
+        || finding
+            .programs
+            .iter()
+            .any(|program| !program.suspected && program.facts.as_ref().is_some_and(same))
         || finding.clues.iter().any(|clue| match &clue.subject {
             Subject::File(file) => file == path,
             Subject::Autostart(entry) => entry.target.as_ref() == Some(path),
             _ => false,
         });
-    programs.peek().is_some() && programs.all(|program| program.suspected) && !named_elsewhere
+    !cited
+        && finding
+            .programs
+            .iter()
+            .filter(of_file)
+            .any(|program| program.suspected)
 }
 
 fn on_drive(text: &str) -> bool {

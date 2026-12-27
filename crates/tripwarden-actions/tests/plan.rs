@@ -1,7 +1,7 @@
 use tripwarden_actions::{PlanError, Refusal, plan};
 use tripwarden_core::{
-    Action, AutostartEntry, AutostartKind, ExclusionKind, FileFacts, Finding, Level, ProcessKey,
-    Program, Sha256, Signature, Timestamp, WinPath,
+    Action, AutostartEntry, AutostartKind, Clue, ExclusionKind, FileFacts, Finding, Level,
+    ProcessKey, Program, RuleId, Sha256, Signature, Subject, Timestamp, Weight, WinPath,
 };
 
 const WINDOWS: &str = r"C:\Windows";
@@ -354,6 +354,75 @@ fn the_file_of_a_suspect_is_left_alone() {
     cited.facts = Some(unsigned(PATH));
     finding.programs.push(cited);
     assert_eq!(refusals(&finding), []);
+}
+
+/// A finding that ties the content to be quarantined to a suspect only.
+fn suspected_content() -> Finding {
+    let mut suspect = program(100, Some(PATH));
+    suspect.suspected = true;
+    suspect.facts = Some(unsigned(PATH));
+    let mut finding = finding(vec![quarantine(PATH)]);
+    finding.programs.push(suspect);
+    finding
+}
+
+#[test]
+fn only_the_same_content_lifts_the_suspicion_from_a_file() {
+    let earlier = facts(PATH, Some(Sha256([2; 32])), Some(Signature::Unsigned));
+    let unread = facts(PATH, None, Some(Signature::Unsigned));
+
+    // What is known about another or an unread content says nothing about this one.
+    for other in [&earlier, &unread] {
+        let mut finding = suspected_content();
+        finding.files.push(other.clone());
+        assert_eq!(refusals(&finding), [Refusal::Suspected], "{other:?}");
+    }
+    // The same goes for a program that is not suspected.
+    for other in [Some(earlier.clone()), Some(unread), None] {
+        let mut finding = suspected_content();
+        let mut cited = program(101, Some(PATH));
+        cited.facts = other;
+        finding.programs.push(cited);
+        assert_eq!(refusals(&finding), [Refusal::Suspected]);
+    }
+    // A suspect that ran an earlier content does not hold back this one, which `files` knows.
+    let mut finding = suspected_content();
+    finding.programs[0].facts = Some(earlier);
+    finding.files.push(unsigned(PATH));
+    assert_eq!(refusals(&finding), []);
+}
+
+#[test]
+fn a_clue_about_the_path_lifts_the_suspicion_whatever_the_content() {
+    // A clue names a path and no content: it is evidence against whatever is there.
+    let mut entry = AutostartEntry {
+        kind: AutostartKind::RunKey,
+        location: r"HKCU\Software\Run".into(),
+        name: "demo".into(),
+        command: PATH.into(),
+        target: Some(WinPath::new(PATH)),
+    };
+    let clue = |subject| Clue {
+        rule: RuleId::KnownMalware,
+        weight: Weight::Strong,
+        at: Timestamp(1),
+        subject,
+        detail: None,
+        change: None,
+    };
+    for subject in [
+        Subject::File(WinPath::new(PATH)),
+        Subject::Autostart(entry.clone()),
+    ] {
+        let mut finding = suspected_content();
+        finding.clues.push(clue(subject));
+        assert_eq!(refusals(&finding), []);
+    }
+    // An entry that starts something else is no evidence about this file.
+    entry.target = Some(WinPath::new(r"C:\Users\user\other.exe"));
+    let mut finding = suspected_content();
+    finding.clues.push(clue(Subject::Autostart(entry)));
+    assert_eq!(refusals(&finding), [Refusal::Suspected]);
 }
 
 /// The verdict on terminating pid `pid` running `image`.
