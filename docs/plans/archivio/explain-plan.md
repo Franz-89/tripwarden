@@ -25,7 +25,7 @@ Si offre un programma solo se la documentazione ufficiale permette di escludere 
 - Anche in Claude Code un `@percorso` nel testo può allegare un file. Le variabili `CLAUDE_CODE_DISABLE_FILE_MENTIONS=1` e `CLAUDE_CODE_DISABLE_ATTACHMENTS=1` lo impediscono e sono obbligatorie ([variabili](https://code.claude.com/docs/en/env-vars)). In più, il testo inviato non contiene mai il carattere `@`.
 - `--bare` non si usa: non funziona con l'abbonamento dell'utente e lascia attivi alcuni strumenti.
 - Le impostazioni imposte da un'organizzazione restano attive: su quei PC il programma non si offre.
-- Non verificato: una prova reale completa.
+- Prova del 2026-12-27 con la versione 2.1.322 e queste opzioni: nessuno strumento e nessun server MCP attivi. Non verificati la risposta e il comportamento di `@`, perché l'accesso era scaduto.
 
 ## Decisioni
 
@@ -58,7 +58,7 @@ Ramo `explain-findings`, a partire dal passo 1.
 
 Ramo `explain-request`, a partire dal passo 2.
 
-- [ ] Testo con le parti non attendibili delimitate
-- [ ] Descrizione del comando per Claude Code
-- [ ] Risposta letta come semplice parere
-- [ ] Piano archiviato, controlli superati e PR aperta con il riepilogo di consegna
+- [x] Testo con le parti non attendibili delimitate
+- [x] Descrizione del comando per Claude Code
+- [x] Risposta letta come semplice parere
+- [x] Piano archiviato, controlli superati e PR aperta con il riepilogo di consegna

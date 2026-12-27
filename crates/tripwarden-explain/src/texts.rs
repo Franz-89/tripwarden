@@ -27,6 +27,16 @@ texts! {
         clues: Clues,
         actions: Actions,
         details: Details,
+        request: Request,
+    }
+    Request {
+        role: String,
+        task: String,
+        warning: String,
+        redacted: String,
+        begin: String,
+        end: String,
+        closing: String,
     }
     Levels { info: String, review: String, high: String }
     Counted { one: String, many: String }
