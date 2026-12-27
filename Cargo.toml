@@ -1,7 +1,11 @@
 [workspace]
 members = ["crates/*", "xtask"]
 # The portable crates: plain `cargo test` and `cargo clippy` also work outside Windows.
-default-members = ["crates/tripwarden-core", "crates/tripwarden-replay"]
+default-members = [
+    "crates/tripwarden-core",
+    "crates/tripwarden-explain",
+    "crates/tripwarden-replay",
+]
 resolver = "3"
 
 [workspace.package]

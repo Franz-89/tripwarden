@@ -1,0 +1,10 @@
+[package]
+name = "tripwarden-explain"
+description = "Plain-language, redacted explanations of Tripwarden findings"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+version.workspace = true
+
+[lints]
+workspace = true
