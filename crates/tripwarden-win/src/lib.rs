@@ -1,18 +1,43 @@
+// Reading the inventory needs Windows; parsing and comparing run everywhere.
+pub mod autostart;
+#[cfg(any(windows, test))]
+mod changes;
+
+// Parsing records and assembling script blocks run everywhere; reading Windows is inside.
+pub mod defender;
+pub mod event_log;
+pub mod powershell;
+
 // The join, path mapping, and process table are pure code, so their tests also run on other systems.
+#[cfg(any(windows, test))]
+mod collector;
 #[cfg(any(windows, test))]
 mod device_path;
 #[cfg(any(windows, test))]
 mod event;
 #[cfg(any(windows, test))]
+mod facts_worker;
+#[cfg(any(windows, test))]
 mod join;
+#[cfg(windows)]
+mod monitor;
 #[cfg(any(windows, test))]
 pub mod process_table;
+#[cfg(any(windows, test))]
+mod suspects;
+#[cfg(any(windows, test))]
+mod watch;
+mod winpath;
 
 #[cfg(windows)]
 pub mod file_facts;
 #[cfg(windows)]
 pub mod process_trace;
 
+#[cfg(windows)]
+pub use changes::Baseline;
+#[cfg(windows)]
+pub use collector::{Collector, CollectorCounters, CollectorOptions, CollectorStats, SourceStatus};
 #[cfg(windows)]
 pub use file_facts::{RawFileFacts, RawSignature, file_facts, map_signature, to_file_facts};
 #[cfg(windows)]

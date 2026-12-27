@@ -93,6 +93,7 @@ fn analysis(file: WinPath, sha256: Option<Sha256>, yara: Option<Weight>, known: 
                     .map(|weight| YaraMatch {
                         rule: format!("{weight:?}"),
                         weight,
+                        author: None,
                     })
                     .into_iter()
                     .collect(),

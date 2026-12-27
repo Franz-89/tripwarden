@@ -122,6 +122,9 @@ pub struct KnownMalware {
 pub struct YaraMatch {
     pub rule: String,
     pub weight: Weight,
+    /// Who wrote the rule, as many rule licences ask to be told; `None` when it does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
 }
 
 /// Result of running the sandboxed analyzer; `NotAnalyzed` is never treated as clean.

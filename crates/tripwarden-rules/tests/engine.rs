@@ -222,6 +222,7 @@ mod bench {
                         .map(|(rule, weight)| YaraMatch {
                             rule: (*rule).into(),
                             weight: *weight,
+                            author: None,
                         })
                         .collect(),
                 },

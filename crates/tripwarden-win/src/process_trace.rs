@@ -69,7 +69,7 @@ pub struct TraceError {
 }
 
 impl TraceError {
-    fn from_message(message: impl Into<String>) -> Self {
+    pub(crate) fn from_message(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
             os_code: None,

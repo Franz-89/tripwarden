@@ -1,0 +1,150 @@
+//! `tripwarden-scan`: analyzes contents received on standard input, or compiles a rules file.
+
+use std::ffi::OsString;
+use std::fmt;
+use std::fs::{self, File};
+use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::panic;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use serde::Serialize;
+use tripwarden_scan::{End, Limits, Rules, analyze, compile, serve};
+
+/// Largest rules file read, compiled or not.
+const MAX_RULES_BYTES: u64 = 256 << 20;
+
+const FAILURE: u8 = 1;
+const BAD_INPUT: u8 = 2;
+const ANALYSIS_FAILED: u8 = 3;
+const USAGE: u8 = 64;
+
+/// What `--compile` prints.
+#[derive(Serialize)]
+struct Summary<'a> {
+    rules: usize,
+    rejected: usize,
+    messages: &'a [String],
+}
+
+fn main() -> ExitCode {
+    // A panic message can quote the data being handled, so only its location is printed.
+    panic::set_hook(Box::new(|info| match info.location() {
+        Some(location) => report(format_args!(
+            "internal error at {}:{}",
+            location.file(),
+            location.line()
+        )),
+        None => report(format_args!("internal error")),
+    }));
+
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let code = match args.as_slice() {
+        [mode, rules] if mode == "--rules" => serve_with(Path::new(rules)),
+        [mode, source, option, target] if mode == "--compile" && option == "--output" => {
+            match compile_file(Path::new(source), Path::new(target)) {
+                Ok(()) => 0,
+                Err(message) => {
+                    report(format_args!("{message}"));
+                    FAILURE
+                }
+            }
+        }
+        _ => {
+            report(format_args!(
+                "usage: tripwarden-scan --rules <compiled rules>\n       \
+                 tripwarden-scan --compile <rules.yar> --output <compiled rules>"
+            ));
+            USAGE
+        }
+    };
+    ExitCode::from(code)
+}
+
+/// Writes a message to standard error. A closed stream is not a reason to fail.
+fn report(message: fmt::Arguments<'_>) {
+    let _ = writeln!(io::stderr(), "tripwarden-scan: {message}");
+}
+
+fn serve_with(rules_file: &Path) -> u8 {
+    let loaded = read_bounded(rules_file)
+        .and_then(|bytes| Rules::load(&bytes).map_err(|error| error.to_string()));
+    let rules = match loaded {
+        Ok(rules) => rules,
+        Err(message) => {
+            report(format_args!("cannot load the rules: {message}"));
+            return FAILURE;
+        }
+    };
+    let end = serve(
+        BufReader::new(io::stdin()),
+        &mut io::stdout().lock(),
+        move |path, content| analyze(&rules, path, content),
+        Limits::default(),
+    );
+    match end {
+        End::InputClosed | End::Idle => 0,
+        End::OutputClosed => FAILURE,
+        End::BadRequest(reason) => {
+            report(format_args!("{reason}"));
+            BAD_INPUT
+        }
+        End::Stalled => {
+            report(format_args!("a request was not completed in time"));
+            BAD_INPUT
+        }
+        End::Truncated => BAD_INPUT,
+        End::AnalysisFailed => ANALYSIS_FAILED,
+    }
+}
+
+fn read_bounded(path: &Path) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    File::open(path)
+        .and_then(|file| file.take(MAX_RULES_BYTES + 1).read_to_end(&mut bytes))
+        .map_err(|error| error.to_string())?;
+    if bytes.len() as u64 > MAX_RULES_BYTES {
+        return Err("the file is too large".into());
+    }
+    Ok(bytes)
+}
+
+/// Compiles `source` into `target`, which is replaced only by a complete file.
+fn compile_file(source: &Path, target: &Path) -> Result<(), String> {
+    let bytes = read_bounded(source).map_err(|error| format!("cannot read the rules: {error}"))?;
+    let text = String::from_utf8(bytes).map_err(|_| "the rules are not valid UTF-8")?;
+    let compiled = compile([text.as_str()]);
+    if compiled.rules.is_empty() {
+        for message in &compiled.rejected {
+            report(format_args!("{message}"));
+        }
+        return Err("no rule could be compiled".into());
+    }
+
+    let mut temporary = target.as_os_str().to_owned();
+    temporary.push(".tmp");
+    let temporary = PathBuf::from(temporary);
+    write_rules(&compiled.rules, &temporary)
+        .and_then(|()| fs::rename(&temporary, target))
+        .map_err(|error| {
+            // The file may not exist; the first error is the one to report.
+            let _ = fs::remove_file(&temporary);
+            format!("cannot write the compiled rules: {error}")
+        })?;
+
+    let summary = Summary {
+        rules: compiled.rules.len(),
+        rejected: compiled.rejected_count,
+        messages: &compiled.rejected,
+    };
+    serde_json::to_string(&summary)
+        .map_err(io::Error::other)
+        .and_then(|line| writeln!(io::stdout(), "{line}"))
+        .map_err(|error| format!("cannot write the summary: {error}"))
+}
+
+fn write_rules(rules: &Rules, path: &Path) -> io::Result<()> {
+    let mut writer = BufWriter::new(File::create(path)?);
+    rules.save(&mut writer)?;
+    writer.into_inner()?.sync_all()
+}
