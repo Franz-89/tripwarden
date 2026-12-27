@@ -55,8 +55,8 @@ Ramo `scan-analysis`.
 
 Ramo `scan-program`, a partire dal passo 1.
 
-- [ ] Protocollo su standard input e output
-- [ ] Casi: richiesta non valida, contenuto più corto del dichiarato, oltre il limite, 30 s senza richieste
-- [ ] `--compile`
-- [ ] Prova a mano con il pacchetto core di YARA Forge, fuori dal repository
-- [ ] Piano archiviato, controlli superati e PR aperta con il riepilogo di consegna
+- [x] Protocollo su standard input e output
+- [x] Casi: richiesta non valida, contenuto più corto del dichiarato, oltre il limite, 30 s senza richieste
+- [x] `--compile`
+- [x] Prova a mano con il pacchetto core di YARA Forge, fuori dal repository
+- [x] Piano archiviato, controlli superati e PR aperta con il riepilogo di consegna
