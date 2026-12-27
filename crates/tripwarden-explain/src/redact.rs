@@ -193,6 +193,7 @@ const SECRET_OPTIONS: &[(&[&str], &[&str])] = &[
     ),
     (&["cmdkey"], &["/pass"]),
     (&["ssh-keygen"], &["-n", "-p"]),
+    (&["openssl"], &["-k"]),
 ];
 
 /// Programs whose `-p` is a port or a port mapping, not a password.
@@ -222,6 +223,32 @@ const SECRET_HEADERS: &[&str] = &[
     "cookie:",
     "set-cookie:",
 ];
+
+/// Endings of a part of an identifier that names a secret.
+const SECRET_PARTS: &[&str] = &[
+    "password",
+    "passwd",
+    "pwd",
+    "secret",
+    "token",
+    "apikey",
+    "accesskey",
+    "accountkey",
+    "privatekey",
+];
+
+/// Whether a part of `name`, split at `_`, `.` and `-`, names a secret.
+fn names_secret(name: &[char]) -> bool {
+    name.split(|&c| matches!(c, '_' | '.' | '-')).any(|part| {
+        let is = |text: &str| part.iter().copied().eq(text.chars());
+        is("key")
+            || is("pass")
+            || SECRET_PARTS.iter().any(|end| {
+                let from = part.len().checked_sub(end.chars().count());
+                from.is_some_and(|from| part[from..].iter().copied().eq(end.chars()))
+            })
+    })
+}
 
 fn secret_options(program: &str) -> Option<&'static [&'static str]> {
     SECRET_OPTIONS
@@ -840,11 +867,27 @@ impl Scan {
                     && !(**w == "pass" && i >= 2 && self.starts(i - 2, "by"))
                     && !(**w == "auth" && self.starts(i + 4, "or") && !self.starts(i + 4, "ori"))
             });
-            let mut spaced = option;
+            // A setting or variable name, as in `set MY_KEY value`, gives its
+            // value after a space or a comma. A file in a path does not.
+            let identifier = starts_name && !option && {
+                let mut name = &self.low[i..name_end[i]];
+                while let [rest @ .., '.'] = name {
+                    name = rest;
+                }
+                let capitals = (i..i + name.len()).all(|k| !self.raw[self.at[k]].is_lowercase());
+                // Dashes at the end close a `-----BEGIN ... KEY-----` line.
+                (capitals || name.contains(&'_') || name.contains(&'.'))
+                    && name.last() != Some(&'-')
+                    && self.neighbour(self.at[i], -1) != Some('\\')
+                    && names_secret(name)
+            };
+            let mut spaced = option || identifier;
             let mut attached_only = false;
             let mut user_option = false;
             let mut signed = false;
-            let end = if let Some(word) = word {
+            let end = if identifier {
+                name_end[i]
+            } else if let Some(word) = word {
                 let end = i + word.chars().count();
                 spaced |= matches!(*word, "bearer" | "securestring");
                 name_end[end - 1].max(end)
@@ -873,6 +916,8 @@ impl Scan {
             let mut assigned = false;
             let value = if matches!(self.raw.get(gap), Some('=' | ':')) {
                 assigned = true;
+                self.skip_space(gap + 1)
+            } else if identifier && self.raw.get(gap) == Some(&',') {
                 self.skip_space(gap + 1)
             } else if gap > j && (spaced || user_option) && !attached_only {
                 if self.raw.get(gap) == Some(&'-') {
@@ -1053,6 +1098,14 @@ impl Scan {
             let mut options: Vec<&str> = Vec::new();
             let mut curl = false;
             let (mut port, mut upper_port) = (false, false);
+            let mut gh = false;
+            // `reg add /v API_KEY /d value`, in either order.
+            if words
+                .windows(2)
+                .any(|w| w[0].is("/v") && names_secret(&w[1].low))
+            {
+                options.push("/d");
+            }
             for (i, word) in words.iter().enumerate() {
                 let next = words.get(i + 1);
                 let program = word.program();
@@ -1065,6 +1118,11 @@ impl Scan {
                 // `docker login -p`, and the same in other tools.
                 if word.is("login") {
                     options.push("-p");
+                }
+                gh |= program == "gh";
+                // `gh secret set NAME --body value`.
+                if gh && word.is("secret") {
+                    options.extend(["--body", "-b"]);
                 }
                 self.secret_header(word);
                 if let Some((value, from)) = self.option_value(word, next, &options, curl) {

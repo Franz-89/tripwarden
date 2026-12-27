@@ -628,3 +628,40 @@ fn the_cut_of_an_enormous_text_shows_no_part_of_a_secret() {
         assert!(!out.contains("abc") && !out.contains("sk-"), "{end}: {out}");
     }
 }
+
+#[test]
+fn a_name_of_a_secret_hides_the_value_after_it() {
+    for input in [
+        "aws configure set aws_secret_access_key S3cretX",
+        "setx API_KEY S3cretX",
+        "setx GITHUB_TOKEN S3cretX /M",
+        r"reg add HKCU\Environment /v API_KEY /t REG_SZ /d S3cretX",
+        r"reg add HKCU\x /d S3cretX /v password",
+        "[Environment]::SetEnvironmentVariable('API_KEY','S3cretX')",
+        "git config --global x.token S3cretX",
+        "npm config set //r.invalid/:_authToken S3cretX",
+        "set-thing MY_KEY S3cretX",
+        "gh secret set NAME --body S3cretX",
+        "gh secret set NAME -b S3cretX",
+        "openssl enc -aes-256-cbc -k S3cretX -in a",
+        "openssl enc -aes-256-cbc -K 53637265745833 -iv 00 -in a",
+    ] {
+        let out = redactor().redact(input);
+        assert!(
+            !out.contains("S3cretX") && !out.contains("53637265745833"),
+            "{input:?} -> {out:?}"
+        );
+        assert_eq!(redactor().redact(&out), out, "twice: {input:?}");
+    }
+    for input in [
+        "the key point is here",
+        "a token ring network",
+        "the token. Then more",
+        "monkey.exe runs fine",
+        r"type C:\x\server.key other",
+        r"reg add HKCU\x /v Colour /t REG_SZ /d blue",
+        "gh pr create --body text",
+    ] {
+        assert_eq!(redactor().redact(input), input);
+    }
+}
