@@ -1,0 +1,60 @@
+use std::fmt;
+use std::io;
+
+/// Why an operation could not be done. The store is unchanged.
+#[derive(Debug)]
+pub enum Error {
+    Io(io::Error),
+    /// Written by a newer Tripwarden: nothing was modified.
+    NewerVersion {
+        version: u32,
+    },
+    /// An operation does not fit in one line.
+    TooLarge,
+    /// No unused number is left.
+    Exhausted,
+    /// An earlier failed write could not be undone: reopen the store before writing again.
+    Broken,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => write!(f, "cannot access the store: {error}"),
+            Self::NewerVersion { version } => {
+                write!(f, "the store has the newer format version {version}")
+            }
+            Self::TooLarge => f.write_str("too large for the store"),
+            Self::Exhausted => f.write_str("the store has no unused number left"),
+            Self::Broken => f.write_str("the store must be reopened before writing again"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for Error {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+/// Something that was found wrong and dealt with: the store is usable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Problem {
+    /// The last write was interrupted: its bytes were removed.
+    IncompleteLine { bytes: u64 },
+    /// A line that cannot be read was skipped.
+    DamagedLine { offset: u64 },
+    /// A file with unreadable content was set aside under this name instead of being deleted.
+    Preserved { file: String },
+    /// An old file could not be deleted: it is tried again at the next opening.
+    NotRemoved { file: String },
+}

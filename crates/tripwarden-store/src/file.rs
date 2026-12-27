@@ -1,0 +1,102 @@
+//! One file of the store, open for appending and for reading lines back.
+
+use std::fs::{File, OpenOptions};
+use std::io::{self, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+use crate::error::Error;
+use crate::line;
+use crate::record::{Entry, Record, VERSION};
+
+pub(crate) fn path(dir: &Path, generation: u64) -> PathBuf {
+    dir.join(format!("store-{generation}.log"))
+}
+
+pub(crate) fn encode(entry: &Entry) -> Result<String, Error> {
+    let json = serde_json::to_string(entry).map_err(io::Error::from)?;
+    let line = line::encode(&json);
+    if line.len() > line::MAX_LINE {
+        return Err(Error::TooLarge);
+    }
+    Ok(line)
+}
+
+pub(crate) fn header(revision: u64, id: u64) -> Result<String, Error> {
+    encode(&Entry {
+        revision,
+        id,
+        record: Record::Header { version: VERSION },
+    })
+}
+
+pub(crate) struct Journal {
+    pub file: File,
+    pub len: u64,
+    /// A failed write left bytes that could not be removed: appending after them would join
+    /// two lines.
+    pub broken: bool,
+}
+
+impl Journal {
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let file = OpenOptions::new().read(true).write(true).open(path)?;
+        let len = file.metadata()?.len();
+        Ok(Self {
+            file,
+            len,
+            broken: false,
+        })
+    }
+
+    pub fn create(path: &Path) -> io::Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        Ok(Self {
+            file,
+            len: 0,
+            broken: false,
+        })
+    }
+
+    /// Appends whole lines, or nothing.
+    pub fn append(&mut self, lines: &str) -> Result<(), Error> {
+        if self.broken {
+            return Err(Error::Broken);
+        }
+        let written = self
+            .file
+            .seek(SeekFrom::Start(self.len))
+            .and_then(|_| write(&mut self.file, lines.as_bytes()));
+        if let Err(error) = written {
+            self.broken = self.file.set_len(self.len).is_err();
+            return Err(error.into());
+        }
+        self.len += lines.len() as u64;
+        Ok(())
+    }
+
+    pub fn truncate(&mut self, len: u64) -> io::Result<()> {
+        self.file.set_len(len)?;
+        self.len = len;
+        Ok(())
+    }
+
+    pub fn sync(&mut self) -> io::Result<()> {
+        self.file.sync_data()
+    }
+}
+
+/// Makes a created or deleted name durable where folders can be opened; elsewhere the call
+/// fails and there is nothing to do.
+pub(crate) fn sync_folder(dir: &Path) {
+    if let Ok(folder) = File::open(dir) {
+        let _ = folder.sync_all();
+    }
+}
+
+fn write(file: &mut File, bytes: &[u8]) -> io::Result<()> {
+    file.write_all(bytes)
+}

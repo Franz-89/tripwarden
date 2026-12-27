@@ -1,0 +1,31 @@
+//! What Tripwarden keeps across restarts, in a folder that only the service can write.
+//!
+//! The store is one file, `store-<number>.log`, that is only appended to. Every line is one
+//! operation and carries its length and a checksum, so an interrupted write is either wholly
+//! there or not at all, and a damaged line costs that line only.
+//!
+//! ```
+//! # let dir = tempfile::tempdir().unwrap();
+//! use tripwarden_core::Timestamp;
+//! use tripwarden_store::Store;
+//!
+//! let (mut store, problems) = Store::open(dir.path(), Timestamp(0))?;
+//! assert!(problems.is_empty());
+//! store.raise_last_id(7)?;
+//! store.flush()?;
+//! drop(store);
+//! assert_eq!(Store::open(dir.path(), Timestamp(0))?.0.last_id(), 7);
+//! # Ok::<(), tripwarden_store::Error>(())
+//! ```
+
+#![forbid(unsafe_code)]
+
+mod error;
+mod file;
+mod line;
+mod open;
+mod record;
+mod store;
+
+pub use error::{Error, Problem};
+pub use store::Store;
