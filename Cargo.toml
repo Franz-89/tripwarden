@@ -1,7 +1,11 @@
 [workspace]
 members = ["crates/*", "xtask"]
 # The portable crates: plain `cargo test` and `cargo clippy` also work outside Windows.
-default-members = ["crates/tripwarden-core", "crates/tripwarden-replay"]
+default-members = [
+    "crates/tripwarden-core",
+    "crates/tripwarden-intel",
+    "crates/tripwarden-replay",
+]
 resolver = "3"
 
 [workspace.package]
@@ -18,6 +22,7 @@ sha2 = "0.11"
 tripwarden-core = { path = "crates/tripwarden-core" }
 tripwarden-win = { path = "crates/tripwarden-win" }
 windows-sys = "0.101"
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

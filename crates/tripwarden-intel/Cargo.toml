@@ -1,0 +1,15 @@
+[package]
+name = "tripwarden-intel"
+description = "Known-malware hash lists for Tripwarden"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+sha2.workspace = true
+tripwarden-core.workspace = true
+zip.workspace = true
+
+[lints]
+workspace = true
