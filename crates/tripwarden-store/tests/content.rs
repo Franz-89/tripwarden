@@ -48,10 +48,19 @@ fn entry(run: u64, step: u32, event: StepEvent) -> ActionEntry {
     }
 }
 
-fn done(undo: &[u8]) -> StepEvent {
-    StepEvent::Finished(Outcome::Done {
+fn started(undo: &[u8]) -> StepEvent {
+    StepEvent::Started {
         undo: Some(undo.to_vec()),
-    })
+    }
+}
+
+/// A start of an action that cannot be undone.
+fn irreversible() -> StepEvent {
+    StepEvent::Started { undo: None }
+}
+
+fn done() -> StepEvent {
+    StepEvent::Finished(Outcome::Done)
 }
 
 fn state_of(store: &Store, id: u64) -> Option<State> {
@@ -177,7 +186,9 @@ fn a_full_store_removes_the_oldest_closed_finding_or_refuses() {
     store.set_state(7, State::Resolved, later(2)).unwrap();
     store.set_state(9, State::Resolved, later(1)).unwrap();
     let run = store.start_run().unwrap();
-    store.record_action(entry(run, 0, done(b"keep"))).unwrap();
+    store
+        .record_action(entry(run, 0, started(b"keep")))
+        .unwrap();
     store.save_finding(&finding(count + 1), later(3)).unwrap();
     assert_eq!(state_of(&store, 9), None);
     assert_eq!(state_of(&store, 7), Some(State::Resolved));
@@ -231,9 +242,9 @@ fn the_history_keeps_every_entry_and_the_undo_bytes() {
     let run = store.start_run().unwrap();
     let undo: Vec<u8> = (0..=255).cycle().take(MAX_UNDO_BYTES).collect();
     let entries = [
-        entry(run, 0, StepEvent::Started),
-        entry(run, 0, done(&undo)),
-        entry(run, 1, StepEvent::Started),
+        entry(run, 0, started(&undo)),
+        entry(run, 0, done()),
+        entry(run, 1, irreversible()),
         entry(
             run,
             1,
@@ -243,8 +254,9 @@ fn the_history_keeps_every_entry_and_the_undo_bytes() {
     for item in &entries {
         store.record_action(item.clone()).unwrap();
     }
+    // Refused at the start, so that nothing is changed without the means to undo it.
     assert!(matches!(
-        store.record_action(entry(run, 2, done(&vec![0; MAX_UNDO_BYTES + 1]))),
+        store.record_action(entry(run, 2, started(&vec![0; MAX_UNDO_BYTES + 1]))),
         Err(Error::TooLarge)
     ));
     drop(store);
@@ -275,18 +287,76 @@ fn only_history_without_unused_undo_data_expires() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = open(dir.path(), NOW);
     let run = store.start_run().unwrap();
-    store.record_action(entry(run, 0, done(b"unused"))).unwrap();
-    store.record_action(entry(run, 1, done(b"used"))).unwrap();
+    store
+        .record_action(entry(run, 0, started(b"unused")))
+        .unwrap();
+    store
+        .record_action(entry(run, 1, started(b"used")))
+        .unwrap();
     store
         .record_action(entry(run, 1, StepEvent::UndoFinished(Ok(()))))
         .unwrap();
-    store
-        .record_action(entry(run, 2, StepEvent::Started))
-        .unwrap();
+    store.record_action(entry(run, 2, irreversible())).unwrap();
     drop(store);
     let store = open(dir.path(), later(91));
     let steps: Vec<_> = store.steps(None, 10).iter().map(|s| s.step).collect();
     assert_eq!(steps, [0]);
+}
+
+#[test]
+fn a_step_is_undoable_from_its_start_until_nothing_is_left_to_undo() {
+    let ends = [
+        (done(), true),
+        (StepEvent::Finished(Outcome::AlreadyGone), false),
+        (
+            StepEvent::Finished(Outcome::Failed(Failure::Refused)),
+            false,
+        ),
+        (StepEvent::UndoStarted, true),
+        (StepEvent::UndoFinished(Err(Failure::Changed)), true),
+        (StepEvent::UndoFinished(Ok(())), false),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = open(dir.path(), NOW);
+    let run = store.start_run().unwrap();
+    for (step, (event, undoable)) in (0..).zip(ends) {
+        store
+            .record_action(entry(run, step, started(b"before")))
+            .unwrap();
+        assert!(store.steps(None, 1)[0].undoable, "half done {step}");
+        store.record_action(entry(run, step, event)).unwrap();
+        assert_eq!(store.steps(None, 1)[0].undoable, undoable, "{step}");
+    }
+    // A second start without data does not take away the first one.
+    store
+        .record_action(entry(run, 6, started(b"before")))
+        .unwrap();
+    store.record_action(entry(run, 6, irreversible())).unwrap();
+    assert!(store.steps(None, 1)[0].undoable);
+}
+
+#[test]
+fn a_half_done_step_survives_pruning_and_rewrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = open(dir.path(), NOW);
+    let run = store.start_run().unwrap();
+    let half_done = entry(run, 0, started(b"before"));
+    store.record_action(half_done.clone()).unwrap();
+    drop(store);
+    let mut store = open(dir.path(), later(91));
+    // Enough operations for the file to be rewritten.
+    let large = Inventory {
+        autostarts: Vec::new(),
+        exclusions: vec![(ExclusionKind::Extension, "x".repeat(3 << 20))],
+    };
+    for _ in 0..3 {
+        store.save_inventory(large.clone()).unwrap();
+    }
+    assert!(!dir.path().join("store-1.log").exists());
+    drop(store);
+    let store = open(dir.path(), later(200));
+    assert!(store.steps(None, 1)[0].undoable);
+    assert_eq!(store.step(run, 0).unwrap(), [half_done]);
 }
 
 #[test]
@@ -298,19 +368,19 @@ fn a_full_history_refuses_new_steps_but_not_their_outcome() {
     let count = u32::try_from(MAX_STEPS).unwrap();
     let mut bytes = fs::read(dir.path().join("store-1.log")).unwrap();
     for step in 0..count {
-        let json = serde_json::to_string(&entry(1, step, StepEvent::Started)).unwrap();
+        let json = serde_json::to_string(&entry(1, step, irreversible())).unwrap();
         let line = format!(r#"{{"revision":1,"id":1,"record":{{"action":{json}}}}}"#);
         bytes.extend(framed(&line));
     }
     fs::write(dir.path().join("store-1.log"), bytes).unwrap();
     store = open(dir.path(), NOW);
     assert!(matches!(
-        store.record_action(entry(2, 0, StepEvent::Started)),
+        store.record_action(entry(2, 0, irreversible())),
         Err(Error::Full(Limit::Steps))
     ));
-    store.record_action(entry(1, 0, done(b"x"))).unwrap();
+    store.record_action(entry(1, 0, done())).unwrap();
     // Old steps make room.
-    let mut late = entry(2, 0, StepEvent::Started);
+    let mut late = entry(2, 0, irreversible());
     late.at = later(91);
     store.record_action(late).unwrap();
 }

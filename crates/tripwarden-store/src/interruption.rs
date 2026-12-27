@@ -38,6 +38,10 @@ fn action(step: u32, event: StepEvent) -> ActionEntry {
     }
 }
 
+fn started(undo: Option<Vec<u8>>) -> StepEvent {
+    StepEvent::Started { undo }
+}
+
 fn ignore(folder: &str) -> IgnoreEntry {
     IgnoreEntry {
         rule: RuleId::UnsignedUnusualFolder,
@@ -59,12 +63,11 @@ fn prepare(store: &mut Store) {
     }
     store.set_state(2, State::Resolved, NOW).unwrap();
     store.add_ignored(ignore(r"C:\demo"), NOW).unwrap();
-    store.record_action(action(0, StepEvent::Started)).unwrap();
-    let done = Outcome::Done {
-        undo: Some(vec![7; 40]),
-    };
     store
-        .record_action(action(0, StepEvent::Finished(done)))
+        .record_action(action(0, started(Some(vec![7; 40]))))
+        .unwrap();
+    store
+        .record_action(action(0, StepEvent::Finished(Outcome::Done)))
         .unwrap();
     store.save_inventory(inventory(".one")).unwrap();
 }
@@ -91,7 +94,7 @@ fn operations() -> Vec<(&'static str, Operation)> {
             s.remove_ignored(number).map(drop)
         }),
         ("run", |s| s.start_run().map(drop)),
-        ("action", |s| s.record_action(action(1, StepEvent::Started))),
+        ("action", |s| s.record_action(action(1, started(None)))),
         ("inventory", |s| s.save_inventory(inventory(".two"))),
         ("last id", |s| s.raise_last_id(50)),
         ("rewrite", Store::rewrite),

@@ -114,8 +114,10 @@ impl Index {
                     });
                 step.at = action.at;
                 match action.event {
-                    StepEvent::Finished(Outcome::Done { undo: Some(_) }) => step.undoable = true,
-                    StepEvent::UndoFinished(Ok(())) => step.undoable = false,
+                    // From the start: an interrupted action may have changed something.
+                    StepEvent::Started { undo: Some(_) } => step.undoable = true,
+                    StepEvent::Finished(Outcome::AlreadyGone | Outcome::Failed(_))
+                    | StepEvent::UndoFinished(Ok(())) => step.undoable = false,
                     _ => {}
                 }
                 step.places.push(place);
@@ -132,7 +134,8 @@ impl Index {
         }
     }
 
-    /// Forgets what is old enough. Open findings and unused undo data are never old enough.
+    /// Forgets what is old enough. Open findings and steps that can still be
+    /// undone are never old enough.
     pub fn prune(&mut self, now: Timestamp) {
         let recent = |at: Timestamp| now.0.saturating_sub(at.0) <= KEEP_MS;
         self.findings

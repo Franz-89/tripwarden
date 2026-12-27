@@ -11,8 +11,7 @@ use crate::index::{Index, Place};
 use crate::open;
 use crate::record::{Entry, Record};
 use crate::types::{
-    ActionEntry, FindingEntry, Ignored, Inventory, Outcome, State, StepEntry, StepEvent,
-    StoredFinding,
+    ActionEntry, FindingEntry, Ignored, Inventory, State, StepEntry, StepEvent, StoredFinding,
 };
 use tripwarden_core::{Finding, IgnoreEntry};
 
@@ -237,9 +236,10 @@ impl Store {
     }
 
     /// Records what happened to a step. It is on the disk when this returns, so an action may
-    /// be executed knowing that it will be found after a power cut.
+    /// be executed knowing that it will be found after a power cut. Undo data too large is
+    /// refused when the step starts, before anything is changed.
     pub fn record_action(&mut self, entry: ActionEntry) -> Result<(), Error> {
-        if let StepEvent::Finished(Outcome::Done { undo: Some(undo) }) = &entry.event
+        if let StepEvent::Started { undo: Some(undo) } = &entry.event
             && undo.len() > MAX_UNDO_BYTES
         {
             return Err(Error::TooLarge);
@@ -248,7 +248,7 @@ impl Store {
         let key = (entry.run, entry.step);
         // Only a step that has not happened yet is refused: an outcome is always accepted.
         match (self.index.steps.get(&key), &entry.event) {
-            (None, StepEvent::Started) if self.index.steps.len() >= MAX_STEPS => {
+            (None, StepEvent::Started { .. }) if self.index.steps.len() >= MAX_STEPS => {
                 self.index.prune(entry.at);
                 if self.index.steps.len() >= MAX_STEPS {
                     return Err(Error::Full(Limit::Steps));
@@ -387,7 +387,7 @@ mod tests {
             finding: 1,
             action: tripwarden_core::Action::EnableDefender,
             at: NOW,
-            event: StepEvent::Started,
+            event: StepEvent::Started { undo: None },
         };
         SYNCS.set(0);
         assert!(matches!(

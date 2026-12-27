@@ -60,7 +60,13 @@ pub struct ActionEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StepEvent {
-    Started,
+    /// Recorded before anything is changed, with what is needed to undo the change: `None`
+    /// when the action cannot be undone. When a step is started again, the data of the first
+    /// time is the one that describes the original state.
+    Started {
+        #[serde(with = "hex")]
+        undo: Option<Vec<u8>>,
+    },
     Finished(Outcome),
     UndoStarted,
     UndoFinished(Result<(), Failure>),
@@ -69,11 +75,7 @@ pub enum StepEvent {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
-    /// `undo` is `None` when the action cannot be undone.
-    Done {
-        #[serde(with = "hex")]
-        undo: Option<Vec<u8>>,
-    },
+    Done,
     AlreadyGone,
     Failed(Failure),
 }
@@ -97,7 +99,8 @@ pub struct StepEntry {
     pub finding: u64,
     /// When its latest entry was recorded.
     pub at: Timestamp,
-    /// It holds undo data that has not been used.
+    /// It holds undo data that may still be needed: the change was made, or may have been made
+    /// in part, and has not been undone.
     pub undoable: bool,
 }
 
