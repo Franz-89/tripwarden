@@ -1,0 +1,15 @@
+[package]
+name = "tripwarden-scan"
+description = "YARA analysis of file contents for Tripwarden"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+sha2.workspace = true
+tripwarden-core.workspace = true
+yara-x.workspace = true
+
+[lints]
+workspace = true
