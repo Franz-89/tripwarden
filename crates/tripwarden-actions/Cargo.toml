@@ -1,0 +1,13 @@
+[package]
+name = "tripwarden-actions"
+description = "Order, checks and outcome of the actions chosen by the user in Tripwarden"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+tripwarden-core.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,52 @@
+# Parte H: piano dell'esecuzione delle azioni
+
+**Obiettivo:** `crates/tripwarden-actions`. Decide ordine, controlli ed esito delle azioni scelte dall'utente. Il sistema reale sta dietro il `trait System`.
+
+**Come è fatto:**
+
+- `plan`: dalle posizioni scelte ai passi, con i controlli.
+- `run`: esecuzione, annullamento e passi rimasti a metà.
+
+**Dipendenze:** `tripwarden-core`, `serde`. Nei test anche `serde_json`.
+
+## Decisioni
+
+**Piano**
+- `plan(&Finding, posizioni, cartella Windows)`.
+- Ordine: processi, file, avvii automatici, esclusioni, Defender.
+- Una posizione inesistente rifiuta tutto il piano. Un'azione vietata esclude solo quel passo, con il motivo: su un PC infetto conviene eseguire il resto, e l'esito lo dice.
+- Un `Plan` si ottiene solo da `plan`: `run` non può ricevere passi non controllati.
+- Doppioni: stessa azione, ignorando maiuscole e minuscole nei percorsi. Il passo ricorda tutte le posizioni.
+
+**Azioni vietate**
+- *File:* servono fatti con la stessa impronta e una firma nota e diversa da `Microsoft`. Se due fatti sullo stesso file si contraddicono, vale il più prudente; anche un fatto senza impronta conta contro, mai a favore.
+- *File di un sospettato:* rifiutato se la segnalazione lo conosce solo tramite programmi `suspected`, cioè nessun indizio né `files` lo cita.
+- *Percorso:* dentro `Windows`, `lossy`, oppure scritto in un modo che potrebbe indicare `Windows` senza dirlo: `..`, barre doppie o rovesciate, prefissi `\\?\` e `\\.\`, condivisioni amministrative, nomi corti, punti o spazi finali, flussi (`:`), caratteri jolly o di controllo. In pratica passa solo un percorso assoluto semplice, su un disco o su una condivisione di rete ordinaria.
+- *Processi:* 0 e 4; quelli critici in `Windows`, o con nome critico e percorso ambiguo o `lossy`; quelli di cui non si conosce il programma, perché non si può escludere che siano critici; quelli solo sospettati.
+- La cartella `Windows` arriva da chi chiama. Se manca, è la radice di un disco o non è un percorso assoluto semplice su un disco, il piano è rifiutato.
+
+**Esecuzione**
+- `record` riceve ogni passo prima e dopo. Se fallisce prima, il passo non si esegue. Se fallisce dopo, il passo è fatto: l'esito lo segnala e contiene i dati per annullare, che altrimenti andrebbero persi.
+- `AlreadyGone` conta come riuscito nell'esecuzione. Nell'annullamento è un errore: ciò che si voleva ripristinare non c'è più.
+
+**Annullamento**
+- Parte dalla cronologia, in ordine inverso, per tutti i passi o solo per quelli indicati.
+- Un annullamento riuscito non si ripete; uno fallito si può ritentare.
+- Un passo rimasto a metà non si annulla da solo: `resume` lo elenca, chi conosce il sistema ne verifica lo stato e registra l'esito.
+
+## Passo 1: piano e controlli
+
+Ramo `actions-plan`.
+
+- [x] Ordine, doppioni, piano vuoto, posizione inesistente
+- [x] Azioni vietate costruite a mano
+- [x] Controlli superati e PR aperta
+
+## Passo 2: esecuzione e annullamento
+
+Ramo `actions-run`, a partire dal passo 1.
+
+- [ ] Esecuzione: ogni passo che fallisce in ogni posizione, `record` che fallisce prima e dopo
+- [ ] Interruzione prima e dopo ogni passo, e `resume`
+- [ ] Annullamento: completo, parziale, ripetuto, fallito
+- [ ] Piano archiviato, controlli superati e PR aperta con il riepilogo di consegna
