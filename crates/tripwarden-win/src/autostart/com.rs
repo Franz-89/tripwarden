@@ -45,10 +45,10 @@ const RPC_C_AUTHZ_NONE: u32 = 0;
 const SHORTCUT_UNITS: usize = 32 * 1024;
 
 /// COM started on the current thread until dropped.
-pub(super) struct Com(bool);
+pub(crate) struct Com(bool);
 
 impl Com {
-    pub(super) fn start() -> Self {
+    pub(crate) fn start() -> Self {
         // SAFETY: a matching `CoUninitialize` follows in `drop` when this succeeds. It fails
         // when the caller already chose another model, which works too.
         let status = unsafe { CoInitializeEx(ptr::null(), COINIT_MULTITHREADED as u32) };
@@ -70,7 +70,7 @@ fn check(status: HRESULT) -> Result<(), HRESULT> {
 }
 
 /// An owned COM interface pointer, released on drop.
-struct Interface(*mut c_void);
+pub(crate) struct Interface(pub(crate) *mut c_void);
 
 impl Drop for Interface {
     fn drop(&mut self) {
@@ -85,7 +85,7 @@ impl Drop for Interface {
 
 impl Interface {
     /// Takes ownership of the pointer returned by a successful call.
-    fn take(status: HRESULT, pointer: *mut c_void) -> Result<Self, HRESULT> {
+    pub(crate) fn take(status: HRESULT, pointer: *mut c_void) -> Result<Self, HRESULT> {
         check(status)?;
         if pointer.is_null() {
             // E_POINTER
@@ -98,7 +98,7 @@ impl Interface {
     ///
     /// # Safety
     /// `F` must be the function pointer type of that method of this interface.
-    unsafe fn method<F: Copy>(&self, index: usize) -> F {
+    pub(crate) unsafe fn method<F: Copy>(&self, index: usize) -> F {
         // SAFETY: a COM pointer points to a pointer to the method table, which has a method
         // at `index`; the caller guarantees its type.
         unsafe {
@@ -107,7 +107,7 @@ impl Interface {
         }
     }
 
-    fn create(class: &GUID, id: &GUID) -> Result<Self, HRESULT> {
+    pub(crate) fn create(class: &GUID, id: &GUID) -> Result<Self, HRESULT> {
         let mut pointer = ptr::null_mut();
         // SAFETY: `class` and `id` are valid and `pointer` receives the interface.
         let status = unsafe {
@@ -214,7 +214,7 @@ pub(super) fn create_shortcut(path: &Path, program: &Path, arguments: &str) -> R
 }
 
 /// An owned `BSTR`.
-struct Text(BSTR);
+pub(crate) struct Text(pub(crate) BSTR);
 
 impl Text {
     fn new(text: &str) -> Self {
