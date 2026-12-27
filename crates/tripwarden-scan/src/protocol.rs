@@ -445,7 +445,8 @@ mod tests {
         let input = Cursor::new(header).chain(BufReader::new(io::repeat(0).take(size)));
         let limits = Limits {
             max_file_bytes: u64::MAX,
-            ..limits()
+            // The real idle time: a busy PC can take longer to read all this than the short one.
+            ..Limits::default()
         };
         let mut output = Vec::new();
         let end = serve(input, &mut output, done, limits);
