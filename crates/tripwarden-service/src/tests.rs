@@ -3,9 +3,9 @@
 use std::path::Path;
 
 use tripwarden_core::{
-    AnalysisOutcome, AutostartEntry, AutostartKind, Change, Event, EventKind, ExclusionKind,
-    FileAnalysis, FileFacts, KnownMalware, Level, MalwareSource, ProcessKey, RuleId, Sha256,
-    Signature, Timestamp, WinPath,
+    AnalysisOutcome, AutostartEntry, AutostartKind, Change, Clue, Event, EventKind, ExclusionKind,
+    FileAnalysis, FileFacts, Finding, KnownMalware, Level, MalwareSource, ProcessKey, RuleId,
+    Sha256, Signature, Subject, Timestamp, Weight, WinPath,
 };
 use tripwarden_protocol::{FindingSummary, News, Part, Status};
 use tripwarden_rules::SystemFolders;
@@ -402,6 +402,46 @@ fn a_closed_finding_found_again_from_history_stays_closed() {
         assert_eq!(notified(&history(&mut core, at(101), "Other")).len(), 1);
         assert!(core.close(at(102)));
         assert_eq!(ids_in(dir.path(), state), [1, 2]);
+    }
+}
+
+#[test]
+fn a_closed_finding_whose_level_rises_is_open_again() {
+    let finding = |id, level, weight| Finding {
+        id,
+        level,
+        clues: vec![Clue {
+            rule: RuleId::YaraMatch,
+            weight,
+            at: at(0),
+            subject: Subject::File(WinPath::new(r"C:\Users\user\a.exe")),
+            detail: None,
+            change: None,
+        }],
+        programs: Vec::new(),
+        files: Vec::new(),
+        actions: Vec::new(),
+        supersedes: Vec::new(),
+    };
+    for state in [State::Resolved, State::Ignored] {
+        // In the same run it keeps its number; after a restart it has a new one.
+        for restarted in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut core = open(dir.path(), at(0));
+            let mut out = Vec::new();
+            core.accept(finding(1, Level::Info, Weight::Weak), at(0), &mut out);
+            core.set_state(1, state, at(1), &mut out);
+            assert_eq!(notified(&out), []);
+            if restarted {
+                assert!(core.close(at(2)));
+                core = open(dir.path(), at(3));
+            }
+            let id = if restarted { 2 } else { 1 };
+            core.accept(finding(id, Level::Review, Weight::Medium), at(4), &mut out);
+            assert_eq!(notified(&out), [(id, Level::Review)]);
+            assert_eq!(core.status().open_review, 1);
+            assert!(core.close(at(5)));
+        }
     }
 }
 

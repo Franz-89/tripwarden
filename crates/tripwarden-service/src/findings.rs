@@ -193,7 +193,7 @@ impl Core {
                     told: before.told,
                 };
             }
-            if nothing_new && nothing_to_do {
+            if nothing_new && nothing_to_do && finding.level <= before.level {
                 return Verdict {
                     state: before.state,
                     told: before.told,
@@ -215,7 +215,7 @@ impl Core {
                 continue;
             }
             told = told.max(known.level);
-            if nothing_to_do && known.state != State::Open {
+            if nothing_to_do && known.state != State::Open && finding.level <= known.level {
                 state = known.state;
             }
         }
