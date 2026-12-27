@@ -13,25 +13,20 @@ fn main() -> ExitCode {
 
 #[cfg(windows)]
 mod win_cli {
-    use std::collections::HashMap;
+    use std::collections::BTreeMap;
     use std::ffi::{OsStr, OsString};
     use std::fs::File;
     use std::io::{self, BufWriter, Write};
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::path::{Path, PathBuf};
     use std::process::ExitCode;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::mpsc::{self, SyncSender};
-    use std::sync::{Arc, Mutex};
+    use std::sync::mpsc;
     use std::thread;
-    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, Instant};
 
-    use tripwarden_core::{
-        Event, EventKind, FileFacts, Timestamp, WinPath, write_event, write_header,
-    };
-    use tripwarden_win::{
-        ProcessTable, ProcessTrace, RawEvent, file_facts, snapshot_processes, to_file_facts,
-    };
+    use tripwarden_core::{AutostartKind, Event, EventKind, write_event, write_header};
+    use tripwarden_win::autostart::{Inventory, inventory};
+    use tripwarden_win::{Collector, CollectorOptions};
     use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
     use windows_sys::Win32::Security::{
         GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
@@ -40,22 +35,20 @@ mod win_cli {
         K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
     };
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, GetCurrentThread, GetProcessTimes, OpenProcessToken, SetThreadPriority,
-        THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END,
+        GetCurrentProcess, GetProcessTimes, OpenProcessToken,
     };
 
     const WRITER_CHANNEL_CAPACITY: usize = 4096;
-    const FACTS_CHANNEL_CAPACITY: usize = 4096;
-    /// Most files remembered as already examined; beyond it the memory starts over.
-    const FACTS_CACHE_CAPACITY: usize = 4096;
     const SESSION_NAME: &str = "TripwardenRecord";
     const USAGE: &str = "usage: tripwarden record --out <file> [--seconds <n>] \
-        [--until-stdin-closes] [--facts]\n--seconds is required without --until-stdin-closes";
+        [--until-stdin-closes] [--facts]\n--seconds is required without --until-stdin-closes\n       \
+        tripwarden autostarts [--count]";
 
     #[derive(Debug, PartialEq, Eq)]
     enum Command {
         Help,
         Record(RecordArgs),
+        Autostarts { count_only: bool },
     }
 
     #[derive(Debug, PartialEq, Eq)]
@@ -65,37 +58,6 @@ mod win_cli {
         until_stdin_closes: bool,
         out: PathBuf,
         facts: bool,
-    }
-
-    #[derive(Debug, PartialEq, Eq)]
-    struct FileStamp {
-        size: u64,
-        modified: Option<SystemTime>,
-    }
-
-    /// A path decoded by the collector; a replacement character means the real name is different.
-    fn event_path(text: String) -> WinPath {
-        WinPath {
-            lossy: text.contains(char::REPLACEMENT_CHARACTER),
-            text,
-        }
-    }
-
-    fn now_timestamp() -> Timestamp {
-        let ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .ok()
-            .and_then(|d| i64::try_from(d.as_millis()).ok())
-            .unwrap_or(0);
-        Timestamp(ms)
-    }
-
-    /// How many start events lacked a field, so the gaps can be reported.
-    #[derive(Default)]
-    struct StartedCounts {
-        total: AtomicU64,
-        without_image: AtomicU64,
-        without_command_line: AtomicU64,
     }
 
     struct OwnedHandle(HANDLE);
@@ -119,6 +81,7 @@ mod win_cli {
                 ExitCode::SUCCESS
             }
             Ok(Command::Record(record_args)) => run_record(&record_args),
+            Ok(Command::Autostarts { count_only }) => run_autostarts(count_only),
             Err(msg) => {
                 eprintln!("error: {msg}");
                 eprintln!("{USAGE}");
@@ -142,6 +105,10 @@ mod win_cli {
 
         if subcommand == "-h" || subcommand == "--help" {
             return Ok(Command::Help);
+        }
+
+        if subcommand == "autostarts" {
+            return parse_autostarts(&args[1..]);
         }
 
         if subcommand != "record" {
@@ -191,6 +158,102 @@ mod win_cli {
             out,
             facts,
         }))
+    }
+
+    fn parse_autostarts(args: &[OsString]) -> Result<Command, String> {
+        let mut count_only = false;
+        for arg in args {
+            if arg == "-h" || arg == "--help" {
+                return Ok(Command::Help);
+            } else if arg == "--count" {
+                count_only = true;
+            } else {
+                return Err(format!("unknown argument '{}'", arg.display()));
+            }
+        }
+        Ok(Command::Autostarts { count_only })
+    }
+
+    /// Escapes control characters, so that no value can break or repaint the output.
+    fn one_line(text: &str) -> String {
+        let mut line = String::with_capacity(text.len());
+        for c in text.chars() {
+            if c.is_control() {
+                line.extend(c.escape_default());
+            } else {
+                line.push(c);
+            }
+        }
+        line
+    }
+
+    fn run_autostarts(count_only: bool) -> ExitCode {
+        match print_autostarts(&inventory(), count_only, &mut io::stdout().lock()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("failed to print the autostarts: {err}");
+                ExitCode::from(1)
+            }
+        }
+    }
+
+    fn print_autostarts(
+        found: &Inventory,
+        count_only: bool,
+        out: &mut impl Write,
+    ) -> io::Result<()> {
+        if !count_only {
+            for entry in &found.entries {
+                writeln!(
+                    out,
+                    "{}\t{}\t{}\t{}\t{}",
+                    kind_name(entry.kind),
+                    one_line(&entry.location),
+                    one_line(&entry.name),
+                    one_line(&entry.command),
+                    one_line(entry.target.as_ref().map_or("?", |t| t.text.as_str())),
+                )?;
+            }
+            for failed in &found.failed {
+                writeln!(
+                    out,
+                    "not read: {}: {}",
+                    one_line(&failed.source),
+                    one_line(&failed.error)
+                )?;
+            }
+        }
+        for kind in [
+            AutostartKind::RunKey,
+            AutostartKind::Winlogon,
+            AutostartKind::StartupFolder,
+            AutostartKind::ScheduledTask,
+            AutostartKind::Service,
+            AutostartKind::WmiSubscription,
+        ] {
+            let entries = found.entries.iter().filter(|e| e.kind == kind);
+            let unknown = entries.clone().filter(|e| e.target.is_none()).count();
+            writeln!(
+                out,
+                "{}: {} (without target: {unknown})",
+                kind_name(kind),
+                entries.count()
+            )?;
+        }
+        writeln!(out, "sources_not_read: {}", found.failed.len())?;
+        writeln!(out, "values_not_read: {}", found.unreadable)?;
+        out.flush()
+    }
+
+    fn kind_name(kind: AutostartKind) -> &'static str {
+        match kind {
+            AutostartKind::RunKey => "run_key",
+            AutostartKind::StartupFolder => "startup_folder",
+            AutostartKind::ScheduledTask => "scheduled_task",
+            AutostartKind::Service => "service",
+            AutostartKind::WmiSubscription => "wmi_subscription",
+            AutostartKind::Winlogon => "winlogon",
+        }
     }
 
     fn parse_out(value: &OsStr) -> Result<PathBuf, String> {
@@ -268,125 +331,32 @@ mod win_cli {
             }
         };
 
-        let channel_lost = Arc::new(AtomicU64::new(0));
-        let summary_writer_tx = writer_tx.clone();
-
-        let (facts_tx_slot, facts_handle) = if args.facts {
-            let (facts_tx, facts_rx) = mpsc::sync_channel::<String>(FACTS_CHANNEL_CAPACITY);
-            let facts_writer_tx = writer_tx.clone();
-            let facts_lost = Arc::clone(&channel_lost);
-            let handle = match thread::Builder::new()
-                .name("tripwarden-facts".to_owned())
-                .spawn(move || run_facts_worker(facts_rx, facts_writer_tx, facts_lost))
-            {
-                Ok(h) => h,
-                Err(err) => {
-                    eprintln!("failed to spawn file-facts thread: {err}");
-                    return ExitCode::from(1);
-                }
-            };
-            (Some(Arc::new(Mutex::new(Some(facts_tx)))), Some(handle))
-        } else {
-            (None, None)
+        let options = CollectorOptions {
+            session: SESSION_NAME.to_owned(),
+            facts: args.facts,
+            previous: None,
         };
-
-        let etw_writer_tx = Arc::new(Mutex::new(Some(writer_tx)));
-        let cb_writer_tx = Arc::clone(&etw_writer_tx);
-        let cb_facts_tx = facts_tx_slot.clone();
-        let cb_lost = Arc::clone(&channel_lost);
-        let started_counts = Arc::new(StartedCounts::default());
-        let cb_counts = Arc::clone(&started_counts);
-        // One snapshot before the trace and one after it, so that no running process is missed.
-        let process_table = Arc::new(Mutex::new(ProcessTable::new(snapshot_processes())));
-        let cb_table = Arc::clone(&process_table);
-
         let window_start = Instant::now();
         let cpu_at_start = process_cpu_seconds();
-        let trace = match ProcessTrace::start(SESSION_NAME, move |event| {
-            let (log_event, facts_path) = match event {
-                RawEvent::Started(proc_info) => {
-                    cb_counts.total.fetch_add(1, Ordering::Relaxed);
-                    if proc_info.image.is_none() {
-                        cb_counts.without_image.fetch_add(1, Ordering::Relaxed);
-                    }
-                    if proc_info.command_line.is_none() {
-                        cb_counts
-                            .without_command_line
-                            .fetch_add(1, Ordering::Relaxed);
-                    }
-                    let at = Timestamp(proc_info.time_ms);
-                    let Ok(mut table) = cb_table.lock() else {
-                        return;
-                    };
-                    let (process, parent) = table.start(proc_info.pid, proc_info.parent_pid, at);
-                    let facts_path = proc_info.image.clone();
-                    let event = Event {
-                        at,
-                        kind: EventKind::ProcessStarted {
-                            process,
-                            parent,
-                            image: proc_info.image.map(event_path),
-                            command_line: proc_info.command_line,
-                        },
-                    };
-                    (Some(event), facts_path)
-                }
-                RawEvent::Ended { pid, time_ms } => {
-                    let at = Timestamp(time_ms);
-                    let ended = cb_table.lock().ok().and_then(|mut t| t.end(pid, at));
-                    let event = ended.map(|process| Event {
-                        at,
-                        kind: EventKind::ProcessEnded { process },
-                    });
-                    (event, None)
-                }
-            };
-
-            if let Some(event) = log_event
-                && let Ok(guard) = cb_writer_tx.lock()
-                && let Some(tx) = guard.as_ref()
-                && tx.try_send(event).is_err()
-            {
-                cb_lost.fetch_add(1, Ordering::Relaxed);
-            }
-
-            if let (Some(path), Some(facts_slot)) = (facts_path, &cb_facts_tx)
-                && let Ok(guard) = facts_slot.lock()
-                && let Some(tx) = guard.as_ref()
-                && tx.try_send(path).is_err()
-            {
-                cb_lost.fetch_add(1, Ordering::Relaxed);
-            }
-        }) {
-            Ok(trace) => trace,
+        let collector = match Collector::start(options, writer_tx) {
+            Ok(collector) => collector,
             Err(err) => {
-                // Close writer and worker threads before removing the empty output file.
-                if let Some(slot) = facts_tx_slot
-                    && let Ok(mut guard) = slot.lock()
-                {
-                    guard.take();
-                }
-                if let Ok(mut guard) = etw_writer_tx.lock() {
-                    guard.take();
-                }
-                drop(summary_writer_tx);
-                if let Some(handle) = facts_handle {
-                    let _ = handle.join();
-                }
+                // The channel is closed: let the writer finish before removing its empty file.
                 let _ = writer_handle.join();
                 let _ = std::fs::remove_file(&args.out);
-                if err.is_access_denied() {
-                    eprintln!("Run this command as administrator.");
-                    return ExitCode::from(2);
-                }
-                eprintln!("failed to start process trace: {err}");
-                return ExitCode::from(1);
+                return trace_failed(err.is_access_denied(), &err.to_string());
             }
         };
 
-        // Locked while the snapshot is taken: no event can change the table in between.
-        if let Ok(mut table) = process_table.lock() {
-            table.seed(snapshot_processes());
+        // A recording without the processes is not one: as before, it does not happen.
+        if let Some(err) = collector.trace_error() {
+            let denied = err.is_access_denied();
+            let message = err.to_string();
+            // The writer ends once the collector has released the channel.
+            let _ = collector.stop();
+            let _ = writer_handle.join();
+            let _ = std::fs::remove_file(&args.out);
+            return trace_failed(denied, &message);
         }
 
         wait_for_end(args);
@@ -394,40 +364,14 @@ mod win_cli {
         let recording_seconds = window_start.elapsed().as_secs_f64();
         let cpu_at_end = process_cpu_seconds();
         let drain_start = Instant::now();
+        let sources = collector.status();
 
         // A failed stop is reported only after the queued lines are safely on disk.
-        let stop_result = trace.stop();
+        let counters = collector.counters();
+        let stop_result = collector.stop();
 
-        // Drop the senders held for ETW callbacks so worker threads drain and exit promptly.
-        if let Some(slot) = facts_tx_slot
-            && let Ok(mut guard) = slot.lock()
-        {
-            guard.take();
-        }
-        if let Ok(mut guard) = etw_writer_tx.lock() {
-            guard.take();
-        }
-
-        if let Some(handle) = facts_handle {
-            let _ = handle.join();
-        }
-
-        let dropped_channel = channel_lost.load(Ordering::Acquire);
-        let etw_lost = stop_result.as_ref().map_or(0, |stats| stats.lost);
-        let undecoded = stop_result.as_ref().map_or(0, |stats| stats.undecoded);
-        let missing = etw_lost
-            .saturating_add(dropped_channel)
-            .saturating_add(undecoded);
-        if missing > 0 {
-            let _ = summary_writer_tx.send(Event {
-                at: now_timestamp(),
-                kind: EventKind::EventsLost { count: missing },
-            });
-        }
-        drop(summary_writer_tx);
-
-        match writer_handle.join() {
-            Ok(Ok(())) => {}
+        let written = match writer_handle.join() {
+            Ok(Ok(written)) => written,
             Ok(Err(err)) => {
                 eprintln!("failed while writing '{}': {err}", args.out.display());
                 return ExitCode::from(1);
@@ -436,9 +380,9 @@ mod win_cli {
                 eprintln!("writer thread terminated unexpectedly");
                 return ExitCode::from(1);
             }
-        }
+        };
 
-        let trace_stats = match stop_result {
+        let stats = match stop_result {
             Ok(stats) => stats,
             Err(err) => {
                 eprintln!("failed to stop process trace: {err}");
@@ -452,21 +396,21 @@ mod win_cli {
         let cpu_percent_core = cpu_percent(cpu_seconds, recording_seconds);
         let peak_private_mb = peak_private_memory_mb().unwrap_or(0.0);
 
-        let total_lost = trace_stats.lost.saturating_add(dropped_channel);
-
-        println!("received: {}", trace_stats.received);
+        let dropped_channel = counters.channel_lost();
+        println!("received: {}", stats.received);
         if dropped_channel > 0 {
             println!(
-                "lost: {total_lost} (etw: {}, channel: {dropped_channel})",
-                trace_stats.lost
+                "lost: {} (etw: {}, channel: {dropped_channel})",
+                stats.lost,
+                stats.lost.saturating_sub(dropped_channel)
             );
         } else {
-            println!("lost: {total_lost}");
+            println!("lost: {}", stats.lost);
         }
-        println!("undecoded: {}", trace_stats.undecoded);
-        let started = started_counts.total.load(Ordering::Acquire);
-        let without_image = started_counts.without_image.load(Ordering::Acquire);
-        let without_command_line = started_counts.without_command_line.load(Ordering::Acquire);
+        println!("undecoded: {}", stats.undecoded);
+        let started = counters.started();
+        let without_image = counters.started_without_image();
+        let without_command_line = counters.started_without_command_line();
         println!("started: {started}");
         println!(
             "started_without_image: {without_image} ({:.1}%)",
@@ -482,8 +426,28 @@ mod win_cli {
         println!("cpu_percent_core: {cpu_percent_core:.2}%");
         println!("cpu_seconds_total: {cpu_total:.4}");
         println!("peak_private_mb: {peak_private_mb:.2}");
+        // After the lines above, which `xtask` reads.
+        for (name, count) in written {
+            println!("events_{name}: {count}");
+        }
+        for source in sources {
+            let state = source
+                .error
+                .map_or_else(|| "ok".to_owned(), |error| one_line(&error));
+            println!("source_{}: {state}", source.name);
+        }
 
         ExitCode::SUCCESS
+    }
+
+    /// Says why nothing is recorded.
+    fn trace_failed(access_denied: bool, error: &str) -> ExitCode {
+        if access_denied {
+            eprintln!("Run this command as administrator.");
+            return ExitCode::from(2);
+        }
+        eprintln!("failed to start process trace: {error}");
+        ExitCode::from(1)
     }
 
     /// Blocks while the trace records: for `--seconds`, or less if stdin is watched and closes.
@@ -521,81 +485,34 @@ mod win_cli {
         }
     }
 
-    fn write_event_log(file: File, rx: mpsc::Receiver<Event>) -> io::Result<()> {
+    /// Writes every event and returns how many there were of each type.
+    fn write_event_log(
+        file: File,
+        rx: mpsc::Receiver<Event>,
+    ) -> io::Result<BTreeMap<&'static str, u64>> {
         let mut writer = BufWriter::new(file);
         write_header(&mut writer)?;
+        let mut written = BTreeMap::new();
         for event in rx {
             write_event(&mut writer, &event)?;
+            *written.entry(type_name(&event.kind)).or_default() += 1;
         }
-        writer.flush()
+        writer.flush()?;
+        Ok(written)
     }
 
-    fn run_facts_worker(
-        rx: mpsc::Receiver<String>,
-        writer_tx: SyncSender<Event>,
-        channel_lost: Arc<AtomicU64>,
-    ) {
-        // SAFETY: enables background I/O and CPU scheduling priority for this worker thread.
-        let bg_enabled =
-            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) != 0 };
-
-        let mut cache: HashMap<String, FileStamp> = HashMap::new();
-
-        for path in rx {
-            // What to remember once the facts are queued.
-            let mut examined = None;
-            // Opening a UNC path would reach the network, so its facts stay unknown.
-            let facts = if path.starts_with(r"\\") {
-                FileFacts {
-                    path: event_path(path),
-                    sha256: None,
-                    signature: None,
-                    from_internet: None,
-                    hidden: None,
-                }
-            } else {
-                let key = path.to_ascii_lowercase();
-                let stamp = std::fs::metadata(&path).ok().map(|meta| FileStamp {
-                    size: meta.len(),
-                    modified: meta.modified().ok(),
-                });
-
-                if let Some(ref current_stamp) = stamp
-                    && cache.get(&key) == Some(current_stamp)
-                {
-                    continue;
-                }
-
-                let raw = file_facts(Path::new(&path));
-                // An unreadable (for example locked) file is retried next time.
-                if raw.sha256.is_some()
-                    && let Some(current_stamp) = stamp
-                {
-                    examined = Some((key, current_stamp));
-                }
-                to_file_facts(event_path(path), raw)
-            };
-
-            let event = Event {
-                at: now_timestamp(),
-                kind: EventKind::FileFacts { facts },
-            };
-
-            if writer_tx.try_send(event).is_err() {
-                channel_lost.fetch_add(1, Ordering::Relaxed);
-            } else if let Some((key, stamp)) = examined {
-                if cache.len() >= FACTS_CACHE_CAPACITY {
-                    cache.clear();
-                }
-                cache.insert(key, stamp);
-            }
-        }
-
-        if bg_enabled {
-            // SAFETY: restores normal thread priority before exit after THREAD_MODE_BACKGROUND_BEGIN.
-            unsafe {
-                SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
-            }
+    fn type_name(kind: &EventKind) -> &'static str {
+        match kind {
+            EventKind::ProcessStarted { .. } => "process_started",
+            EventKind::ProcessEnded { .. } => "process_ended",
+            EventKind::ScriptBlock { .. } => "script_block",
+            EventKind::DefenderDetection { .. } => "defender_detection",
+            EventKind::DefenderState { .. } => "defender_state",
+            EventKind::DefenderExclusion { .. } => "defender_exclusion",
+            EventKind::Autostart { .. } => "autostart",
+            EventKind::FileFacts { .. } => "file_facts",
+            EventKind::FileAnalysis { .. } => "file_analysis",
+            EventKind::EventsLost { .. } => "events_lost",
         }
     }
 
@@ -719,6 +636,25 @@ mod win_cli {
         }
 
         #[test]
+        fn parses_autostarts() {
+            for (args, count_only) in [
+                (&["autostarts"][..], false),
+                (&["autostarts", "--count"], true),
+            ] {
+                assert_eq!(parse_args(&s(args)), Ok(Command::Autostarts { count_only }));
+            }
+            assert!(parse_args(&s(&["autostarts", "--bogus"])).is_err());
+        }
+
+        #[test]
+        fn autostart_lines_stay_on_one_line() {
+            assert_eq!(
+                one_line("a\tb\r\nc\u{1b}[2J é \\"),
+                "a\\tb\\r\\nc\\u{1b}[2J é \\"
+            );
+        }
+
+        #[test]
         fn rejects_invalid_args() {
             assert!(parse_args(&s(&[])).is_err());
             assert!(parse_args(&s(&["status"])).is_err());
@@ -806,164 +742,6 @@ mod win_cli {
             assert!(process_cpu_seconds().is_some());
             let mem_mb = peak_private_memory_mb().expect("query process memory");
             assert!(mem_mb > 0.0);
-        }
-
-        #[test]
-        fn facts_worker_caches_by_path_size_and_mtime() {
-            let pid = std::process::id();
-            let path = std::env::temp_dir().join(format!("tripwarden-cache-test-{pid}.bin"));
-            let sentinel =
-                std::env::temp_dir().join(format!("tripwarden-cache-sentinel-{pid}.bin"));
-            std::fs::write(&path, b"first version").expect("write initial file");
-            std::fs::write(&sentinel, b"sentinel").expect("write sentinel file");
-            let path_str = path.to_string_lossy().into_owned();
-            let sentinel_str = sentinel.to_string_lossy().into_owned();
-
-            let (facts_tx, facts_rx) = mpsc::sync_channel(8);
-            let (writer_tx, writer_rx) = mpsc::sync_channel(8);
-            let lost = Arc::new(AtomicU64::new(0));
-            let lost_worker = Arc::clone(&lost);
-
-            let handle = thread::spawn(move || run_facts_worker(facts_rx, writer_tx, lost_worker));
-
-            // Send the same unchanged file twice, followed by a sentinel so we know the duplicate
-            // was processed and skipped before we mutate the file on disk.
-            facts_tx.send(path_str.clone()).expect("send first");
-            facts_tx.send(path_str.clone()).expect("send duplicate");
-            facts_tx.send(sentinel_str).expect("send sentinel");
-
-            let first = writer_rx.recv().expect("receive first FileFacts");
-            let sentinel_event = writer_rx.recv().expect("receive sentinel FileFacts");
-            assert!(matches!(
-                sentinel_event.kind,
-                EventKind::FileFacts { ref facts }
-                    if facts.path.text.ends_with(&format!("tripwarden-cache-sentinel-{pid}.bin"))
-            ));
-
-            // Modify size so the cache invalidates and emits a second FileFacts event.
-            std::fs::write(&path, b"second longer version").expect("rewrite file");
-            facts_tx.send(path_str).expect("send updated");
-            drop(facts_tx);
-
-            let second = writer_rx.recv().expect("receive updated FileFacts");
-            assert!(
-                writer_rx.recv().is_err(),
-                "expected no extra FileFacts events"
-            );
-
-            handle.join().expect("join facts worker");
-            let _ = std::fs::remove_file(&path);
-            let _ = std::fs::remove_file(&sentinel);
-            assert_eq!(lost.load(Ordering::Acquire), 0);
-
-            match (first.kind, second.kind) {
-                (EventKind::FileFacts { facts: f1 }, EventKind::FileFacts { facts: f2 }) => {
-                    assert!(f1.sha256.is_some());
-                    assert!(f2.sha256.is_some());
-                    assert_ne!(f1.sha256, f2.sha256);
-                }
-                _ => panic!("expected FileFacts events"),
-            }
-        }
-
-        fn facts_events(paths: &[String]) -> Vec<Event> {
-            let (facts_tx, facts_rx) = mpsc::sync_channel(8);
-            let (writer_tx, writer_rx) = mpsc::sync_channel(8);
-            for path in paths {
-                facts_tx.send(path.clone()).expect("queue path");
-            }
-            drop(facts_tx);
-            run_facts_worker(facts_rx, writer_tx, Arc::new(AtomicU64::new(0)));
-            writer_rx.iter().collect()
-        }
-
-        #[test]
-        fn facts_worker_retries_a_locked_file() {
-            use std::os::windows::fs::OpenOptionsExt;
-
-            let path = std::env::temp_dir()
-                .join(format!("tripwarden-locked-test-{}.bin", std::process::id()));
-            std::fs::write(&path, b"locked").expect("write file");
-            let lock = std::fs::OpenOptions::new()
-                .read(true)
-                .share_mode(0)
-                .open(&path)
-                .expect("lock file");
-            let path_str = path.to_string_lossy().into_owned();
-
-            let events = facts_events(&[path_str.clone(), path_str]);
-
-            drop(lock);
-            let _ = std::fs::remove_file(&path);
-            assert_eq!(
-                events.len(),
-                2,
-                "a file that was not hashed must be retried"
-            );
-        }
-
-        #[test]
-        fn facts_dropped_by_a_full_writer_are_not_cached() {
-            let pid = std::process::id();
-            let paths = ["a", "b"].map(|name| {
-                let path = std::env::temp_dir().join(format!("tripwarden-full-{name}-{pid}.bin"));
-                std::fs::write(&path, name).expect("write file");
-                path
-            });
-            let [first, second] = paths.each_ref().map(|p| p.to_string_lossy().into_owned());
-
-            let (facts_tx, facts_rx) = mpsc::sync_channel(8);
-            // Room for one event only, and nobody reads while the worker runs.
-            let (writer_tx, _writer_rx) = mpsc::sync_channel(1);
-            for path in [first, second.clone(), second] {
-                facts_tx.send(path).expect("queue path");
-            }
-            drop(facts_tx);
-            let lost = Arc::new(AtomicU64::new(0));
-            run_facts_worker(facts_rx, writer_tx, Arc::clone(&lost));
-            for path in paths {
-                let _ = std::fs::remove_file(path);
-            }
-
-            assert_eq!(
-                lost.load(Ordering::Acquire),
-                2,
-                "both sends of b must be tried"
-            );
-        }
-
-        #[test]
-        fn a_replaced_character_marks_the_path_as_altered() {
-            assert!(!event_path(r"C:\Users\user\a.exe".to_owned()).lossy);
-            assert!(event_path("C:\\\u{FFFD}.exe".to_owned()).lossy);
-        }
-
-        #[test]
-        fn facts_worker_does_not_open_unc_paths() {
-            let path = std::env::temp_dir()
-                .join(format!("tripwarden-unc-test-{}.bin", std::process::id()));
-            std::fs::write(&path, b"reachable through a \\\\ prefix").expect("write file");
-            // A verbatim path is local but starts with two backslashes, like a UNC path.
-            let unc_like = format!(r"\\?\{}", path.display());
-
-            let events = facts_events(&[unc_like]);
-
-            let _ = std::fs::remove_file(&path);
-            assert!(matches!(
-                events.as_slice(),
-                [Event {
-                    kind: EventKind::FileFacts {
-                        facts: FileFacts {
-                            sha256: None,
-                            signature: None,
-                            from_internet: None,
-                            hidden: None,
-                            ..
-                        }
-                    },
-                    ..
-                }]
-            ));
         }
     }
 }

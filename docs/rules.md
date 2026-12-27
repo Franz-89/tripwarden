@@ -38,9 +38,13 @@ I confronti ignorano maiuscole e minuscole. `Windows`, `Program Files`, `Users` 
 Per `document-spawns-interpreter` e `abused-windows-tool` il soggetto dell'indizio è il figlio. Anche il padre diretto è citato: sta in `programs` con `suspected: false`.
 
 **Esclusione ampia:**
-- *Percorso:* la radice di un disco; `Users`, `Windows`, `System32`, `ProgramData`, `Program Files`; la cartella di un utente e, al suo interno, `AppData`, `Local`, `Roaming`, `Temp`, `Downloads`, `Desktop`, `Documents`; oppure un percorso con un carattere jolly in una delle prime tre cartelle. Un `\*` finale si ignora. Le sottocartelle di queste sono limitate.
+- *Percorso:* la radice di un disco; `Users`, `Windows`, `System32`, `ProgramData`, `Program Files`; la cartella di un utente e, al suo interno, `AppData`, `Local`, `Roaming`, `Temp`, `Downloads`, `Desktop`, `Documents`; oppure un percorso con un carattere jolly in una delle prime tre cartelle. Un `\*` finale si ignora. È ampio anche un nome di file con carattere jolly e un'estensione dell'elenco qui sotto, o `*`, se la cartella è ampia, manca o è una delle prime due (`*.exe`, `C:\*.exe`, `C:\Users\*.exe`). Le sottocartelle di queste sono limitate.
 - *Estensione:* `exe`, `dll`, `sys`, `scr`, `com`, `bat`, `cmd`, `ps1`, `vbs`, `vbe`, `js`, `jse`, `wsf`, `hta`, `msi`, `lnk`, `jar`, con o senza punto.
 - *Processo:* un interprete, uno strumento abusato o un nome di Windows.
+
+**Comandi degli avvii automatici:** l'interprete si cerca anche dopo un programma che ne avvia un altro: `cmd /c` o `/k`, anche attaccato al comando, `start`, `conhost`, `forfiles`, `pcalua`.
+
+**Percorsi:** chi raccoglie gli eventi consegna percorsi completi, senza `..`, barre doppie, nomi corti, punti o spazi finali. Se il motore ne riceve uno che contiene `..`, non lo considera mai dentro `Windows` o `Program Files`.
 
 ## Come si formano i gruppi
 
@@ -60,6 +64,8 @@ Per `document-spawns-interpreter` e `abused-windows-tool` il soggetto dell'indiz
 - Fatti sui file: gli ultimi 20.000 percorsi. Il servizio li reinvia almeno ogni ora per i programmi che si avviano, e sempre per i file degli avvii automatici.
 - Avvii automatici: 10.000. Rilevamenti di Defender: 30 giorni; all'avvio il servizio reinvia lo storico.
 - Segnalazioni: aggiornabili per 24 ore dall'ultimo indizio. Se più tardi un indizio si collega allo stesso avvio automatico, nasce una segnalazione nuova con entrambi gli indizi e la vecchia va in `supersedes`.
+
+**Limiti di un gruppo:** 100 indizi e 1.000 processi. Oltre il limite si scarta prima ciò che si ripete, cioè stessa regola e stesso file, e poi il più vecchio tra gli indizi più deboli. Un file mai visto nel gruppo entra sempre, così molte copie innocue non nascondono quella vera.
 
 ## Azioni proposte
 
