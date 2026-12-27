@@ -23,7 +23,8 @@ const MAX_LINE_BYTES: u64 = 1 << 20;
 /// Limits applied while serving requests.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
-    /// Larger contents are read, dropped and answered as not analyzed.
+    /// Larger contents are read, dropped and answered as not analyzed. Values above
+    /// [`MAX_FILE_BYTES`] count as [`MAX_FILE_BYTES`].
     pub max_file_bytes: u64,
     /// Longest wait for the next complete request.
     pub idle: Duration,
@@ -115,7 +116,8 @@ where
     let (want, wanted) = mpsc::sync_channel(1);
     let (sender, incoming) = mpsc::sync_channel(1);
     let reader_started = Arc::clone(&started);
-    let max_file_bytes = limits.max_file_bytes;
+    // A caller can lower the limit, not raise it: the whole content is held in memory.
+    let max_file_bytes = limits.max_file_bytes.min(MAX_FILE_BYTES);
     let reader = thread::Builder::new().spawn(move || {
         read_requests(input, &wanted, &sender, &reader_started, max_file_bytes);
     });
@@ -434,6 +436,24 @@ mod tests {
         let answers = lines(&output);
         assert_eq!(answers[0]["analysis"]["outcome"]["status"], "not_analyzed");
         assert_eq!(answers[1]["analysis"]["outcome"]["status"], "completed");
+    }
+
+    #[test]
+    fn higher_limits_do_not_raise_the_largest_content() {
+        let size = MAX_FILE_BYTES + 1;
+        let header = format!("{{\"id\":1,\"path\":\"a\",\"size\":{size}}}\n");
+        let input = Cursor::new(header).chain(BufReader::new(io::repeat(0).take(size)));
+        let limits = Limits {
+            max_file_bytes: u64::MAX,
+            ..limits()
+        };
+        let mut output = Vec::new();
+        let end = serve(input, &mut output, done, limits);
+        assert_eq!(end, End::InputClosed);
+        assert_eq!(
+            lines(&output)[0]["analysis"]["outcome"]["status"],
+            "not_analyzed"
+        );
     }
 
     #[test]
