@@ -1,0 +1,21 @@
+[package]
+name = "tripwarden"
+description = "Tripwarden defensive anti-malware monitor CLI"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+version.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tripwarden-win.workspace = true
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+] }
+
+[lints]
+workspace = true

@@ -1,0 +1,665 @@
+use std::ffi::{OsStr, OsString};
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::AsRawHandle;
+use std::path::Path;
+use std::ptr;
+
+use sha2::{Digest, Sha256};
+use windows_sys::Win32::Foundation::{
+    CERT_E_CHAINING, CERT_E_CRITICAL, CERT_E_EXPIRED, CERT_E_INVALID_NAME, CERT_E_INVALID_POLICY,
+    CERT_E_ISSUERCHAINING, CERT_E_MALFORMED, CERT_E_PATHLENCONST, CERT_E_PURPOSE, CERT_E_REVOKED,
+    CERT_E_ROLE, CERT_E_UNTRUSTEDCA, CERT_E_UNTRUSTEDROOT, CERT_E_UNTRUSTEDTESTROOT,
+    CERT_E_VALIDITYPERIODNESTING, CERT_E_WRONG_USAGE, CRYPT_E_REVOKED, ERROR_INSUFFICIENT_BUFFER,
+    ERROR_NOT_FOUND, GetLastError, HANDLE, HWND, INVALID_HANDLE_VALUE, NTE_BAD_SIGNATURE,
+    TRUST_E_BAD_DIGEST, TRUST_E_BASIC_CONSTRAINTS, TRUST_E_CERT_SIGNATURE, TRUST_E_COUNTER_SIGNER,
+    TRUST_E_EXPLICIT_DISTRUST, TRUST_E_FINANCIAL_CRITERIA, TRUST_E_NOSIGNATURE,
+    TRUST_E_PROVIDER_UNKNOWN, TRUST_E_SUBJECT_FORM_UNKNOWN, TRUST_E_SUBJECT_NOT_TRUSTED,
+    TRUST_E_TIME_STAMP,
+};
+use windows_sys::Win32::Security::Cryptography::Catalog::{
+    CATALOG_INFO, CryptCATAdminAcquireContext2, CryptCATAdminCalcHashFromFileHandle2,
+    CryptCATAdminEnumCatalogFromHash, CryptCATAdminReleaseCatalogContext,
+    CryptCATAdminReleaseContext, CryptCATCatalogInfoFromContext,
+};
+use windows_sys::Win32::Security::Cryptography::{
+    BCRYPT_SHA256_ALGORITHM, CERT_NAME_SIMPLE_DISPLAY_TYPE, CertGetNameStringW,
+};
+use windows_sys::Win32::Security::WinTrust::{
+    DRIVER_ACTION_VERIFY, WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_CATALOG_INFO, WINTRUST_DATA,
+    WINTRUST_DATA_0, WINTRUST_FILE_INFO, WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_CHOICE_CATALOG,
+    WTD_CHOICE_FILE, WTD_REVOCATION_CHECK_NONE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE,
+    WTD_STATEACTION_VERIFY, WTD_UI_NONE, WTD_UICONTEXT_EXECUTE, WTHelperGetProvCertFromChain,
+    WTHelperGetProvSignerFromChain, WTHelperProvDataFromStateData, WinVerifyTrust,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_HIDDEN, GetFileAttributesW, INVALID_FILE_ATTRIBUTES,
+};
+use windows_sys::core::GUID;
+
+/// Maximum bytes read from a `:Zone.Identifier` alternate data stream.
+const MAX_ZONE_IDENTIFIER_BYTES: u64 = 8 * 1024;
+
+/// Streaming buffer size for SHA-256 hashing.
+const HASH_BUFFER_SIZE: usize = 64 * 1024;
+
+/// Facts gathered directly from Windows about a file on disk.
+///
+/// Any field that could not be determined is `None` (unknown).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawFileFacts {
+    pub sha256: Option<[u8; 32]>,
+    pub signed: Option<bool>,
+    pub signer: Option<String>,
+    pub from_internet: Option<bool>,
+    pub hidden: Option<bool>,
+}
+
+/// Inspects `path` and returns its hash, signature status, Mark of the Web, and hidden status.
+///
+/// Missing or unreadable properties are returned as `None` rather than guessed.
+pub fn file_facts(path: &Path) -> RawFileFacts {
+    let file_attrs = query_file_attributes(path);
+    let hidden = match file_attrs {
+        Some(attrs) => check_hidden(path, attrs),
+        None => None,
+    };
+    let from_internet = if file_attrs.is_some() {
+        check_from_internet(path)
+    } else {
+        None
+    };
+
+    let Ok(mut file) = File::open(path) else {
+        return RawFileFacts {
+            sha256: None,
+            signed: None,
+            signer: None,
+            from_internet,
+            hidden,
+        };
+    };
+
+    let sha256 = compute_sha256(&mut file);
+    let _ = file.seek(SeekFrom::Start(0));
+    let (signed, signer) = verify_signature(path, &mut file);
+
+    RawFileFacts {
+        sha256,
+        signed,
+        signer,
+        from_internet,
+        hidden,
+    }
+}
+
+fn to_wide_null(s: &OsStr) -> Vec<u16> {
+    s.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+fn query_file_attributes(path: &Path) -> Option<u32> {
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    let wide = to_wide_null(path.as_os_str());
+    // SAFETY: `wide` is a valid NUL-terminated UTF-16 path string.
+    let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+    if attrs == INVALID_FILE_ATTRIBUTES {
+        None
+    } else {
+        Some(attrs)
+    }
+}
+
+fn check_hidden(path: &Path, file_attrs: u32) -> Option<bool> {
+    if (file_attrs & FILE_ATTRIBUTE_HIDDEN) != 0 {
+        return Some(true);
+    }
+
+    let Some(parent) = path.parent() else {
+        return Some(false);
+    };
+    if parent.as_os_str().is_empty() {
+        let current_attrs = query_file_attributes(Path::new("."))?;
+        return Some((current_attrs & FILE_ATTRIBUTE_HIDDEN) != 0);
+    }
+    // Volume roots (e.g. `C:\`) carry hidden+system attributes on NTFS by design.
+    if parent.parent().is_none() {
+        return Some(false);
+    }
+
+    let parent_attrs = query_file_attributes(parent)?;
+    Some((parent_attrs & FILE_ATTRIBUTE_HIDDEN) != 0)
+}
+
+fn check_from_internet(path: &Path) -> Option<bool> {
+    let mut ads_path = OsString::from(path.as_os_str());
+    ads_path.push(":Zone.Identifier");
+
+    let file = match File::open(&ads_path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Some(false),
+        Err(_) => return None,
+    };
+
+    let mut bytes = Vec::new();
+    if file
+        .take(MAX_ZONE_IDENTIFIER_BYTES)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return None;
+    }
+
+    let text = String::from_utf8_lossy(&bytes);
+    parse_zone_identifier(&text)
+}
+
+fn parse_zone_identifier(text: &str) -> Option<bool> {
+    let mut in_zone_transfer = false;
+    for raw_line in text.lines() {
+        let line = raw_line.trim().trim_start_matches('\u{feff}');
+        if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_zone_transfer = line.eq_ignore_ascii_case("[ZoneTransfer]");
+            continue;
+        }
+        if in_zone_transfer
+            && let Some((key, value)) = line.split_once('=')
+            && key.trim().eq_ignore_ascii_case("ZoneId")
+        {
+            return match value.trim().parse::<u32>() {
+                Ok(3 | 4) => Some(true),
+                Ok(0..=2) => Some(false),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+fn compute_sha256(file: &mut File) -> Option<[u8; 32]> {
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; HASH_BUFFER_SIZE];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    Some(hasher.finalize().into())
+}
+
+struct WinTrustGuard {
+    action: GUID,
+    data: WINTRUST_DATA,
+    verified: bool,
+}
+
+impl WinTrustGuard {
+    fn new(data: WINTRUST_DATA) -> Self {
+        Self {
+            action: WINTRUST_ACTION_GENERIC_VERIFY_V2,
+            data,
+            verified: false,
+        }
+    }
+
+    fn verify(&mut self) -> i32 {
+        self.data.dwStateAction = WTD_STATEACTION_VERIFY;
+        self.verified = true;
+        // SAFETY: `self.action` and `self.data` are valid and any inner pointers outlive `self`.
+        unsafe {
+            WinVerifyTrust(
+                INVALID_HANDLE_VALUE as HWND,
+                &mut self.action,
+                (&mut self.data as *mut WINTRUST_DATA).cast(),
+            )
+        }
+    }
+
+    fn state_data(&self) -> HANDLE {
+        self.data.hWVTStateData
+    }
+}
+
+impl Drop for WinTrustGuard {
+    fn drop(&mut self) {
+        if self.verified {
+            self.data.dwStateAction = WTD_STATEACTION_CLOSE;
+            // SAFETY: closes the WinTrust state opened by the matching VERIFY call.
+            unsafe {
+                WinVerifyTrust(
+                    INVALID_HANDLE_VALUE as HWND,
+                    &mut self.action,
+                    (&mut self.data as *mut WINTRUST_DATA).cast(),
+                );
+            }
+        }
+    }
+}
+
+struct CatAdminGuard(isize);
+
+impl Drop for CatAdminGuard {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            // SAFETY: `self.0` was acquired from CryptCATAdminAcquireContext2.
+            unsafe {
+                CryptCATAdminReleaseContext(self.0, 0);
+            }
+        }
+    }
+}
+
+struct CatInfoGuard {
+    cat_admin: isize,
+    cat_info: isize,
+}
+
+impl CatInfoGuard {
+    fn new(cat_admin: isize) -> Self {
+        Self {
+            cat_admin,
+            cat_info: 0,
+        }
+    }
+
+    fn next(&mut self, hash: &[u8]) -> Option<isize> {
+        let hash_len = u32::try_from(hash.len()).ok()?;
+        // SAFETY: `cat_admin` and `hash` are valid; Windows releases any previous `cat_info`.
+        let next = unsafe {
+            CryptCATAdminEnumCatalogFromHash(
+                self.cat_admin,
+                hash.as_ptr(),
+                hash_len,
+                0,
+                &mut self.cat_info,
+            )
+        };
+        self.cat_info = next;
+        (next != 0).then_some(next)
+    }
+}
+
+impl Drop for CatInfoGuard {
+    fn drop(&mut self) {
+        if self.cat_info != 0 {
+            // SAFETY: `self.cat_info` is an active catalog handle belonging to `self.cat_admin`.
+            unsafe {
+                CryptCATAdminReleaseCatalogContext(self.cat_admin, self.cat_info, 0);
+            }
+        }
+    }
+}
+
+fn base_wintrust_data(union_choice: u32, union_val: WINTRUST_DATA_0) -> WINTRUST_DATA {
+    WINTRUST_DATA {
+        cbStruct: size_of::<WINTRUST_DATA>() as u32,
+        pPolicyCallbackData: ptr::null_mut(),
+        pSIPClientData: ptr::null_mut(),
+        dwUIChoice: WTD_UI_NONE,
+        fdwRevocationChecks: WTD_REVOKE_NONE,
+        dwUnionChoice: union_choice,
+        Anonymous: union_val,
+        dwStateAction: WTD_STATEACTION_VERIFY,
+        hWVTStateData: ptr::null_mut(),
+        pwszURLReference: ptr::null_mut(),
+        dwProvFlags: WTD_REVOCATION_CHECK_NONE | WTD_CACHE_ONLY_URL_RETRIEVAL,
+        dwUIContext: WTD_UICONTEXT_EXECUTE,
+        pSignatureSettings: ptr::null_mut(),
+    }
+}
+
+/// Meaning of a failed `WinVerifyTrust` call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrustFailure {
+    /// The subject explicitly carries no signature of its own.
+    Unsigned,
+    /// The digest, the certificate chain or the trust decision is explicitly bad.
+    Bad,
+    /// The signature could not be evaluated.
+    Unevaluated,
+}
+
+/// Classifies a non-zero `WinVerifyTrust` status; `last_error` is `GetLastError` after that call.
+fn classify_trust_failure(status: i32, last_error: i32) -> TrustFailure {
+    const UNSIGNED: [i32; 3] = [
+        TRUST_E_NOSIGNATURE,
+        TRUST_E_SUBJECT_FORM_UNKNOWN,
+        TRUST_E_PROVIDER_UNKNOWN,
+    ];
+    const BAD: [i32; 26] = [
+        TRUST_E_BAD_DIGEST,
+        TRUST_E_BASIC_CONSTRAINTS,
+        TRUST_E_CERT_SIGNATURE,
+        TRUST_E_COUNTER_SIGNER,
+        TRUST_E_EXPLICIT_DISTRUST,
+        TRUST_E_FINANCIAL_CRITERIA,
+        TRUST_E_SUBJECT_NOT_TRUSTED,
+        TRUST_E_TIME_STAMP,
+        NTE_BAD_SIGNATURE,
+        CRYPT_E_REVOKED,
+        CERT_E_CHAINING,
+        CERT_E_CRITICAL,
+        CERT_E_EXPIRED,
+        CERT_E_INVALID_NAME,
+        CERT_E_INVALID_POLICY,
+        CERT_E_ISSUERCHAINING,
+        CERT_E_MALFORMED,
+        CERT_E_PATHLENCONST,
+        CERT_E_PURPOSE,
+        CERT_E_REVOKED,
+        CERT_E_ROLE,
+        CERT_E_UNTRUSTEDCA,
+        CERT_E_UNTRUSTEDROOT,
+        CERT_E_UNTRUSTEDTESTROOT,
+        CERT_E_VALIDITYPERIODNESTING,
+        CERT_E_WRONG_USAGE,
+    ];
+
+    if status == TRUST_E_NOSIGNATURE {
+        // The same status is returned when the file could not be parsed; only the last error
+        // tells an unsigned file apart from a failed evaluation.
+        if UNSIGNED.contains(&last_error) {
+            TrustFailure::Unsigned
+        } else {
+            TrustFailure::Unevaluated
+        }
+    } else if UNSIGNED.contains(&status) {
+        TrustFailure::Unsigned
+    } else if BAD.contains(&status) {
+        TrustFailure::Bad
+    } else {
+        TrustFailure::Unevaluated
+    }
+}
+
+/// Signature status once no matching catalog has verified the file.
+fn unverified_catalog_verdict(
+    saw_bad: bool,
+    saw_unevaluated: bool,
+    enumeration_completed: bool,
+) -> Option<bool> {
+    if saw_unevaluated {
+        None
+    } else if saw_bad || enumeration_completed {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Runs the verification and returns `None` on success.
+fn verify_failure(guard: &mut WinTrustGuard) -> Option<TrustFailure> {
+    let status = guard.verify();
+    if status == 0 {
+        return None;
+    }
+    // SAFETY: reads the thread-local error code set by the preceding WinVerifyTrust call.
+    let last_error = unsafe { GetLastError() } as i32;
+    Some(classify_trust_failure(status, last_error))
+}
+
+fn verify_signature(path: &Path, file: &mut File) -> (Option<bool>, Option<String>) {
+    let wide_path = to_wide_null(path.as_os_str());
+    let file_handle = file.as_raw_handle() as HANDLE;
+
+    let mut file_info = WINTRUST_FILE_INFO {
+        cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
+        pcwszFilePath: wide_path.as_ptr(),
+        hFile: file_handle,
+        pgKnownSubject: ptr::null_mut(),
+    };
+
+    let data = base_wintrust_data(
+        WTD_CHOICE_FILE,
+        WINTRUST_DATA_0 {
+            pFile: &mut file_info,
+        },
+    );
+
+    let mut guard = WinTrustGuard::new(data);
+    match verify_failure(&mut guard) {
+        None => return (Some(true), extract_signer_name(guard.state_data())),
+        Some(TrustFailure::Bad) => return (Some(false), None),
+        Some(TrustFailure::Unevaluated) => return (None, None),
+        Some(TrustFailure::Unsigned) => {}
+    }
+    drop(guard);
+
+    let _ = file.seek(SeekFrom::Start(0));
+    verify_catalog_signature(&wide_path, file_handle)
+}
+
+fn verify_catalog_signature(
+    wide_path: &[u16],
+    file_handle: HANDLE,
+) -> (Option<bool>, Option<String>) {
+    let mut cat_admin: isize = 0;
+    // SAFETY: acquires a SHA-256 catalog admin context; released by `CatAdminGuard`.
+    let acquired = unsafe {
+        CryptCATAdminAcquireContext2(
+            &mut cat_admin,
+            &DRIVER_ACTION_VERIFY,
+            BCRYPT_SHA256_ALGORITHM,
+            ptr::null(),
+            0,
+        )
+    };
+    if acquired == 0 || cat_admin == 0 {
+        return (None, None);
+    }
+    let _admin_guard = CatAdminGuard(cat_admin);
+
+    let mut hash_len: u32 = 0;
+    // SAFETY: queries the required buffer length for the file's catalog hash.
+    let ok = unsafe {
+        CryptCATAdminCalcHashFromFileHandle2(
+            cat_admin,
+            file_handle,
+            &mut hash_len,
+            ptr::null_mut(),
+            0,
+        )
+    };
+    if ok == 0 {
+        // SAFETY: reads the thread-local Win32 error code.
+        let err = unsafe { GetLastError() };
+        if err != ERROR_INSUFFICIENT_BUFFER || hash_len == 0 {
+            return (None, None);
+        }
+    }
+    if hash_len == 0 {
+        return (None, None);
+    }
+
+    let mut hash = vec![0u8; hash_len as usize];
+    // SAFETY: `hash` has capacity `hash_len` bytes as requested by the preceding call.
+    let hashed = unsafe {
+        CryptCATAdminCalcHashFromFileHandle2(
+            cat_admin,
+            file_handle,
+            &mut hash_len,
+            hash.as_mut_ptr(),
+            0,
+        )
+    };
+    if hashed == 0 {
+        return (None, None);
+    }
+    hash.truncate(hash_len as usize);
+
+    let member_tag: Vec<u16> = encode_hex_upper_wide(&hash);
+    let mut enum_guard = CatInfoGuard::new(cat_admin);
+    let mut saw_bad = false;
+    let mut saw_unevaluated = false;
+
+    while let Some(cat_info_handle) = enum_guard.next(&hash) {
+        let mut cat_info = CATALOG_INFO {
+            cbStruct: size_of::<CATALOG_INFO>() as u32,
+            wszCatalogFile: [0u16; 260],
+        };
+        // SAFETY: `cat_info_handle` is valid for the duration of this iteration.
+        let got_info = unsafe { CryptCATCatalogInfoFromContext(cat_info_handle, &mut cat_info, 0) };
+        if got_info == 0 {
+            saw_unevaluated = true;
+            continue;
+        }
+
+        let mut wintrust_cat = WINTRUST_CATALOG_INFO {
+            cbStruct: size_of::<WINTRUST_CATALOG_INFO>() as u32,
+            dwCatalogVersion: 0,
+            pcwszCatalogFilePath: cat_info.wszCatalogFile.as_ptr(),
+            pcwszMemberTag: member_tag.as_ptr(),
+            pcwszMemberFilePath: wide_path.as_ptr(),
+            hMemberFile: file_handle,
+            pbCalculatedFileHash: hash.as_mut_ptr(),
+            cbCalculatedFileHash: hash.len() as u32,
+            pcCatalogContext: ptr::null_mut(),
+            hCatAdmin: cat_admin,
+        };
+
+        let data = base_wintrust_data(
+            WTD_CHOICE_CATALOG,
+            WINTRUST_DATA_0 {
+                pCatalog: &mut wintrust_cat,
+            },
+        );
+
+        let mut guard = WinTrustGuard::new(data);
+        match verify_failure(&mut guard) {
+            None => return (Some(true), extract_signer_name(guard.state_data())),
+            Some(TrustFailure::Unsigned | TrustFailure::Bad) => saw_bad = true,
+            Some(TrustFailure::Unevaluated) => saw_unevaluated = true,
+        }
+    }
+
+    // SAFETY: reads the thread-local error code set by the final CryptCATAdminEnumCatalogFromHash.
+    let enumeration_completed = unsafe { GetLastError() } == ERROR_NOT_FOUND;
+    (
+        unverified_catalog_verdict(saw_bad, saw_unevaluated, enumeration_completed),
+        None,
+    )
+}
+
+fn encode_hex_upper_wide(bytes: &[u8]) -> Vec<u16> {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = Vec::with_capacity(bytes.len() * 2 + 1);
+    for &b in bytes {
+        out.push(u16::from(HEX[(b >> 4) as usize]));
+        out.push(u16::from(HEX[(b & 0x0f) as usize]));
+    }
+    out.push(0);
+    out
+}
+
+fn extract_signer_name(state_data: HANDLE) -> Option<String> {
+    if state_data.is_null() {
+        return None;
+    }
+
+    // SAFETY: `state_data` is a live WVT state handle obtained from a successful WinVerifyTrust call.
+    let prov_data = unsafe { WTHelperProvDataFromStateData(state_data) };
+    if prov_data.is_null() {
+        return None;
+    }
+
+    // SAFETY: `prov_data` is non-null and valid while `state_data` has not been closed.
+    let prov_signer = unsafe { WTHelperGetProvSignerFromChain(prov_data, 0, 0, 0) };
+    if prov_signer.is_null() {
+        return None;
+    }
+
+    // SAFETY: `prov_signer` is non-null and valid while `state_data` has not been closed.
+    let prov_cert = unsafe { WTHelperGetProvCertFromChain(prov_signer, 0) };
+    if prov_cert.is_null() {
+        return None;
+    }
+
+    // SAFETY: `prov_cert` is non-null and owned by the WVT state.
+    let cert_ctx = unsafe { (*prov_cert).pCert };
+    if cert_ctx.is_null() {
+        return None;
+    }
+
+    // SAFETY: queries the required UTF-16 length (including NUL) for the signer's display name.
+    let required = unsafe {
+        CertGetNameStringW(
+            cert_ctx,
+            CERT_NAME_SIMPLE_DISPLAY_TYPE,
+            0,
+            ptr::null(),
+            ptr::null_mut(),
+            0,
+        )
+    };
+    if required <= 1 {
+        return None;
+    }
+
+    let mut buf = vec![0u16; required as usize];
+    // SAFETY: `buf` has length `required` UTF-16 units as returned by the preceding query.
+    let written = unsafe {
+        CertGetNameStringW(
+            cert_ctx,
+            CERT_NAME_SIMPLE_DISPLAY_TYPE,
+            0,
+            ptr::null(),
+            buf.as_mut_ptr(),
+            required,
+        )
+    };
+    if written <= 1 {
+        return None;
+    }
+
+    let name = String::from_utf16_lossy(&buf[..(written as usize - 1)]);
+    (!name.is_empty()).then_some(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::Foundation::{CRYPT_E_FILE_ERROR, TRUST_E_SYSTEM_ERROR};
+
+    #[test]
+    fn only_explicit_results_are_unsigned_or_bad() {
+        use TrustFailure::{Bad, Unevaluated, Unsigned};
+        let cases = [
+            (TRUST_E_NOSIGNATURE, TRUST_E_NOSIGNATURE, Unsigned),
+            (TRUST_E_NOSIGNATURE, TRUST_E_SUBJECT_FORM_UNKNOWN, Unsigned),
+            (TRUST_E_NOSIGNATURE, CRYPT_E_FILE_ERROR, Unevaluated),
+            (TRUST_E_NOSIGNATURE, 0, Unevaluated),
+            (TRUST_E_SUBJECT_FORM_UNKNOWN, 0, Unsigned),
+            (TRUST_E_BAD_DIGEST, 0, Bad),
+            (CERT_E_UNTRUSTEDROOT, 0, Bad),
+            (TRUST_E_EXPLICIT_DISTRUST, 0, Bad),
+            (CRYPT_E_FILE_ERROR, 0, Unevaluated),
+            (TRUST_E_SYSTEM_ERROR, 0, Unevaluated),
+            // HRESULT_FROM_WIN32(ERROR_SHARING_VIOLATION)
+            (0x8007_0020_u32 as i32, 0, Unevaluated),
+        ];
+        for (status, last_error, expected) in cases {
+            assert_eq!(
+                classify_trust_failure(status, last_error),
+                expected,
+                "status {status:#010x}, last error {last_error:#010x}"
+            );
+        }
+    }
+
+    #[test]
+    fn unevaluated_catalog_leaves_the_signature_unknown() {
+        assert_eq!(unverified_catalog_verdict(false, true, true), None);
+        assert_eq!(unverified_catalog_verdict(true, true, true), None);
+        assert_eq!(unverified_catalog_verdict(true, false, true), Some(false));
+        assert_eq!(unverified_catalog_verdict(false, false, true), Some(false));
+        assert_eq!(unverified_catalog_verdict(false, false, false), None);
+    }
+}
