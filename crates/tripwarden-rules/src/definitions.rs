@@ -245,13 +245,14 @@ impl SystemFolders {
         if wildcard_folder {
             return true;
         }
-        // A file pattern that matches programs is as broad as the folder it is applied to.
+        // A file pattern that matches programs is broad near the root, like any wildcard there, and
+        // in every folder that is broad on its own.
         if let Some((name, folder)) = parts.split_last()
             && name.contains(['*', '?'])
             && let Some((_, extension)) = name.rsplit_once('.')
             && (extension == "*" || listed(tables::BROAD_EXTENSIONS, extension))
         {
-            return folder.is_empty() || self.is_broad_path(&folder.join(r"\"));
+            return folder.len() <= after_drive + 2 || self.is_broad_path(&folder.join(r"\"));
         }
 
         let path = WinPath::new(parts.join(r"\"));
@@ -922,6 +923,9 @@ mod tests {
             r"C:\*.exe",
             r"C:\*.*",
             r"C:\Users\*.exe",
+            r"C:\dev\*.exe",
+            r"C:\dev\app\*.exe",
+            r"C:\Windows\Temp\*.exe",
             r"C:\Users\anna\Downloads\*.ps1",
             r"%TEMP%\setup.*",
             r"C:\Windows\System32\*.Exe",
@@ -937,9 +941,8 @@ mod tests {
             r"C:\dev\*.obj",
             "*.txt",
             r"C:\*.log",
-            r"C:\dev\*.exe",
-            r"C:\Windows\Temp\*.exe",
             r"C:\Users\anna\dev\*.exe",
+            r"C:\dev\app\out\*.exe",
             r"C:\dev\app\out\*\x",
             r"C:\Windows\Temp",
             r"C:\Program Files\App",
