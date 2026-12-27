@@ -1,6 +1,6 @@
 # Tripwarden: documento di progetto
 
-Data: 2026-12-27. Stato: in attesa di approvazione.
+Data: 2026-12-27. Stato: approvato dall'utente, con la richiesta all'AI sviluppata per ultima.
 
 Legenda: **[Utente]** = deciso dall'utente. **[Proposta]** = scelta di chi scrive, correggibile. Dove non è indicato, è una proposta.
 
@@ -195,7 +195,7 @@ Due agenti Claude, coordinati solo tramite il repository. **[Utente]** L'agente 
 | 1 | A. `tripwarden-rules` | Mac |
 | 1 | B. `tripwarden-intel` | Mac |
 | 2 | C. `tripwarden-scan` | Mac |
-| 2 | D. `tripwarden-explain` | Mac |
+| 2 | D. `tripwarden-explain`, con la richiesta all'AI come ultimo passo | Mac |
 | 2 | Servizio, `Controlla ora`, azioni | Windows |
 | 3 | Interfaccia, prove in macchina virtuale, due settimane di osservazione | Windows |
 
