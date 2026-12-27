@@ -94,7 +94,7 @@ Ramo `service-findings`.
 - [x] Parti guaste, perdite, stato
 - [x] Archivio pieno, guasto e illeggibile in ogni punto
 - [x] Tutti gli scenari attraverso `Core`, con lo stesso esito del motore da solo
-- [ ] Controlli superati e PR aperta
+- [x] Controlli superati e PR aperta
 
 ## Passo 2: richieste, elementi ignorati e impostazioni
 
