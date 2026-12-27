@@ -275,6 +275,13 @@ impl Writer<'_> {
         let pick = |added, found| if present { found } else { added };
         let detail = clue.detail.as_deref().map(|d| self.name(d));
         let detail = detail.filter(|d| !d.is_empty());
+        let parent = match clue.subject {
+            Subject::Process(process) => self
+                .program(process)
+                .and_then(|p| p.parent)
+                .and_then(|p| self.process_name(p)),
+            _ => None,
+        };
         let template = match clue.rule {
             RuleId::DefenderWeakened | RuleId::DefenderNarrowExclusion => match &clue.subject {
                 Subject::Exclusion { kind, .. } => match kind {
@@ -303,6 +310,7 @@ impl Writer<'_> {
             RuleId::AutostartUnsigned => {
                 pick(&t.autostart_unsigned_added, &t.autostart_unsigned_present)
             }
+            RuleId::SuspiciousPowershell if parent.is_some() => &t.suspicious_powershell_from,
             RuleId::SuspiciousPowershell => &t.suspicious_powershell,
             RuleId::YaraMatch => &t.yara_match,
             RuleId::UnsignedUnusualFolder => &t.unsigned_unusual_folder,
@@ -310,13 +318,6 @@ impl Writer<'_> {
         };
 
         let program = self.subject_name(&clue.subject);
-        let parent = match clue.subject {
-            Subject::Process(process) => self
-                .program(process)
-                .and_then(|p| p.parent)
-                .and_then(|p| self.process_name(p)),
-            _ => None,
-        };
         let value = match &clue.subject {
             Subject::Exclusion { kind, value } => self.exclusion_value(*kind, value),
             _ => String::new(),

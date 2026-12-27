@@ -416,3 +416,23 @@ fn a_rule_name_carrying_the_user_is_not_sent() {
         );
     }
 }
+
+#[test]
+fn the_request_names_the_program_that_started_powershell() {
+    let parent = program(8, r"C:\Tools\agent.exe", "agent.exe");
+    let mut shell = program(9, r"C:\Windows\System32\powershell.exe", "powershell -w 1");
+    shell.parent = Some(key(8));
+    let finding = finding(
+        vec![clue(RuleId::SuspiciousPowershell, Subject::Process(key(9)))],
+        vec![parent, shell],
+    );
+    for language in [Language::Italian, Language::English] {
+        let text = request_text(&explain(&finding, &context(language)), language);
+        let started = match language {
+            Language::Italian => "“agent.exe” ha avviato PowerShell",
+            Language::English => "“agent.exe” started PowerShell",
+        };
+        let data = check(&text, language);
+        assert!(data.iter().any(|line| line.contains(started)), "{data:#?}");
+    }
+}
