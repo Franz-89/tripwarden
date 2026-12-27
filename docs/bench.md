@@ -17,7 +17,15 @@ Eventi persi: 0. CPU della raccolta: mediana 1,27 s per compilazione.
 
 ## Consumo a riposo
 
-Limite: 1% di CPU e 60 MB di memoria privata per la sola raccolta. Misura da 30 minuti da eseguire.
+Limite: 1% di CPU e 60 MB di memoria privata per la sola raccolta. Risultato: **0,20% e 5,4 MB**, con il PC in uso, quindi in condizioni peggiori del riposo.
+
+`cargo xtask bench idle --minutes 30`, 2026-12-27, `record --facts`:
+
+| Eventi ricevuti | Persi | CPU | Memoria privata massima | Avvii senza percorso | CPU totale del PC (mediana) |
+|---:|---:|---:|---:|---:|---:|
+| 11.524 | 0 | 0,20% | 5,41 MB | 0% | 13,5% |
+
+Nelle prove da un minuto la CPU era tra il 2% e il 3%: quasi tutta serve a calcolare l'impronta dei programmi visti per la prima volta. Conviene quindi conservare i risultati anche tra un avvio e l'altro del servizio.
 
 ## Defender su richiesta
 

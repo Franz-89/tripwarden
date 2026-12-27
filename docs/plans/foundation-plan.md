@@ -65,8 +65,9 @@ pub fn file_facts(path: &std::path::Path) -> RawFileFacts;
 - [x] `cargo xtask bench idle --minutes 30`: avvia `record --facts` e riporta CPU media in percentuale di un core logico e memoria privata massima.
 - [x] `cargo xtask bench build --project <cartella> --runs 5`: compilazioni pulite in una cartella `target` temporanea, alternate con e senza raccolta, mediane e differenza percentuale. Non tocca la cartella `target` del progetto.
 - [x] Verificare Defender su richiesta: `MpCmdRun.exe -Scan -ScanType 3 -File <file> -DisableRemediation` su un EICAR composto al momento in una cartella temporanea. Annotare codice di uscita, durata ed effetto delle esclusioni.
-- [ ] Eseguire le misure e scrivere i risultati in `docs/bench.md`, senza nomi di file o programmi del PC.
-- [ ] **Decisione:** CPU a riposo sotto l'1%, memoria sotto 60 MB (il resto serve a servizio e icona), compilazione entro il 2%, nessun evento perso. Se un limite non è rispettato, fermarsi e parlarne con l'utente. Commit.
+- [x] Eseguire le misure e scrivere i risultati in `docs/bench.md`, senza nomi di file o programmi del PC.
+- [x] **Decisione:** CPU a riposo sotto l'1%, memoria sotto 60 MB (il resto serve a servizio e icona), compilazione entro il 2%, nessun evento perso. Se un limite non è rispettato, fermarsi e parlarne con l'utente. Commit.
+- Esito: tutti i limiti rispettati, si prosegue.
 
 ## Compito 3: tipi condivisi
 
