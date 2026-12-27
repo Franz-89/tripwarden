@@ -282,8 +282,8 @@ fn every_action_says_what_it_does() {
         let out = explain(&finding, &context(language));
         let texts: Vec<&str> = out.actions.iter().map(|a| a.text.as_str()).collect();
         assert_eq!(texts, expected);
-        let actions: Vec<Action> = out.actions.iter().map(|a| a.action.clone()).collect();
-        assert_eq!(actions, finding.actions);
+        let positions: Vec<usize> = out.actions.iter().map(|a| a.action).collect();
+        assert_eq!(positions, (0..finding.actions.len()).collect::<Vec<_>>());
     }
 }
 
@@ -770,11 +770,8 @@ fn names_of_the_user_and_the_computer_never_appear() {
             ];
             for language in LANGUAGES {
                 let out = explain(&one, &context(language));
-                let mut shown = serde_json::to_value(&out).unwrap();
-                for action in shown["actions"].as_array_mut().unwrap() {
-                    action.as_object_mut().unwrap().remove("action");
-                }
-                let shown = shown.to_string().to_lowercase();
+                let shown = serde_json::to_string(&out).unwrap() + &format!("{out:?}");
+                let shown = shown.to_lowercase();
                 assert!(!shown.contains("giulia"), "{rule:?} {subject:?} {shown}");
                 assert!(!shown.contains("pc-cucina"), "{rule:?} {subject:?} {shown}");
             }

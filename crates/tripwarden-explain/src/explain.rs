@@ -71,14 +71,14 @@ pub struct Line {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ActionText {
-    /// What to execute, exactly as in the finding. It holds real paths, commands
-    /// and names: it is not display text and must never be shown or sent.
-    pub action: Action,
+    /// Which action of [`Finding::actions`] this describes. The action itself
+    /// is not copied here: it holds real paths, commands and names.
+    pub action: usize,
     /// The redacted description, which is what the reader sees.
     pub text: String,
 }
 
-/// Explains `finding` without personal data, except in [`ActionText::action`].
+/// Explains `finding` without personal data.
 pub fn explain(finding: &Finding, context: &Context) -> Explanation {
     let texts = texts(context.language);
     let p = &texts.placeholders;
@@ -129,8 +129,9 @@ pub fn explain(finding: &Finding, context: &Context) -> Explanation {
         actions: finding
             .actions
             .iter()
-            .map(|action| ActionText {
-                action: action.clone(),
+            .enumerate()
+            .map(|(position, action)| ActionText {
+                action: position,
                 text: writer.action(action),
             })
             .collect(),
