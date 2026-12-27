@@ -41,6 +41,8 @@ const MAX_CHANGES: usize = 10_000;
 const MAX_THREATS: usize = 10_000;
 const MAX_FINDINGS: usize = 2_000;
 const MAX_CLUES: usize = 100;
+/// Processes one finding keeps in memory, those above its clues included.
+const MAX_GROUP_PROCESSES: usize = 1_000;
 const MAX_SUSPECTS: usize = 256;
 const MAX_WATCHED: usize = 256;
 const MAX_ANCESTORS: usize = 64;
@@ -90,6 +92,8 @@ pub struct RulesEngine {
     settings: HashMap<Setting, Slot>,
     threats: HashMap<String, Vec<i64>>,
     groups: BTreeMap<u64, Group>,
+    /// For each program file, the findings with processes running it and how many.
+    member_files: HashMap<WinPath, BTreeMap<u64, u32>>,
     /// Findings whose clues concern a file that no known process runs.
     file_groups: HashMap<WinPath, BTreeSet<u64>>,
     dirty: BTreeSet<u64>,
@@ -237,6 +241,10 @@ pub(crate) struct Entry {
     undecided: bool,
     /// Found to be ignored after it was raised.
     ignored: bool,
+    /// Processes this clue makes its finding remember.
+    members: Vec<ProcessKey>,
+    /// Raised by the event being processed.
+    fresh: bool,
 }
 
 impl Entry {
@@ -258,6 +266,8 @@ impl Entry {
             file: None,
             undecided: false,
             ignored: false,
+            members: Vec::new(),
+            fresh: false,
         }
     }
 
@@ -277,12 +287,20 @@ impl Entry {
 struct Group {
     entries: Vec<Entry>,
     supersedes: BTreeSet<u64>,
-    members: BTreeSet<ProcessKey>,
+    /// Processes of the clues, with the number of clues that name each.
+    members: BTreeMap<ProcessKey, u32>,
     files: Vec<WinPath>,
     /// Engine time of the last clue.
     touched: i64,
     /// Digest of the finding last returned to the caller.
     reported: Option<u64>,
+}
+
+/// What a clue is about, for telling repetitions apart: a file, whichever process ran it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Thing<'a> {
+    File(&'a WinPath),
+    Other(&'a Subject, Option<&'a str>),
 }
 
 /// Position of a process among its ancestors.
@@ -373,6 +391,7 @@ impl RulesEngine {
             settings: HashMap::new(),
             threats: HashMap::new(),
             groups: BTreeMap::new(),
+            member_files: HashMap::new(),
             file_groups: HashMap::new(),
             dirty: BTreeSet::new(),
         }
@@ -445,11 +464,15 @@ impl RulesEngine {
         process.command_line = command_line.map(shorten);
         process.facts = cached;
         process.alive = newest && !process.end_seen;
+        let joined: Vec<u64> = process.groups.iter().copied().collect();
         if process.alive {
             self.running.insert(key.pid, key);
         }
         if let Some(path) = image {
             self.by_image.entry(path.clone()).or_default().push(key);
+            for id in joined {
+                self.index_member(path, id);
+            }
         }
 
         let name = image.map_or("", program_name);
@@ -654,6 +677,7 @@ impl RulesEngine {
         }
         record.facts = Some(facts.clone());
 
+        let mut changed = BTreeSet::new();
         for key in self.by_image.get(path).cloned().unwrap_or_default() {
             let Some(process) = self.processes.get_mut(&key) else {
                 continue;
@@ -664,7 +688,15 @@ impl RulesEngine {
                 self.reconsider_process(key);
                 self.evaluate_process(key);
                 self.evaluate_watched(key);
-                self.relink_groups_of(key);
+                if let Some(process) = self.processes.get(&key) {
+                    changed.extend(&process.groups);
+                }
+            }
+        }
+        // Once each, however many processes of the file a finding has.
+        for id in changed {
+            if self.groups.contains_key(&id) {
+                self.relink(id);
             }
         }
         self.evaluate_file(path, at);
@@ -956,6 +988,7 @@ impl RulesEngine {
 
     /// Adds a clue to the finding it belongs to, or to a new one, and returns the id.
     fn raise(&mut self, mut entry: Entry, home: Option<u64>) -> u64 {
+        entry.fresh = true;
         entry.undecided = self.may_be_ignored_later(&entry);
         if entry.undecided {
             self.watch_starter(&entry);
@@ -1003,20 +1036,208 @@ impl RulesEngine {
             same.clue.at = same.clue.at.min(entry.clue.at);
             return;
         }
-        let new_rule = group
-            .entries
-            .iter()
-            .all(|old| old.clue.rule != entry.clue.rule);
-        if new_rule || group.entries.len() < MAX_CLUES {
-            group.entries.push(entry);
+        let members = entry.members.clone();
+        group.entries.push(entry);
+        let crowded = group.entries.len() > 4 * MAX_CLUES;
+        for member in members {
+            self.join(id, member);
+        }
+        // Trimmed once the event is done, unless it brings very many clues.
+        if crowded {
+            self.trim(id);
         }
     }
 
     /// Removes clues about to be replaced by a newer version of themselves.
     fn drop_clues(&mut self, id: Option<u64>, replaced: impl Fn(&Clue) -> bool) {
-        if let Some(group) = id.and_then(|id| self.groups.get_mut(&id)) {
-            group.entries.retain(|entry| !replaced(&entry.clue));
+        let Some(id) = id else {
+            return;
+        };
+        let Some(group) = self.groups.get_mut(&id) else {
+            return;
+        };
+        let (gone, kept) = std::mem::take(&mut group.entries)
+            .into_iter()
+            .partition::<Vec<_>, _>(|entry| replaced(&entry.clue));
+        group.entries = kept;
+        for member in gone.into_iter().flat_map(|entry| entry.members) {
+            self.leave(id, member);
         }
+    }
+
+    // --- Limits ---------------------------------------------------------------------------------
+
+    fn join(&mut self, id: u64, member: ProcessKey) {
+        let Some(group) = self.groups.get_mut(&id) else {
+            return;
+        };
+        let clues = group.members.entry(member).or_default();
+        *clues += 1;
+        if *clues > 1 {
+            return;
+        }
+        let process = self.mention(member);
+        process.groups.insert(id);
+        if let Some(image) = process.image.clone() {
+            self.index_member(&image, id);
+        }
+    }
+
+    fn leave(&mut self, id: u64, member: ProcessKey) {
+        let Some(group) = self.groups.get_mut(&id) else {
+            return;
+        };
+        let Some(clues) = group.members.get_mut(&member) else {
+            return;
+        };
+        *clues -= 1;
+        if *clues == 0 {
+            group.members.remove(&member);
+            self.release(id, member);
+        }
+    }
+
+    /// Takes a finding off a process, which may then be forgotten.
+    fn release(&mut self, id: u64, member: ProcessKey) {
+        let Some(process) = self.processes.get_mut(&member) else {
+            return;
+        };
+        process.groups.remove(&id);
+        if let Some(image) = &process.image
+            && let Some(ids) = self.member_files.get_mut(image)
+        {
+            if let Some(count) = ids.get_mut(&id) {
+                *count -= 1;
+                if *count == 0 {
+                    ids.remove(&id);
+                }
+            }
+            if ids.is_empty() {
+                self.member_files.remove(image);
+            }
+        }
+    }
+
+    fn index_member(&mut self, image: &WinPath, id: u64) {
+        *self
+            .member_files
+            .entry(image.clone())
+            .or_default()
+            .entry(id)
+            .or_default() += 1;
+    }
+
+    fn thing<'a>(&'a self, entry: &'a Entry) -> Thing<'a> {
+        let file = match &entry.clue.subject {
+            Subject::File(path) => Some(path),
+            Subject::Process(key) => self.program_file(*key).map(|(image, _)| image),
+            _ => None,
+        };
+        file.map_or(
+            Thing::Other(&entry.clue.subject, entry.clue.detail.as_deref()),
+            Thing::File,
+        )
+    }
+
+    /// The clues of a finding in the order they are given up when it holds too much: repetitions
+    /// of a rule on a file first, then the oldest of the weakest. The last to go are a file the
+    /// finding has just seen for the first time and, before it, the only clue of a rule, on which
+    /// the level depends.
+    fn expendable(&self, entries: &[Entry]) -> Vec<usize> {
+        let rank = |index: usize| {
+            let entry = &entries[index];
+            (entry.clue.weight, entry.to, index)
+        };
+        let things: Vec<Thing> = entries.iter().map(|entry| self.thing(entry)).collect();
+        let mut files: HashMap<Thing, usize> = HashMap::new();
+        // The clue that stands for all repetitions of a rule on a file.
+        let mut survivors: HashMap<(RuleId, Thing), usize> = HashMap::new();
+        for (index, (entry, &thing)) in entries.iter().zip(&things).enumerate() {
+            *files.entry(thing).or_default() += 1;
+            if !entry.ignored {
+                let survivor = survivors.entry((entry.clue.rule, thing)).or_insert(index);
+                if rank(index) > rank(*survivor) {
+                    *survivor = index;
+                }
+            }
+        }
+        let mut rules: HashMap<RuleId, usize> = HashMap::new();
+        for (rule, _) in survivors.keys() {
+            *rules.entry(*rule).or_default() += 1;
+        }
+        let mut order: Vec<(u8, usize)> = entries
+            .iter()
+            .zip(&things)
+            .enumerate()
+            .map(|(index, (entry, &thing))| {
+                let class = if survivors.get(&(entry.clue.rule, thing)) != Some(&index) {
+                    0
+                } else if entry.fresh && files[&thing] == 1 {
+                    3
+                } else if rules[&entry.clue.rule] == 1 {
+                    2
+                } else {
+                    1
+                };
+                (class, index)
+            })
+            .collect();
+        order.sort_by_key(|&(class, index)| (class, rank(index)));
+        order.into_iter().map(|(_, index)| index).collect()
+    }
+
+    /// Brings a finding back within its limits of clues and processes.
+    fn trim(&mut self, id: u64) {
+        let Some(group) = self.groups.get(&id) else {
+            return;
+        };
+        let mut left = group.entries.len();
+        let within =
+            |left: usize, processes: usize| left <= MAX_CLUES && processes <= MAX_GROUP_PROCESSES;
+        if within(left, group.members.len()) {
+            return;
+        }
+        let order = self.expendable(&group.entries);
+        let mut gone = vec![false; group.entries.len()];
+        for index in order {
+            let processes = self.groups.get(&id).map_or(0, |group| group.members.len());
+            if within(left, processes) {
+                break;
+            }
+            let Some(group) = self.groups.get_mut(&id) else {
+                return;
+            };
+            gone[index] = true;
+            left -= 1;
+            for member in std::mem::take(&mut group.entries[index].members) {
+                self.leave(id, member);
+            }
+        }
+        let Some(group) = self.groups.get_mut(&id) else {
+            return;
+        };
+        let mut gone = gone.into_iter();
+        let mut files = Vec::new();
+        group.entries.retain(|entry| {
+            let dropped = gone.next() == Some(true);
+            if dropped && let Subject::File(path) = &entry.clue.subject {
+                files.push(path.clone());
+            }
+            !dropped
+        });
+        for path in files {
+            let named = group
+                .entries
+                .iter()
+                .any(|entry| entry.clue.subject == Subject::File(path.clone()));
+            if !named {
+                group.files.retain(|file| *file != path);
+                if let Some(ids) = self.file_groups.get_mut(&path) {
+                    ids.remove(&id);
+                }
+            }
+        }
+        self.file_groups.retain(|_, ids| !ids.is_empty());
     }
 
     /// Hands clues about a file to the process that turns out to run it.
@@ -1243,14 +1464,21 @@ impl RulesEngine {
             entry.chain = links.chain;
             entry.file = links.file;
             self.find_related(&entry, &links.lasting_files, &mut found, &mut revived);
-            for member in &links.members {
-                if let Some(process) = self.processes.get_mut(member) {
-                    process.groups.insert(id);
-                }
-            }
+            let mut members = links.members;
+            members.sort_unstable();
+            members.dedup();
+            let before = std::mem::replace(&mut entry.members, members.clone());
             if let Some(group) = self.groups.get_mut(&id) {
-                group.members.extend(links.members);
                 group.entries[index] = entry;
+            }
+            if before != members {
+                // Join first, so that a process kept is never released in between.
+                for member in members {
+                    self.join(id, member);
+                }
+                for member in before {
+                    self.leave(id, member);
+                }
             }
         }
 
@@ -1284,7 +1512,12 @@ impl RulesEngine {
                 .get(&id)
                 .is_some_and(|group| group.entries.iter().any(matches))
         };
-        let processes_of = |path: &WinPath| self.by_image.get(path).into_iter().flatten();
+        let running = |path: &WinPath| {
+            self.member_files
+                .get(path)
+                .into_iter()
+                .flat_map(|ids| ids.keys().copied())
+        };
         let about_file = |path: &WinPath| self.file_groups.get(path).into_iter().flatten().copied();
 
         // Same family of processes, within the time window.
@@ -1299,9 +1532,7 @@ impl RulesEngine {
         if let Some(file) = &entry.file {
             let same = |other: &Entry| other.file.as_ref() == Some(file) && other.near(entry);
             let mut candidates: BTreeSet<u64> = about_file(file).collect();
-            for key in processes_of(file) {
-                candidates.extend(groups_of(key));
-            }
+            candidates.extend(running(file));
             found.extend(candidates.into_iter().filter(|&id| has(id, &same)));
         }
         if let Subject::File(path) = &entry.clue.subject {
@@ -1327,11 +1558,13 @@ impl RulesEngine {
                 }
             }
             if matches!(entry.clue.subject, Subject::Autostart(_)) {
-                for key in processes_of(file) {
-                    found.extend(
-                        groups_of(key).filter(|&id| has(id, &|other| other.chain.contains(key))),
-                    );
-                }
+                let runs_it = |key: &ProcessKey| {
+                    self.program_file(*key)
+                        .is_some_and(|(image, _)| image == file)
+                };
+                found.extend(
+                    running(file).filter(|&id| has(id, &|other| other.chain.iter().any(runs_it))),
+                );
                 found.extend(about_file(file));
             }
         }
@@ -1350,15 +1583,11 @@ impl RulesEngine {
         for path in &old.files {
             self.forget_file_group(path, gone);
         }
-        for member in &old.members {
-            if let Some(process) = self.processes.get_mut(member) {
-                process.groups.remove(&gone);
-                process.groups.insert(keep);
-            }
+        for &member in old.members.keys() {
+            self.release(gone, member);
         }
         if let Some(group) = self.groups.get_mut(&keep) {
             group.touched = group.touched.max(old.touched);
-            group.members.extend(old.members);
             group.supersedes.extend(old.supersedes);
             if old.reported.is_some() {
                 group.supersedes.insert(gone);
@@ -1405,6 +1634,12 @@ impl RulesEngine {
     fn report(&mut self) -> Vec<Finding> {
         let mut findings = Vec::new();
         for id in std::mem::take(&mut self.dirty) {
+            self.trim(id);
+            if let Some(group) = self.groups.get_mut(&id) {
+                for entry in &mut group.entries {
+                    entry.fresh = false;
+                }
+            }
             let Some(group) = self
                 .groups
                 .get(&id)
@@ -1753,10 +1988,8 @@ impl RulesEngine {
         for path in &group.files {
             self.forget_file_group(path, id);
         }
-        for member in &group.members {
-            if let Some(process) = self.processes.get_mut(member) {
-                process.groups.remove(&id);
-            }
+        for &member in group.members.keys() {
+            self.release(id, member);
         }
         for mut entry in group.entries {
             if let Subject::Autostart(target) = &entry.clue.subject {
@@ -1766,6 +1999,7 @@ impl RulesEngine {
                     if known.entry == *target && known.slot.change != Some(Change::Removed) {
                         // Its processes may be forgotten by the time it is used again.
                         entry.chain.clear();
+                        entry.members.clear();
                         entry.suspects.clear();
                         known.dormant.push(entry);
                     }

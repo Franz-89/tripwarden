@@ -1208,6 +1208,81 @@ fn a_list_replaced_later_does_not_reach_back_when_facts_arrive() {
     assert!(!b.actions().is_empty());
 }
 
+// ------------------------------------------------------------------------------ group limits
+
+#[test]
+fn many_harmless_copies_do_not_hide_the_real_program() {
+    let mut b = Bench::new();
+    let root = b.run(None, ROOT, trusted());
+    let shell = b.start(Some(root), PS, HIDDEN);
+    let copy = r"C:\Users\u\Downloads\copy.exe";
+    b.facts(copy, Unsigned);
+    for _ in 0..150 {
+        b.start(Some(shell), copy, "");
+    }
+    let real = r"C:\Users\u\Downloads\real.exe";
+    let process = b.run(Some(shell), real, Unsigned);
+    let finding = b.only();
+    assert_eq!(finding.clues.len(), 100);
+    assert!(finding.programs.iter().any(|p| p.process == process));
+    assert!(finding.actions.contains(&quarantine(real)));
+    assert!(finding.actions.contains(&kill(process)));
+}
+
+#[test]
+fn a_new_exclusion_enters_a_full_group() {
+    let mut b = Bench::new();
+    let root = b.run(None, ROOT, Unsigned);
+    for index in 0..=100 {
+        b.exclusion(Change::Added, &format!(r"C:\Tools\d{index}"), &[root]);
+    }
+    let finding = b.only();
+    assert_eq!(finding.clues.len(), 100);
+    let holds = |value: &str| {
+        finding.clues.iter().any(|clue| {
+            matches!(&clue.subject, tripwarden_core::Subject::Exclusion { value: v, .. } if v == value)
+        })
+    };
+    assert!(holds(r"C:\Tools\d100"));
+    assert!(!holds(r"C:\Tools\d0"), "the oldest of the weakest goes");
+}
+
+#[test]
+fn a_group_keeps_the_only_clue_of_each_rule() {
+    let mut b = Bench::new();
+    let root = b.run(None, ROOT, trusted());
+    let shell = b.start(Some(root), PS, HIDDEN);
+    for index in 0..150 {
+        b.run(
+            Some(root),
+            &format!(r"C:\Users\u\Downloads\{index}.exe"),
+            Unsigned,
+        );
+    }
+    // The medium clue is older than every weak one and outlives them.
+    assert_eq!(b.only().level, High);
+    assert!(b.only().programs.iter().any(|p| p.process == shell));
+}
+
+#[test]
+fn a_group_holds_at_most_a_thousand_processes() {
+    let mut b = Bench::new();
+    let root = b.run(None, ROOT, trusted());
+    let mut latest = None;
+    // A hundred clues, each at the end of its own line of twenty processes: all one family.
+    for _ in 0..100 {
+        let mut parent = root;
+        for _ in 0..19 {
+            parent = b.start(Some(parent), r"C:\Tools\step.exe", "");
+        }
+        latest = Some(b.start(Some(parent), PS, HIDDEN));
+    }
+    let finding = b.only();
+    // 49 lines of twenty and their root fit; the others left with their clues.
+    assert_eq!(finding.clues.len(), 49);
+    assert!(finding.programs.iter().any(|p| Some(p.process) == latest));
+}
+
 #[test]
 fn the_file_of_a_configured_separator_is_not_quarantined() {
     let mut b = Bench::with(Config {

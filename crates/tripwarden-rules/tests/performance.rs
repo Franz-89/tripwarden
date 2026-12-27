@@ -34,6 +34,8 @@ static ALLOCATOR: Counting = Counting;
 const BATCH: u64 = 10_000;
 const MIN_EVENTS_PER_SECOND: f64 = 100_000.0;
 const MAX_BYTES: usize = 48 * 1024 * 1024;
+/// The most one finding and the processes not yet forgotten should take.
+const MAX_BYTES_FOR_COPIES: usize = 4 * 1024 * 1024;
 
 const EXPLORER: ProcessKey = ProcessKey {
     pid: 4_000,
@@ -111,6 +113,71 @@ fn process(index: u64, suspicious_every: u64, events: &mut Vec<Event>) {
     events.push(event(at + 2, EventKind::ProcessEnded { process: key }));
 }
 
+/// A harmless copy, started and ended every second under one program: all the same finding.
+fn run_copies(copies: u64) {
+    let mut engine = RulesEngine::new(Config::default());
+    let root = ProcessKey {
+        pid: 4_100,
+        started: EXPLORER.started,
+    };
+    let image = r"C:\Users\user\AppData\Local\Temp\copy.exe";
+    engine.observe(&start(
+        EXPLORER.started.0,
+        root,
+        EXPLORER,
+        r"C:\Tools\root.exe",
+        "".into(),
+    ));
+    engine.observe(&facts(EXPLORER.started.0, image, Signature::Unsigned, 1));
+    let before = IN_USE.load(Ordering::Relaxed);
+    for index in 0..copies {
+        let at = EXPLORER.started.0 + index as i64 * 1_000;
+        let key = ProcessKey {
+            pid: 5_000 + (index % 40_000) as u32 * 4,
+            started: Timestamp(at),
+        };
+        engine.observe(&start(at, key, root, image, "copy.exe".into()));
+        engine.observe(&event(at, EventKind::ProcessEnded { process: key }));
+    }
+    let held = IN_USE.load(Ordering::Relaxed) - before;
+    println!(
+        "{copies} copies in one finding: {:.1} MB held",
+        held as f64 / 1_048_576.0
+    );
+    assert!(
+        held <= MAX_BYTES_FOR_COPIES,
+        "processes of dropped clues are kept"
+    );
+}
+
+/// Facts that arrive for a file already started many times.
+fn run_late_facts(instances: u32) {
+    let mut engine = RulesEngine::new(Config::default());
+    let root = ProcessKey {
+        pid: 4_100,
+        started: EXPLORER.started,
+    };
+    let at = EXPLORER.started.0;
+    let image = r"C:\Users\user\AppData\Local\Temp\many.exe";
+    engine.observe(&start(at, root, EXPLORER, r"C:\Tools\root.exe", "".into()));
+    for index in 0..instances {
+        let key = ProcessKey {
+            pid: 5_000 + index * 4,
+            started: Timestamp(at),
+        };
+        engine.observe(&start(at, key, root, image, "many.exe".into()));
+    }
+    let started = Instant::now();
+    let findings = engine.observe(&facts(at, image, Signature::Unsigned, 1));
+    let taken = started.elapsed();
+    println!(
+        "facts for {instances} instances: {:.3} s",
+        taken.as_secs_f64()
+    );
+    assert_eq!(findings.len(), 1);
+    assert!(taken < Duration::from_secs(1), "too slow");
+}
+
 fn run(name: &str, processes: u64, suspicious_every: u64) {
     let before = IN_USE.load(Ordering::Relaxed);
     let mut engine = RulesEngine::new(Config::default());
@@ -157,4 +224,6 @@ fn run(name: &str, processes: u64, suspicious_every: u64) {
 fn speed_and_memory_stay_within_limits() {
     run("ordinary build", 1_000_000, 10_000);
     run("one suspicious program in ten", 1_000_000, 10);
+    run_copies(100_000);
+    run_late_facts(10_000);
 }
