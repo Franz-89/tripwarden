@@ -15,12 +15,14 @@ use crate::findings::{shown, summary};
 use crate::ignore;
 
 impl Core {
-    /// Answers a request. `caller` must come from the system, never from who asks.
+    /// Answers a request. `caller` must come from the system, never from who asks. `system` is
+    /// used only to run, undo or delete what an administrator asked for, and to measure what is
+    /// in quarantine.
     pub fn handle(
         &mut self,
         request: &Request,
         caller: Caller,
-        _system: &mut impl System,
+        system: &mut impl System,
         now: Timestamp,
     ) -> (Response, Vec<Output>) {
         if let Err(refused) = authorize(request, caller) {
@@ -28,7 +30,7 @@ impl Core {
         }
         let mut out = Vec::new();
         let response = self
-            .answer(request, now, &mut out)
+            .answer(request, system, now, &mut out)
             .unwrap_or_else(Response::Error);
         self.tell_status(&mut out);
         (response, out)
@@ -37,6 +39,7 @@ impl Core {
     fn answer(
         &mut self,
         request: &Request,
+        system: &mut impl System,
         now: Timestamp,
         out: &mut Vec<Output>,
     ) -> Result<Response, ErrorCode> {
@@ -45,6 +48,18 @@ impl Core {
             Request::Findings { cursor, limit } => return self.list_findings(cursor, limit),
             Request::Finding { id } => return self.show_finding(id),
             Request::IgnoredItems { cursor, limit } => return self.list_ignored(cursor, limit),
+            Request::History { cursor, limit } => return self.list_history(cursor, limit),
+            Request::QuarantineList { cursor, limit } => {
+                return self.list_quarantine(cursor, limit, system);
+            }
+            Request::RunActions {
+                finding,
+                revision,
+                ref actions,
+            } => return self.run_actions(finding, revision, actions, system, now, out),
+            Request::Undo { run, ref steps } => return self.undo(run, steps, system, now, out),
+            Request::RestoreQuarantined { item } => return self.restore(item, system, now, out),
+            Request::DeleteQuarantined { item } => self.delete(item, system, now)?,
             Request::Subscribe => {}
             Request::StartCheck => {
                 if self.is_checking() {
@@ -70,12 +85,6 @@ impl Core {
                 self.stopping = true;
                 out.push(Output::StopProtection);
             }
-            Request::History { .. }
-            | Request::QuarantineList { .. }
-            | Request::RunActions { .. }
-            | Request::Undo { .. }
-            | Request::RestoreQuarantined { .. }
-            | Request::DeleteQuarantined { .. } => return Err(ErrorCode::Internal),
         }
         Ok(Response::Done)
     }
@@ -223,14 +232,14 @@ impl Core {
 }
 
 /// Why a list could not be answered.
-fn unfit(error: FrameError) -> ErrorCode {
+pub(crate) fn unfit(error: FrameError) -> ErrorCode {
     match error {
         FrameError::TooLarge => ErrorCode::TooLarge,
         _ => ErrorCode::Internal,
     }
 }
 
-fn code(error: &Error) -> ErrorCode {
+pub(crate) fn code(error: &Error) -> ErrorCode {
     match error {
         Error::Full(_) | Error::TooLarge => ErrorCode::StorageFull,
         Error::Io(error)

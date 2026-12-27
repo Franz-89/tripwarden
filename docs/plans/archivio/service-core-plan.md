@@ -32,6 +32,11 @@
 - Confronto: tipo, posizione, nome e comando, senza maiuscole e minuscole. Il percorso del file non conta, perché può essere calcolato in modo diverso.
 - L'inventario si salva da `tick`, solo se è cambiato, al massimo ogni 10 secondi, e la prima volta solo dopo `inventory_read()`. Limite di 10.000 voci per tipo.
 
+**Misure**, su un Mac con l'archivio reale, in release:
+- Uso ordinario, un programma sospetto su 1.000: 540.000 eventi al secondo; uno su 20: 200.000. Obiettivo 20.000.
+- Una sola segnalazione che cambia a ogni programma avviato: 5.300 eventi al secondo, sotto l'obiettivo. Ogni versione ha fino a 100 indizi e si salva intera: il tempo va nel riconoscere i contenuti uguali, nel salvataggio e nelle conferme del disco.
+- Memoria con 2.000 segnalazioni: 8,3 MB; al massimo 39 MB in una raffica che riempie l'archivio. Obiettivo 40 MB.
+
 **Segnalazioni**
 - Ogni versione nuova si salva. Si riconosce lo stesso contenuto da un'impronta in memoria.
 - **Uguale a una precedente:** insieme delle coppie regola e soggetto; per `Defender` anche il dettaglio, perché il soggetto è sempre lo stesso. Dopo un riavvio la segnalazione si ricompone un indizio alla volta: basta quindi che le coppie siano tutte contenute in una precedente, con livello non superiore, per non notificarla.
@@ -76,15 +81,18 @@
 **Azioni**
 - Ordine dei controlli: sola osservazione, segnalazione esistente, revisione, stato aperto, posizioni valide, archivio.
 - Le azioni vietate da `plan` si registrano come passi falliti con `Refused`, dopo gli altri, così la cronologia le mostra e le posizioni restano le stesse.
-- Risolta se ogni azione proposta è riuscita, o non aveva più nulla da fare, in una qualunque esecuzione, e non è stata annullata. Senza azioni proposte, un elenco vuoto la chiude: è l'unico modo per chiudere, per esempio, un rilevamento ricorrente.
-- Annullare un passo riapre la segnalazione risolta.
+- La risposta dice ciò che dirà la cronologia: se l'esito di un passo non si è potuto registrare risulta sconosciuto, e i passi non eseguiti vengono per ultimi, come `Refused`.
+- Risolta se ogni azione proposta è riuscita, o non aveva più nulla da fare, in una qualunque esecuzione, e non è stata annullata. Ciò che è stato fatto prima dell'ultimo indizio non conta: può essere di nuovo da fare. Senza azioni proposte, un elenco vuoto la chiude: è l'unico modo per chiudere, per esempio, un rilevamento ricorrente.
+- Una segnalazione risolta resta tale se la versione nuova non ha coppie nuove, né indizi più recenti, né azioni che non proponeva già: le regole possono proporre ancora ciò che è stato fatto. Il confronto è con la versione risolta, non con l'ora delle azioni, che può cambiare.
+- Annullare un passo riapre la segnalazione risolta, mai una sostituita.
 - Annullare, ripristinare ed eliminare restano possibili in sola osservazione: riguardano ciò che è già stato fatto.
 
 **Quarantena**
 - L'elenco viene dai passi `Quarantine` che si possono ancora annullare. `item` unisce esecuzione e passo.
 - Ripristinare è annullare quel passo.
 - A `System` mancano la dimensione del contenitore e l'eliminazione: si aggiungono `held_size(undo)` e `discard(undo)`, con una risposta predefinita di errore perché `tripwarden-win` continui a compilare finché non le realizza.
-- Dopo l'eliminazione si registra `UndoFinished(Err(AlreadyGone))`: ciò che si poteva ripristinare non c'è più. Quel passo non si può più annullare e non compare in quarantena.
+- **Eliminazione:** si registra `UndoStarted`, si elimina, poi si registra `Finished(AlreadyGone)`: ciò che si poteva ripristinare non c'è più, e l'archivio può dimenticare quel passo dopo 90 giorni. Se l'inizio non si può registrare non si elimina nulla. `UndoFinished(Err(AlreadyGone))` non basta come segno: lo restituisce anche un ripristino su un disco scollegato, che più tardi può riuscire.
+- Un contenitore che non c'è più non si elenca. Se la dimensione non si può leggere, il file si elenca con dimensione 0.
 
 ## Passo 1: eventi, segnalazioni e notifiche
 
@@ -114,11 +122,11 @@ Ramo `service-requests`, a partire dal passo 1.
 
 Ramo `service-actions`, a partire dal passo 2.
 
-- [ ] Esecuzione: revisione vecchia, aggiornamento durante l'azione, sola osservazione, passi vietati
-- [ ] Stato dopo le azioni e dopo l'annullamento
-- [ ] Cronologia, passi rimasti a metà
-- [ ] Quarantena: elenco, ripristino, eliminazione
-- [ ] Riavvio e archivio pieno in ogni punto di un'esecuzione e di un annullamento
-- [ ] Raffica di 100.000 eventi con memoria limitata; ora indietro di un giorno e avanti di un mese
-- [ ] Misure: eventi al secondo con l'archivio reale, memoria con 2.000 segnalazioni
-- [ ] Piano archiviato, controlli superati e PR aperta con il riepilogo di consegna
+- [x] Esecuzione: revisione vecchia, aggiornamento durante l'azione, sola osservazione, passi vietati
+- [x] Stato dopo le azioni e dopo l'annullamento
+- [x] Cronologia, passi rimasti a metà
+- [x] Quarantena: elenco, ripristino, eliminazione
+- [x] Riavvio e archivio pieno in ogni punto di un'esecuzione e di un annullamento
+- [x] Raffica di 100.000 eventi con memoria limitata; ora indietro di un giorno e avanti di un mese
+- [x] Misure: eventi al secondo con l'archivio reale, memoria con 2.000 segnalazioni
+- [x] Piano archiviato, controlli superati e PR aperta con il riepilogo di consegna
