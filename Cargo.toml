@@ -11,6 +11,7 @@ default-members = [
     "crates/tripwarden-replay",
     "crates/tripwarden-rules",
     "crates/tripwarden-scan",
+    "crates/tripwarden-store",
 ]
 resolver = "3"
 
