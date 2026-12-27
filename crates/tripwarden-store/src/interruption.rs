@@ -8,7 +8,7 @@ use tripwarden_core::{
     Action, ExclusionKind, Finding, IgnoreEntry, IgnoreScope, Level, RuleId, Timestamp, WinPath,
 };
 
-use crate::file::{SPACE, SYNCS};
+use crate::file::{NO_DISK, SPACE, SYNCS};
 use crate::{
     ActionEntry, Error, Inventory, MAX_FINDINGS, Outcome, Problem, State, StepEvent, Store,
 };
@@ -175,6 +175,7 @@ fn check(dir: &Path, expected: &[&str], revision: u64, last_id: u64, at: &str) {
 
 #[test]
 fn an_interruption_at_any_byte_leaves_the_state_before_or_after() {
+    NO_DISK.set(true);
     for (name, operation) in operations() {
         let dir = tempfile::tempdir().unwrap();
         let (mut store, _) = Store::open(dir.path(), NOW).unwrap();
@@ -229,6 +230,7 @@ fn written(operation: Operation) -> Vec<u8> {
 
 #[test]
 fn a_full_disk_at_any_byte_changes_nothing() {
+    NO_DISK.set(true);
     for (name, operation) in operations() {
         let dir = tempfile::tempdir().unwrap();
         let (mut store, _) = Store::open(dir.path(), NOW).unwrap();

@@ -136,6 +136,10 @@ impl Journal {
 /// Makes a created or deleted name durable where folders can be opened; elsewhere the call
 /// fails and there is nothing to do.
 pub(crate) fn sync_folder(dir: &Path) {
+    #[cfg(test)]
+    if NO_DISK.get() {
+        return;
+    }
     if let Ok(folder) = File::open(dir) {
         let _ = folder.sync_all();
     }
@@ -160,6 +164,9 @@ fn write(file: &mut File, bytes: &[u8]) -> io::Result<()> {
 thread_local! {
     pub(crate) static SPACE: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
     pub(crate) static SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    /// Set by tests that open thousands of cut files: waiting for the disk each time takes
+    /// minutes on a busy PC and proves nothing, since they read the files back from the system.
+    pub(crate) static NO_DISK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn sync_data(file: &File) -> io::Result<()> {
@@ -173,6 +180,9 @@ fn sync_data(file: &File) -> io::Result<()> {
         });
         if left == 0 {
             return Err(io::Error::other("sync failed"));
+        }
+        if NO_DISK.get() {
+            return Ok(());
         }
     }
     file.sync_data()
