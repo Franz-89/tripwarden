@@ -4,12 +4,12 @@
 pub(crate) mod com;
 mod command;
 #[cfg(windows)]
-mod folders;
+pub(crate) mod folders;
 #[cfg(windows)]
 pub(crate) mod registry;
-mod tasks;
+pub(crate) mod tasks;
 #[cfg(any(windows, test))]
-mod wmi;
+pub(crate) mod wmi;
 
 use std::collections::HashMap;
 
@@ -191,7 +191,7 @@ mod system {
         }
 
         /// The file `command` runs, looking at the local disks only.
-        pub(super) fn target(&self, command: &str) -> Option<WinPath> {
+        pub(crate) fn target(&self, command: &str) -> Option<WinPath> {
             let target = command_target(command, &|name| self.get(name), &|path| {
                 is_local(path) && Path::new(path).is_file()
             })?;

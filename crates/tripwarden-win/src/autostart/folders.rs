@@ -12,7 +12,7 @@ use crate::winpath::{canonical, is_local};
 
 /// Adds what the startup folder `folder` runs; a folder that does not exist runs nothing.
 /// The caller keeps COM started on this thread.
-pub(super) fn read_folder(folder: &Path, env: &Variables, found: &mut Inventory) {
+pub(crate) fn read_folder(folder: &Path, env: &Variables, found: &mut Inventory) {
     let location = folder.to_string_lossy().into_owned();
     // Opening a network folder would reach the network.
     if !is_local(&location) {

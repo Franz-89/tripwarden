@@ -310,18 +310,29 @@ fn hive(root: HKEY, display: &str, prefix: &str, env: &Variables, found: &mut In
     }
 
     let location = format!(r"{display}\{WINLOGON}");
-    let Some(key) = open(root, &format!("{prefix}{WINLOGON}"), &location, found) else {
+    winlogon(root, &format!("{prefix}{WINLOGON}"), &location, env, found);
+}
+
+/// The programs of `Shell` and `Userinit` of one Winlogon key, if it exists.
+pub(crate) fn winlogon(
+    root: HKEY,
+    path: &str,
+    location: &str,
+    env: &Variables,
+    found: &mut Inventory,
+) {
+    let Some(key) = open(root, path, location, found) else {
         return;
     };
     for name in ["Shell", "Userinit"] {
-        let Some(value) = text(&key, name, &location, found) else {
+        let Some(value) = text(&key, name, location, found) else {
             continue;
         };
         for command in programs(&value) {
             let target = env.target(command);
             found.add(
                 AutostartKind::Winlogon,
-                &location,
+                location,
                 name,
                 command.to_owned(),
                 target,
@@ -359,7 +370,7 @@ pub(crate) fn run_key(
 }
 
 /// Winlogon runs each item of a comma separated list.
-fn programs(value: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn programs(value: &str) -> impl Iterator<Item = &str> {
     value
         .split(',')
         .map(str::trim)
@@ -385,40 +396,48 @@ pub(super) fn services(env: &Variables, found: &mut Inventory) {
     };
     for name in names {
         let location = format!(r"{root_location}\{name}");
-        let Some(key) = open(services.0, &name, &location, found) else {
-            continue;
-        };
-        let number = |value: &str| match key.value(value) {
-            Ok(Some(Value::Number(number))) => Ok(Some(number)),
-            Ok(_) => Ok(None),
-            Err(code) => Err(code),
-        };
-        let (start, kind) = match (number("Start"), number("Type")) {
-            (Ok(Some(start)), Ok(Some(kind))) => (start, kind),
-            (Err(code), _) | (_, Err(code)) => {
-                found.fail(&location, os_error(code));
-                continue;
-            }
-            // Keys without both numbers are not services.
-            _ => continue,
-        };
-        if !is_automatic_service(start, kind) {
-            continue;
-        }
-        let Some(command) = text(&key, "ImagePath", &location, found) else {
-            continue;
-        };
-        let mut target = env.target(&image_path(&command));
-        if target.as_ref().is_some_and(is_service_host) {
-            let parameters = format!(r"{location}\Parameters");
-            if let Some(key) = open(key.0, "Parameters", &parameters, found)
-                && let Some(library) = text(&key, "ServiceDll", &parameters, found)
-            {
-                target = env.target(&quote(&library));
-            }
-        }
-        found.add(AutostartKind::Service, &location, &name, command, target);
+        service(services.0, &name, &location, env, found);
     }
+}
+
+/// The automatic service `name`, a subkey of `services`; nothing for any other key.
+pub(crate) fn service(
+    services: HKEY,
+    name: &str,
+    location: &str,
+    env: &Variables,
+    found: &mut Inventory,
+) {
+    let Some(key) = open(services, name, location, found) else {
+        return;
+    };
+    let number = |value: &str| match key.value(value) {
+        Ok(Some(Value::Number(number))) => Ok(Some(number)),
+        Ok(_) => Ok(None),
+        Err(code) => Err(code),
+    };
+    let (start, kind) = match (number("Start"), number("Type")) {
+        (Ok(Some(start)), Ok(Some(kind))) => (start, kind),
+        (Err(code), _) | (_, Err(code)) => return found.fail(location, os_error(code)),
+        // Keys without both numbers are not services.
+        _ => return,
+    };
+    if !is_automatic_service(start, kind) {
+        return;
+    }
+    let Some(command) = text(&key, "ImagePath", location, found) else {
+        return;
+    };
+    let mut target = env.target(&image_path(&command));
+    if target.as_ref().is_some_and(is_service_host) {
+        let parameters = format!(r"{location}\Parameters");
+        if let Some(key) = open(key.0, "Parameters", &parameters, found)
+            && let Some(library) = text(&key, "ServiceDll", &parameters, found)
+        {
+            target = env.target(&quote(&library));
+        }
+    }
+    found.add(AutostartKind::Service, location, name, command, target);
 }
 
 /// The service manager reads a path that starts with `System32` from the Windows folder.

@@ -17,8 +17,8 @@ use crate::event_log::parse_time;
 use super::quote;
 
 /// The properties of one event consumer.
-#[derive(Debug, Default)]
-pub(super) struct Consumer {
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Consumer {
     pub class: String,
     pub name: String,
     pub template: Option<String>,
@@ -28,7 +28,7 @@ pub(super) struct Consumer {
 }
 
 /// The entry for a consumer, without its target, and the command line that names its file.
-pub(super) fn entry(consumer: &Consumer) -> (AutostartEntry, Option<String>) {
+pub(crate) fn entry(consumer: &Consumer) -> (AutostartEntry, Option<String>) {
     let filled = |value: &Option<String>| value.clone().filter(|text| !text.trim().is_empty());
     let (command, program) = match consumer.class.as_str() {
         "CommandLineEventConsumer" => {
@@ -65,7 +65,7 @@ pub(super) fn entry(consumer: &Consumer) -> (AutostartEntry, Option<String>) {
 /// on `busy` has not ended no other is started: a hung service holds one thread, not one more
 /// at every call.
 #[cfg(any(windows, test))]
-fn bounded<T: Send + 'static>(
+pub(crate) fn bounded<T: Send + 'static>(
     busy: &'static AtomicBool,
     limit: Duration,
     read: impl FnOnce() -> T + Send + 'static,
@@ -116,7 +116,7 @@ fn datetime_ms(text: &str) -> Option<i64> {
 }
 
 #[cfg(windows)]
-pub(super) use query::consumers;
+pub(crate) use query::consumers;
 #[cfg(windows)]
 pub(crate) use query::process_command_lines;
 
@@ -133,7 +133,7 @@ mod query {
 
     /// Reads every consumer on a thread of its own, so that a stuck WMI service cannot hold
     /// the caller.
-    pub(in crate::autostart) fn consumers() -> Result<Vec<Consumer>, String> {
+    pub(crate) fn consumers() -> Result<Vec<Consumer>, String> {
         static BUSY: AtomicBool = AtomicBool::new(false);
         let deadline = Instant::now() + LIMIT;
         bounded(&BUSY, LIMIT, move || read(deadline))?

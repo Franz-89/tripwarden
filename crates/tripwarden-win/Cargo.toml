@@ -15,8 +15,13 @@ tripwarden-core.workspace = true
 [target.'cfg(windows)'.dependencies]
 ferrisetw.workspace = true
 sha2.workspace = true
+tripwarden-actions = { path = "../tripwarden-actions" }
 tripwarden-protocol = { path = "../tripwarden-protocol" }
+tripwarden-quarantine = { path = "../tripwarden-quarantine" }
 windows-sys = { workspace = true, features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
+    "Wdk_System_Registry",
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
@@ -36,6 +41,7 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Ole",
     "Win32_System_Pipes",
     "Win32_System_Registry",
+    "Win32_System_Services",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_Variant",

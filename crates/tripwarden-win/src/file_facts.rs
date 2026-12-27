@@ -156,6 +156,13 @@ pub fn file_facts(path: &Path) -> RawFileFacts {
     }
 }
 
+/// What the signature of an open file says; `path` is its path, which catalog checks need.
+/// The file is left at an arbitrary position.
+pub(crate) fn signature_of(path: &Path, file: &mut File) -> Option<Signature> {
+    file.seek(SeekFrom::Start(0)).ok()?;
+    map_signature(verify_signature(path, file))
+}
+
 /// The identity of the file at `path` as it is now; only its attributes are read, which
 /// works also while another program holds it locked.
 pub(crate) fn file_stamp(path: &Path) -> Option<FileStamp> {

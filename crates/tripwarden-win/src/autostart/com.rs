@@ -13,7 +13,10 @@ use windows_sys::Win32::System::Com::{
     CoSetProxyBlanket, CoUninitialize, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL,
     RPC_C_IMP_LEVEL_IMPERSONATE, STGM_READ,
 };
-use windows_sys::Win32::System::Variant::{VARIANT, VT_BSTR, VariantClear};
+use windows_sys::Win32::System::Ole::{SafeArrayCreateVector, SafeArrayPutElement};
+use windows_sys::Win32::System::Variant::{
+    VARIANT, VT_ARRAY, VT_BOOL, VT_BSTR, VT_I4, VariantClear,
+};
 use windows_sys::core::{BSTR, GUID, HRESULT, PCWSTR, PWSTR};
 
 const CLSID_SHELL_LINK: GUID = GUID::from_u128(0x00021401_0000_0000_c000_000000000046);
@@ -32,6 +35,13 @@ const LOCATOR_CONNECT_SERVER: usize = 3;
 const SERVICES_EXEC_QUERY: usize = 20;
 const ENUMERATOR_NEXT: usize = 4;
 const CLASS_OBJECT_GET: usize = 4;
+const CLASS_OBJECT_PUT: usize = 5;
+const CLASS_OBJECT_SPAWN_INSTANCE: usize = 15;
+const CLASS_OBJECT_GET_METHOD: usize = 19;
+const SERVICES_GET_OBJECT: usize = 6;
+const SERVICES_PUT_INSTANCE: usize = 14;
+const SERVICES_DELETE_INSTANCE: usize = 16;
+const SERVICES_EXEC_METHOD: usize = 24;
 
 /// Do not expand the variables stored in a shortcut.
 const SLGP_RAWPATH: u32 = 4;
@@ -65,7 +75,7 @@ impl Drop for Com {
     }
 }
 
-fn check(status: HRESULT) -> Result<(), HRESULT> {
+pub(crate) fn check(status: HRESULT) -> Result<(), HRESULT> {
     if status < 0 { Err(status) } else { Ok(()) }
 }
 
@@ -196,7 +206,7 @@ pub(super) fn read_shortcut(path: &Path) -> Option<(String, String)> {
 
 /// Writes a shortcut for the tests.
 #[cfg(test)]
-pub(super) fn create_shortcut(path: &Path, program: &Path, arguments: &str) -> Result<(), HRESULT> {
+pub(crate) fn create_shortcut(path: &Path, program: &Path, arguments: &str) -> Result<(), HRESULT> {
     let link = Interface::create(&CLSID_SHELL_LINK, &IID_SHELL_LINK)?;
     let file = link.query(&IID_PERSIST_FILE)?;
     let (path, program) = (wide(path), wide(program));
@@ -217,7 +227,7 @@ pub(super) fn create_shortcut(path: &Path, program: &Path, arguments: &str) -> R
 pub(crate) struct Text(pub(crate) BSTR);
 
 impl Text {
-    fn new(text: &str) -> Self {
+    pub(crate) fn new(text: &str) -> Self {
         let units: Vec<u16> = text.encode_utf16().collect();
         // SAFETY: `units` holds the number of units passed.
         Self(unsafe { SysAllocStringLen(units.as_ptr(), units.len() as u32) })
@@ -232,11 +242,11 @@ impl Drop for Text {
 }
 
 /// One object of a WMI result.
-pub(super) struct WmiObject(Interface);
+pub(crate) struct WmiObject(Interface);
 
 impl WmiObject {
     /// A string property; `None` when it is absent, empty of value or of another type.
-    pub(super) fn text(&self, name: &str) -> Option<String> {
+    pub(crate) fn text(&self, name: &str) -> Option<String> {
         let name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
         let mut value = VARIANT::default();
         // SAFETY: `IWbemClassObject::Get` with a NUL-terminated name and an empty variant;
@@ -277,6 +287,153 @@ impl WmiObject {
     }
 }
 
+/// A property to write.
+pub(crate) enum Property<'a> {
+    Text(&'a str),
+    Texts(&'a [&'a str]),
+    Flag(bool),
+    Number(i32),
+}
+
+impl WmiObject {
+    /// The raw value of a property; the caller clears it.
+    fn variant(&self, name: &str) -> Option<VARIANT> {
+        let name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut value = VARIANT::default();
+        // SAFETY: as in `text`.
+        let status = unsafe {
+            let get: unsafe extern "system" fn(
+                *mut c_void,
+                PCWSTR,
+                i32,
+                *mut VARIANT,
+                *mut i32,
+                *mut i32,
+            ) -> HRESULT = self.0.method(CLASS_OBJECT_GET);
+            get(
+                self.0.0,
+                name.as_ptr(),
+                0,
+                &mut value,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        };
+        check(status).ok()?;
+        Some(value)
+    }
+
+    pub(crate) fn number(&self, name: &str) -> Option<i32> {
+        let mut value = self.variant(name)?;
+        // SAFETY: `vt` says which field is set; the variant is cleared once.
+        unsafe {
+            let inner = &value.Anonymous.Anonymous;
+            let number = (inner.vt == VT_I4).then_some(inner.Anonymous.lVal);
+            VariantClear(&mut value);
+            number
+        }
+    }
+
+    pub(crate) fn flag(&self, name: &str) -> Option<bool> {
+        let mut value = self.variant(name)?;
+        // SAFETY: `vt` says which field is set; the variant is cleared once.
+        unsafe {
+            let inner = &value.Anonymous.Anonymous;
+            let flag = (inner.vt == VT_BOOL).then_some(inner.Anonymous.boolVal != 0);
+            VariantClear(&mut value);
+            flag
+        }
+    }
+
+    pub(crate) fn set(&self, name: &str, property: Property) -> Result<(), HRESULT> {
+        let name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut value = VARIANT::default();
+        // SAFETY: each branch sets `vt` and the field it names; the strings and the array are
+        // owned by the variant, which is cleared after `Put` has copied them.
+        unsafe {
+            let inner = &mut value.Anonymous.Anonymous;
+            match property {
+                Property::Text(text) => {
+                    let text = Text::new(text);
+                    inner.vt = VT_BSTR;
+                    inner.Anonymous.bstrVal = text.0;
+                    std::mem::forget(text);
+                }
+                Property::Texts(texts) => {
+                    let array = SafeArrayCreateVector(VT_BSTR, 0, texts.len() as u32);
+                    if array.is_null() {
+                        // E_OUTOFMEMORY
+                        return Err(0x8007_000E_u32 as HRESULT);
+                    }
+                    inner.vt = VT_ARRAY | VT_BSTR;
+                    inner.Anonymous.parray = array;
+                    for (index, text) in (0i32..).zip(texts) {
+                        let text = Text::new(text);
+                        let status = SafeArrayPutElement(array, &index, text.0.cast());
+                        if status < 0 {
+                            VariantClear(&mut value);
+                            return Err(status);
+                        }
+                    }
+                }
+                Property::Flag(flag) => {
+                    inner.vt = VT_BOOL;
+                    inner.Anonymous.boolVal = if flag { -1 } else { 0 };
+                }
+                Property::Number(number) => {
+                    inner.vt = VT_I4;
+                    inner.Anonymous.lVal = number;
+                }
+            }
+        }
+        // SAFETY: `IWbemClassObject::Put` with a NUL-terminated name; a zero type keeps the
+        // type the class declares.
+        let status = unsafe {
+            let put: unsafe extern "system" fn(
+                *mut c_void,
+                PCWSTR,
+                i32,
+                *mut VARIANT,
+                i32,
+            ) -> HRESULT = self.0.method(CLASS_OBJECT_PUT);
+            put(self.0.0, name.as_ptr(), 0, &mut value, 0)
+        };
+        // SAFETY: the variant was filled above and is cleared once.
+        unsafe { VariantClear(&mut value) };
+        check(status)
+    }
+
+    /// A new instance of this class.
+    pub(crate) fn instance(&self) -> Result<WmiObject, HRESULT> {
+        let mut instance = ptr::null_mut();
+        // SAFETY: `IWbemClassObject::SpawnInstance`.
+        let status = unsafe {
+            let spawn: unsafe extern "system" fn(*mut c_void, i32, *mut *mut c_void) -> HRESULT =
+                self.0.method(CLASS_OBJECT_SPAWN_INSTANCE);
+            spawn(self.0.0, 0, &mut instance)
+        };
+        Interface::take(status, instance).map(WmiObject)
+    }
+
+    /// The empty input parameters of a method of this class.
+    pub(crate) fn method_input(&self, method: &str) -> Result<WmiObject, HRESULT> {
+        let method: Vec<u16> = method.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut class = ptr::null_mut();
+        // SAFETY: `IWbemClassObject::GetMethod` asking for the input signature only.
+        let status = unsafe {
+            let get: unsafe extern "system" fn(
+                *mut c_void,
+                PCWSTR,
+                i32,
+                *mut *mut c_void,
+                *mut *mut c_void,
+            ) -> HRESULT = self.0.method(CLASS_OBJECT_GET_METHOD);
+            get(self.0.0, method.as_ptr(), 0, &mut class, ptr::null_mut())
+        };
+        WmiObject(Interface::take(status, class)?).instance()
+    }
+}
+
 /// Lets WMI act with the identity of the caller through this proxy.
 fn impersonate(proxy: &Interface) -> Result<(), HRESULT> {
     // SAFETY: `proxy` is a live proxy; the null arguments keep the current identity.
@@ -295,97 +452,218 @@ fn impersonate(proxy: &Interface) -> Result<(), HRESULT> {
     check(status)
 }
 
+/// A connection to one WMI namespace. The caller keeps COM started while it lives.
+pub(crate) struct WmiServices(Interface);
+
+fn wmi_failed(status: HRESULT) -> String {
+    format!("WMI error {:#010x}", status as u32)
+}
+
+impl WmiServices {
+    pub(crate) fn connect(namespace: &str) -> Result<Self, HRESULT> {
+        let locator = Interface::create(&CLSID_WBEM_LOCATOR, &IID_WBEM_LOCATOR)?;
+        let namespace = Text::new(namespace);
+        let mut services = ptr::null_mut();
+        // SAFETY: `IWbemLocator::ConnectServer` with a namespace and no credentials.
+        let status = unsafe {
+            let connect: unsafe extern "system" fn(
+                *mut c_void,
+                BSTR,
+                BSTR,
+                BSTR,
+                BSTR,
+                i32,
+                BSTR,
+                *mut c_void,
+                *mut *mut c_void,
+            ) -> HRESULT = locator.method(LOCATOR_CONNECT_SERVER);
+            connect(
+                locator.0,
+                namespace.0,
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                0,
+                ptr::null(),
+                ptr::null_mut(),
+                &mut services,
+            )
+        };
+        let services = Interface::take(status, services)?;
+        impersonate(&services)?;
+        Ok(Self(services))
+    }
+
+    /// The class or instance at `path`.
+    pub(crate) fn object(&self, path: &str) -> Result<WmiObject, HRESULT> {
+        let path = Text::new(path);
+        let mut object = ptr::null_mut();
+        // SAFETY: `IWbemServices::GetObject`, synchronous, with no context and no result.
+        let status = unsafe {
+            let get: unsafe extern "system" fn(
+                *mut c_void,
+                BSTR,
+                i32,
+                *mut c_void,
+                *mut *mut c_void,
+                *mut c_void,
+            ) -> HRESULT = self.0.method(SERVICES_GET_OBJECT);
+            get(
+                self.0.0,
+                path.0,
+                0,
+                ptr::null_mut(),
+                &mut object,
+                ptr::null_mut(),
+            )
+        };
+        Interface::take(status, object).map(WmiObject)
+    }
+
+    /// Writes a new instance.
+    pub(crate) fn put_instance(&self, instance: &WmiObject) -> Result<(), HRESULT> {
+        // SAFETY: `IWbemServices::PutInstance`, synchronous, creating or updating.
+        check(unsafe {
+            let put: unsafe extern "system" fn(
+                *mut c_void,
+                *mut c_void,
+                i32,
+                *mut c_void,
+                *mut c_void,
+            ) -> HRESULT = self.0.method(SERVICES_PUT_INSTANCE);
+            put(self.0.0, instance.0.0, 0, ptr::null_mut(), ptr::null_mut())
+        })
+    }
+
+    pub(crate) fn delete_instance(&self, path: &str) -> Result<(), HRESULT> {
+        let path = Text::new(path);
+        // SAFETY: `IWbemServices::DeleteInstance`, synchronous.
+        check(unsafe {
+            let delete: unsafe extern "system" fn(
+                *mut c_void,
+                BSTR,
+                i32,
+                *mut c_void,
+                *mut c_void,
+            ) -> HRESULT = self.0.method(SERVICES_DELETE_INSTANCE);
+            delete(self.0.0, path.0, 0, ptr::null_mut(), ptr::null_mut())
+        })
+    }
+
+    /// Calls a method of a class or instance with the parameters in `input`; fails also when
+    /// the method returns a value other than zero.
+    pub(crate) fn exec_method(
+        &self,
+        path: &str,
+        method: &str,
+        input: &WmiObject,
+    ) -> Result<(), HRESULT> {
+        let (path, method) = (Text::new(path), Text::new(method));
+        let mut output = ptr::null_mut();
+        // SAFETY: `IWbemServices::ExecMethod`, synchronous.
+        let status = unsafe {
+            let execute: unsafe extern "system" fn(
+                *mut c_void,
+                BSTR,
+                BSTR,
+                i32,
+                *mut c_void,
+                *mut c_void,
+                *mut *mut c_void,
+                *mut c_void,
+            ) -> HRESULT = self.0.method(SERVICES_EXEC_METHOD);
+            execute(
+                self.0.0,
+                path.0,
+                method.0,
+                0,
+                ptr::null_mut(),
+                input.0.0,
+                &mut output,
+                ptr::null_mut(),
+            )
+        };
+        let output = WmiObject(Interface::take(status, output)?);
+        match output.number("ReturnValue") {
+            Some(0) => Ok(()),
+            // The value is a Windows or WMI error code.
+            code => Err(code.unwrap_or(-1)),
+        }
+    }
+
+    /// Runs a query and hands each object to `each`.
+    pub(crate) fn query(
+        &self,
+        query: &str,
+        deadline: Instant,
+        mut each: impl FnMut(&WmiObject),
+    ) -> Result<(), String> {
+        let (language, query) = (Text::new("WQL"), Text::new(query));
+        let mut enumerator = ptr::null_mut();
+        // SAFETY: `IWbemServices::ExecQuery`, a read-only call.
+        let status = unsafe {
+            let execute: unsafe extern "system" fn(
+                *mut c_void,
+                BSTR,
+                BSTR,
+                i32,
+                *mut c_void,
+                *mut *mut c_void,
+            ) -> HRESULT = self.0.method(SERVICES_EXEC_QUERY);
+            execute(
+                self.0.0,
+                language.0,
+                query.0,
+                WBEM_FLAGS,
+                ptr::null_mut(),
+                &mut enumerator,
+            )
+        };
+        let enumerator = Interface::take(status, enumerator).map_err(wmi_failed)?;
+        impersonate(&enumerator).map_err(wmi_failed)?;
+
+        loop {
+            let left = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis();
+            let timeout = i32::try_from(left).unwrap_or(i32::MAX);
+            let mut object = ptr::null_mut();
+            let mut returned = 0;
+            // SAFETY: `IEnumWbemClassObject::Next` asking for one object into `object`.
+            let status = unsafe {
+                let next: unsafe extern "system" fn(
+                    *mut c_void,
+                    i32,
+                    u32,
+                    *mut *mut c_void,
+                    *mut u32,
+                ) -> HRESULT = enumerator.method(ENUMERATOR_NEXT);
+                next(enumerator.0, timeout, 1, &mut object, &mut returned)
+            };
+            check(status).map_err(wmi_failed)?;
+            if returned > 0 {
+                each(&WmiObject(
+                    Interface::take(status, object).map_err(wmi_failed)?,
+                ));
+            }
+            match status {
+                WBEM_S_FALSE => return Ok(()),
+                WBEM_S_TIMEDOUT => return Err("WMI did not answer in time".to_owned()),
+                _ if returned == 0 => return Ok(()),
+                _ => {}
+            }
+        }
+    }
+}
+
 /// Runs a query and hands each object to `each`. The caller keeps COM started.
 pub(super) fn wmi_objects(
     namespace: &str,
     query: &str,
     deadline: Instant,
-    mut each: impl FnMut(&WmiObject),
+    each: impl FnMut(&WmiObject),
 ) -> Result<(), String> {
-    let failed = |status: HRESULT| format!("WMI error {:#010x}", status as u32);
-    let locator = Interface::create(&CLSID_WBEM_LOCATOR, &IID_WBEM_LOCATOR).map_err(failed)?;
-
-    let namespace = Text::new(namespace);
-    let mut services = ptr::null_mut();
-    // SAFETY: `IWbemLocator::ConnectServer` with a namespace and no credentials.
-    let status = unsafe {
-        let connect: unsafe extern "system" fn(
-            *mut c_void,
-            BSTR,
-            BSTR,
-            BSTR,
-            BSTR,
-            i32,
-            BSTR,
-            *mut c_void,
-            *mut *mut c_void,
-        ) -> HRESULT = locator.method(LOCATOR_CONNECT_SERVER);
-        connect(
-            locator.0,
-            namespace.0,
-            ptr::null(),
-            ptr::null(),
-            ptr::null(),
-            0,
-            ptr::null(),
-            ptr::null_mut(),
-            &mut services,
-        )
-    };
-    let services = Interface::take(status, services).map_err(failed)?;
-    impersonate(&services).map_err(failed)?;
-
-    let (language, query) = (Text::new("WQL"), Text::new(query));
-    let mut enumerator = ptr::null_mut();
-    // SAFETY: `IWbemServices::ExecQuery`, a read-only call.
-    let status = unsafe {
-        let execute: unsafe extern "system" fn(
-            *mut c_void,
-            BSTR,
-            BSTR,
-            i32,
-            *mut c_void,
-            *mut *mut c_void,
-        ) -> HRESULT = services.method(SERVICES_EXEC_QUERY);
-        execute(
-            services.0,
-            language.0,
-            query.0,
-            WBEM_FLAGS,
-            ptr::null_mut(),
-            &mut enumerator,
-        )
-    };
-    let enumerator = Interface::take(status, enumerator).map_err(failed)?;
-    impersonate(&enumerator).map_err(failed)?;
-
-    loop {
-        let left = deadline
-            .saturating_duration_since(Instant::now())
-            .as_millis();
-        let timeout = i32::try_from(left).unwrap_or(i32::MAX);
-        let mut object = ptr::null_mut();
-        let mut returned = 0;
-        // SAFETY: `IEnumWbemClassObject::Next` asking for one object into `object`.
-        let status = unsafe {
-            let next: unsafe extern "system" fn(
-                *mut c_void,
-                i32,
-                u32,
-                *mut *mut c_void,
-                *mut u32,
-            ) -> HRESULT = enumerator.method(ENUMERATOR_NEXT);
-            next(enumerator.0, timeout, 1, &mut object, &mut returned)
-        };
-        check(status).map_err(failed)?;
-        if returned > 0 {
-            each(&WmiObject(Interface::take(status, object).map_err(failed)?));
-        }
-        match status {
-            WBEM_S_FALSE => return Ok(()),
-            WBEM_S_TIMEDOUT => return Err("WMI did not answer in time".to_owned()),
-            _ if returned == 0 => return Ok(()),
-            _ => {}
-        }
-    }
+    WmiServices::connect(namespace)
+        .map_err(wmi_failed)?
+        .query(query, deadline, each)
 }

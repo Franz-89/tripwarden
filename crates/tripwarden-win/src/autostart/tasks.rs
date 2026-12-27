@@ -224,7 +224,7 @@ pub(super) fn read_changed(
 }
 
 #[cfg(windows)]
-fn read_task(path: &Path, name: &str, env: &Variables, found: &mut Inventory) {
+pub(crate) fn read_task(path: &Path, name: &str, env: &Variables, found: &mut Inventory) {
     let mut bytes = Vec::new();
     let read =
         File::open(path).and_then(|file| file.take(MAX_TASK_BYTES + 1).read_to_end(&mut bytes));

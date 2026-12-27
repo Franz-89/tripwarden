@@ -1,5 +1,7 @@
 // Reading the inventory needs Windows; parsing and comparing run everywhere.
 #[cfg(windows)]
+pub mod actions;
+#[cfg(windows)]
 pub mod analyzer;
 pub mod autostart;
 #[cfg(any(windows, test))]

@@ -47,6 +47,7 @@ Dipende da: parte I del Mac ([terzo giro](../handoff/third-round.md)).
 Dipende da: parte F del Mac.
 
 - [ ] Installazione, avvio, arresto e disinstallazione da terminale. Il file delle regole YARA deve essere leggibile dal contenitore (`sandbox::container_sid`). Provare l'analizzatore avviato dal sistema, nella macchina virtuale. Cartella dei dati accessibile solo a sistema e amministratori.
+- Cartella della quarantena: la cartella che la contiene deve appartenere a SYSTEM o agli amministratori e nessun altro deve potervi eliminare o rinominare (il servizio la crea così se manca). Se esiste già ed è di qualcun altro, il servizio la rifiuta: prenderne possesso spetta all'installazione.
 - [x] Named pipe: solo locale, ruolo letto dal token di chi si collega, numero di connessioni limitato, un'altra applicazione che ha già il nome viene riconosciuta.
 - [ ] Segnalare all'utente se il nome della pipe è già occupato: il servizio non può partire. Provare la pipe con il servizio come sistema.
 - [ ] Comandi `tripwarden status` e `check`.
@@ -56,10 +57,14 @@ Dipende da: parte F del Mac.
 
 Dipende da: parti G e H del Mac.
 
-- [ ] Implementare `System` su Windows: processo aperto e verificato con la sua ora di avvio; file verificato e spostato tramite lo stesso handle, ricontrollando su di esso che non stia in `Windows` (giunzioni). Una richiesta alla volta.
-- [ ] Copia di avvii automatici ed esclusioni prima di rimuoverli; ripristino identico.
-- [ ] Defender gestito da un'organizzazione: esito `Managed`.
+- [x] Implementare `System` su Windows: processo aperto e verificato con la sua ora di avvio; file verificato e spostato tramite lo stesso handle, ricontrollando su di esso che non stia in `Windows` (giunzioni). Una richiesta alla volta.
+- [x] Copia di avvii automatici ed esclusioni prima di rimuoverli; ripristino identico.
+- [x] Defender gestito da un'organizzazione: esito `Managed`.
 - [ ] Ogni azione, il suo annullamento e un arresto a metà provati nella macchina virtuale.
+- [ ] Nella macchina virtuale: servizi, attività pianificate, WMI e preferenze di Defender reali (test ignorati in `actions/tests/machine.rs`).
+- [ ] Limite di tempo per i servizi, le attività pianificate e i file che un altro programma trattiene: un'azione bloccata non deve fermare il servizio.
+
+Limiti noti: un file con più nomi (collegamenti fisici) non va in quarantena; cifratura e compressione NTFS non si conservano; un'attività o un servizio viene disattivato, mai eliminato.
 
 ## Compito 5: `Controlla ora`
 
