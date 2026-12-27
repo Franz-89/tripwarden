@@ -23,6 +23,9 @@ pub enum Refusal {
     Suspected,
     /// Windows does not survive without this process.
     CriticalProcess,
+    /// A part of Windows that runs or serves the user's programs: closing it takes down much more
+    /// than the program the finding is about.
+    SystemComponent,
     /// The finding does not say which program the process runs, so it may be a critical one.
     UnknownProcess,
 }
@@ -30,6 +33,21 @@ pub enum Refusal {
 /// Programs that Windows does not survive without, when they run from the Windows folder.
 const CRITICAL: [&str; 8] = [
     "system", "smss", "csrss", "wininit", "services", "lsass", "winlogon", "svchost",
+];
+
+/// Other programs of Windows that are not to be closed, though it survives without them.
+const COMPONENTS: [&str; 11] = [
+    "explorer",
+    "taskhostw",
+    "userinit",
+    "sihost",
+    "dwm",
+    "runtimebroker",
+    "wmiprvse",
+    "conhost",
+    "fontdrvhost",
+    "spoolsv",
+    "ctfmon",
 ];
 
 /// The reason to leave `action` out, if any. Only processes and files are protected: the other
@@ -56,13 +74,17 @@ fn terminate(finding: &Finding, process: ProcessKey, windows: &str) -> Option<Re
         return Some(Refusal::CriticalProcess);
     }
     let entries = || finding.programs.iter().filter(|p| p.process == process);
+    let runs_one_of = |names: &[&str]| {
+        entries()
+            .filter_map(|program| program.image.as_ref())
+            .any(|image| is_windows_program(image, names, windows))
+    };
     if entries().any(|program| program.suspected) {
         Some(Refusal::Suspected)
-    } else if entries()
-        .filter_map(|program| program.image.as_ref())
-        .any(|image| is_critical(image, windows))
-    {
+    } else if runs_one_of(&CRITICAL) {
         Some(Refusal::CriticalProcess)
+    } else if runs_one_of(&COMPONENTS) {
+        Some(Refusal::SystemComponent)
     } else if entries().next().is_none() || entries().any(|program| program.image.is_none()) {
         Some(Refusal::UnknownProcess)
     } else {
@@ -70,9 +92,10 @@ fn terminate(finding: &Finding, process: ProcessKey, windows: &str) -> Option<Re
     }
 }
 
-/// A critical name is only harmless when the path clearly lies outside the Windows folder, so that
-/// a fake `lsass.exe` elsewhere can still be stopped.
-fn is_critical(image: &WinPath, windows: &str) -> bool {
+/// Whether the program may be the one of Windows with one of these names. Such a name is only
+/// harmless when the path clearly lies outside the Windows folder, so that a fake `lsass.exe`
+/// elsewhere can still be stopped.
+fn is_windows_program(image: &WinPath, names: &[&str], windows: &str) -> bool {
     let text = image.text.trim_end_matches(['\\', '/']);
     let last = text.rsplit(['\\', '/']).next().unwrap_or(text);
     // Windows ignores a drive prefix, a stream name and trailing dots and spaces here.
@@ -87,7 +110,7 @@ fn is_critical(image: &WinPath, windows: &str) -> bool {
         .trim_end_matches(['.', ' '])
         .to_ascii_lowercase();
     let name = name.strip_suffix(".exe").unwrap_or(&name);
-    CRITICAL.contains(&name)
+    names.contains(&name)
         && (image.lossy || !is_plain_absolute(&image.text) || image.starts_with_folder(windows))
 }
 

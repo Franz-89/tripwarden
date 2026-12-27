@@ -422,6 +422,41 @@ fn other_processes_can_be_terminated() {
 }
 
 #[test]
+fn processes_that_start_other_programs_are_never_terminated() {
+    for name in [
+        "explorer",
+        "taskhostw",
+        "userinit",
+        "sihost",
+        "dwm",
+        "RuntimeBroker",
+        "WmiPrvSE",
+        "conhost",
+        "fontdrvhost",
+        "spoolsv",
+        "ctfmon",
+    ] {
+        for image in [
+            format!(r"C:\Windows\System32\{name}.exe"),
+            format!(r"c:\windows\{}.EXE", name.to_uppercase()),
+            format!("{name}.exe"),
+        ] {
+            assert_eq!(
+                terminate(100, Some(&image)),
+                [Refusal::SystemComponent],
+                "{image}"
+            );
+        }
+        // A fake one elsewhere can still be stopped.
+        assert_eq!(
+            terminate(100, Some(&format!(r"C:\Users\user\{name}.exe"))),
+            [],
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn a_process_of_unknown_program_is_not_terminated() {
     assert_eq!(terminate(100, None), [Refusal::UnknownProcess]);
     assert_eq!(
