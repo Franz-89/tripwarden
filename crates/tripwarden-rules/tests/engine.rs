@@ -1562,3 +1562,65 @@ fn random_stream_3_keeps_the_invariants() {
 fn random_stream_4_keeps_the_invariants() {
     chaos(42, 10_000);
 }
+
+// ----------------------------------------------------------------------------------------- clock
+
+/// Any event that raises nothing.
+fn tick(bench: &mut Bench, at: i64) {
+    bench.send(at, EventKind::EventsLost { count: 0 });
+}
+
+#[test]
+fn one_event_dated_far_ahead_does_not_move_the_clock() {
+    let mut bench = Bench::new();
+    bench.exclusion(T0, Change::Added, ExclusionKind::Path, r"C:\", vec![]);
+    let id = bench.only().id;
+    // Were it taken as the time, the finding would be closed and the removal would go unnoticed.
+    tick(&mut bench, T0 + 3650 * DAY);
+    tick(&mut bench, T0 + MIN);
+    let updates = bench.exclusion(
+        T0 + 2 * MIN,
+        Change::Removed,
+        ExclusionKind::Path,
+        r"C:\",
+        vec![],
+    );
+    assert_eq!(updates.len(), 1, "{updates:#?}");
+    assert_eq!(updates[0].id, id);
+}
+
+#[test]
+fn a_second_event_confirms_that_time_has_passed() {
+    let mut bench = Bench::new();
+    bench.exclusion(T0, Change::Added, ExclusionKind::Path, r"C:\", vec![]);
+    // Two events close to each other, two days later: the finding is closed.
+    tick(&mut bench, T0 + 2 * DAY);
+    tick(&mut bench, T0 + 2 * DAY + MIN);
+    let updates = bench.exclusion(
+        T0 + 2 * DAY + 2 * MIN,
+        Change::Removed,
+        ExclusionKind::Path,
+        r"C:\",
+        vec![],
+    );
+    assert!(updates.is_empty(), "{updates:#?}");
+}
+
+#[test]
+fn the_first_finding_after_a_long_pause_can_still_be_updated() {
+    let mut bench = Bench::new();
+    tick(&mut bench, T0);
+    let later = T0 + 3 * DAY;
+    bench.exclusion(later, Change::Added, ExclusionKind::Path, r"C:\", vec![]);
+    let id = bench.only().id;
+    tick(&mut bench, later + MIN);
+    let updates = bench.exclusion(
+        later + 2 * MIN,
+        Change::Removed,
+        ExclusionKind::Path,
+        r"C:\",
+        vec![],
+    );
+    assert_eq!(updates.len(), 1, "{updates:#?}");
+    assert_eq!(updates[0].id, id);
+}

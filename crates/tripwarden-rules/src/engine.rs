@@ -30,6 +30,8 @@ const FACTS_DELAY: i64 = 2 * MINUTE;
 const DETECTIONS: usize = 3;
 /// Subject of a script whose process is unknown.
 const UNKNOWN_POWERSHELL: &str = "powershell.exe";
+/// How far ahead of the engine's time an event may be and still move it at once.
+const CLOCK_STEP: i64 = 5 * MINUTE;
 const SWEEP_INTERVAL: i64 = 30_000;
 const SWEEP_EVENTS: u32 = 1_000;
 
@@ -71,8 +73,12 @@ impl Default for Config {
 pub struct RulesEngine {
     pub(crate) config: Config,
     next_id: u64,
-    /// Latest event time seen: the engine has no clock of its own.
+    /// Time by which things are forgotten, taken from the events: the engine has no clock.
     now: i64,
+    /// Time of an event far ahead of `now`, waiting for another to confirm it.
+    ahead: Option<i64>,
+    /// Date given to what the current event touches: `now`, or the event's own later time.
+    stamp: i64,
     last_sweep: i64,
     events_since_sweep: u32,
     processes: HashMap<ProcessKey, Process>,
@@ -298,7 +304,10 @@ struct Links {
 impl Engine for RulesEngine {
     fn observe(&mut self, event: &Event) -> Vec<Finding> {
         let at = event.at.0;
-        self.now = self.now.max(at);
+        // What a pause made too old is forgotten before the event can join it.
+        if self.advance_clock(at) {
+            self.sweep();
+        }
         match &event.kind {
             EventKind::ProcessStarted {
                 process,
@@ -351,6 +360,8 @@ impl RulesEngine {
             next_id: config.first_id,
             config,
             now: i64::MIN,
+            ahead: None,
+            stamp: i64::MIN,
             last_sweep: i64::MIN,
             events_since_sweep: 0,
             processes: HashMap::new(),
@@ -370,6 +381,29 @@ impl RulesEngine {
     /// Replaces the ignore list. It applies to later clues: findings already returned stay.
     pub fn set_ignored(&mut self, ignored: Vec<IgnoreEntry>) {
         self.config.ignored = ignored;
+    }
+
+    /// Moves the engine's time forward. A single event dated far in the future, by a wrong or
+    /// tampered clock, must not make everything look old; after a real pause the next event is
+    /// about as far ahead, and confirms the first.
+    /// Returns whether a pause was just confirmed.
+    fn advance_clock(&mut self, at: i64) -> bool {
+        let mut confirmed = false;
+        if self.now == i64::MIN || at <= self.now.saturating_add(CLOCK_STEP) {
+            self.now = self.now.max(at);
+            self.ahead = None;
+        } else if let Some(first) = self
+            .ahead
+            .filter(|first| first.abs_diff(at) <= CLOCK_STEP.unsigned_abs())
+        {
+            self.now = at.max(first);
+            self.ahead = None;
+            confirmed = true;
+        } else {
+            self.ahead = Some(at);
+        }
+        self.stamp = self.now.max(at);
+        confirmed
     }
 
     // --- Events ---------------------------------------------------------------------------------
@@ -396,7 +430,7 @@ impl RulesEngine {
             None => true,
         };
 
-        let now = self.now;
+        let now = self.stamp;
         let cached = image.and_then(|path| {
             let record = self.files.get_mut(path)?;
             record.used = now;
@@ -446,7 +480,7 @@ impl RulesEngine {
     }
 
     fn process_ended(&mut self, key: ProcessKey) {
-        let now = self.now;
+        let now = self.stamp;
         let process = self.mention(key);
         process.alive = false;
         process.end_seen = true;
@@ -548,7 +582,7 @@ impl RulesEngine {
         suspects: &[ProcessKey],
     ) {
         let key = AutostartKey::new(entry);
-        let now = self.now;
+        let now = self.stamp;
         if change == Change::Removed {
             if let Some(known) = self.autostarts.get_mut(&key) {
                 known.slot.change = Some(change);
@@ -607,7 +641,7 @@ impl RulesEngine {
     fn file_facts(&mut self, at: i64, facts: &FileFacts) {
         let path = &facts.path;
         let record = self.files.entry(path.clone()).or_default();
-        record.used = self.now;
+        record.used = self.stamp;
         let previous_read = record.facts.is_some().then_some(record.read_at);
         record.read_at = record.read_at.max(at);
         if record.facts.as_ref() == Some(facts) {
@@ -656,7 +690,7 @@ impl RulesEngine {
     fn file_analysis(&mut self, at: i64, analysis: &FileAnalysis) {
         let path = &analysis.path;
         let record = self.files.entry(path.clone()).or_default();
-        record.used = self.now;
+        record.used = self.stamp;
         record.analysis = Some(analysis.clone());
 
         // Every instance that still runs or is already in a finding, else the latest one.
@@ -886,7 +920,7 @@ impl RulesEngine {
         if self.is_ignored(&entry) {
             return;
         }
-        let now = self.now;
+        let now = self.stamp;
         let slot = self.settings.entry(setting.clone()).or_default();
         slot.seen = now;
         let home = slot.group;
@@ -905,7 +939,7 @@ impl RulesEngine {
     }
 
     fn setting_removed(&mut self, setting: &Setting) {
-        let now = self.now;
+        let now = self.stamp;
         if let Some(slot) = self.settings.get_mut(setting) {
             slot.change = Some(Change::Removed);
             slot.seen = now;
@@ -932,7 +966,7 @@ impl RulesEngine {
         if id == self.next_id {
             self.next_id += 1;
         }
-        self.groups.entry(id).or_default().touched = self.now;
+        self.groups.entry(id).or_default().touched = self.stamp;
         self.add_entry(id, entry);
         self.relink(id)
     }
@@ -1484,7 +1518,7 @@ impl RulesEngine {
 
     /// The record of a process, created when an event names it for the first time.
     fn mention(&mut self, key: ProcessKey) -> &mut Process {
-        let now = self.now;
+        let now = self.stamp;
         self.processes
             .entry(key)
             .or_insert_with(|| Process::mentioned(now))
