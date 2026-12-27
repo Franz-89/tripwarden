@@ -49,10 +49,10 @@ Ramo `explain-redaction`.
 
 Ramo `explain-findings`, a partire dal passo 1.
 
-- [ ] File dei testi in italiano e in inglese, con le stesse voci
-- [ ] Titolo, frase, sequenza, dettagli e azioni per ogni regola
-- [ ] Dati mancanti, testi ostili, segnalazioni con molti indizi
-- [ ] Controlli superati e PR aperta
+- [x] File dei testi in italiano e in inglese, con le stesse voci
+- [x] Titolo, frase, sequenza, dettagli e azioni per ogni regola
+- [x] Dati mancanti, testi ostili, segnalazioni con molti indizi
+- [x] Controlli superati e PR aperta
 
 ## Passo 3: richiesta all'AI
 

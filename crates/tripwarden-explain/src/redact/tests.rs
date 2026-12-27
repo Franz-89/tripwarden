@@ -456,3 +456,22 @@ fn random_text_never_panics_nor_shows_planted_secrets() {
         );
     }
 }
+
+#[test]
+fn a_path_keeps_random_names_but_not_personal_data() {
+    let cases = [
+        (
+            r"C:\Users\mario\a8f3k2l9d0s8a7f6d5s4.exe",
+            r"C:\Users\[user]\a8f3k2l9d0s8a7f6d5s4.exe",
+        ),
+        (
+            r"\\DESKTOP-AB12CD3\share\mario.txt",
+            r"\\[pc]\share\[user].txt",
+        ),
+        (r"\\192.168.1.5\x\a@b.invalid.exe", r"\\[address]\x\[email]"),
+        (r"C:\x\ghp_abcdef123456.txt", r"C:\x\[secret]"),
+    ];
+    for (input, expected) in cases {
+        assert_eq!(redactor().safe_path(input, 260), expected, "{input:?}");
+    }
+}

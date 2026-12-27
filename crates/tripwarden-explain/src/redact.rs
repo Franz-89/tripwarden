@@ -17,9 +17,13 @@
 //! only digits, at most 5 characters, or one group of letters and one of at most
 //! 4 digits; and pieces mixing the two must be one, or at most half of all.
 
+use serde::Deserialize;
+
 use crate::clean::{clean, is_invisible, shorten};
 
 /// The texts written in place of what is removed.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Placeholders {
     pub user: String,
     pub computer: String,
@@ -1012,16 +1016,23 @@ impl Redactor {
         }
     }
 
+    #[cfg(test)]
     pub fn redact(&self, text: &str) -> String {
+        self.repeat(text, true)
+    }
+
+    /// With `guess`, secrets are also found by their place in a command and by
+    /// how they look.
+    fn repeat(&self, text: &str, guess: bool) -> String {
         // A placeholder can give the text next to it a boundary it did not
         // have, so look again until nothing changes. The limit keeps the time
         // proportional to the length.
-        let mut out = self.pass(text);
+        let mut out = self.pass(text, guess);
         if out == text {
             return out;
         }
         for _ in 0..3 {
-            let next = self.pass(&out);
+            let next = self.pass(&out, guess);
             if next == out {
                 break;
             }
@@ -1030,7 +1041,7 @@ impl Redactor {
         out
     }
 
-    fn pass(&self, text: &str) -> String {
+    fn pass(&self, text: &str, guess: bool) -> String {
         let raw: Vec<char> = text.chars().collect();
         let mut placeholder_end = vec![0; raw.len()];
         for placeholder in self.all_placeholders() {
@@ -1065,11 +1076,13 @@ impl Redactor {
         scan.ipv4();
         scan.ipv6();
         scan.sids();
-        scan.named_secrets();
-        scan.command_line();
         scan.known_keys();
-        scan.long_runs();
-        scan.encoded_commands();
+        scan.named_secrets();
+        if guess {
+            scan.command_line();
+            scan.long_runs();
+            scan.encoded_commands();
+        }
 
         // Whatever lies inside a placeholder was already redacted.
         let mut reach = 0;
@@ -1105,7 +1118,18 @@ impl Redactor {
     /// Cleans, redacts, and only then shortens: a cut cannot leave part of a
     /// secret that is no longer recognised.
     pub(crate) fn safe(&self, text: &str, max_chars: usize) -> String {
-        let redacted = self.redact(&clean(text, usize::MAX));
+        self.fit(text, max_chars, true)
+    }
+
+    /// [`Self::safe`] for paths, file names and names of automatic starts: a
+    /// random looking name is evidence there, so it is not taken for a secret.
+    /// Personal data, announced secrets and keys of a known kind are still replaced.
+    pub(crate) fn safe_path(&self, text: &str, max_chars: usize) -> String {
+        self.fit(text, max_chars, false)
+    }
+
+    fn fit(&self, text: &str, max_chars: usize, guess: bool) -> String {
+        let redacted = self.repeat(&clean(text, usize::MAX), guess);
         shorten(redacted, max_chars, &self.all_placeholders())
     }
 }
