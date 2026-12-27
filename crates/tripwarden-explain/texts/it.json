@@ -45,13 +45,15 @@
     "document_spawns_interpreter": "“{parent}”, che serve ad aprire documenti, ha avviato “{program}”, che può eseguire comandi",
     "autostart_hidden_added": "è stato creato un avvio automatico, “{name}”, che esegue un comando nascosto o scaricato da Internet",
     "autostart_hidden_present": "c'è un avvio automatico, “{name}”, che esegue un comando nascosto o scaricato da Internet",
+    "autostart_address_added": "è stato creato un avvio automatico, “{name}”, che passa un indirizzo Internet a un programma di Windows che esegue script",
+    "autostart_address_present": "c'è un avvio automatico, “{name}”, che passa un indirizzo Internet a un programma di Windows che esegue script",
     "autostart_unsigned_added": "è stato creato un avvio automatico, “{name}”, per “{program}”, che non è firmato",
     "autostart_unsigned_present": "c'è un avvio automatico, “{name}”, per “{program}”, che non è firmato",
     "abused_windows_tool": "“{parent}”, che non è firmato, ha avviato “{program}”, uno strumento di Windows spesso sfruttato dai malware",
-    "suspicious_powershell": "PowerShell ha eseguito un comando nascosto, codificato, oppure che scarica ed esegue qualcosa",
-    "yara_match": "il contenuto di “{program}” somiglia a quello di programmi malevoli noti",
+    "suspicious_powershell": "un comando di PowerShell chiede di nascondere la finestra, è scritto in forma codificata oppure chiede di scaricare ed eseguire qualcosa",
+    "yara_match": "il contenuto di “{program}” corrisponde a una regola che descrive programmi sospetti",
     "unsigned_unusual_folder": "“{program}”, che non è firmato, è partito da una cartella da cui di solito non partono programmi",
-    "recurring_detection": "Defender ha bloccato “{detail}” almeno tre volte in 30 giorni: qualcosa potrebbe farlo tornare"
+    "recurring_detection": "Defender ha rilevato “{detail}” almeno tre volte in 30 giorni: qualcosa potrebbe farlo tornare"
   },
   "actions": {
     "terminate": "Chiude “{program}” (processo {pid}). Non si può annullare: eventuale lavoro non salvato in quel programma va perso.",
@@ -92,7 +94,7 @@
     "exclusion": "Esclusione di Defender",
     "source": "Riconosciuto come",
     "yara_rule": "Regola YARA",
-    "threat": "Minaccia bloccata",
+    "threat": "Minaccia rilevata",
     "omitted": { "one": "1 altro elemento non mostrato", "many": "altri {count} elementi non mostrati" }
   },
   "request": {

@@ -8,7 +8,7 @@ use tripwarden_core::{
     ProcessKey, Program, RuleId, Signature, Subject, Timestamp, WinPath,
 };
 
-use crate::redact::{Placeholders, Redactor};
+use crate::redact::{Placeholders, Redactor, hands_address_to_script_host};
 use crate::texts::{Texts, fill, texts};
 
 const NAME_CHARS: usize = 60;
@@ -288,9 +288,13 @@ impl Writer<'_> {
             RuleId::KnownMalware => &t.known_malware,
             RuleId::SystemNameImitation => &t.system_name_imitation,
             RuleId::DocumentSpawnsInterpreter => &t.document_spawns_interpreter,
-            RuleId::AutostartHiddenInterpreter => {
-                pick(&t.autostart_hidden_added, &t.autostart_hidden_present)
-            }
+            // The one rule covers two cases, told apart by the command.
+            RuleId::AutostartHiddenInterpreter => match &clue.subject {
+                Subject::Autostart(entry) if hands_address_to_script_host(&entry.command) => {
+                    pick(&t.autostart_address_added, &t.autostart_address_present)
+                }
+                _ => pick(&t.autostart_hidden_added, &t.autostart_hidden_present),
+            },
             RuleId::AbusedWindowsTool => &t.abused_windows_tool,
             RuleId::AutostartUnsigned => {
                 pick(&t.autostart_unsigned_added, &t.autostart_unsigned_present)

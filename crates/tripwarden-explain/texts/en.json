@@ -45,13 +45,15 @@
     "document_spawns_interpreter": "“{parent}”, which is meant for opening documents, started “{program}”, which can run commands",
     "autostart_hidden_added": "a program was set to start by itself, “{name}”, running a command that is hidden or downloaded from the internet",
     "autostart_hidden_present": "a program is set to start by itself, “{name}”, running a command that is hidden or downloaded from the internet",
+    "autostart_address_added": "a program was set to start by itself, “{name}”, handing an internet address to a Windows program that runs scripts",
+    "autostart_address_present": "a program is set to start by itself, “{name}”, handing an internet address to a Windows program that runs scripts",
     "autostart_unsigned_added": "“{program}”, which is not signed, was set to start by itself as “{name}”",
     "autostart_unsigned_present": "“{program}”, which is not signed, is set to start by itself as “{name}”",
     "abused_windows_tool": "“{parent}”, which is not signed, started “{program}”, a Windows tool that malware often misuses",
-    "suspicious_powershell": "PowerShell ran a command that is hidden, encoded, or that downloads and runs something",
-    "yara_match": "the content of “{program}” resembles that of known malicious programs",
+    "suspicious_powershell": "a PowerShell command asks to hide its window, is written in encoded form, or asks to download and run something",
+    "yara_match": "the content of “{program}” matches a rule that describes suspicious programs",
     "unsigned_unusual_folder": "“{program}”, which is not signed, started from a folder that programs do not usually run from",
-    "recurring_detection": "Defender blocked “{detail}” at least three times in 30 days: something may be bringing it back"
+    "recurring_detection": "Defender detected “{detail}” at least three times in 30 days: something may be bringing it back"
   },
   "actions": {
     "terminate": "Closes “{program}” (process {pid}). This cannot be undone: any unsaved work in that program is lost.",
@@ -92,7 +94,7 @@
     "exclusion": "Defender exclusion",
     "source": "Recognised as",
     "yara_rule": "YARA rule",
-    "threat": "Blocked threat",
+    "threat": "Detected threat",
     "omitted": { "one": "1 more item not shown", "many": "{count} more items not shown" }
   },
   "request": {

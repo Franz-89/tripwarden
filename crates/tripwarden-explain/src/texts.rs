@@ -73,6 +73,8 @@ texts! {
         document_spawns_interpreter: String,
         autostart_hidden_added: String,
         autostart_hidden_present: String,
+        autostart_address_added: String,
+        autostart_address_present: String,
         autostart_unsigned_added: String,
         autostart_unsigned_present: String,
         abused_windows_tool: String,

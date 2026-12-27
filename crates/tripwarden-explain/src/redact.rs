@@ -342,6 +342,22 @@ fn commands(raw: &[char]) -> Vec<Vec<Word>> {
     commands
 }
 
+/// Whether a web address is given to a Windows program that runs scripts.
+pub(crate) fn hands_address_to_script_host(command: &str) -> bool {
+    let raw: Vec<char> = command.chars().collect();
+    commands(&raw).iter().any(|words| {
+        let mut host = false;
+        words.iter().any(|word| {
+            let text: String = word.low.iter().collect();
+            if host && (text.contains("http://") || text.contains("https://")) {
+                return true;
+            }
+            host |= matches!(word.program().as_str(), "mshta" | "wscript" | "cscript");
+            false
+        })
+    })
+}
+
 /// Characters that do not change what a command means to whoever runs it.
 fn is_noise(c: char) -> bool {
     matches!(c, '^' | '`' | '\u{fffd}') || is_invisible(c)
