@@ -27,12 +27,16 @@
 
 **Esecuzione**
 - `record` riceve ogni passo prima e dopo. Se fallisce prima, il passo non si esegue. Se fallisce dopo, il passo è fatto: l'esito lo segnala e contiene i dati per annullare, che altrimenti andrebbero persi.
+- La cronologia passata a `undo` e `resume` è quella di una sola esecuzione: i numeri dei passi ripartono da zero a ogni piano.
+- Dati per annullare troppo grandi per l'archivio (oltre 1 MB): è `record` a fallire dopo il passo. L'esito dice che il passo non è registrato e conserva i dati; nella cronologia resta iniziato, quindi `resume` lo elenca. Chi implementa `System` deve rifiutare l'azione prima di eseguirla se i dati non ci starebbero.
 - `AlreadyGone` conta come riuscito nell'esecuzione. Nell'annullamento è un errore: ciò che si voleva ripristinare non c'è più.
 
 **Annullamento**
 - Parte dalla cronologia, in ordine inverso, per tutti i passi o solo per quelli indicati.
 - Un annullamento riuscito non si ripete; uno fallito si può ritentare.
 - Un passo rimasto a metà non si annulla da solo: `resume` lo elenca, chi conosce il sistema ne verifica lo stato e registra l'esito.
+- Cronologia danneggiata, lettura prudente: inizio mancante ma esito presente, il passo si può annullare; dati ripetuti, valgono i primi; un annullamento riuscito resta tale; due azioni diverse con lo stesso numero, il passo è `Damaged` e non si tocca.
+- `UndoReport::succeeded` accetta i passi saltati perché già annullati o senza nulla da ripristinare.
 
 ## Passo 1: piano e controlli
 
@@ -46,7 +50,7 @@ Ramo `actions-plan`.
 
 Ramo `actions-run`, a partire dal passo 1.
 
-- [ ] Esecuzione: ogni passo che fallisce in ogni posizione, `record` che fallisce prima e dopo
-- [ ] Interruzione prima e dopo ogni passo, e `resume`
-- [ ] Annullamento: completo, parziale, ripetuto, fallito
-- [ ] Piano archiviato, controlli superati e PR aperta con il riepilogo di consegna
+- [x] Esecuzione: ogni passo che fallisce in ogni posizione, `record` che fallisce prima e dopo
+- [x] Interruzione prima e dopo ogni passo, e `resume`
+- [x] Annullamento: completo, parziale, ripetuto, fallito
+- [x] Piano archiviato, controlli superati e PR aperta con il riepilogo di consegna
