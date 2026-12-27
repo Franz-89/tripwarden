@@ -54,7 +54,7 @@ Dipende da: parte F del Mac.
 
 Dipende da: parti G e H del Mac.
 
-- [ ] Implementare `System` su Windows: processo aperto e verificato con la sua ora di avvio; file verificato e spostato tramite lo stesso handle.
+- [ ] Implementare `System` su Windows: processo aperto e verificato con la sua ora di avvio; file verificato e spostato tramite lo stesso handle, ricontrollando su di esso che non stia in `Windows` (giunzioni). Una richiesta alla volta.
 - [ ] Copia di avvii automatici ed esclusioni prima di rimuoverli; ripristino identico.
 - [ ] Defender gestito da un'organizzazione: esito `Managed`.
 - [ ] Ogni azione, il suo annullamento e un arresto a metà provati nella macchina virtuale.
