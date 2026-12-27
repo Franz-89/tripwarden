@@ -7,6 +7,7 @@ use tripwarden_core::{AutostartKind, WinPath};
 
 use super::com::read_shortcut;
 use super::{Inventory, Variables, quote};
+use crate::file_facts::long_path;
 
 /// Adds what the startup folder `folder` runs; a folder that does not exist runs nothing.
 /// The caller keeps COM started on this thread.
@@ -44,7 +45,7 @@ pub(super) fn read_folder(folder: &Path, env: &Variables, found: &mut Inventory)
         let (command, target) = if !is_shortcut {
             let target = WinPath {
                 lossy: text.contains(char::REPLACEMENT_CHARACTER),
-                text: text.clone(),
+                text: long_path(text.clone()),
             };
             (quote(&text), Some(target))
         } else {
@@ -75,11 +76,13 @@ pub(super) fn read_folder(folder: &Path, env: &Variables, found: &mut Inventory)
 mod tests {
     use super::*;
     use crate::autostart::com::{Com, create_shortcut};
+    use crate::file_facts::short_path;
 
     #[test]
     fn lists_files_and_resolves_shortcuts() {
-        let folder =
-            std::env::temp_dir().join(format!("tripwarden-startup-{}", std::process::id()));
+        // The temporary folder can be given by its short name, which a shortcut does not keep.
+        let temp = long_path(std::env::temp_dir().to_string_lossy().into_owned());
+        let folder = Path::new(&temp).join(format!("tripwarden-startup-{}", std::process::id()));
         std::fs::create_dir_all(folder.join("sub folder")).expect("create folder");
         let program = folder.join("sub folder").join("my app.exe");
         std::fs::write(&program, b"x").expect("write program");
@@ -107,6 +110,10 @@ mod tests {
         assert_eq!(good.command, format!("\"{}\" -x y", path(&program)));
         assert_eq!(good.target, Some(WinPath::new(path(&program))));
         assert_eq!(entry("broken.lnk").target, None);
+        if let Some(short) = short_path(&program) {
+            let target = Variables::default().target(&format!("{short} -x"));
+            assert_eq!(target, Some(WinPath::new(path(&program))));
+        }
         assert_eq!(
             entry("run.bat").target,
             Some(WinPath::new(path(&folder.join("run.bat"))))
