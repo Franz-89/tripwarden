@@ -35,7 +35,7 @@
 //! ```
 //! use sha2::Digest;
 //! use tripwarden_core::{Sha256, Timestamp, WinPath};
-//! use tripwarden_quarantine::{Metadata, Stream, read_metadata, seal};
+//! use tripwarden_quarantine::{Metadata, Stream, open, seal};
 //!
 //! let file = b"the file";
 //! let metadata = Metadata {
@@ -55,7 +55,12 @@
 //!
 //! let mut container = Vec::new();
 //! seal(&file[..], &metadata, &streams, key, &mut container).unwrap();
-//! assert_eq!(read_metadata(&container[..]).unwrap().metadata, metadata);
+//!
+//! let mut restored = Vec::new();
+//! let opened = open(&container[..], &mut restored).unwrap(); // trust `restored` only on `Ok`
+//! assert_eq!(restored, file);
+//! assert_eq!(opened.metadata, metadata);
+//! assert_eq!(opened.streams, streams);
 //! ```
 
 #![forbid(unsafe_code)]
@@ -68,5 +73,5 @@ pub use format::{
     Invalid, Listing, MAX_FILE_BYTES, MAX_METADATA_BYTES, MAX_SECURITY_BYTES, MAX_STREAMS,
     MAX_STREAMS_BYTES, Metadata, Stream, StreamInfo,
 };
-pub use open::{OpenError, read_metadata};
+pub use open::{OpenError, Opened, open, read_metadata};
 pub use seal::{SealError, Sealed, seal};

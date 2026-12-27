@@ -1,13 +1,17 @@
 //! From a container back to what it holds.
 
 use std::fmt;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 
+use chacha20::cipher::StreamCipher;
 use sha2::Digest;
+use tripwarden_core::Sha256;
 
-use crate::format::{Invalid, Listing, MAGIC, MAX_METADATA_BYTES, VERSION, fill};
+use crate::format::{
+    BLOCK, Invalid, Listing, MAGIC, MAX_METADATA_BYTES, Metadata, Stream, VERSION, cipher, fill,
+};
 
-/// Why a container was not read.
+/// Why a container was not read. Whatever reached the writer must then be discarded.
 #[derive(Debug)]
 pub enum OpenError {
     /// Reading the container failed.
@@ -22,6 +26,12 @@ pub enum OpenError {
     Invalid(Invalid),
     /// A check does not match the bytes before it.
     Damaged,
+    /// The checks pass but the file does not have the digest the metadata gives.
+    FileMismatch,
+    /// Something follows the end of the container.
+    TrailingData,
+    /// Writing the restored file failed, for example because the disk is full.
+    Destination(io::Error),
 }
 
 impl fmt::Display for OpenError {
@@ -35,6 +45,9 @@ impl fmt::Display for OpenError {
             Self::Truncated => f.write_str("the container is incomplete"),
             Self::Invalid(reason) => write!(f, "invalid container: {reason}"),
             Self::Damaged => f.write_str("the container is damaged"),
+            Self::FileMismatch => f.write_str("the restored file is not the quarantined one"),
+            Self::TrailingData => f.write_str("the container is followed by other data"),
+            Self::Destination(error) => write!(f, "cannot write the file: {error}"),
         }
     }
 }
@@ -42,7 +55,7 @@ impl fmt::Display for OpenError {
 impl std::error::Error for OpenError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Container(error) => Some(error),
+            Self::Container(error) | Self::Destination(error) => Some(error),
             Self::Invalid(reason) => Some(reason),
             _ => None,
         }
@@ -128,4 +141,65 @@ pub fn read_metadata(reader: impl Read) -> Result<Listing, OpenError> {
         check: sha2::Sha256::new(),
     };
     Ok(input.beginning()?.0)
+}
+
+/// What a container held, besides the file written to the writer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Opened {
+    pub metadata: Metadata,
+    pub streams: Vec<Stream>,
+}
+
+/// Restores a file: writes its content to `writer` and returns the rest.
+///
+/// The content is written while it is read, so it reaches `writer` before the container is known
+/// to be good: only `Ok` says that the file is whole and identical. The caller writes to a
+/// temporary file, gives it the real name after `Ok`, and deletes it after any error. The writer
+/// is flushed, not synced.
+pub fn open(reader: impl Read, mut writer: impl Write) -> Result<Opened, OpenError> {
+    let mut input = Input {
+        reader,
+        check: sha2::Sha256::new(),
+    };
+    let (Listing { metadata, streams }, key) = input.beginning()?;
+
+    let mut cipher = cipher(key);
+    let mut file = sha2::Sha256::new();
+    let mut block = vec![0; BLOCK];
+    let mut left = metadata.size;
+    while left > 0 {
+        let want = usize::try_from(left).map_or(BLOCK, |left| left.min(BLOCK));
+        let part = &mut block[..want];
+        input.fill(part)?;
+        cipher.apply_keystream(part);
+        file.update(&*part);
+        writer.write_all(part).map_err(OpenError::Destination)?;
+        left -= want as u64;
+    }
+
+    // The lengths were checked against the limit on all streams together.
+    let streams = streams
+        .into_iter()
+        .map(|info| {
+            let length = usize::try_from(info.length)
+                .map_err(|_| OpenError::Invalid(Invalid::StreamsTooLong))?;
+            let mut content = vec![0; length];
+            input.fill(&mut content)?;
+            cipher.apply_keystream(&mut content);
+            Ok(Stream {
+                name: info.name,
+                content,
+            })
+        })
+        .collect::<Result<_, OpenError>>()?;
+
+    input.verify()?;
+    if fill(&mut input.reader, &mut [0]).map_err(OpenError::Container)? != 0 {
+        return Err(OpenError::TrailingData);
+    }
+    if Sha256(file.finalize().into()) != metadata.sha256 {
+        return Err(OpenError::FileMismatch);
+    }
+    writer.flush().map_err(OpenError::Destination)?;
+    Ok(Opened { metadata, streams })
 }

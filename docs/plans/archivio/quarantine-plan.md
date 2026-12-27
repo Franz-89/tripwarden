@@ -42,14 +42,14 @@ Ramo `quarantine-seal`.
 - [x] `seal`: impronta ricalcolata, file che cambia durante la lettura, file vuoto
 - [x] Lettura dei soli metadati
 - [x] EICAR composto al momento: non compare nel contenitore, né dal file né da un flusso
-- [ ] Controlli superati e PR aperta
+- [x] Controlli superati e PR aperta
 
 ## Passo 2: ripristino
 
 Ramo `quarantine-open`, a partire dal passo 1.
 
-- [ ] `open`: contenuto, flussi e metadati identici
-- [ ] Un byte cambiato in ogni zona, contenitore troncato in ogni punto, byte in più
-- [ ] Metadati enormi e lunghezze false
-- [ ] Memoria costante e velocità misurate con un file grande
+- [x] `open`: contenuto, flussi e metadati identici
+- [x] Un byte cambiato in ogni zona, contenitore troncato in ogni punto, byte in più
+- [x] Metadati enormi e lunghezze false
+- [x] Memoria costante e velocità misurate con un file grande
 - [ ] Piano archiviato, controlli superati e PR aperta con il riepilogo di consegna

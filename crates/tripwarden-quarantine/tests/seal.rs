@@ -201,6 +201,11 @@ fn eicar_does_not_appear_in_the_container() {
     for piece in eicar.windows(8) {
         assert!(!out.windows(8).any(|w| w == piece));
     }
+    // And it is really in there.
+    let mut restored = Vec::new();
+    let opened = open(&out[..], &mut restored).unwrap();
+    assert_eq!(restored, eicar);
+    assert_eq!(opened.streams[0].content, eicar);
 }
 
 #[test]
