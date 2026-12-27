@@ -8,6 +8,7 @@ default-members = [
     "crates/tripwarden-protocol",
     "crates/tripwarden-quarantine",
     "crates/tripwarden-replay",
+    "crates/tripwarden-rules",
     "crates/tripwarden-scan",
 ]
 resolver = "3"
