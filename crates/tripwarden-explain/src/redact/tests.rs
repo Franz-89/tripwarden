@@ -476,3 +476,81 @@ fn a_path_keeps_random_names_but_not_personal_data() {
         assert_eq!(redactor().safe_path(input, 260), expected, "{input:?}");
     }
 }
+
+#[test]
+fn reads_the_password_options_of_common_programs() {
+    // Every `Fake1` and every number after a password option must go.
+    let secrets = [
+        "curl -u a:Fake1 https://example.invalid",
+        "curl -ua:Fake1 x",
+        "curl -sSu a:Fake1 x",
+        "curl --user=a:Fake1 x",
+        "curl --user a:Fake1 x",
+        "curl -U a:Fake1 -x proxy.invalid x",
+        "curl --proxy-user a:Fake1 x",
+        "curl -b session=Fake1 x",
+        "curl --cookie \"a=Fake1; b=Fake1\" x",
+        "curl -H \"Cookie: a=Fake1; b=Fake1\" x",
+        "curl -H \"Authorization: Digest Fake1\" x",
+        "curl -E cert.pem:Fake1 x",
+        "curl --oauth2-bearer Fake1 x",
+        r#""C:\Program Files\curl\CURL.EXE" -u a:Fake1 x"#,
+        "cmd /c curl -u a:Fake1 x",
+        "cmd /ccurl -u a:Fake1 x",
+        "curl.exe. -u a:Fake1 x",
+        "wget --password Fake1 x",
+        "wget --http-password=Fake1 x",
+        "tool -u a:Fake1",
+        "sshpass -p 1234 ssh h",
+        "sshpass -p1234 ssh h",
+        r#"cmd /c "sshpass -p 1234 ssh h""#,
+        "mysql -pFake1 db",
+        "mariadb -p1234 db",
+        "mysqldump.exe -p1234 db",
+        "redis-cli -a 1234 ping",
+        "redis-cli -h db.invalid --pass 1234",
+        "net user anna 1234",
+        "net user anna -Fake1 /add",
+        "plink -pw 1234 h",
+        "pscp -pw 1234 a h:b",
+        "psftp -pw 1234 h",
+        "psexec \\\\host -p 1234 cmd",
+        "7z a -p1234 a.7z",
+        "rar a -p1234 a.rar",
+        "zip -P 1234 a.zip f",
+        "schtasks /create /s host /u anna /p 1234",
+        "schtasks /create /ru anna /rp 1234",
+        "schtasks /create /ru anna /rp -Fake1",
+        "tasklist /s host /u anna /p 1234",
+        "cmdkey /add:h /user:anna /pass:1234",
+        "cmdkey /add:h /user:anna /pass 1234",
+        "docker login -u anna -p 1234 registry.invalid",
+        "az login -u a@b.invalid -p 1234",
+        "sqlcmd -S db -U anna -P 1234",
+        "certutil -p 1234 -importpfx a.pfx",
+        "ssh-keygen -N 1234 -f k",
+        "unknown-tool -p 1234",
+    ];
+    for input in secrets {
+        let out = redactor().redact(input);
+        assert!(
+            !out.contains("Fake1") && !out.contains("1234"),
+            "{input:?} -> {out:?}"
+        );
+        assert_eq!(redactor().redact(&out), out, "twice: {input:?}");
+    }
+    // Ports of programs that take no password there, and ordinary values.
+    for input in [
+        "ssh -p 8080 host",
+        "docker run -p 8080:80 image",
+        "psql -h db.invalid -p 5432",
+        "redis-cli -p 6379 ping",
+        "plink -P 2222 h",
+        "scp -P 2222 a h:b",
+        "mysql -P 3306",
+        "curl -o a.txt -s https://example.invalid",
+        r"sort -o C:\a C:\b",
+    ] {
+        assert_eq!(redactor().redact(input), input);
+    }
+}

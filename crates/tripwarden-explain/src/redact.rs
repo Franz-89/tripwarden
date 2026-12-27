@@ -7,9 +7,11 @@
 //!
 //! Passwords and names with no announcing word are found by their place in a
 //! command: `net user`, `net use`, `/user`, `/u`, `-u`, `/ru`, `/rp`, `-p`,
-//! `/p`, and `-pVALUE` after the programs known to take it. Ports, paths and
-//! options after them stay; other ordinary values may be taken, as the package
-//! in `cargo -p name` or the file in `sort -u list.txt`.
+//! `/p`, the options in `SECRET_OPTIONS` after their program, and `-pVALUE`
+//! after the programs known to take it. Paths after them stay, and so does a
+//! port, but only after a program known to take a port there. Other ordinary
+//! values may be taken, as the package in `cargo -p name` or the file in
+//! `sort -u list.txt`.
 //!
 //! Long mixed runs: 20 or more characters of `A-Z a-z 0-9 + / _ = -` containing
 //! both letters and digits are a secret, not counting GUIDs inside them, unless
@@ -103,6 +105,11 @@ const ATTACHED_PASSWORD_PROGRAMS: &[&str] = &[
     "mysql",
     "mysqldump",
     "mysqladmin",
+    "mysqlimport",
+    "mysqlcheck",
+    "mariadb",
+    "mariadb-dump",
+    "mariadb-admin",
     "sshpass",
     "psexec",
     "psexec64",
@@ -116,6 +123,90 @@ const ATTACHED_PASSWORD_PROGRAMS: &[&str] = &[
     "unrar",
     "winrar",
 ];
+
+/// Programs, and the options that give them a secret, written in lower case as
+/// `-x value`, `--name=value`, `/x:value` or, with one letter, `-xvalue`.
+const SECRET_OPTIONS: &[(&[&str], &[&str])] = &[
+    (
+        &["curl"],
+        &[
+            "-u",
+            "--user",
+            "--proxy-user",
+            "-b",
+            "--cookie",
+            "--oauth2-bearer",
+        ],
+    ),
+    (
+        &["wget"],
+        &[
+            "--password",
+            "--http-password",
+            "--ftp-password",
+            "--proxy-password",
+        ],
+    ),
+    (
+        &[
+            "sshpass", "psexec", "psexec64", "sqlcmd", "osql", "bcp", "certutil", "zip", "unzip",
+            "7z", "7za", "7zr", "rar", "unrar", "winrar",
+        ],
+        &["-p"],
+    ),
+    (&["redis-cli"], &["-a", "--pass"]),
+    (&["plink", "pscp", "psftp"], &["-pw"]),
+    (
+        &[
+            "schtasks",
+            "taskkill",
+            "tasklist",
+            "systeminfo",
+            "driverquery",
+            "gpresult",
+            "getmac",
+            "eventcreate",
+        ],
+        &["/p", "/rp"],
+    ),
+    (&["cmdkey"], &["/pass"]),
+    (&["ssh-keygen"], &["-n", "-p"]),
+];
+
+/// Programs whose `-p` is a port or a port mapping, not a password.
+const PORT_PROGRAMS: &[&str] = &["ssh", "docker", "podman", "psql", "redis-cli"];
+
+/// Programs whose `-P` is a port.
+const UPPER_PORT_PROGRAMS: &[&str] = &[
+    "mysql",
+    "mysqldump",
+    "mysqladmin",
+    "mysqlimport",
+    "mysqlcheck",
+    "mariadb",
+    "mariadb-dump",
+    "mariadb-admin",
+    "plink",
+    "pscp",
+    "psftp",
+    "scp",
+    "sftp",
+];
+
+/// Headers whose value is a secret.
+const SECRET_HEADERS: &[&str] = &[
+    "authorization:",
+    "proxy-authorization:",
+    "cookie:",
+    "set-cookie:",
+];
+
+fn secret_options(program: &str) -> Option<&'static [&'static str]> {
+    SECRET_OPTIONS
+        .iter()
+        .find(|(programs, _)| programs.contains(&program))
+        .map(|&(_, options)| options)
+}
 
 /// A word of a command line, without quotes and noise, in lower case, with the
 /// position of each character in the text.
@@ -135,13 +226,15 @@ impl Word {
         text.chars().all(|c| chars.next() == Some(&c))
     }
 
-    /// The file name, without `.exe`.
+    /// The file name, without `.exe` and the trailing dots Windows ignores,
+    /// also when it is attached to the `/c` of `cmd`.
     fn program(&self) -> String {
-        let from = self.low.iter().rposition(|&c| is_separator(c));
-        let name: String = self.low[from.map_or(0, |i| i + 1)..].iter().collect();
-        name.strip_suffix(".exe")
-            .map(str::to_string)
-            .unwrap_or(name)
+        let attached = self.low.len() > 2 && (self.starts("/c") || self.starts("/k"));
+        let low = &self.low[if attached { 2 } else { 0 }..];
+        let from = low.iter().rposition(|&c| is_separator(c));
+        let name: String = low[from.map_or(0, |i| i + 1)..].iter().collect();
+        let name = name.trim_end_matches(['.', ' ']);
+        name.strip_suffix(".exe").unwrap_or(name).to_string()
     }
 
     fn is_option(&self) -> bool {
@@ -153,7 +246,10 @@ impl Word {
             || self.starts(".\\")
             || self.starts("./")
             || self.starts("..")
-            || self.low.get(1) == Some(&':') && self.low[0].is_alphabetic()
+            || self.low.get(1) == Some(&':')
+                && self.low[0].is_alphabetic()
+                // `a:x` is a name and a password, not a drive.
+                && self.low.get(2).is_none_or(|&c| is_separator(c))
     }
 
     /// A port or a port mapping, such as `8080:80/tcp`.
@@ -185,10 +281,9 @@ fn holds_command(quoted: &[char]) -> bool {
         }
         let found = after_program || word.is_option();
         let program = word.program();
-        after_program |= matches!(
-            program.as_str(),
-            "net" | "net1" | "runas" | "cmdkey" | "schtasks" | "wmic"
-        ) || ATTACHED_PASSWORD_PROGRAMS.contains(&program.as_str());
+        after_program |= matches!(program.as_str(), "net" | "net1" | "runas" | "wmic")
+            || secret_options(&program).is_some()
+            || ATTACHED_PASSWORD_PROGRAMS.contains(&program.as_str());
         found
     })
 }
@@ -734,7 +829,8 @@ impl Scan {
                 }
             }
             // A colon after a drive letter is a path, not `name:password`.
-            let drive = self.raw.get(from + 1) == Some(&':');
+            let drive = self.raw.get(from + 1) == Some(&':')
+                && self.raw.get(from + 2).is_some_and(|&c| is_separator(c));
             if user_option && (drive || !self.raw[from..to].contains(&':')) {
                 continue;
             }
@@ -802,6 +898,77 @@ impl Scan {
         }
     }
 
+    /// The value of a header that carries a secret; its scheme stays.
+    fn secret_header(&mut self, word: &Word) {
+        // Also written as `--header=Name: value`.
+        let start = match word.low.iter().position(|&c| c == '=') {
+            Some(at) if word.is_option() => at + 1,
+            _ => 0,
+        };
+        let header = |name: &&&str| {
+            let rest = word.low.get(start..).unwrap_or_default();
+            name.chars().eq(rest.iter().copied().take(name.len()))
+        };
+        let Some(name) = SECRET_HEADERS.iter().find(header) else {
+            return;
+        };
+        let skip_space = |mut i: usize| {
+            while word.low.get(i).is_some_and(|c| c.is_whitespace()) {
+                i += 1;
+            }
+            i
+        };
+        let mut from = skip_space(start + name.len());
+        for scheme in ["bearer ", "basic ", "token ", "apikey "] {
+            let rest = word.low.get(from..).unwrap_or_default();
+            if scheme.chars().eq(rest.iter().copied().take(scheme.len())) {
+                from = skip_space(from + scheme.len());
+            }
+        }
+        self.add_word(word, from, Kind::Secret);
+    }
+
+    /// Where a secret is when `word` is one of `options`, or one of the short
+    /// options of `curl` written together, as in `-sSu`.
+    fn option_value<'a>(
+        &self,
+        word: &'a Word,
+        next: Option<&'a Word>,
+        options: &[&str],
+        curl: bool,
+    ) -> Option<(&'a Word, usize)> {
+        let split = word.low.iter().position(|&c| matches!(c, '=' | ':'));
+        let name = &word.low[..split.unwrap_or(word.low.len())];
+        if options.iter().any(|o| name.iter().copied().eq(o.chars())) {
+            return match split {
+                Some(split) => Some((word, split + 1)),
+                None => next.map(|value| (value, 0)),
+            };
+        }
+        let upper = |i: usize, c: char| word.at.get(i).is_some_and(|&j| self.raw[j] == c);
+        let short = word.low.len() > 2 && word.low[0] == '-' && word.low[1] != '-';
+        if curl && word.low.first() == Some(&'-') && word.low.get(1) != Some(&'-') {
+            // `-E file:password` is the only one that must be upper case.
+            let at = (1..word.low.len())
+                .take_while(|&i| word.low[i].is_ascii_alphabetic())
+                .find(|&i| matches!(word.low[i], 'u' | 'b') || upper(i, 'E'))?;
+            let (value, from) = if at + 1 < word.low.len() {
+                (word, at + 1)
+            } else {
+                (next?, 0)
+            };
+            let certificate = upper(at, 'E') && !value.low.iter().skip(from + 2).any(|&c| c == ':');
+            return (!certificate).then_some((value, from));
+        }
+        let port = upper(1, 'P') && word.low.iter().skip(2).all(char::is_ascii_digit);
+        let attached = short
+            && !port
+            && options
+                .iter()
+                .any(|o| o.len() == 2 && word.starts(o) && o.starts_with('-'));
+        attached.then_some((word, 2))
+    }
+
     /// Names and passwords found by their place in a command.
     fn command_line(&mut self) {
         for words in commands(&self.raw) {
@@ -811,13 +978,31 @@ impl Scan {
             let mut net_use = false;
             let mut attached = false;
             let mut rar = false;
+            // Options that give a secret to the programs seen so far.
+            let mut options: Vec<&str> = Vec::new();
+            let mut curl = false;
+            let (mut port, mut upper_port) = (false, false);
             for (i, word) in words.iter().enumerate() {
                 let next = words.get(i + 1);
                 let program = word.program();
                 attached |= ATTACHED_PASSWORD_PROGRAMS.contains(&program.as_str());
                 rar |= matches!(program.as_str(), "rar" | "unrar" | "winrar");
+                curl |= program == "curl";
+                port |= PORT_PROGRAMS.contains(&program.as_str());
+                upper_port |= UPPER_PORT_PROGRAMS.contains(&program.as_str());
+                options.extend(secret_options(&program).unwrap_or_default());
+                // `docker login -p`, and the same in other tools.
+                if word.is("login") {
+                    options.push("-p");
+                }
+                self.secret_header(word);
+                if let Some((value, from)) = self.option_value(word, next, &options, curl) {
+                    self.add_word(value, from, Kind::Secret);
+                }
 
-                if word.is_option() {
+                // Arguments of `net user` and `net use` may start with `-`.
+                let argument = (net_user.is_some() || net_use) && word.starts("-");
+                if word.is_option() && !argument {
                     // `/name:value` or `-name value`.
                     let colon = word.low.iter().position(|&c| c == ':');
                     let name: String = word.low[..colon.unwrap_or(word.low.len())]
@@ -836,8 +1021,12 @@ impl Scan {
                                 self.add_account(value, from);
                             }
                             "/rp" => self.add_word(value, from, Kind::Secret),
-                            "-p" | "/p" if !value.is_path() && !value.is_port() => {
-                                self.add_word(value, from, Kind::Secret);
+                            "-p" | "/p" if !value.is_path() => {
+                                let upper = word.at.get(1).is_some_and(|&j| self.raw[j] == 'P');
+                                let is_port = if upper { upper_port || port } else { port };
+                                if !(is_port && value.is_port()) {
+                                    self.add_word(value, from, Kind::Secret);
+                                }
                             }
                             _ => {}
                         }

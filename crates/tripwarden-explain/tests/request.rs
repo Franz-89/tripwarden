@@ -381,3 +381,13 @@ fn an_opinion_is_plain_short_text() {
     }
     assert_eq!(read(&"a".repeat(4_000)).unwrap(), "a".repeat(4_000));
 }
+
+#[test]
+fn passwords_given_to_common_programs_are_not_sent() {
+    let mut one = small();
+    one.programs[0].command_line = Some("cmd /c curl -u a:demo x & sshpass -p 1234 ssh h".into());
+    for language in LANGUAGES {
+        let text = request_text(&explain(&one, &context(language)), language);
+        assert!(!text.contains("demo") && !text.contains("1234"), "{text}");
+    }
+}
