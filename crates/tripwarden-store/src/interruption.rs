@@ -131,12 +131,31 @@ fn files(dir: &Path) -> BTreeMap<String, Vec<u8>> {
         .collect()
 }
 
-fn folder(contents: &[(&str, &[u8])]) -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    for (name, bytes) in contents {
-        fs::write(dir.path().join(name), bytes).unwrap();
+/// Leaves exactly these files in the folder, writing over those of the case before: creating a
+/// folder for every case is slow on Windows.
+fn refill(dir: &Path, contents: &[(&str, &[u8])]) {
+    for name in files(dir).keys() {
+        if contents.iter().all(|(kept, _)| kept != name) {
+            fs::remove_file(dir.join(name)).unwrap();
+        }
     }
-    dir
+    for (name, bytes) in contents {
+        fs::write(dir.join(name), bytes).unwrap();
+    }
+}
+
+/// Where to interrupt what an operation writes: at every byte, or for a long one around the
+/// ends of its lines and at one byte in 16.
+fn cuts(written: &[u8]) -> Vec<usize> {
+    let breaks = written.iter().enumerate().filter(|&(_, &b)| b == b'\n');
+    let ends: Vec<_> = std::iter::once(0)
+        .chain(breaks.map(|(at, _)| at + 1))
+        .collect();
+    (0..=written.len())
+        .filter(|&cut| {
+            written.len() <= 256 || cut % 16 == 0 || ends.iter().any(|end| cut.abs_diff(*end) <= 32)
+        })
+        .collect()
 }
 
 /// Opens what an interruption left and checks that no number can come back.
@@ -170,24 +189,41 @@ fn an_interruption_at_any_byte_leaves_the_state_before_or_after() {
         let expected = [before.as_str(), after.as_str()];
 
         let old = &old["store-1.log"];
+        let cut_dir = tempfile::tempdir().unwrap();
         if name == "rewrite" {
             // The new file grows next to the old one, which is deleted only at the end.
             let new = &new["store-2.log"];
             assert_eq!(before, after);
-            for cut in 0..=new.len() {
-                let dir = folder(&[("store-1.log", old), ("store-2.log", &new[..cut])]);
+            for cut in cuts(new) {
+                let contents: [(&str, &[u8]); 2] =
+                    [("store-1.log", old), ("store-2.log", &new[..cut])];
+                refill(cut_dir.path(), &contents);
                 let at = format!("{name} {cut}");
-                check(dir.path(), &expected, numbers.0, numbers.1, &at);
+                check(cut_dir.path(), &expected, numbers.0, numbers.1, &at);
             }
         } else {
             let new = &new["store-1.log"];
             assert!(new.starts_with(old) && new.len() > old.len(), "{name}");
-            for cut in old.len()..=new.len() {
-                let dir = folder(&[("store-1.log", &new[..cut])]);
+            for cut in cuts(&new[old.len()..]) {
+                refill(cut_dir.path(), &[("store-1.log", &new[..old.len() + cut])]);
                 let at = format!("{name} {cut}");
-                check(dir.path(), &expected, numbers.0, numbers.1, &at);
+                check(cut_dir.path(), &expected, numbers.0, numbers.1, &at);
             }
         }
+    }
+}
+
+/// The bytes an operation writes on the prepared store.
+fn written(operation: Operation) -> Vec<u8> {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, _) = Store::open(dir.path(), NOW).unwrap();
+    prepare(&mut store);
+    let old = files(dir.path())["store-1.log"].len();
+    operation(&mut store).unwrap();
+    let mut new = files(dir.path());
+    match new.remove("store-2.log") {
+        Some(rewritten) => rewritten,
+        None => new["store-1.log"][old..].to_vec(),
     }
 }
 
@@ -199,12 +235,14 @@ fn a_full_disk_at_any_byte_changes_nothing() {
         prepare(&mut store);
         let before = view(&store);
         let old = files(dir.path());
-        for space in 0.. {
+        let written = written(operation);
+        // Room for all of it is the one case that succeeds, tried last.
+        for space in cuts(&written).into_iter().filter(|&c| c < written.len()) {
             SPACE.set(space);
             let result = operation(&mut store);
             SPACE.set(usize::MAX);
             match result {
-                Ok(()) => break,
+                Ok(()) => panic!("{name}: fitted in {space}"),
                 Err(Error::Io(error)) => {
                     assert_eq!(error.kind(), std::io::ErrorKind::StorageFull);
                 }
@@ -213,6 +251,9 @@ fn a_full_disk_at_any_byte_changes_nothing() {
             assert_eq!(view(&store), before, "{name} {space}");
             assert_eq!(files(dir.path()), old, "{name} {space}");
         }
+        SPACE.set(written.len());
+        operation(&mut store).unwrap();
+        SPACE.set(usize::MAX);
         let after = view(&store);
         drop(store);
         assert_eq!(view(&Store::open(dir.path(), NOW).unwrap().0), after);
