@@ -20,6 +20,9 @@ const HEADER_BYTES: u64 = 200;
 pub(crate) struct Opened {
     pub journal: Journal,
     pub state: Index,
+    pub generation: u64,
+    /// Lines were skipped: the file must not be deleted when it is replaced.
+    pub damaged: bool,
     pub problems: Vec<Problem>,
 }
 
@@ -60,13 +63,15 @@ pub(crate) fn open(dir: &Path) -> Result<Opened, Error> {
         }
         counters.advance(file.state.revision, file.state.id);
     }
-    let chosen = files
-        .iter()
-        .rposition(|file| file.complete)
-        .or_else(|| (!files.is_empty()).then_some(0));
+    // A file without a single readable line is set aside whole, never repaired.
+    let chosen = files.iter().rposition(|file| file.complete).or_else(|| {
+        files
+            .iter()
+            .position(|file| file.good > 0 || file.barely_started())
+    });
 
     let mut problems = Vec::new();
-    let (journal, state) = match chosen {
+    let (journal, generation, state, damaged) = match chosen {
         Some(index) => {
             let file = files.remove(index);
             let mut journal = Journal::open(&file::path(dir, file.generation))?;
@@ -83,29 +88,44 @@ pub(crate) fn open(dir: &Path) -> Result<Opened, Error> {
                     .map(|&offset| Problem::DamagedLine { offset }),
             );
             if file.tail > 0 {
-                journal.truncate(file.end)?;
                 problems.push(Problem::IncompleteLine { bytes: file.tail });
             }
-            if journal.len == 0 {
+            if file.end == 0 {
+                journal.truncate(0)?;
                 start(&mut journal, &state)?;
-            } else if behind || file.tail > 0 {
+            } else if file.tail > 0 {
+                let mark = file::encode(&state.entry(Record::Mark))?;
+                journal.replace_tail(file.end, &mark)?;
+            } else if behind {
                 journal.append(&file::encode(&state.entry(Record::Mark))?, true)?;
             }
-            (journal, state)
+            (journal, file.generation, state, !file.damaged.is_empty())
         }
         None => {
-            let mut journal = Journal::create(&file::path(dir, 1))?;
+            let generation = files
+                .last()
+                .map_or(Some(1), |file| file.generation.checked_add(1))
+                .ok_or(Error::Exhausted)?;
+            let mut journal = Journal::create(&file::path(dir, generation))?;
             start(&mut journal, &counters)?;
             file::sync_folder(dir);
-            (journal, counters)
+            (journal, generation, counters, false)
         }
     };
     for file in files {
-        dispose(dir, file.generation, file.unreadable(), &mut problems);
+        // While the chosen file has holes, another one may be the only copy of what fell in them.
+        dispose(
+            dir,
+            file.generation,
+            damaged || file.unreadable(),
+            &mut problems,
+        );
     }
     Ok(Opened {
         journal,
         state,
+        generation,
+        damaged,
         problems,
     })
 }
@@ -140,7 +160,7 @@ pub(crate) fn dispose(dir: &Path, generation: u64, keep: bool, problems: &mut Ve
 }
 
 /// The numbers of the files of the store, lowest first. Anything else in the folder is ignored.
-fn generations(dir: &Path) -> io::Result<Vec<u64>> {
+pub(crate) fn generations(dir: &Path) -> io::Result<Vec<u64>> {
     let mut found = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;

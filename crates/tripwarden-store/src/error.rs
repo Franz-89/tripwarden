@@ -79,8 +79,11 @@ pub enum Problem {
     IncompleteLine { bytes: u64 },
     /// A line that cannot be read was skipped.
     DamagedLine { offset: u64 },
-    /// A file with unreadable content was set aside under this name instead of being deleted.
+    /// A file that may hold content found nowhere else was set aside under this name instead
+    /// of being deleted.
     Preserved { file: String },
+    /// The file is too long but could not be rewritten: nothing is lost, it is tried again.
+    NotRewritten { kind: std::io::ErrorKind },
     /// An old file could not be deleted: it is tried again at the next opening.
     NotRemoved { file: String },
 }

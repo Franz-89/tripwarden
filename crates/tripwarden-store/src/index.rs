@@ -41,6 +41,8 @@ pub(crate) struct Index {
     pub ignored: Vec<Ignored>,
     pub steps: BTreeMap<(u64, u32), StepIndex>,
     pub inventory: Option<Place>,
+    /// Where the operations appended after the snapshot begin.
+    pub snapshot_end: u64,
 }
 
 impl Index {
@@ -68,7 +70,8 @@ impl Index {
     pub fn apply(&mut self, entry: Entry, place: Place) {
         self.advance(entry.revision, entry.id);
         match entry.record {
-            Record::Header { .. } | Record::Complete | Record::Mark => {}
+            Record::Header { .. } | Record::Mark => {}
+            Record::Complete => self.snapshot_end = place.offset + place.len as u64,
             Record::Finding {
                 revision,
                 state,

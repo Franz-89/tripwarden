@@ -82,6 +82,16 @@ impl Journal {
         Ok(())
     }
 
+    /// Puts a line where an interrupted one begins. It is written over those bytes before the
+    /// rest is cut off, so that a failure, or a full disk, leaves an incomplete line that the
+    /// next opening still sees.
+    pub fn replace_tail(&mut self, start: u64, line: &str) -> io::Result<()> {
+        self.file.seek(SeekFrom::Start(start))?;
+        write(&mut self.file, line.as_bytes())?;
+        self.truncate(start + line.len() as u64)?;
+        self.sync()
+    }
+
     /// Reads one line again, checking that it is still what was written.
     pub fn read(&self, place: Place) -> Result<Record, Error> {
         let mut bytes = vec![0; place.len];
@@ -122,5 +132,21 @@ pub(crate) fn sync_folder(dir: &Path) {
 }
 
 fn write(file: &mut File, bytes: &[u8]) -> io::Result<()> {
+    // Tests stand in for a full disk: only that many bytes still fit.
+    #[cfg(test)]
+    {
+        let left = SPACE.get();
+        if bytes.len() > left {
+            file.write_all(bytes.get(..left).unwrap_or_default())?;
+            SPACE.set(0);
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        SPACE.set(left - bytes.len());
+    }
     file.write_all(bytes)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SPACE: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
 }

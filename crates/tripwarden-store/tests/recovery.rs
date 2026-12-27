@@ -217,3 +217,34 @@ fn a_stale_generation_does_not_give_numbers_back() {
     drop(store);
     assert!(open(dir.path()).0.last_id() >= 30);
 }
+
+#[test]
+fn a_file_with_nothing_readable_is_set_aside_not_emptied() {
+    for junk in [vec![b'?'; 500], [vec![b'?'; 500], b"\n".to_vec()].concat()] {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(log(dir.path(), 1), &junk).unwrap();
+        let (mut store, problems) = open(dir.path());
+        let file = "store-1.damaged".to_owned();
+        assert_eq!(problems, [Problem::Preserved { file: file.clone() }]);
+        assert_eq!(fs::read(dir.path().join(file)).unwrap(), junk);
+        let last = store.last_id();
+        assert!(last >= junk.len() as u64);
+        store.raise_last_id(last + 1).unwrap();
+        drop(store);
+        let (again, problems) = open(dir.path());
+        assert_eq!((again.last_id(), problems), (last + 1, vec![]));
+    }
+}
+
+#[test]
+fn a_copy_is_not_deleted_while_the_chosen_file_has_damaged_lines() {
+    let (dir, lines) = three_lines();
+    let mut newest = lines.clone();
+    let at = newest[3].len() - 3;
+    newest[3][at] ^= 1;
+    fs::write(log(dir.path(), 2), newest.concat()).unwrap();
+    let (_, problems) = open(dir.path());
+    let file = "store-1.damaged".to_owned();
+    assert!(problems.contains(&Problem::Preserved { file: file.clone() }));
+    assert_eq!(fs::read(dir.path().join(file)).unwrap(), lines.concat());
+}

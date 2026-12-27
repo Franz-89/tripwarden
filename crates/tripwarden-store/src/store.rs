@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
+use std::mem;
 use std::ops::Bound;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use tripwarden_core::Timestamp;
 
@@ -26,8 +27,15 @@ const MAX_STEP_ENTRIES: usize = 32;
 
 /// What must survive a restart. Only one `Store` may be open on a folder at a time.
 pub struct Store {
-    journal: Journal,
-    index: Index,
+    pub(crate) journal: Journal,
+    pub(crate) index: Index,
+    pub(crate) dir: PathBuf,
+    pub(crate) generation: u64,
+    pub(crate) damaged: bool,
+    /// The latest time the caller has given.
+    pub(crate) now: Timestamp,
+    pub(crate) retry_at: u64,
+    pub(crate) problems: Vec<Problem>,
 }
 
 impl Store {
@@ -38,6 +46,12 @@ impl Store {
         let mut store = Self {
             journal: opened.journal,
             index: opened.state,
+            dir: dir.to_owned(),
+            generation: opened.generation,
+            damaged: opened.damaged,
+            now,
+            retry_at: 0,
+            problems: Vec::new(),
         };
         store.index.prune(now);
         Ok((store, opened.problems))
@@ -59,6 +73,7 @@ impl Store {
     /// open again unless the user ignored it and it still proposes nothing. The findings it
     /// supersedes are marked as such.
     pub fn save_finding(&mut self, finding: &Finding, now: Timestamp) -> Result<u64, Error> {
+        self.now = self.now.max(now);
         let mut revision = self.index.revision;
         let mut superseded: Vec<(u64, u64)> = Vec::new();
         let mut seen = BTreeSet::from([finding.id]);
@@ -122,6 +137,7 @@ impl Store {
 
     /// Returns the revision of the finding, which stays the same if it already had that state.
     pub fn set_state(&mut self, id: u64, state: State, now: Timestamp) -> Result<u64, Error> {
+        self.now = self.now.max(now);
         let known = self
             .index
             .findings
@@ -181,6 +197,7 @@ impl Store {
 
     /// Returns the number that removes the item; an item already there keeps its number.
     pub fn add_ignored(&mut self, entry: IgnoreEntry, now: Timestamp) -> Result<u64, Error> {
+        self.now = self.now.max(now);
         if let Some(known) = self.index.ignored.iter().find(|item| item.entry == entry) {
             return Ok(known.number);
         }
@@ -227,6 +244,7 @@ impl Store {
         {
             return Err(Error::TooLarge);
         }
+        self.now = self.now.max(entry.at);
         let key = (entry.run, entry.step);
         // Only a step that has not happened yet is refused: an outcome is always accepted.
         match (self.index.steps.get(&key), &entry.event) {
@@ -295,6 +313,11 @@ impl Store {
         }
     }
 
+    /// What was found wrong since the opening, or since this was last asked.
+    pub fn take_problems(&mut self) -> Vec<Problem> {
+        mem::take(&mut self.problems)
+    }
+
     /// Returns once everything written so far is on the disk.
     pub fn flush(&mut self) -> Result<(), Error> {
         Ok(self.journal.sync()?)
@@ -320,6 +343,7 @@ impl Store {
         };
         self.journal.append(&line, durable)?;
         self.index.apply(entry, place);
+        self.rewrite_if_long();
         Ok(())
     }
 }

@@ -5,8 +5,9 @@
 **Come è fatto:**
 
 - `line`: una riga con lunghezza e controllo d'integrità, scrittura e lettura.
-- `file`: un file dell'archivio, cioè intestazione, istantanea e diario; apertura e recupero.
-- `store`: contenuto, limiti e riscrittura.
+- `record` e `index`: che cosa dicono le righe e che cosa resta in memoria.
+- `file` e `open`: un file dell'archivio, apertura e recupero.
+- `store` e `rewrite`: contenuto, limiti e riscrittura.
 
 **Dipendenze:** `tripwarden-core`, `serde`, `serde_json`, `sha2`. Nei test anche `tempfile`.
 
@@ -19,7 +20,11 @@
 - **Lunghezza massima di una riga:** 8 MiB, controllata prima di allocare. Una segnalazione più grande dà errore.
 - **Apertura:** vale la generazione più alta con la riga `complete`; se nessuna l'ha, la più bassa, perché quella successiva era ancora in preparazione. Una generazione superata si elimina; se il sistema non lo permette, si riprova alla prossima apertura.
 - **Riga finale incompleta:** si toglie troncando il file, e si segnala. I contatori avanzati si riscrivono subito. **Riga rovinata altrove:** si salta e si segnala.
+- **File senza nemmeno una riga leggibile**, più lungo di un'intestazione interrotta: non si tronca, diventa `.damaged` e si parte da un file nuovo.
+- **Riparazione:** il nuovo segno sui contatori si scrive sopra la riga incompleta prima di tagliare il resto, così un disco pieno non fa perdere l'avanzamento.
+- **Se il file scelto ha righe rovinate**, anche gli altri file si conservano come `.damaged`.
 - **File con righe rovinate:** alla riscrittura non si elimina, diventa `store-<numero>.damaged`. Potrebbe contenere l'unica copia dei dati per annullare un'azione.
+- **Ordine della riscrittura:** tutta l'istantanea, `sync_data`, poi la riga `complete` e di nuovo `sync_data`. Se la riscrittura fallisce, l'operazione che l'ha provocata resta salvata, il problema si segnala e si riprova dopo un altro MB.
 - **Versione più recente** in una qualsiasi generazione: errore, nessun file modificato.
 
 **Numeri che non si ripetono**
@@ -67,8 +72,8 @@ Ramo `store-content`, a partire dal passo 1.
 
 Ramo `store-snapshot`, a partire dal passo 2.
 
-- [ ] Riscrittura oltre 8 MB di diario e passaggio al file nuovo
-- [ ] Interruzione a ogni byte dell'ultima operazione, compresa la riscrittura
-- [ ] Disco pieno in ogni punto
-- [ ] Memoria e tempi misurati con 2.000 segnalazioni
-- [ ] Piano archiviato, controlli superati e PR aperta con il riepilogo di consegna
+- [x] Riscrittura oltre 8 MB di diario e passaggio al file nuovo
+- [x] Interruzione a ogni byte dell'ultima operazione, compresa la riscrittura
+- [x] Disco pieno in ogni punto
+- [x] Memoria e tempi misurati con 2.000 segnalazioni
+- [x] Piano archiviato, controlli superati e PR aperta con il riepilogo di consegna
