@@ -51,6 +51,7 @@
     "autostart_unsigned_present": "c'è un avvio automatico, “{name}”, per “{program}”, che non è firmato",
     "abused_windows_tool": "“{parent}”, che non è firmato, ha avviato “{program}”, uno strumento di Windows spesso sfruttato dai malware",
     "suspicious_powershell": "un comando di PowerShell chiede di nascondere la finestra, è scritto in forma codificata oppure chiede di scaricare ed eseguire qualcosa",
+    "suspicious_powershell_from": "“{parent}” ha avviato PowerShell, e un comando di PowerShell chiede di nascondere la finestra, è scritto in forma codificata oppure chiede di scaricare ed eseguire qualcosa",
     "yara_match": "il contenuto di “{program}” corrisponde a una regola che descrive programmi sospetti",
     "unsigned_unusual_folder": "“{program}”, che non è firmato, è partito da una cartella da cui di solito non partono programmi",
     "recurring_detection": "Defender ha rilevato “{detail}” almeno tre volte in 30 giorni: qualcosa potrebbe farlo tornare"

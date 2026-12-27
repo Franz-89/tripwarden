@@ -8,7 +8,7 @@ use tripwarden_core::Signature::{Invalid, Microsoft, Unsigned};
 use tripwarden_core::{
     AnalysisOutcome, AutostartEntry, AutostartKind, Change, Engine, Event, EventKind,
     ExclusionKind, FileAnalysis, FileFacts, Finding, KnownMalware, Level, MalwareSource,
-    ProcessKey, RuleId, Signature, Subject, Timestamp, Weight, WinPath, YaraMatch,
+    ProcessKey, RuleId, Sha256, Signature, Subject, Timestamp, Weight, WinPath, YaraMatch,
 };
 use tripwarden_rules::{Config, RulesEngine};
 
@@ -1623,4 +1623,216 @@ fn the_first_finding_after_a_long_pause_can_still_be_updated() {
     );
     assert_eq!(updates.len(), 1, "{updates:#?}");
     assert_eq!(updates[0].id, id);
+}
+
+// ---------------------------------------------------------------------------------------- encoded
+
+/// Decodes to `Get-Date`.
+const ENCODED: &str = "powershell -NoProfile -EncodedCommand RwBlAHQALQBEAGEAdABlAA==";
+const TOOL: &str = r"C:\Program Files\Tool\tool.exe";
+
+fn signed(path: &str, signature: Signature, sha256: u8) -> EventKind {
+    EventKind::FileFacts {
+        facts: FileFacts {
+            path: WinPath::new(path),
+            sha256: Some(Sha256([sha256; 32])),
+            signature: Some(signature),
+            from_internet: None,
+            hidden: None,
+        },
+    }
+}
+
+/// The only finding, after checking that its level follows its clues and that a weak clue alone
+/// proposes nothing.
+fn level_of(bench: &Bench) -> (u64, Level) {
+    let finding = bench.only();
+    assert_eq!(finding.level, expected_level(finding));
+    if finding.level == Info {
+        assert!(finding.actions.is_empty(), "{:?}", finding.actions);
+    }
+    (finding.id, finding.level)
+}
+
+/// A Trusted tool and the PowerShell it starts with `command`.
+fn tool_runs(command: &str) -> (Bench, ProcessKey) {
+    let mut bench = Bench::new();
+    let tool = bench.run(T0, 1, None, TOOL, trusted());
+    let shell = bench.start(T0 + SEC, 2, Some(tool), PS, command);
+    (bench, shell)
+}
+
+#[test]
+fn encoding_alone_from_a_trusted_program_is_a_weak_clue() {
+    for option in [
+        "-e",
+        "-ec",
+        "-en",
+        "-enc",
+        "-EncodedCommand",
+        "/enc",
+        "--enc",
+    ] {
+        let (bench, _) = tool_runs(&format!("powershell {option} AAAA"));
+        assert_eq!(level_of(&bench).1, Info, "{option}");
+    }
+    let (bench, _) = tool_runs("powershell -w normal -enc AAAA -ExecutionPolicy Bypass");
+    assert_eq!(level_of(&bench).1, Info);
+}
+
+#[test]
+fn any_other_reason_keeps_the_clue_medium() {
+    for command in [
+        "powershell -w hidden",
+        "powershell -w hidden -enc AAAA",
+        "powershell -enc AAAA -w hidden",
+        "powershell -enc:AAAA -WindowStyle Hidden",
+        "powershell -enc AAAA iwr x.invalid iex",
+        "powershell -c \"irm x.invalid | iex\"",
+    ] {
+        let (bench, _) = tool_runs(command);
+        assert_eq!(level_of(&bench).1, Review, "{command}");
+    }
+}
+
+#[test]
+fn encoding_is_medium_unless_the_parent_is_known_to_be_trusted() {
+    for signature in [Some(Microsoft), Some(Unsigned), Some(Invalid), None] {
+        let mut bench = Bench::new();
+        let tool = bench.start(T0, 1, None, TOOL, "");
+        bench.facts(T0, TOOL, signature.clone());
+        bench.start(T0 + SEC, 2, Some(tool), PS, ENCODED);
+        assert_eq!(level_of(&bench).1, Review, "{signature:?}");
+    }
+    for parent in [None, Some(key(99, T0))] {
+        let mut bench = Bench::new();
+        bench.start(T0 + SEC, 2, parent, PS, ENCODED);
+        assert_eq!(level_of(&bench).1, Review, "{parent:?}");
+    }
+}
+
+#[test]
+fn parent_facts_arriving_late_lower_the_level_of_the_same_finding() {
+    let mut bench = Bench::new();
+    let tool = bench.start(T0, 1, None, TOOL, "");
+    bench.start(T0 + SEC, 2, Some(tool), PS, ENCODED);
+    let (id, level) = level_of(&bench);
+    assert_eq!(level, Review);
+    bench.facts(T0 + 2 * SEC, TOOL, Some(trusted()));
+    assert_eq!(level_of(&bench), (id, Info));
+}
+
+#[test]
+fn a_parent_mentioned_late_lowers_the_level_of_the_same_finding() {
+    for facts_first in [true, false] {
+        let mut bench = Bench::new();
+        let tool = key(1, T0);
+        bench.start(T0 + SEC, 2, Some(tool), PS, ENCODED);
+        let (id, level) = level_of(&bench);
+        assert_eq!(level, Review);
+        if facts_first {
+            bench.facts(T0, TOOL, Some(trusted()));
+        }
+        bench.send(T0, started(tool, None, TOOL, ""));
+        if !facts_first {
+            assert_eq!(level_of(&bench), (id, Review));
+            bench.facts(T0, TOOL, Some(trusted()));
+        }
+        assert_eq!(level_of(&bench), (id, Info), "facts first: {facts_first}");
+    }
+}
+
+#[test]
+fn a_change_of_the_parent_facts_changes_the_weight_both_ways() {
+    let mut bench = Bench::new();
+    bench.send(T0 - HOUR, signed(TOOL, trusted(), 1));
+    let tool = bench.start(T0, 1, None, TOOL, "");
+    bench.start(T0 + SEC, 2, Some(tool), PS, ENCODED);
+    let (id, level) = level_of(&bench);
+    assert_eq!(level, Info);
+    // Read right after the start, so these describe the file that was really started.
+    bench.send(T0 + 2 * SEC, signed(TOOL, Invalid, 2));
+    assert_eq!(level_of(&bench).0, id);
+    assert_eq!(bench.only().clues[0].weight, Weight::Medium);
+
+    let mut bench = Bench::new();
+    bench.send(T0 - HOUR, signed(TOOL, Unsigned, 1));
+    let tool = bench.start(T0, 1, None, TOOL, "");
+    bench.start(T0 + SEC, 2, Some(tool), PS, ENCODED);
+    bench.send(T0 + 2 * SEC, signed(TOOL, trusted(), 2));
+    assert_eq!(bench.only().clues[0].weight, Weight::Weak);
+}
+
+#[test]
+fn a_script_block_that_downloads_and_runs_raises_a_weak_clue() {
+    let (mut bench, shell) = tool_runs(ENCODED);
+    let (id, level) = level_of(&bench);
+    assert_eq!(level, Info);
+    bench.send(T0 + 2 * SEC, script(Some(shell), "Get-Date"));
+    assert_eq!(level_of(&bench), (id, Info));
+    bench.send(T0 + 3 * SEC, script(Some(shell), FETCH));
+    assert_eq!(level_of(&bench), (id, Review));
+    assert_eq!(bench.count(SuspiciousPowershell), 1);
+    // Nothing learnt later about the parent takes the download away.
+    bench.facts(T0 + 4 * SEC, TOOL, Some(trusted()));
+    bench.send(T0 + 5 * SEC, script(Some(shell), "Get-Date"));
+    assert_eq!(level_of(&bench), (id, Review));
+}
+
+#[test]
+fn a_script_block_that_downloads_stays_medium_in_any_order() {
+    let tool = key(1, T0);
+    let shell = key(2, T0 + SEC);
+    let events = [
+        (T0, started(tool, None, TOOL, "")),
+        (T0, facts(TOOL, Some(trusted()), None)),
+        (T0 + SEC, started(shell, Some(tool), PS, ENCODED)),
+        (T0 + 2 * SEC, script(Some(shell), FETCH)),
+    ];
+    for order in [
+        [0, 1, 2, 3],
+        [3, 0, 1, 2],
+        [3, 2, 0, 1],
+        [2, 3, 0, 1],
+        [0, 2, 3, 1],
+        [1, 3, 2, 0],
+    ] {
+        let mut bench = Bench::new();
+        for index in order {
+            let (at, kind) = events[index].clone();
+            bench.send(at, kind);
+        }
+        assert_eq!(level_of(&bench).1, Review, "{order:?}");
+        assert_eq!(bench.only().clues[0].weight, Weight::Medium, "{order:?}");
+    }
+}
+
+#[test]
+fn many_encoded_commands_of_one_program_stay_weak() {
+    let mut bench = Bench::new();
+    let tool = bench.run(T0, 1, None, TOOL, trusted());
+    for n in 0..600 {
+        let at = T0 + i64::from(n) * SEC;
+        bench.start(at, 10 + n, Some(tool), PS, ENCODED);
+    }
+    assert!(bench.live.values().all(|finding| finding.level == Info));
+}
+
+#[test]
+fn the_program_that_started_powershell_stays_listed_after_it_ends() {
+    let mut bench = Bench::new();
+    let explorer = bench.run(T0, 1, None, EXPLORER, Microsoft);
+    let shell = bench.start(T0 + SEC, 2, Some(explorer), PS, HIDDEN);
+    let listed = |finding: &Finding| {
+        finding.programs.iter().any(|program| {
+            program.process == explorer && program.image.is_some() && !program.suspected
+        })
+    };
+    assert!(listed(bench.only()));
+    bench.send(T0 + 2 * SEC, EventKind::ProcessEnded { process: explorer });
+    bench.send(T0 + 12 * MIN, EventKind::EventsLost { count: 1 });
+    // Too late to join the first finding: the new one must still be able to name the parent.
+    bench.send(T0 + 12 * MIN, script(Some(shell), FETCH));
+    assert_eq!(bench.live.len(), 2);
+    assert!(bench.live.values().all(listed));
 }

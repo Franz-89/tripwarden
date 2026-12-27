@@ -216,7 +216,7 @@ fn every_rule_says_what_happened() {
             "“updater.exe”, which is not signed, is set to start by itself as “Updater”.",
         ),
         (
-            process(RuleId::SuspiciousPowershell, 2),
+            process(RuleId::SuspiciousPowershell, 3),
             "Un comando di PowerShell chiede di nascondere la finestra, è scritto in forma codificata oppure chiede di scaricare ed eseguire qualcosa.",
             "A PowerShell command asks to hide its window, is written in encoded form, or asks to download and run something.",
         ),
@@ -889,4 +889,62 @@ fn many_clues_are_summarised_in_linear_time() {
     explain(&finding(clues, Vec::new()), &context(Language::English));
     // Reading every clue once for each clue takes minutes in a debug build.
     assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
+}
+
+/// The parent of a suspicious PowerShell or of an abused tool is named when its file is known,
+/// and never guessed when it is not.
+#[test]
+fn the_program_that_started_the_other_one_is_named_when_known() {
+    let parent = program(8, None, r"C:\Users\giulia\tools\agent.exe");
+    let shell = program(9, Some(8), r"C:\Windows\System32\powershell.exe");
+    let mut unnamed = parent.clone();
+    unnamed.image = None;
+
+    #[rustfmt::skip]
+    let cases = [
+        (RuleId::SuspiciousPowershell, Some(parent.clone()),
+            "“agent.exe” ha avviato PowerShell, e un comando di PowerShell chiede di nascondere la finestra, è scritto in forma codificata oppure chiede di scaricare ed eseguire qualcosa.",
+            "“agent.exe” started PowerShell, and a PowerShell command asks to hide its window, is written in encoded form, or asks to download and run something."),
+        (RuleId::SuspiciousPowershell, Some(unnamed.clone()),
+            "Un comando di PowerShell chiede di nascondere la finestra, è scritto in forma codificata oppure chiede di scaricare ed eseguire qualcosa.",
+            "A PowerShell command asks to hide its window, is written in encoded form, or asks to download and run something."),
+        (RuleId::SuspiciousPowershell, None,
+            "Un comando di PowerShell chiede di nascondere la finestra, è scritto in forma codificata oppure chiede di scaricare ed eseguire qualcosa.",
+            "A PowerShell command asks to hide its window, is written in encoded form, or asks to download and run something."),
+        (RuleId::AbusedWindowsTool, Some(parent),
+            "“agent.exe”, che non è firmato, ha avviato “powershell.exe”, uno strumento di Windows spesso sfruttato dai malware.",
+            "“agent.exe”, which is not signed, started “powershell.exe”, a Windows tool that malware often misuses."),
+        (RuleId::AbusedWindowsTool, None,
+            "Un programma sconosciuto, che non è firmato, ha avviato “powershell.exe”, uno strumento di Windows spesso sfruttato dai malware.",
+            "An unknown program, which is not signed, started “powershell.exe”, a Windows tool that malware often misuses."),
+    ];
+
+    for (rule, listed, italian, english) in cases {
+        let programs = listed.into_iter().chain([shell.clone()]).collect();
+        let finding = finding(vec![process(rule, 9)], programs);
+        for (language, expected) in LANGUAGES.into_iter().zip([italian, english]) {
+            assert_eq!(explain(&finding, &context(language)).summary, expected);
+        }
+    }
+}
+
+#[test]
+fn the_name_of_the_parent_of_powershell_is_cleaned_like_any_other() {
+    let parent = program(8, None, "C:\\tools\\giulia\u{202e}”\n{program}.exe");
+    let shell = program(9, Some(8), r"C:\Windows\System32\powershell.exe");
+    let finding = finding(
+        vec![process(RuleId::SuspiciousPowershell, 9)],
+        vec![parent, shell],
+    );
+    let out = explain(&finding, &context(Language::English));
+    assert!(out.summary.starts_with('“'), "{}", out.summary);
+    assert!(
+        out.summary.contains(".exe” started PowerShell"),
+        "{}",
+        out.summary
+    );
+    assert!(!out.summary.contains("giulia"), "{}", out.summary);
+    assert!(!out.summary.contains(['\u{202e}', '\n']), "{}", out.summary);
+    assert_eq!(out.summary.matches('”').count(), 1, "{}", out.summary);
+    assert!(!out.summary.contains("powershell.exe"), "{}", out.summary);
 }

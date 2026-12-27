@@ -386,13 +386,22 @@ fn takes_value(name: &str) -> bool {
             .any(|(full, shortest)| is_prefix_of(name, full, *shortest))
 }
 
+/// What PowerShell's options hide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hidden {
+    Window,
+    /// The command is encoded and nothing hides the window.
+    Command,
+}
+
 /// Reads PowerShell's own options as PowerShell does and reports whether they hide the window or
 /// pass an encoded command. Options end at `-Command`, `-File` or the first bare argument.
-fn hidden_options(args: &[String]) -> bool {
+fn hidden_options(args: &[String]) -> Option<Hidden> {
+    let mut found = None;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         let Some(option) = option_name(arg) else {
-            return false;
+            break;
         };
         let (name, value) = match option.split_once(':') {
             Some((name, value)) => (name, Some(value)),
@@ -400,26 +409,30 @@ fn hidden_options(args: &[String]) -> bool {
         };
         let name = name.to_ascii_lowercase();
         if name.is_empty() {
-            return false;
+            break;
         }
         if is_prefix_of(&name, "windowstyle", 1) {
             let value = value.or_else(|| args.next().map(String::as_str));
             let value = value.unwrap_or_default().to_ascii_lowercase();
             if value == "1" || is_prefix_of(&value, "hidden", 1) {
-                return true;
+                return Some(Hidden::Window);
             }
         } else if name == "ec" || is_prefix_of(&name, "encodedcommand", 1) {
-            return true;
+            // A hidden window may still be asked for after the encoded text.
+            found = Some(Hidden::Command);
+            if value.is_none() {
+                args.next();
+            }
         } else if is_prefix_of(&name, "command", 1)
             || is_prefix_of(&name, "file", 1)
             || matches!(name.as_str(), "cwa" | "commandwithargs")
         {
-            return false;
+            break;
         } else if takes_value(&name) && value.is_none() {
             args.next();
         }
     }
-    false
+    found
 }
 
 /// The arguments of a process whose program is PowerShell.
@@ -468,14 +481,21 @@ fn any_token(tokens: &[String], depth: usize, found: &impl Fn(&str, &[String]) -
 pub(crate) fn hidden_powershell(command: &str, whole_command_is_powershell: bool) -> bool {
     let command = unescaped(command);
     if whole_command_is_powershell {
-        hidden_options(own_arguments(&tokens(&command)))
+        hidden_options(own_arguments(&tokens(&command))).is_some()
     } else {
         any_token(
             &command_tokens(&command),
             NESTED_COMMANDS,
-            &|token, after| is_powershell(name_in(token)) && hidden_options(after),
+            &|token, after| is_powershell(name_in(token)) && hidden_options(after).is_some(),
         )
     }
+}
+
+/// Whether all there is to say about the command line of a PowerShell process is that its command
+/// is encoded: no hidden window, and nothing downloaded and run in plain sight.
+pub(crate) fn only_encoded(command: &str) -> bool {
+    let options = hidden_options(own_arguments(&tokens(&unescaped(command))));
+    options == Some(Hidden::Command) && !downloads_and_runs(command)
 }
 
 fn has_word(text: &str, word: &str) -> bool {

@@ -79,6 +79,7 @@ texts! {
         autostart_unsigned_present: String,
         abused_windows_tool: String,
         suspicious_powershell: String,
+        suspicious_powershell_from: String,
         yara_match: String,
         unsigned_unusual_folder: String,
         recurring_detection: String,

@@ -51,6 +51,7 @@
     "autostart_unsigned_present": "“{program}”, which is not signed, is set to start by itself as “{name}”",
     "abused_windows_tool": "“{parent}”, which is not signed, started “{program}”, a Windows tool that malware often misuses",
     "suspicious_powershell": "a PowerShell command asks to hide its window, is written in encoded form, or asks to download and run something",
+    "suspicious_powershell_from": "“{parent}” started PowerShell, and a PowerShell command asks to hide its window, is written in encoded form, or asks to download and run something",
     "yara_match": "the content of “{program}” matches a rule that describes suspicious programs",
     "unsigned_unusual_folder": "“{program}”, which is not signed, started from a folder that programs do not usually run from",
     "recurring_detection": "Defender detected “{detail}” at least three times in 30 days: something may be bringing it back"

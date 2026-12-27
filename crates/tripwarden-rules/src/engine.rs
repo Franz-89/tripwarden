@@ -13,9 +13,9 @@ use crate::actions::is_about_starter;
 use crate::definitions::{
     SystemFolders, broad_exclusion, downloads_and_runs, hidden_powershell, is_abused_tool,
     is_document_program, is_interpreter, is_powershell, is_separator_name, is_shell,
-    is_windows_name, launches_hidden_interpreter, program_name,
+    is_windows_name, launches_hidden_interpreter, only_encoded, program_name,
 };
-use crate::tables::weight;
+use crate::tables::{ENCODED_FROM_TRUSTED, weight};
 
 const MINUTE: i64 = 60_000;
 const DAY: i64 = 24 * 60 * MINUTE;
@@ -86,6 +86,10 @@ pub struct RulesEngine {
     processes: HashMap<ProcessKey, Process>,
     running: HashMap<u32, ProcessKey>,
     by_image: HashMap<WinPath, Vec<ProcessKey>>,
+    /// Encoded PowerShells by the process that started them, whose signature decides their
+    /// weight. Unlike `watched` they stay, because the facts can change again. Kept apart from
+    /// the processes, few of which start one.
+    encoded_children: HashMap<ProcessKey, BTreeSet<ProcessKey>>,
     files: HashMap<WinPath, FileRecord>,
     autostarts: HashMap<AutostartKey, Autostart>,
     by_target: HashMap<WinPath, Vec<AutostartKey>>,
@@ -116,6 +120,10 @@ struct Process {
     groups: BTreeSet<u64>,
     /// Children whose rules depend on facts about this process that are still missing.
     watched: Vec<ProcessKey>,
+    /// A PowerShell whose command line says nothing worse than that the command is encoded.
+    only_encoded: bool,
+    /// One of its script blocks downloads and runs.
+    script_runs: bool,
 }
 
 impl Process {
@@ -133,6 +141,8 @@ impl Process {
             raised: BTreeSet::new(),
             groups: BTreeSet::new(),
             watched: Vec::new(),
+            only_encoded: false,
+            script_runs: false,
         }
     }
 
@@ -385,6 +395,7 @@ impl RulesEngine {
             processes: HashMap::new(),
             running: HashMap::new(),
             by_image: HashMap::new(),
+            encoded_children: HashMap::new(),
             files: HashMap::new(),
             autostarts: HashMap::new(),
             by_target: HashMap::new(),
@@ -456,6 +467,10 @@ impl RulesEngine {
             record.facts.clone()
         });
         let parent = parent.filter(|&parent| parent != key);
+        let name = image.map_or("", program_name);
+        // Judged on the whole command line, before it is shortened.
+        let command = command_line.filter(|_| is_powershell(name));
+        let encoded = command.is_some_and(only_encoded);
         let process = self.mention(key);
         process.known = true;
         process.at = at;
@@ -463,6 +478,7 @@ impl RulesEngine {
         process.image = image.cloned();
         process.command_line = command_line.map(shorten);
         process.facts = cached;
+        process.only_encoded = encoded;
         process.alive = newest && !process.end_seen;
         let joined: Vec<u64> = process.groups.iter().copied().collect();
         if process.alive {
@@ -475,8 +491,10 @@ impl RulesEngine {
             }
         }
 
-        let name = image.map_or("", program_name);
         if let Some(parent) = parent {
+            if encoded {
+                self.encoded_children.entry(parent).or_default().insert(key);
+            }
             let parent = self.mention(parent);
             let waits = (is_interpreter(name) && !parent.known)
                 || (is_abused_tool(name) && signature(parent.facts.as_ref()).is_none());
@@ -488,14 +506,14 @@ impl RulesEngine {
         if let Some(path) = image {
             self.adopt_file_clues(path, key, at);
         }
-        if is_powershell(name)
-            && command_line
-                .is_some_and(|text| hidden_powershell(text, true) || downloads_and_runs(text))
-        {
+        if command.is_some_and(|text| hidden_powershell(text, true) || downloads_and_runs(text)) {
             self.raise_for_process(RuleId::SuspiciousPowershell, key, at, at);
         }
+        // A script block seen first may have raised the clue already.
+        self.weigh_powershell(key);
         self.evaluate_process(key);
         if mentioned_before {
+            self.weigh_children(key);
             self.reconsider_process(key);
             self.evaluate_watched(key);
             self.relink_groups_of(key);
@@ -521,8 +539,9 @@ impl RulesEngine {
         }
         match process {
             Some(key) => {
-                self.mention(key);
+                self.mention(key).script_runs = true;
                 self.raise_for_process(RuleId::SuspiciousPowershell, key, at, at);
+                self.weigh_powershell(key);
             }
             // Nobody knows which process ran it: name the program, without claiming a folder.
             None => {
@@ -688,6 +707,7 @@ impl RulesEngine {
                 self.reconsider_process(key);
                 self.evaluate_process(key);
                 self.evaluate_watched(key);
+                self.weigh_children(key);
                 if let Some(process) = self.processes.get(&key) {
                     changed.extend(&process.groups);
                 }
@@ -853,6 +873,53 @@ impl RulesEngine {
         for child in children {
             self.evaluate_process(child);
             self.reconsider_process(child);
+        }
+    }
+
+    /// Gives the PowerShell clue of a process the weight that what is known now calls for. It can
+    /// go down as well as up, so the finding keeps its id and may lower its level.
+    fn weigh_powershell(&mut self, key: ProcessKey) {
+        let Some(process) = self.processes.get(&key) else {
+            return;
+        };
+        let trusted_parent = || {
+            let parent = process
+                .parent
+                .and_then(|parent| self.processes.get(&parent));
+            matches!(
+                signature(parent.and_then(|parent| parent.facts.as_ref())),
+                Some(Signature::Trusted { .. })
+            )
+        };
+        let weight = if process.only_encoded && !process.script_runs && trusted_parent() {
+            ENCODED_FROM_TRUSTED
+        } else {
+            weight(RuleId::SuspiciousPowershell)
+        };
+        for &id in &process.groups {
+            let Some(group) = self.groups.get_mut(&id) else {
+                continue;
+            };
+            for entry in &mut group.entries {
+                if entry.clue.rule == RuleId::SuspiciousPowershell
+                    && entry.clue.subject == Subject::Process(key)
+                    && entry.clue.weight != weight
+                {
+                    entry.clue.weight = weight;
+                    self.dirty.insert(id);
+                }
+            }
+        }
+    }
+
+    fn weigh_children(&mut self, key: ProcessKey) {
+        let children: Vec<ProcessKey> = self
+            .encoded_children
+            .get(&key)
+            .map(|children| children.iter().copied().collect())
+            .unwrap_or_default();
+        for child in children {
+            self.weigh_powershell(child);
         }
     }
 
@@ -1414,6 +1481,12 @@ impl RulesEngine {
             links.chain = lineage.chain;
         }
         links.members.extend(entry.parent);
+        // Remembered so that the finding can name it, even above a separator.
+        if entry.clue.rule == RuleId::SuspiciousPowershell
+            && let Subject::Process(key) = entry.clue.subject
+        {
+            links.members.extend(self.parent_of(key));
+        }
         links.members.extend(&entry.suspects);
 
         for key in &links.chain {
@@ -1667,14 +1740,16 @@ impl RulesEngine {
             .collect();
         let mut clues: Vec<Clue> = entries.iter().map(|entry| entry.clue.clone()).collect();
         clues.sort_by_key(|clue| clue.at);
-        let programs = self.programs(&entries);
-        let files = self.idle_files(&entries, &programs);
+        let mut programs = self.programs(&entries);
         let level = level(&clues);
         let actions = if all_ignored {
             Vec::new()
         } else {
             self.actions(level, &clues, &programs)
         };
+        // Only now: these are named for the reader, and no action is about them.
+        self.add_powershell_starters(&entries, &mut programs);
+        let files = self.idle_files(&entries, &programs);
         Finding {
             id,
             level,
@@ -1701,20 +1776,41 @@ impl RulesEngine {
         }
         let mut programs: Vec<Program> = named
             .into_iter()
-            .map(|(key, suspected)| {
-                let process = self.processes.get(&key);
-                Program {
-                    process: key,
-                    parent: process.and_then(|process| process.parent),
-                    image: process.and_then(|process| process.image.clone()),
-                    command_line: process.and_then(|process| process.command_line.clone()),
-                    facts: process.and_then(|process| process.facts.clone()),
-                    suspected,
-                }
-            })
+            .map(|(key, suspected)| self.program(key, suspected))
             .collect();
         programs.sort_by_key(|program| (program.process.started, program.process.pid));
         programs
+    }
+
+    fn program(&self, key: ProcessKey, suspected: bool) -> Program {
+        let process = self.processes.get(&key);
+        Program {
+            process: key,
+            parent: process.and_then(|process| process.parent),
+            image: process.and_then(|process| process.image.clone()),
+            command_line: process.and_then(|process| process.command_line.clone()),
+            facts: process.and_then(|process| process.facts.clone()),
+            suspected,
+        }
+    }
+
+    /// Adds the programs that started the PowerShell of a clue, when they are known and nothing
+    /// else names them. Whether to act on them is not decided by this rule.
+    fn add_powershell_starters(&self, entries: &[&Entry], programs: &mut Vec<Program>) {
+        for entry in entries {
+            if entry.clue.rule == RuleId::SuspiciousPowershell
+                && let Subject::Process(key) = entry.clue.subject
+                && let Some(parent) = self.parent_of(key)
+                && self
+                    .processes
+                    .get(&parent)
+                    .is_some_and(|parent| parent.known)
+                && !programs.iter().any(|program| program.process == parent)
+            {
+                programs.push(self.program(parent, false));
+            }
+        }
+        programs.sort_by_key(|program| (program.process.started, program.process.pid));
     }
 
     /// Facts about the files named by clues that none of the listed programs runs.
@@ -1961,6 +2057,15 @@ impl RulesEngine {
             };
             if self.running.get(&key.pid) == Some(key) {
                 self.running.remove(&key.pid);
+            }
+            if process.only_encoded
+                && let Some(parent) = process.parent
+                && let Some(children) = self.encoded_children.get_mut(&parent)
+            {
+                children.remove(key);
+                if children.is_empty() {
+                    self.encoded_children.remove(&parent);
+                }
             }
             if let Some(image) = process.image {
                 images.insert(image.text.clone(), image);

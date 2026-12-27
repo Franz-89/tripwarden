@@ -18,6 +18,10 @@ pub(crate) const RULES: &[(RuleId, Weight)] = &[
     (RuleId::RecurringDetection, Weight::Strong),
 ];
 
+/// `suspicious-powershell` when encoding is all there is to say and the program that started
+/// PowerShell has a trusted signature: development tools encode ordinary commands.
+pub(crate) const ENCODED_FROM_TRUSTED: Weight = Weight::Weak;
+
 /// Default weight of a rule; a rule missing from [`RULES`] counts as weak.
 pub fn weight(rule: RuleId) -> Weight {
     RULES
