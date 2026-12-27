@@ -25,6 +25,18 @@ pub trait System {
     /// describes happened, or whether an earlier undo of it took effect: in both cases this must
     /// leave the system in the state described and succeed.
     fn undo(&mut self, undo: &[u8]) -> Result<(), Failure>;
+    /// How many bytes are kept to restore what `undo` describes, changing nothing.
+    /// [`Failure::AlreadyGone`] when nothing is kept for it any more.
+    fn held_size(&mut self, undo: &[u8]) -> Result<u64, Failure> {
+        let _ = undo;
+        Err(Failure::Refused)
+    }
+    /// Deletes for good what is kept to restore what `undo` describes: it cannot be undone after
+    /// this. [`Failure::AlreadyGone`] when nothing is kept for it any more.
+    fn discard(&mut self, undo: &[u8]) -> Result<(), Failure> {
+        let _ = undo;
+        Err(Failure::Refused)
+    }
 }
 
 /// Why an action or an undo did not happen.
