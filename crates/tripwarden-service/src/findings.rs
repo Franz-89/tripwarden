@@ -8,6 +8,7 @@ use tripwarden_protocol::{FindingSummary, News};
 use tripwarden_store::{Error, Limit, MAX_FINDINGS, State};
 
 use crate::core::{Core, Output};
+use crate::ignore;
 
 /// Findings that may be remembered beyond those the store can hold, before looking for the ones
 /// it has removed.
@@ -62,6 +63,15 @@ impl Findings {
 
     pub fn state(&self, id: u64) -> Option<State> {
         self.known.get(&id).map(|known| known.state)
+    }
+
+    /// The findings in a state.
+    pub fn in_state(&self, state: State) -> Vec<u64> {
+        let known = self.known.iter();
+        known
+            .filter(|(_, known)| known.state == state)
+            .map(|(&id, _)| id)
+            .collect()
     }
 
     /// Open findings to review and of high risk.
@@ -183,6 +193,14 @@ impl Core {
     }
 
     fn judge(&self, finding: &Finding, pairs: &[u64]) -> Verdict {
+        // The user has decided already, whatever the rules still propose.
+        if ignore::covers_all(self.archive.ignored(), finding) {
+            let before = self.findings.known.get(&finding.id);
+            return Verdict {
+                state: State::Ignored,
+                told: before.map_or(Level::Info, |before| before.told),
+            };
+        }
         let nothing_to_do = finding.actions.is_empty();
         if let Some(before) = self.findings.known.get(&finding.id) {
             let nothing_new = includes(&before.pairs, pairs);
@@ -261,23 +279,19 @@ impl Core {
             let Some(id) = self.findings.oldest_information(finding.id) else {
                 return Err(error);
             };
-            if !self.set_state(id, State::Resolved, now, out) {
-                return Err(error);
-            }
+            self.set_state(id, State::Resolved, now, out)?;
         }
     }
 
-    /// Moves a finding to another state; `false` when that could not be saved.
+    /// Moves a finding to another state, unless that cannot be saved.
     pub(crate) fn set_state(
         &mut self,
         id: u64,
         state: State,
         now: Timestamp,
         out: &mut Vec<Output>,
-    ) -> bool {
-        if self.archive.set_state(id, state, now).is_err() {
-            return false;
-        }
+    ) -> Result<(), Error> {
+        self.archive.set_state(id, state, now)?;
         if let Some(known) = self.findings.known.get_mut(&id) {
             known.state = state;
             known.changed = now;
@@ -286,7 +300,7 @@ impl Core {
             self.notifier.forget(id);
         }
         self.tell_of(id, out);
-        true
+        Ok(())
     }
 
     /// `id` is now part of another finding, which was saved saying so.
@@ -375,16 +389,21 @@ pub(crate) fn summary(finding: &Finding, revision: u64, state: State) -> Finding
     FindingSummary {
         id: finding.id,
         revision,
-        state: match state {
-            State::Open => tripwarden_protocol::State::Open,
-            State::Resolved => tripwarden_protocol::State::Resolved,
-            State::Ignored => tripwarden_protocol::State::Ignored,
-            State::Superseded => tripwarden_protocol::State::Superseded,
-        },
+        state: shown(state),
         level: finding.level,
         first_at: times.clone().min().unwrap_or(Timestamp(0)),
         last_at: times.max().unwrap_or(Timestamp(0)),
         rules: rules.into_iter().collect(),
+    }
+}
+
+/// The state in the words of the messages.
+pub(crate) fn shown(state: State) -> tripwarden_protocol::State {
+    match state {
+        State::Open => tripwarden_protocol::State::Open,
+        State::Resolved => tripwarden_protocol::State::Resolved,
+        State::Ignored => tripwarden_protocol::State::Ignored,
+        State::Superseded => tripwarden_protocol::State::Superseded,
     }
 }
 
