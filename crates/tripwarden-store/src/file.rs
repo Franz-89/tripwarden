@@ -32,8 +32,8 @@ pub(crate) fn header(revision: u64, id: u64) -> Result<String, Error> {
 pub(crate) struct Journal {
     pub file: File,
     pub len: u64,
-    /// A failed write left bytes that could not be removed: appending after them would join
-    /// two lines.
+    /// What the file holds is in doubt: a sync failed, or a failed write left bytes that
+    /// could not be removed and appending after them would join two lines.
     pub broken: bool,
 }
 
@@ -84,8 +84,16 @@ impl Journal {
         Ok(())
     }
 
-    pub fn sync(&mut self) -> io::Result<()> {
-        self.file.sync_data()
+    /// A failed sync may have dropped the data while the next one reports success, so after
+    /// it nothing more is written or declared saved.
+    pub fn sync(&mut self) -> Result<(), Error> {
+        if self.broken {
+            return Err(Error::Broken);
+        }
+        sync_data(&self.file).map_err(|error| {
+            self.broken = true;
+            error.into()
+        })
     }
 }
 
@@ -99,4 +107,25 @@ pub(crate) fn sync_folder(dir: &Path) {
 
 fn write(file: &mut File, bytes: &[u8]) -> io::Result<()> {
     file.write_all(bytes)
+}
+
+fn sync_data(file: &File) -> io::Result<()> {
+    // Tests stand in for a failing disk: one sync fails, after that many that work.
+    #[cfg(test)]
+    {
+        let left = SYNCS.get();
+        SYNCS.set(match left {
+            0 | usize::MAX => usize::MAX,
+            _ => left - 1,
+        });
+        if left == 0 {
+            return Err(io::Error::other("sync failed"));
+        }
+    }
+    file.sync_data()
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
 }

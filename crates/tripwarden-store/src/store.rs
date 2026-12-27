@@ -54,3 +54,27 @@ impl Store {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::file::SYNCS;
+
+    const NOW: Timestamp = Timestamp(0);
+
+    #[test]
+    fn after_a_failed_flush_nothing_is_declared_saved_until_reopened() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, _) = Store::open(dir.path(), NOW).unwrap();
+        store.raise_last_id(1).unwrap();
+        SYNCS.set(0);
+        assert!(matches!(store.flush(), Err(Error::Io(_))));
+        // The disk may have dropped the data, and answer the next sync with success.
+        assert!(matches!(store.flush(), Err(Error::Broken)));
+        assert!(matches!(store.raise_last_id(2), Err(Error::Broken)));
+        drop(store);
+        let (mut store, _) = Store::open(dir.path(), NOW).unwrap();
+        store.raise_last_id(2).unwrap();
+        store.flush().unwrap();
+    }
+}
