@@ -8,9 +8,10 @@ use std::fs::{self, File};
 use std::hint::black_box;
 use std::io::{BufWriter, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use common::{Folder, fake};
+use common::{Folder, fake, repeat_header};
 use tripwarden_core::{Sha256, Timestamp};
 use tripwarden_intel::{HashIndex, build_index};
 use zip::write::SimpleFileOptions;
@@ -52,6 +53,9 @@ fn peak_since(mark: usize) -> usize {
     PEAK.load(Ordering::Relaxed).saturating_sub(mark)
 }
 
+/// Held by each test: the counters are of the whole binary.
+static ALONE: Mutex<()> = Mutex::new(());
+
 const HASHES: u64 = 2_000_000;
 const LOOKUPS: u64 = 10_000;
 const MB: usize = 1_000_000;
@@ -59,6 +63,7 @@ const MB: usize = 1_000_000;
 #[test]
 #[ignore = "builds a 2,000,000 hash index; run in release"]
 fn two_million_hashes_stay_within_the_limits() {
+    let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
     let folder = Folder::new();
     let list = folder.path().join("list.zip");
     let mut zip = ZipWriter::new(BufWriter::new(File::create(&list).unwrap()));
@@ -116,4 +121,27 @@ fn two_million_hashes_stay_within_the_limits() {
     assert!(build_peak <= 8 * MB);
     assert!(open_peak <= 5 * MB);
     assert!(worst <= Duration::from_millis(1));
+}
+
+#[test]
+#[ignore = "measures memory; run in release"]
+fn a_zip_with_many_entries_is_refused_before_they_are_loaded() {
+    let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+    let folder = Folder::new();
+    let mut zip = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    // Stored, so that the file is long enough for the zip library to reserve room for every entry.
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    zip.start_file("full.txt", options).unwrap();
+    for i in 0..2000 {
+        writeln!(zip, "{}", fake(i)).unwrap();
+    }
+    let zip = zip.finish().unwrap().into_inner();
+    let zip = repeat_header(&zip, 65_000, 65_000);
+
+    let before = mark();
+    let result = build_index(std::io::Cursor::new(&zip), folder.path(), Timestamp(0));
+    let peak = peak_since(before);
+    println!("65,000 entries: peak {peak} bytes, {result:?}");
+    assert!(result.is_err());
+    assert!(peak <= MB);
 }

@@ -2,7 +2,7 @@ mod common;
 
 use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 
-use common::{Folder, fake, text};
+use common::{Folder, fake, repeat_header, text};
 use tripwarden_core::Timestamp;
 use tripwarden_intel::{Built, HashIndex, ListError, build_index};
 use zip::write::SimpleFileOptions;
@@ -187,6 +187,85 @@ fn a_zip_without_exactly_one_file_is_not_a_list() {
     let two = zip_of(&[("a", list.as_bytes()), ("b", list.as_bytes())]);
     assert!(matches!(rejected(two), ListError::NotAList));
     assert!(matches!(rejected(zip_of(&[])), ListError::NotAList));
+}
+
+/// The zip library keeps one entry per name, so repeated names must be counted before it.
+#[test]
+fn repeated_names_count_as_entries() {
+    let zip = zip_of(&[("full.txt", text(0..10).as_bytes())]);
+    assert!(build(&Folder::new(), repeat_header(&zip, 1, 1)).is_ok());
+    assert!(matches!(
+        rejected(repeat_header(&zip, 2, 2)),
+        ListError::NotAList
+    ));
+}
+
+#[test]
+fn an_entry_count_that_disagrees_with_the_directory_is_rejected() {
+    let zip = zip_of(&[("full.txt", text(0..10).as_bytes())]);
+    for (copies, declared) in [(2, 1), (1, 2), (1, 0), (1, u16::MAX)] {
+        let error = rejected(repeat_header(&zip, copies, declared));
+        assert!(
+            matches!(error, ListError::NotAList),
+            "{copies} {declared}: {error:?}"
+        );
+    }
+}
+
+/// Readers of zips differ in which of two end records they believe.
+#[test]
+fn a_comment_holding_an_end_record_is_rejected() {
+    let zip = zip_of(&[("full.txt", text(0..10).as_bytes())]);
+    let commented = |comment: &[u8]| {
+        let mut zip = zip.clone();
+        let length = zip.len() - 2;
+        zip[length..].copy_from_slice(&(comment.len() as u16).to_le_bytes());
+        zip.extend_from_slice(comment);
+        zip
+    };
+    assert!(build(&Folder::new(), commented(b"made today")).is_ok());
+
+    // One that stops short of the end, so the zip library would go on to the real one, and one
+    // that reaches it and declares many entries.
+    let mut fake_record = b"PK\x05\x06".to_vec();
+    fake_record.resize(22, 0);
+    rejected(commented(&[&fake_record[..], b"more"].concat()));
+    fake_record[8..12].copy_from_slice(&[0xfe, 0xff, 0xfe, 0xff]);
+    rejected(commented(&fake_record));
+}
+
+/// The zip with ZIP64 end records, as some writers add whatever the size.
+fn zip64_of(zip: &[u8], declared: u64) -> Vec<u8> {
+    let end = zip.len() - 22;
+    let word = |at: usize| u32::from_le_bytes(zip[end + at..end + at + 4].try_into().unwrap());
+    let mut out = zip[..end].to_vec();
+    out.extend_from_slice(b"PK\x06\x06");
+    out.extend_from_slice(&44u64.to_le_bytes());
+    out.extend_from_slice(&[45, 0, 45, 0]);
+    out.extend_from_slice(&[0; 8]);
+    for value in [declared, declared, u64::from(word(12)), u64::from(word(16))] {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    out.extend_from_slice(b"PK\x06\x07");
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(end as u64).to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes());
+    let mut record = zip[end..].to_vec();
+    record[8..12].fill(0xff);
+    out.extend(record);
+    out
+}
+
+#[test]
+fn zip64_end_records_are_read_and_checked() {
+    let zip = zip_of(&[("full.txt", text(0..10).as_bytes())]);
+    assert_eq!(build(&Folder::new(), zip64_of(&zip, 1)).unwrap().count, 10);
+    for declared in [0, 2, u64::MAX] {
+        assert!(matches!(
+            rejected(zip64_of(&zip, declared)),
+            ListError::NotAList
+        ));
+    }
 }
 
 #[test]

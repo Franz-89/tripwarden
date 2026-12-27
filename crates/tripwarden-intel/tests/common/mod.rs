@@ -56,3 +56,24 @@ pub fn text(hashes: impl IntoIterator<Item = u64>) -> String {
         .map(|i| format!("{}\n", fake(i)))
         .collect()
 }
+
+/// Offset of the last record that starts with `signature`.
+fn last(zip: &[u8], signature: &[u8; 4]) -> usize {
+    zip.windows(4).rposition(|w| w == signature).unwrap()
+}
+
+/// The one-entry `zip`, without a comment, with its directory header repeated to `copies` of it,
+/// and an end record that declares `declared` entries.
+pub fn repeat_header(zip: &[u8], copies: usize, declared: u16) -> Vec<u8> {
+    let start = last(zip, b"PK\x01\x02");
+    let end = last(zip, b"PK\x05\x06");
+    let directory = zip[start..end].repeat(copies);
+    let mut out = zip[..start].to_vec();
+    out.extend_from_slice(&directory);
+    let mut record = zip[end..].to_vec();
+    record[8..10].copy_from_slice(&declared.to_le_bytes());
+    record[10..12].copy_from_slice(&declared.to_le_bytes());
+    record[12..16].copy_from_slice(&(directory.len() as u32).to_le_bytes());
+    out.extend(record);
+    out
+}

@@ -11,6 +11,7 @@ use tripwarden_core::{Sha256, Timestamp};
 use zip::ZipArchive;
 use zip::result::ZipError;
 
+use crate::directory::check_one_entry;
 use crate::index::{FIELDS_LEN, HashIndex, IndexError, header_fields};
 
 /// Largest accepted list, once uncompressed.
@@ -235,15 +236,14 @@ fn read_source(
     if magic != b"PK\x03\x04" && magic != b"PK\x05\x06" {
         return read_lines(source, limit, sink);
     }
+    check_one_entry(&mut source)?;
+    source.rewind()?;
     let mut archive = ZipArchive::new(source).map_err(|error| match error {
         ZipError::Io(error) => stream_error(error),
         // The directory at the end is missing or does not hold together.
         ZipError::InvalidArchive(_) => ListError::Truncated,
         _ => ListError::NotAList,
     })?;
-    if archive.len() != 1 {
-        return Err(ListError::NotAList);
-    }
     let entry = archive.by_index(0).map_err(|error| match error {
         ZipError::Io(error) => stream_error(error),
         _ => ListError::NotAList,
@@ -254,7 +254,7 @@ fn read_source(
     read_lines(entry, limit, sink)
 }
 
-fn stream_error(error: io::Error) -> ListError {
+pub(crate) fn stream_error(error: io::Error) -> ListError {
     match error.kind() {
         io::ErrorKind::UnexpectedEof => ListError::Truncated,
         io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput => ListError::NotAList,

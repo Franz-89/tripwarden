@@ -40,6 +40,7 @@
 //! # }
 //! ```
 
+mod directory;
 mod index;
 mod list;
 mod update;
