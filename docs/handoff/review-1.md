@@ -35,11 +35,11 @@ Per il secondo agente. Le nove PR sono state unite in una copia con il codice Wi
 
 - [ ] `protocol.rs`: la stessa riga di richiesta al limite di 1 MiB è accettata con `\n` e rifiutata con `\r\n`.
 - [ ] `protocol.rs`: imporre 64 MB come massimo anche se chi chiama passa limiti più alti.
-- [ ] `YaraMatch` non ha un posto per l'autore della regola, richiesto da molte licenze. Il primo agente aggiunge `author: Option<String>` a `tripwarden-core`; quando c'è, compilarlo dai metadati `author`.
+- [ ] `YaraMatch` non ha un posto per l'autore della regola, richiesto da molte licenze. Il campo `author: Option<String>` ora c'è in `tripwarden-core`: compilarlo dai metadati `author`, al massimo 200 caratteri. Nella parte D mostrarlo accanto alla regola, dopo la pulizia.
 
 La soglia di `score` resta 75 per l'osservazione.
 
-## D. Spiegazioni: ramo `explain-findings` (PR 9)
+## D. Spiegazioni: ramo `explain-request` (PR 10)
 
 **Dati personali**
 - [ ] `curl -u a:demo` lascia visibile la password: `a:` sembra un disco. `sshpass -p 1234` la lascia visibile perché sembra una porta. Interpretare le opzioni dei programmi più comuni.
@@ -57,7 +57,7 @@ La soglia di `score` resta 75 per l'osservazione.
 - [ ] `redact.rs`: nomi molto lunghi con parole chiave ripetute fanno rileggere lo stesso testo molte volte. Limitare l'ingresso prima dell'analisi.
 - [ ] `explain.rs`: il riassunto rilegge tutti gli indizi per ogni indizio.
 
-La richiesta all'AI resta l'ultimo passo, come previsto.
+La richiesta all'AI usa gli stessi testi: queste correzioni valgono anche per lei.
 
 ## Scartati
 

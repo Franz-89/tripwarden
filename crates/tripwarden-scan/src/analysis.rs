@@ -80,6 +80,7 @@ fn scan(rules: &Rules, content: &[u8], max_time: Duration) -> Result<Vec<YaraMat
         .map(|rule| YaraMatch {
             rule: rule.identifier().to_owned(),
             weight: weight(rule.metadata()),
+            author: None,
         })
         .collect();
     matches.sort_by(|a, b| b.weight.cmp(&a.weight).then_with(|| a.rule.cmp(&b.rule)));
