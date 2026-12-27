@@ -17,13 +17,14 @@ use tripwarden_core::file::{AnalysisOutcome, FileAnalysis};
 
 use crate::analysis::{MAX_FILE_BYTES, MAX_SCAN_TIME, too_large};
 
-/// Longest request line accepted, without its newline.
+/// Longest request line accepted, without its ending, `\n` or `\r\n`.
 const MAX_LINE_BYTES: u64 = 1 << 20;
 
 /// Limits applied while serving requests.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
-    /// Larger contents are read, dropped and answered as not analyzed.
+    /// Larger contents are read, dropped and answered as not analyzed. Values above
+    /// [`MAX_FILE_BYTES`] count as [`MAX_FILE_BYTES`].
     pub max_file_bytes: u64,
     /// Longest wait for the next complete request.
     pub idle: Duration,
@@ -115,7 +116,8 @@ where
     let (want, wanted) = mpsc::sync_channel(1);
     let (sender, incoming) = mpsc::sync_channel(1);
     let reader_started = Arc::clone(&started);
-    let max_file_bytes = limits.max_file_bytes;
+    // A caller can lower the limit, not raise it: the whole content is held in memory.
+    let max_file_bytes = limits.max_file_bytes.min(MAX_FILE_BYTES);
     let reader = thread::Builder::new().spawn(move || {
         read_requests(input, &wanted, &sender, &reader_started, max_file_bytes);
     });
@@ -231,16 +233,20 @@ fn read_request(input: &mut impl BufRead, started: &AtomicBool, max_file_bytes: 
     started.store(true, Ordering::SeqCst);
 
     let mut line = Vec::new();
-    let mut limited = input.by_ref().take(MAX_LINE_BYTES + 1);
+    // Room for the longest line and its two-byte ending.
+    let mut limited = input.by_ref().take(MAX_LINE_BYTES + 2);
     if limited.read_until(b'\n', &mut line).is_err() {
         return UNREADABLE;
     }
-    if line.pop_if(|byte| *byte == b'\n').is_none() {
-        return Incoming::Bad(if line.len() as u64 > MAX_LINE_BYTES {
-            "the request line is too long"
-        } else {
-            "the request line has no end"
-        });
+    let ended = line.pop_if(|byte| *byte == b'\n').is_some();
+    if ended {
+        line.pop_if(|byte| *byte == b'\r');
+    }
+    if line.len() as u64 > MAX_LINE_BYTES {
+        return Incoming::Bad("the request line is too long");
+    }
+    if !ended {
+        return Incoming::Bad("the request line has no end");
     }
     // The JSON reader would also accept the fields as an array.
     let request = match serde_json::from_slice::<Request>(&line) {
@@ -397,6 +403,26 @@ mod tests {
     }
 
     #[test]
+    fn line_limit_does_not_count_the_line_ending() {
+        for ending in ["\n", "\r\n"] {
+            for over in [0, 1] {
+                let (head, tail) = (r#"{"id":1,"path":""#, r#"","size":0}"#);
+                let length = MAX_LINE_BYTES as usize + over - head.len() - tail.len();
+                let bytes = format!("{head}{}{tail}{ending}", "a".repeat(length));
+                let mut output = Vec::new();
+                let end = serve(Cursor::new(bytes), &mut output, done, limits());
+                let expected = if over == 0 {
+                    End::InputClosed
+                } else {
+                    End::BadRequest("the request line is too long")
+                };
+                assert_eq!(end, expected, "{ending:?}, {over} over");
+                assert_eq!(lines(&output).len(), 1 - over);
+            }
+        }
+    }
+
+    #[test]
     fn contents_over_the_limit_are_dropped() {
         let mut bytes = request(1, "12345");
         bytes.extend(request(2, "1234"));
@@ -410,6 +436,25 @@ mod tests {
         let answers = lines(&output);
         assert_eq!(answers[0]["analysis"]["outcome"]["status"], "not_analyzed");
         assert_eq!(answers[1]["analysis"]["outcome"]["status"], "completed");
+    }
+
+    #[test]
+    fn higher_limits_do_not_raise_the_largest_content() {
+        let size = MAX_FILE_BYTES + 1;
+        let header = format!("{{\"id\":1,\"path\":\"a\",\"size\":{size}}}\n");
+        let input = Cursor::new(header).chain(BufReader::new(io::repeat(0).take(size)));
+        let limits = Limits {
+            max_file_bytes: u64::MAX,
+            // The real idle time: a busy PC can take longer to read all this than the short one.
+            ..Limits::default()
+        };
+        let mut output = Vec::new();
+        let end = serve(input, &mut output, done, limits);
+        assert_eq!(end, End::InputClosed);
+        assert_eq!(
+            lines(&output)[0]["analysis"]["outcome"]["status"],
+            "not_analyzed"
+        );
     }
 
     #[test]
