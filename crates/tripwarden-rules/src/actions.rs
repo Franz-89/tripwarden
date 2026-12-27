@@ -140,26 +140,39 @@ impl RulesEngine {
             })
     }
 
+    /// Whether the ignore list names this rule by file or folder, and the file it would be
+    /// matched against is not fully known yet.
+    pub(crate) fn may_be_ignored_later(&self, entry: &Entry) -> bool {
+        let clue = &entry.clue;
+        self.config.ignored.iter().any(|ignored| {
+            ignored.rule == clue.rule
+                && matches!(
+                    ignored.scope,
+                    IgnoreScope::File { .. } | IgnoreScope::Folder(_)
+                )
+        }) && self
+            .responsible_file(clue)
+            .and_then(|(_, facts)| facts?.sha256)
+            .is_none()
+    }
+
     /// The file the user can ignore for a clue: the program itself, or the one that started it
     /// when the clue is about how a Windows tool is used.
     fn responsible_file<'a>(
         &'a self,
         clue: &'a Clue,
     ) -> Option<(&'a WinPath, Option<&'a FileFacts>)> {
-        let by_parent = match clue.rule {
-            RuleId::UnsignedUnusualFolder
-            | RuleId::YaraMatch
-            | RuleId::SystemNameImitation
-            | RuleId::KnownMalware => false,
-            RuleId::AbusedWindowsTool
-            | RuleId::SuspiciousPowershell
-            | RuleId::DocumentSpawnsInterpreter => true,
+        if matches!(
+            clue.rule,
             RuleId::AutostartUnsigned
-            | RuleId::AutostartHiddenInterpreter
-            | RuleId::DefenderNarrowExclusion
-            | RuleId::DefenderWeakened
-            | RuleId::RecurringDetection => return None,
-        };
+                | RuleId::AutostartHiddenInterpreter
+                | RuleId::DefenderNarrowExclusion
+                | RuleId::DefenderWeakened
+                | RuleId::RecurringDetection
+        ) {
+            return None;
+        }
+        let by_parent = is_about_starter(clue.rule);
         match &clue.subject {
             Subject::Process(key) if by_parent => self.program_file(self.parent_of(*key)?),
             Subject::Process(key) => self.program_file(*key),
@@ -167,6 +180,16 @@ impl RulesEngine {
             _ => None,
         }
     }
+}
+
+/// Rules about how a Windows tool is used, which the user ignores by the program that uses it.
+pub(crate) fn is_about_starter(rule: RuleId) -> bool {
+    matches!(
+        rule,
+        RuleId::AbusedWindowsTool
+            | RuleId::SuspiciousPowershell
+            | RuleId::DocumentSpawnsInterpreter
+    )
 }
 
 fn is_known_malware(clues: &[Clue], subject: &Subject) -> bool {

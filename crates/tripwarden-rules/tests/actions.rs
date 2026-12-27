@@ -1147,3 +1147,63 @@ fn another_antivirus_taking_over_withdraws_enabling_defender() {
     assert_eq!(b.only().id, id);
     assert_eq!(b.actions(), [Action::EnableDefender]);
 }
+
+// ------------------------------------------------------------------------ facts after the clue
+
+#[test]
+fn an_ignored_program_is_recognised_when_its_facts_arrive_late() {
+    for (rule, parent, child, command) in [
+        (SuspiciousPowershell, ROOT, PS, HIDDEN),
+        (DocumentSpawnsInterpreter, WORD, CMD, ""),
+    ] {
+        let mut b = Bench::ignoring(rule, file_scope(parent));
+        let starter = b.start(None, parent, "");
+        b.start(Some(starter), child, command);
+        let id = b.only().id;
+        assert!(!b.actions().is_empty(), "{rule:?}");
+        b.facts(parent, trusted());
+        assert_eq!(b.only().id, id);
+        assert!(b.actions().is_empty(), "{rule:?}: {:#?}", b.actions());
+    }
+
+    // The same for a clue about the program's own file.
+    let mut b = Bench::ignoring(YaraMatch, file_scope(ROOT));
+    b.start(None, ROOT, "");
+    b.yara(ROOT, Weight::Medium);
+    b.facts(ROOT, Unsigned);
+    assert!(b.actions().is_empty(), "{:#?}", b.actions());
+
+    // And for a parent whose start is only reported after its child's.
+    let mut b = Bench::ignoring(SuspiciousPowershell, folder(r"C:\Tools"));
+    let starter = ProcessKey {
+        pid: 9,
+        started: Timestamp(T0),
+    };
+    b.start(Some(starter), PS, HIDDEN);
+    b.send(started(starter, None, path(ROOT), ""));
+    assert!(b.actions().is_empty(), "{:#?}", b.actions());
+}
+
+#[test]
+fn a_clue_found_to_be_ignored_leaves_a_finding_that_has_others() {
+    let mut b = Bench::ignoring(SuspiciousPowershell, file_scope(ROOT));
+    let starter = b.start(None, ROOT, "");
+    let shell = b.start(Some(starter), PS, HIDDEN);
+    b.exclusion(Change::Added, r"C:\", &[shell]);
+    b.facts(ROOT, trusted());
+    assert_eq!(b.rules(), [DefenderWeakened]);
+    expect("rest", &b, High, &[remove_exclusion(r"C:\")]);
+}
+
+#[test]
+fn a_list_replaced_later_does_not_reach_back_when_facts_arrive() {
+    let mut b = Bench::new();
+    let starter = b.run(None, ROOT, trusted());
+    b.start(Some(starter), PS, HIDDEN);
+    b.engine.set_ignored(vec![IgnoreEntry {
+        rule: SuspiciousPowershell,
+        scope: file_scope(ROOT),
+    }]);
+    b.facts(ROOT, Unsigned);
+    assert!(!b.actions().is_empty());
+}

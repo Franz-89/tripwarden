@@ -9,6 +9,7 @@ use tripwarden_core::{
     RuleId, Signature, Subject, Timestamp, Weight, WinPath,
 };
 
+use crate::actions::is_about_starter;
 use crate::definitions::{
     SystemFolders, broad_exclusion, downloads_and_runs, hidden_powershell, is_abused_tool,
     is_document_program, is_interpreter, is_powershell, is_separator_name, is_shell,
@@ -226,6 +227,10 @@ pub(crate) struct Entry {
     chain: Vec<ProcessKey>,
     /// File of the subject, when it can join clues.
     file: Option<WinPath>,
+    /// Raised before enough was known to tell whether the user ignores it.
+    undecided: bool,
+    /// Found to be ignored after it was raised.
+    ignored: bool,
 }
 
 impl Entry {
@@ -245,6 +250,8 @@ impl Entry {
             to: at,
             chain: Vec::new(),
             file: None,
+            undecided: false,
+            ignored: false,
         }
     }
 
@@ -432,6 +439,7 @@ impl RulesEngine {
         }
         self.evaluate_process(key);
         if mentioned_before {
+            self.reconsider_process(key);
             self.evaluate_watched(key);
             self.relink_groups_of(key);
         }
@@ -619,6 +627,7 @@ impl RulesEngine {
             let read_since_start = previous_read.is_some_and(|read| read >= process.at);
             let recent = at.saturating_sub(process.at) <= FACTS_DELAY;
             if process.learn(facts, !read_since_start && recent) {
+                self.reconsider_process(key);
                 self.evaluate_process(key);
                 self.evaluate_watched(key);
                 self.relink_groups_of(key);
@@ -631,7 +640,15 @@ impl RulesEngine {
                 self.relink(group);
             }
         }
-        for group in self.file_groups.get(path).cloned().unwrap_or_default() {
+        let about_file: Vec<u64> = self
+            .file_groups
+            .get(path)
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect();
+        self.reconsider(&about_file, &Subject::File(path.clone()));
+        for group in about_file {
             self.relink(group);
         }
     }
@@ -769,6 +786,7 @@ impl RulesEngine {
         };
         for child in children {
             self.evaluate_process(child);
+            self.reconsider_process(child);
         }
     }
 
@@ -903,7 +921,11 @@ impl RulesEngine {
     }
 
     /// Adds a clue to the finding it belongs to, or to a new one, and returns the id.
-    fn raise(&mut self, entry: Entry, home: Option<u64>) -> u64 {
+    fn raise(&mut self, mut entry: Entry, home: Option<u64>) -> u64 {
+        entry.undecided = self.may_be_ignored_later(&entry);
+        if entry.undecided {
+            self.watch_starter(&entry);
+        }
         let id = home
             .filter(|id| self.groups.contains_key(id))
             .unwrap_or(self.next_id);
@@ -996,6 +1018,57 @@ impl RulesEngine {
             self.mention(key).raised.extend(adopted);
             self.relink(id);
         }
+    }
+
+    /// Has the parent of a process tell its child's clue when more is known about it.
+    fn watch_starter(&mut self, entry: &Entry) {
+        if let Subject::Process(key) = entry.clue.subject
+            && is_about_starter(entry.clue.rule)
+            && let Some(parent) = self.parent_of(key)
+        {
+            let watched = &mut self.mention(parent).watched;
+            if watched.len() < MAX_WATCHED && !watched.contains(&key) {
+                watched.push(key);
+            }
+        }
+    }
+
+    /// Applies the ignore list to clues about `subject` that could not be checked when raised.
+    fn reconsider(&mut self, ids: &[u64], subject: &Subject) {
+        for &id in ids {
+            let count = self.groups.get(&id).map_or(0, |group| group.entries.len());
+            for index in 0..count {
+                let Some(entry) = self
+                    .groups
+                    .get(&id)
+                    .and_then(|group| group.entries.get(index))
+                    .filter(|entry| entry.undecided && entry.clue.subject == *subject)
+                else {
+                    continue;
+                };
+                let ignored = self.is_ignored(entry);
+                let undecided = !ignored && self.may_be_ignored_later(entry);
+                if undecided {
+                    let entry = entry.clone();
+                    self.watch_starter(&entry);
+                }
+                if let Some(group) = self.groups.get_mut(&id) {
+                    group.entries[index].ignored = ignored;
+                    group.entries[index].undecided = undecided;
+                }
+                if ignored {
+                    self.dirty.insert(id);
+                }
+            }
+        }
+    }
+
+    fn reconsider_process(&mut self, key: ProcessKey) {
+        let Some(process) = self.processes.get(&key) else {
+            return;
+        };
+        let ids: Vec<u64> = process.groups.iter().copied().collect();
+        self.reconsider(&ids, &Subject::Process(key));
     }
 
     // --- Groups ---------------------------------------------------------------------------------
@@ -1318,19 +1391,28 @@ impl RulesEngine {
     }
 
     fn finding(&self, id: u64, group: &Group) -> Finding {
-        let mut clues: Vec<Clue> = group
+        // A finding cannot be taken back: one left with only ignored clues keeps them, and
+        // proposes nothing.
+        let all_ignored = group.entries.iter().all(|entry| entry.ignored);
+        let entries: Vec<&Entry> = group
             .entries
             .iter()
-            .map(|entry| entry.clue.clone())
+            .filter(|entry| all_ignored || !entry.ignored)
             .collect();
+        let mut clues: Vec<Clue> = entries.iter().map(|entry| entry.clue.clone()).collect();
         clues.sort_by_key(|clue| clue.at);
-        let programs = self.programs(&group.entries);
-        let files = self.idle_files(&group.entries, &programs);
+        let programs = self.programs(&entries);
+        let files = self.idle_files(&entries, &programs);
         let level = level(&clues);
+        let actions = if all_ignored {
+            Vec::new()
+        } else {
+            self.actions(level, &clues, &programs)
+        };
         Finding {
             id,
             level,
-            actions: self.actions(level, &clues, &programs),
+            actions,
             clues,
             programs,
             files,
@@ -1338,7 +1420,7 @@ impl RulesEngine {
         }
     }
 
-    fn programs(&self, entries: &[Entry]) -> Vec<Program> {
+    fn programs(&self, entries: &[&Entry]) -> Vec<Program> {
         let mut named = BTreeMap::new();
         for suspect in entries.iter().flat_map(|entry| &entry.suspects) {
             named.insert(*suspect, true);
@@ -1370,7 +1452,7 @@ impl RulesEngine {
     }
 
     /// Facts about the files named by clues that none of the listed programs runs.
-    fn idle_files(&self, entries: &[Entry], programs: &[Program]) -> Vec<FileFacts> {
+    fn idle_files(&self, entries: &[&Entry], programs: &[Program]) -> Vec<FileFacts> {
         let mut files: Vec<FileFacts> = Vec::new();
         for entry in entries {
             let path = match &entry.clue.subject {
