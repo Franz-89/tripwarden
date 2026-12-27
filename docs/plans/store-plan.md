@@ -61,7 +61,7 @@ Ramo `store-content`, a partire dal passo 1.
 - [x] Elementi ignorati e inventario
 - [x] Cronologia delle azioni e dati per annullare
 - [x] Limiti: 2.000 segnalazioni, 90 giorni, archivio pieno
-- [ ] Controlli superati e PR aperta
+- [x] Controlli superati e PR aperta
 
 ## Passo 3: riscrittura e interruzioni
 
