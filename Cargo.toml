@@ -3,6 +3,7 @@ members = ["crates/*", "xtask"]
 # The portable crates: plain `cargo test` and `cargo clippy` also work outside Windows.
 default-members = [
     "crates/tripwarden-core",
+    "crates/tripwarden-protocol",
     "crates/tripwarden-replay",
     "crates/tripwarden-scan",
 ]
