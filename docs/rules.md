@@ -30,7 +30,7 @@ I confronti ignorano maiuscole e minuscole. `Windows`, `Program Files`, `Users` 
 | `autostart-hidden-interpreter` | Avvio automatico che lancia un interprete con comando nascosto, scarica ed esegue, o un indirizzo `http` passato a `mshta`, `wscript` o `cscript` |
 | `abused-windows-tool` | Il padre diretto di uno strumento abusato non è firmato |
 | `autostart-unsigned` | Il file di un avvio automatico non è firmato e sta in una cartella scrivibile dall'utente |
-| `suspicious-powershell` | `powershell` o `pwsh` con comando nascosto, oppure scarica ed esegue nella riga di comando o in `ScriptBlock`. Mai per il testo di un avvio automatico, che ha la sua regola |
+| `suspicious-powershell` | `powershell` o `pwsh` con comando nascosto, oppure scarica ed esegue nella riga di comando o in `ScriptBlock`. Mai per il testo di un avvio automatico, che ha la sua regola. **Debole** se c'è solo `-EncodedCommand`, senza finestra nascosta, e il padre ha firma `Trusted`; con firma `Microsoft` o sconosciuta resta media |
 | `yara-match` | Una corrispondenza in `FileAnalysis`, con il peso indicato lì |
 | `unsigned-unusual-folder` | Si avvia un programma non firmato da una cartella insolita |
 | `recurring-detection` | Terzo `DefenderDetection` con la stessa `threat` in 30 giorni |
