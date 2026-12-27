@@ -17,7 +17,7 @@ use tripwarden_core::file::{AnalysisOutcome, FileAnalysis};
 
 use crate::analysis::{MAX_FILE_BYTES, MAX_SCAN_TIME, too_large};
 
-/// Longest request line accepted, without its newline.
+/// Longest request line accepted, without its ending, `\n` or `\r\n`.
 const MAX_LINE_BYTES: u64 = 1 << 20;
 
 /// Limits applied while serving requests.
@@ -231,16 +231,20 @@ fn read_request(input: &mut impl BufRead, started: &AtomicBool, max_file_bytes: 
     started.store(true, Ordering::SeqCst);
 
     let mut line = Vec::new();
-    let mut limited = input.by_ref().take(MAX_LINE_BYTES + 1);
+    // Room for the longest line and its two-byte ending.
+    let mut limited = input.by_ref().take(MAX_LINE_BYTES + 2);
     if limited.read_until(b'\n', &mut line).is_err() {
         return UNREADABLE;
     }
-    if line.pop_if(|byte| *byte == b'\n').is_none() {
-        return Incoming::Bad(if line.len() as u64 > MAX_LINE_BYTES {
-            "the request line is too long"
-        } else {
-            "the request line has no end"
-        });
+    let ended = line.pop_if(|byte| *byte == b'\n').is_some();
+    if ended {
+        line.pop_if(|byte| *byte == b'\r');
+    }
+    if line.len() as u64 > MAX_LINE_BYTES {
+        return Incoming::Bad("the request line is too long");
+    }
+    if !ended {
+        return Incoming::Bad("the request line has no end");
     }
     // The JSON reader would also accept the fields as an array.
     let request = match serde_json::from_slice::<Request>(&line) {
@@ -393,6 +397,26 @@ mod tests {
             assert_eq!(answers[0]["id"], 7);
             assert_eq!(answers[0]["analysis"]["outcome"]["status"], "not_analyzed");
             assert_eq!(answers[0]["analysis"]["outcome"]["reason"], reason);
+        }
+    }
+
+    #[test]
+    fn line_limit_does_not_count_the_line_ending() {
+        for ending in ["\n", "\r\n"] {
+            for over in [0, 1] {
+                let (head, tail) = (r#"{"id":1,"path":""#, r#"","size":0}"#);
+                let length = MAX_LINE_BYTES as usize + over - head.len() - tail.len();
+                let bytes = format!("{head}{}{tail}{ending}", "a".repeat(length));
+                let mut output = Vec::new();
+                let end = serve(Cursor::new(bytes), &mut output, done, limits());
+                let expected = if over == 0 {
+                    End::InputClosed
+                } else {
+                    End::BadRequest("the request line is too long")
+                };
+                assert_eq!(end, expected, "{ending:?}, {over} over");
+                assert_eq!(lines(&output).len(), 1 - over);
+            }
         }
     }
 
