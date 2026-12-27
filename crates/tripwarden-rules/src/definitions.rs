@@ -48,6 +48,12 @@ fn is_inside(path: &WinPath, folder: &str) -> bool {
     below(path, folder).is_some_and(|rest| !rest.is_empty())
 }
 
+/// Whether `path` contains `..`: what it names depends on the disk, so it is never taken to be
+/// inside the folders that make a program trusted.
+pub(crate) fn has_parent_step(path: &WinPath) -> bool {
+    components(&path.text).any(|part| part == "..")
+}
+
 /// Whether the folders in `parts` are exactly `names`.
 fn same_parts(parts: &[&str], names: &[&str]) -> bool {
     parts.len() == names.len()
@@ -119,21 +125,29 @@ pub(crate) fn is_powershell(name: &str) -> bool {
 }
 
 impl SystemFolders {
-    /// Inside the Windows folder, `Windows\Temp` included.
-    pub(crate) fn in_windows(&self, path: &WinPath) -> bool {
-        is_inside(path, &self.windows)
+    /// Components of `path` below the Windows folder, `None` when it cannot be said to be there.
+    fn below_windows<'a>(&self, path: &'a WinPath) -> Option<Vec<&'a str>> {
+        (!has_parent_step(path))
+            .then(|| below(path, &self.windows))
+            .flatten()
+    }
+
+    /// Whether the path could name a part of Windows, which is never quarantined or stopped.
+    pub(crate) fn may_be_in_windows(&self, path: &WinPath) -> bool {
+        has_parent_step(path) || is_inside(path, &self.windows)
     }
 
     /// Inside the Windows folder but not inside `Windows\Temp`, which anyone can write to.
     pub(crate) fn in_protected_windows(&self, path: &WinPath) -> bool {
-        below(path, &self.windows).is_some_and(|rest| {
+        self.below_windows(path).is_some_and(|rest| {
             !rest.is_empty() && !(rest.len() > 1 && rest[0].eq_ignore_ascii_case("Temp"))
         })
     }
 
     pub(crate) fn is_user_writable(&self, path: &WinPath) -> bool {
-        !self.in_protected_windows(path)
-            && !self.program_files.iter().any(|dir| is_inside(path, dir))
+        let in_program_files =
+            !has_parent_step(path) && self.program_files.iter().any(|dir| is_inside(path, dir));
+        !self.in_protected_windows(path) && !in_program_files
     }
 
     /// Whether the program lies inside a folder that programs do not normally run from.
@@ -155,7 +169,8 @@ impl SystemFolders {
         {
             return true;
         }
-        if below(path, &self.windows)
+        if self
+            .below_windows(path)
             .is_some_and(|rest| rest.len() > 1 && rest[0].eq_ignore_ascii_case("Temp"))
         {
             return true;
@@ -540,7 +555,7 @@ mod tests {
             (r"D:\Windows\a.exe", false, false, true),
         ] {
             let path = path(text);
-            assert_eq!(folders.in_windows(&path), windows, "{text}");
+            assert_eq!(folders.may_be_in_windows(&path), windows, "{text}");
             assert_eq!(folders.in_protected_windows(&path), protected, "{text}");
             assert_eq!(folders.is_user_writable(&path), writable, "{text}");
         }

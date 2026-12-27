@@ -1089,3 +1089,45 @@ fn a_new_ignore_list_applies_to_later_clues_only() {
         [YaraMatch, UnsignedUnusualFolder, UnsignedUnusualFolder]
     );
 }
+
+// ------------------------------------------------------------------------------- unresolved paths
+
+#[test]
+fn a_path_with_dot_dot_is_never_inside_windows_or_program_files() {
+    // Could name anything, so it is neither trusted as a Windows file...
+    let mut b = Bench::new();
+    let fake = r"C:\Windows\..\Tools\svchost.exe";
+    b.run(None, fake, Unsigned);
+    assert_eq!(b.rules(), [SystemNameImitation]);
+
+    let mut b = Bench::new();
+    let tool = r"C:\Program Files\..\Tools\a.exe";
+    b.facts(tool, Unsigned);
+    b.autostart(Change::Added, &entry("n", tool, tool));
+    assert_eq!(b.rules(), [AutostartUnsigned]);
+
+    // ...nor moved away, since it could just as well be one.
+    for file in [
+        r"C:\Windows\..\Tools\a.exe",
+        r"C:\Tools\..\Windows\a.exe",
+        "c:/tools/../windows/a.exe",
+    ] {
+        let mut b = Bench::new();
+        let process = b.run(None, file, Unsigned);
+        b.known(file);
+        expect(file, &b, High, &[kill(process)]);
+    }
+
+    let mut b = Bench::new();
+    let critical = r"C:\Users\..\Windows\System32\lsass.exe";
+    b.run(None, critical, Unsigned);
+    assert!(!b.rules().is_empty());
+    assert!(b.actions().is_empty(), "{:#?}", b.actions());
+
+    // An ignored folder does not cover a path that may lead out of it.
+    let mut b = Bench::ignoring(YaraMatch, folder(r"C:\Tools"));
+    let escaping = r"C:\Tools\..\Other\a.exe";
+    b.run(None, escaping, trusted());
+    b.yara(escaping, Weight::Medium);
+    assert_eq!(b.rules(), [YaraMatch]);
+}

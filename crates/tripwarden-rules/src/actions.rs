@@ -5,7 +5,9 @@ use tripwarden_core::{
     Subject, Weight, WinPath,
 };
 
-use crate::definitions::{is_abused_tool, is_critical_process, is_interpreter, program_name};
+use crate::definitions::{
+    has_parent_step, is_abused_tool, is_critical_process, is_interpreter, program_name,
+};
 use crate::engine::{Entry, RulesEngine, Setting, is_unsigned, signature};
 
 impl RulesEngine {
@@ -41,7 +43,7 @@ impl RulesEngine {
             let name = program_name(image);
             if (unwanted || is_interpreter(name) || is_abused_tool(name))
                 && self.is_alive(program.process)
-                && !(is_critical_process(name) && self.config.folders.in_windows(image))
+                && !(is_critical_process(name) && self.config.folders.may_be_in_windows(image))
             {
                 terminate.push(Action::TerminateProcess(program.process));
             }
@@ -98,7 +100,7 @@ impl RulesEngine {
         let signature = facts.signature.as_ref()?;
         let allowed = *signature != Signature::Microsoft
             && !facts.path.lossy
-            && !self.config.folders.in_windows(&facts.path);
+            && !self.config.folders.may_be_in_windows(&facts.path);
         allowed.then_some(Action::Quarantine {
             path: facts.path.clone(),
             sha256: facts.sha256?,
@@ -130,9 +132,9 @@ impl RulesEngine {
                 }
                 (IgnoreScope::Folder(folder), _) => {
                     clue.weight < Weight::Strong
-                        && self
-                            .responsible_file(clue)
-                            .is_some_and(|(image, _)| image.starts_with_folder(&folder.text))
+                        && self.responsible_file(clue).is_some_and(|(image, _)| {
+                            !has_parent_step(image) && image.starts_with_folder(&folder.text)
+                        })
                 }
                 _ => false,
             })
