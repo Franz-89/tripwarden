@@ -48,7 +48,7 @@ Ramo `store-file`.
 - [x] Riga: scrittura, lettura, limite, danni
 - [x] Intestazione con versione, creazione, file vuoto, versione più recente
 - [x] Recupero: riga finale incompleta, riga rovinata nel mezzo, più generazioni
-- [ ] Controlli superati e PR aperta
+- [x] Controlli superati e PR aperta
 
 ## Passo 2: contenuto
 
