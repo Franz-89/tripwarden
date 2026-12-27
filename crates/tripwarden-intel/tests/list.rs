@@ -337,3 +337,15 @@ fn a_missing_folder_is_an_io_error() {
     let error = build_index(Cursor::new(text(0..1)), &missing, CREATED).unwrap_err();
     assert!(matches!(error, ListError::Io(_)));
 }
+
+#[test]
+fn a_list_crowding_one_part_of_the_range_is_rejected() {
+    // Numbers this small all start with the same bits.
+    let numbers = |count: u32| -> String { (0..count).map(|i| format!("{i:064x}\n")).collect() };
+    assert_eq!(
+        build(&Folder::new(), numbers(1 << 17)).unwrap().count,
+        1 << 17
+    );
+    let error = rejected(numbers((1 << 17) + 1));
+    assert!(matches!(error, ListError::Unbalanced), "{error:?}");
+}

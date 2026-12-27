@@ -21,6 +21,10 @@ const MAX_LINE_BYTES: usize = 256;
 /// Temporary files the hashes are split into, by their top 6 bits, so that each can be sorted in
 /// memory on its own.
 const PARTITIONS: usize = 64;
+/// Most hashes, repeated ones included, sorted in memory at once: 4 MiB, which bounds the memory
+/// taken by building. Digests spread evenly, so even the longest list accepted puts about 129,000 in
+/// each partition; only a list made to crowd one range passes this.
+const MAX_PARTITION_HASHES: u64 = 1 << 17;
 
 /// The outcome of a successful [`build_index`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +53,8 @@ pub enum ListError {
     },
     /// Larger than 512 MiB once uncompressed.
     TooLarge,
+    /// More hashes share a part of the range than digests ever do.
+    Unbalanced,
     /// Some other content, a damaged zip, or a zip without exactly one file.
     NotAList,
 }
@@ -64,6 +70,9 @@ impl fmt::Display for ListError {
                 "the hash list has too many invalid lines ({invalid} invalid, {valid} valid)"
             ),
             Self::TooLarge => f.write_str("the hash list is too large"),
+            Self::Unbalanced => {
+                f.write_str("the hash list is not one of digests: too many are alike")
+            }
             Self::NotAList => f.write_str("not a hash list"),
         }
     }
@@ -152,7 +161,12 @@ pub(crate) fn prepare_index(
 
     let mut count = 0;
     for path in &temporary.0 {
-        let mut hashes = fs::read(path)?.as_chunks::<32>().0.to_vec();
+        let held = fs::metadata(path)?.len() / 32;
+        if held > MAX_PARTITION_HASHES {
+            return Err(ListError::Unbalanced);
+        }
+        let mut hashes = vec![[0; 32]; held as usize];
+        File::open(path)?.read_exact(hashes.as_flattened_mut())?;
         hashes.sort_unstable();
         hashes.dedup();
         count += hashes.len() as u64;

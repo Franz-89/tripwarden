@@ -145,3 +145,36 @@ fn a_zip_with_many_entries_is_refused_before_they_are_loaded() {
     assert!(result.is_err());
     assert!(peak <= MB);
 }
+
+/// Real digests spread evenly. A list crowding one part of the range is made on purpose, and must
+/// not decide how much memory building takes.
+#[test]
+#[ignore = "builds from 2,000,000 lines; run in release"]
+fn a_crowded_list_does_not_decide_the_memory_taken() {
+    let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+    let folder = Folder::new();
+    let list = folder.path().join("list.txt");
+    let mut out = BufWriter::new(File::create(&list).unwrap());
+    for i in 0..HASHES {
+        writeln!(out, "{i:064x}").unwrap();
+    }
+    out.flush().unwrap();
+
+    let before = mark();
+    let result = build_index(File::open(&list).unwrap(), folder.path(), Timestamp(0));
+    let peak = peak_since(before);
+    println!("crowded list: peak {peak} bytes, {result:?}");
+    assert!(result.is_err());
+    assert!(peak <= 5 * MB);
+    assert_eq!(folder.files(), ["list.txt"]);
+
+    // The most that building ever holds: one part of the range as full as it may be.
+    let most = 1 << 17;
+    let text: String = (0..most).map(|i| format!("{i:064x}\n")).collect();
+    let before = mark();
+    let built = build_index(std::io::Cursor::new(&text), folder.path(), Timestamp(0)).unwrap();
+    let peak = peak_since(before);
+    println!("fullest part: peak {peak} bytes");
+    assert_eq!(built.count, most);
+    assert!(peak <= 5 * MB);
+}
