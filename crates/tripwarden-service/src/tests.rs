@@ -14,14 +14,14 @@ use tripwarden_store::{MAX_FINDINGS, State, Store};
 use crate::archive::MAX_UNSAVED;
 use crate::{CheckProgress, Core, CoreConfig, OpenError, Output};
 
-const SECOND: i64 = 1_000;
-const DAY: i64 = 86_400 * SECOND;
+pub(crate) const SECOND: i64 = 1_000;
+pub(crate) const DAY: i64 = 86_400 * SECOND;
 
-fn at(seconds: i64) -> Timestamp {
+pub(crate) fn at(seconds: i64) -> Timestamp {
     Timestamp(1_800_000_000_000 + seconds * SECOND)
 }
 
-fn config(dir: &Path) -> CoreConfig {
+pub(crate) fn config(dir: &Path) -> CoreConfig {
     CoreConfig {
         dir: dir.to_owned(),
         folders: SystemFolders::default(),
@@ -29,11 +29,11 @@ fn config(dir: &Path) -> CoreConfig {
     }
 }
 
-fn open(dir: &Path, now: Timestamp) -> Core {
+pub(crate) fn open(dir: &Path, now: Timestamp) -> Core {
     Core::open(config(dir), now).unwrap().0
 }
 
-fn exclusion(change: Change, value: &str) -> EventKind {
+pub(crate) fn exclusion(change: Change, value: &str) -> EventKind {
     EventKind::DefenderExclusion {
         change,
         kind: ExclusionKind::Path,
@@ -43,7 +43,7 @@ fn exclusion(change: Change, value: &str) -> EventKind {
 }
 
 /// An autostart entry that hides what it runs: a clue by itself.
-fn autostart(change: Change, name: &str) -> EventKind {
+pub(crate) fn autostart(change: Change, name: &str) -> EventKind {
     EventKind::Autostart {
         change,
         entry: AutostartEntry {
@@ -57,7 +57,7 @@ fn autostart(change: Change, name: &str) -> EventKind {
     }
 }
 
-fn process(pid: u32) -> ProcessKey {
+pub(crate) fn process(pid: u32) -> ProcessKey {
     ProcessKey {
         pid,
         started: at(0),
@@ -65,7 +65,7 @@ fn process(pid: u32) -> ProcessKey {
 }
 
 /// A PowerShell with a hidden window: one medium clue.
-fn hidden_powershell(pid: u32) -> EventKind {
+pub(crate) fn hidden_powershell(pid: u32) -> EventKind {
     EventKind::ProcessStarted {
         process: process(pid),
         parent: None,
@@ -77,7 +77,7 @@ fn hidden_powershell(pid: u32) -> EventKind {
 }
 
 /// An unsigned program in a temporary folder.
-fn unsigned(pid: u32, name: &str, content: u8) -> [EventKind; 2] {
+pub(crate) fn unsigned(pid: u32, name: &str, content: u8) -> [EventKind; 2] {
     let path = WinPath::new(format!(r"C:\Users\user\AppData\Local\Temp\{name}"));
     [
         EventKind::ProcessStarted {
@@ -98,11 +98,11 @@ fn unsigned(pid: u32, name: &str, content: u8) -> [EventKind; 2] {
     ]
 }
 
-fn see(core: &mut Core, now: Timestamp, kind: EventKind) -> Vec<Output> {
+pub(crate) fn see(core: &mut Core, now: Timestamp, kind: EventKind) -> Vec<Output> {
     core.observe(&Event { at: now, kind }, now)
 }
 
-fn notified(outputs: &[Output]) -> Vec<(u64, Level)> {
+pub(crate) fn notified(outputs: &[Output]) -> Vec<(u64, Level)> {
     outputs
         .iter()
         .filter_map(|output| match output {
@@ -112,7 +112,7 @@ fn notified(outputs: &[Output]) -> Vec<(u64, Level)> {
         .collect()
 }
 
-fn news(outputs: &[Output]) -> Vec<&FindingSummary> {
+pub(crate) fn news(outputs: &[Output]) -> Vec<&FindingSummary> {
     outputs
         .iter()
         .filter_map(|output| match output {
@@ -122,7 +122,7 @@ fn news(outputs: &[Output]) -> Vec<&FindingSummary> {
         .collect()
 }
 
-fn statuses(outputs: &[Output]) -> Vec<&Status> {
+pub(crate) fn statuses(outputs: &[Output]) -> Vec<&Status> {
     outputs
         .iter()
         .filter_map(|output| match output {
@@ -132,7 +132,7 @@ fn statuses(outputs: &[Output]) -> Vec<&Status> {
         .collect()
 }
 
-fn asked(outputs: &[Output]) -> Vec<&str> {
+pub(crate) fn asked(outputs: &[Output]) -> Vec<&str> {
     outputs
         .iter()
         .filter_map(|output| match output {
@@ -143,7 +143,7 @@ fn asked(outputs: &[Output]) -> Vec<&str> {
 }
 
 /// What the store holds, by id: state and content.
-fn stored(dir: &Path) -> Vec<(State, tripwarden_core::Finding)> {
+pub(crate) fn stored(dir: &Path) -> Vec<(State, tripwarden_core::Finding)> {
     let (store, _) = Store::open(dir, at(0)).unwrap();
     let mut all: Vec<_> = store
         .findings(None, usize::MAX)
@@ -159,7 +159,7 @@ fn stored(dir: &Path) -> Vec<(State, tripwarden_core::Finding)> {
     all
 }
 
-fn ids_in(dir: &Path, state: State) -> Vec<u64> {
+pub(crate) fn ids_in(dir: &Path, state: State) -> Vec<u64> {
     stored(dir)
         .iter()
         .filter(|(other, _)| *other == state)
@@ -347,7 +347,7 @@ fn what_was_resolved_stays_so_until_it_comes_back() {
     see(&mut core, at(1), exclusion(Change::Added, r"C:\"));
     core.inventory_read();
     let mut out = Vec::new();
-    assert!(core.set_state(1, State::Resolved, at(2), &mut out));
+    core.set_state(1, State::Resolved, at(2), &mut out).unwrap();
     assert_eq!(news(&out).len(), 1);
     // The collector sees it go: the action is no longer proposed, and nothing reopens.
     let outputs = see(&mut core, at(3), exclusion(Change::Removed, r"C:\"));
@@ -362,7 +362,8 @@ fn what_was_resolved_stays_so_until_it_comes_back() {
     assert_eq!(notified(&outputs), [(1, Level::High)]);
 
     // The same while the service was off.
-    core.set_state(1, State::Resolved, at(101), &mut out);
+    core.set_state(1, State::Resolved, at(101), &mut out)
+        .unwrap();
     see(&mut core, at(102), exclusion(Change::Removed, r"C:\"));
     assert!(core.close(at(103)));
     let mut core = open(dir.path(), at(200));
@@ -391,7 +392,7 @@ fn a_closed_finding_found_again_from_history_stays_closed() {
         };
         let mut core = open(dir.path(), at(10));
         assert_eq!(notified(&history(&mut core, at(10), "Demo")).len(), 1);
-        core.set_state(1, state, at(11), &mut Vec::new());
+        core.set_state(1, state, at(11), &mut Vec::new()).unwrap();
         assert!(core.close(at(12)));
 
         let mut core = open(dir.path(), at(100));
@@ -430,7 +431,7 @@ fn a_closed_finding_whose_level_rises_is_open_again() {
             let mut core = open(dir.path(), at(0));
             let mut out = Vec::new();
             core.accept(finding(1, Level::Info, Weight::Weak), at(0), &mut out);
-            core.set_state(1, state, at(1), &mut out);
+            core.set_state(1, state, at(1), &mut out).unwrap();
             assert_eq!(notified(&out), []);
             if restarted {
                 assert!(core.close(at(2)));

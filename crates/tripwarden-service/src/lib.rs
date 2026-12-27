@@ -1,8 +1,8 @@
 //! The core of the Tripwarden service: what the rules find is saved, compared with what is
 //! already known and told to the user.
 //!
-//! [`Core`] is used by one thread. It never touches the system: what must be done outside comes
-//! back as a list of [`Output`].
+//! [`Core`] is used by one thread. What must be done outside comes back as a list of [`Output`];
+//! what a program asks of the service is answered by [`Core::handle`].
 //!
 //! ```
 //! use tripwarden_core::{Event, EventKind, ExclusionKind, Change, Timestamp};
@@ -39,10 +39,14 @@ mod archive;
 mod clock;
 mod core;
 mod findings;
+mod ignore;
 mod inventory;
 mod notify;
+mod requests;
 
 pub use core::{CheckProgress, Core, CoreConfig, OpenError, Output};
 
+#[cfg(test)]
+mod request_tests;
 #[cfg(test)]
 mod tests;

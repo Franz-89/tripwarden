@@ -5,8 +5,10 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use tripwarden_core::{Finding, Timestamp};
-use tripwarden_store::{Error, FindingEntry, Inventory, Problem, State, Store, StoredFinding};
+use tripwarden_core::{Finding, IgnoreEntry, Timestamp};
+use tripwarden_store::{
+    Error, FindingEntry, Ignored, Inventory, Problem, Settings, State, Store, StoredFinding,
+};
 
 use crate::clock::Timer;
 
@@ -221,6 +223,22 @@ impl Archive {
             .map_or(Ok(None), |store| store.finding(id))
     }
 
+    /// Every finding, saved or not, last changed first.
+    pub fn findings(&self) -> Vec<FindingEntry> {
+        let mut all: Vec<_> = self
+            .unsaved
+            .values()
+            .map(|unsaved| unsaved.stored.entry)
+            .collect();
+        // Their revisions are above those of the store.
+        all.sort_unstable_by_key(|entry| Reverse(entry.revision));
+        if let Some(store) = &self.store {
+            let saved = store.findings(None, usize::MAX);
+            all.extend(saved.iter().filter(|entry| !self.is_unsaved(entry.id)));
+        }
+        all
+    }
+
     pub fn is_unsaved(&self, id: u64) -> bool {
         self.unsaved.contains_key(&id)
     }
@@ -228,6 +246,37 @@ impl Archive {
     /// Another finding has taken the place of this one: there is no need to save it any more.
     pub fn drop_unsaved(&mut self, id: u64) {
         self.unsaved.remove(&id);
+    }
+
+    /// In the order they were added; none while there is no store.
+    pub fn ignored(&self) -> &[Ignored] {
+        self.store.as_ref().map_or(&[], Store::ignored)
+    }
+
+    /// The item is on the disk when this succeeds.
+    pub fn add_ignored(&mut self, entry: IgnoreEntry, now: Timestamp) -> Result<(), Error> {
+        self.write(|store| store.add_ignored(entry, now))?;
+        self.sync()
+    }
+
+    /// The item is gone from the disk when this succeeds.
+    pub fn remove_ignored(&mut self, number: u64) -> Result<(), Error> {
+        self.write(|store| store.remove_ignored(number))?;
+        self.sync()
+    }
+
+    /// The settings are on the disk when this succeeds.
+    pub fn save_settings(&mut self, settings: Settings) -> Result<(), Error> {
+        self.write(|store| store.save_settings(settings))?;
+        self.sync()
+    }
+
+    fn sync(&mut self) -> Result<(), Error> {
+        if self.flush() {
+            Ok(())
+        } else {
+            Err(Error::Broken)
+        }
     }
 
     pub fn save_inventory(&mut self, inventory: Inventory) -> Result<(), Error> {

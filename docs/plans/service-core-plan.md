@@ -68,7 +68,10 @@
 - Valori predefiniti: sola osservazione attiva, regole YARA attive, registrazione completa degli script ed elenchi di impronte spenti.
 - **Impostazioni nell'archivio:** riga nuova `settings`. I file esistenti non l'hanno e si aprono come prima. Se si perde, tornano i valori predefiniti, cioè la sola osservazione.
 - Impostazioni ed elementi ignorati sono sul disco prima della risposta.
+- Se il disco non conferma il salvataggio la richiesta fallisce e in memoria non cambia nulla. Quando l'archivio si riapre vale ciò che è rimasto sul disco: può contenere anche la modifica data per fallita, e in quel caso `SettingsChanged` e gli elenchi lo dicono.
 - **Ignorare:** da segnalazione e indizio si ricava l'elemento con la tabella di `docs/rules.md`. Niente cartella per gli indizi forti, né la radice di un disco. Se tutti gli indizi sono ignorati la segnalazione diventa ignorata; togliendo l'elemento torna aperta.
+- Una segnalazione con tutti gli indizi ignorati resta ignorata anche se le regole propongono ancora azioni: l'utente ha già deciso. Torna aperta con un indizio diverso.
+- Togliendo un elemento, prima si riaprono le segnalazioni e poi si elimina la voce: se qualcosa fallisce a metà, ripetere la richiesta completa il lavoro. Si può ignorare anche una segnalazione non ancora salvata.
 
 **Azioni**
 - Ordine dei controlli: sola osservazione, segnalazione esistente, revisione, stato aperto, posizioni valide, archivio.
@@ -100,11 +103,11 @@ Ramo `service-findings`.
 
 Ramo `service-requests`, a partire dal passo 1.
 
-- [ ] Riga delle impostazioni nell'archivio, con riscrittura e interruzioni
-- [ ] Ogni richiesta con entrambi i ruoli
-- [ ] Elenchi a pagine, anche con segnalazioni non salvate
-- [ ] Ignorare e non ignorare più, con la stessa interpretazione del motore
-- [ ] Impostazioni e `Controlla ora`
+- [x] Riga delle impostazioni nell'archivio, con riscrittura e interruzioni
+- [x] Ogni richiesta con entrambi i ruoli
+- [x] Elenchi a pagine, anche con segnalazioni non salvate
+- [x] Ignorare e non ignorare più, con la stessa interpretazione del motore
+- [x] Impostazioni e `Controlla ora`
 - [ ] Controlli superati e PR aperta
 
 ## Passo 3: azioni, annullamento e quarantena

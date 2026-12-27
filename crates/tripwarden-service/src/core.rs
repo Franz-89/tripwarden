@@ -78,6 +78,13 @@ pub enum Output {
     /// Analyse a file and give the result to [`Core::analyzed`], also when it could not be
     /// analysed: the next file is asked for only then.
     Analyze { path: WinPath },
+    /// Begin a full check of the PC and follow it with [`Core::check`]; when it cannot begin,
+    /// say that it stopped.
+    StartCheck,
+    /// End the check under way, then say that it stopped.
+    StopCheck,
+    /// End the service.
+    StopProtection,
     /// Apply these settings.
     SettingsChanged(Settings),
 }
@@ -102,7 +109,9 @@ pub struct Core {
     pub(crate) inventory: inventory::Inventory,
     pub(crate) notifier: Notifier,
     pub(crate) analyses: Analyses,
-    settings: Settings,
+    pub(crate) settings: Settings,
+    /// The end of the service was asked for.
+    pub(crate) stopping: bool,
     /// Parts that the caller says have failed.
     failed: Vec<Part>,
     lost: u64,
@@ -144,6 +153,7 @@ impl Core {
             notifier: Notifier::default(),
             analyses: Analyses::default(),
             settings: DEFAULTS,
+            stopping: false,
             failed: Vec::new(),
             lost: 0,
             lost_before: 0,
@@ -180,9 +190,16 @@ impl Core {
                     .add_earlier(&stored.finding, entry.state, entry.changed);
             }
         }
-        let ignored = store.ignored().iter().map(|item| item.entry.clone());
-        self.engine.set_ignored(ignored.collect());
         self.inventory.load(store.inventory().unwrap_or_default());
+        self.settings = store.settings().map_or(DEFAULTS, from_store);
+        self.apply_ignored();
+    }
+
+    /// Makes the rules follow the list of ignored items.
+    pub(crate) fn apply_ignored(&mut self) {
+        let ignored = self.archive.ignored().iter();
+        self.engine
+            .set_ignored(ignored.map(|item| item.entry.clone()).collect());
     }
 
     /// The autostart entries and exclusions known so far, for a collector that can tell by
@@ -286,7 +303,7 @@ impl Core {
         match progress {
             CheckProgress::Running { done, total } => {
                 if self.check.is_none() {
-                    self.lost_before = self.lost;
+                    self.begin_check();
                 }
                 if self.check != Some((done, total)) {
                     self.check = Some((done, total));
@@ -305,13 +322,26 @@ impl Core {
         out
     }
 
+    pub(crate) fn is_checking(&self) -> bool {
+        self.check.is_some()
+    }
+
+    pub(crate) fn begin_check(&mut self) {
+        self.check = Some((0, 0));
+        self.lost_before = self.lost;
+    }
+
     /// What does not depend on events; to be called about once a second.
     pub fn tick(&mut self, now: Timestamp) -> Vec<Output> {
         let mut out = self.notifier.tick(now);
         if self.archive.is_due(now) {
             if self.archive.recover(now) {
+                let before = self.settings;
                 self.load();
                 self.inventory.save_again();
+                if self.settings != before {
+                    out.push(Output::SettingsChanged(self.settings));
+                }
             }
             self.save_waiting(now, &mut out);
         }
@@ -353,7 +383,7 @@ impl Core {
         };
         let (open_review, open_high) = self.findings.open();
         Status {
-            protecting: !self.failed.contains(&Part::Collector),
+            protecting: !self.stopping && !self.failed.contains(&Part::Collector),
             check_running: self.check.is_some(),
             open_review,
             open_high,
@@ -369,5 +399,35 @@ impl Core {
             self.told = status.clone();
             out.push(Output::News(News::Status(status)));
         }
+    }
+}
+
+fn from_store(settings: tripwarden_store::Settings) -> Settings {
+    let tripwarden_store::Settings {
+        observe_only,
+        full_script_logging,
+        hash_lists,
+        yara_rules,
+    } = settings;
+    Settings {
+        observe_only,
+        full_script_logging,
+        hash_lists,
+        yara_rules,
+    }
+}
+
+pub(crate) fn to_store(settings: Settings) -> tripwarden_store::Settings {
+    let Settings {
+        observe_only,
+        full_script_logging,
+        hash_lists,
+        yara_rules,
+    } = settings;
+    tripwarden_store::Settings {
+        observe_only,
+        full_script_logging,
+        hash_lists,
+        yara_rules,
     }
 }
