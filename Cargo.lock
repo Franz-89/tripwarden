@@ -2180,6 +2180,7 @@ dependencies = [
 name = "tripwarden-scan"
 version = "0.1.0"
 dependencies = [
+ "chacha20",
  "serde",
  "serde_json",
  "sha2 0.11.3",

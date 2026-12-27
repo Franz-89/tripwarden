@@ -170,6 +170,23 @@ fn compiling_reports_the_rules_kept_and_rejected() {
 }
 
 #[test]
+fn rules_can_come_from_standard_input() {
+    let dir = Dir::new();
+    let target = dir.file("rules.bin");
+    let args: [&OsStr; 4] = [
+        "--compile".as_ref(),
+        "-".as_ref(),
+        "--output".as_ref(),
+        target.as_os_str(),
+    ];
+    let output = run(&args, RULES.as_bytes().to_vec());
+    assert_eq!(output.code, Some(0), "{}", output.stderr);
+    assert_eq!(output.answers()[0]["rules"], 2);
+    let output = dir.scan(request(1, "a", b"inert.invalid"));
+    assert_eq!(matched(&output.answers()[0]), ["marker"]);
+}
+
+#[test]
 fn failed_compilation_leaves_the_previous_rules() {
     let dir = prepared();
     let previous = fs::read(dir.file("rules.bin")).unwrap();

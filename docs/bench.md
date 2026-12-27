@@ -63,6 +63,24 @@ Nelle prove da un minuto la CPU era tra il 2% e il 3%: quasi tutta serve a calco
 - Il nome della minaccia è nel testo stampato, riga `Threat`.
 - Da verificare: se il codice 2 indichi anche altri errori. Il codice va quindi letto insieme al testo.
 
+## Analisi con le regole YARA Forge
+
+Pacchetto `core` del 2026-12-27, 5.091 regole, tutte valide. Programma `tripwarden-scan` di rilascio, 2026-12-27:
+
+| Misura | Risultato |
+|---|---:|
+| Compilazione, una volta per aggiornamento | 2-3 s, 170 MB |
+| File compilato | 8,1 MB |
+| Avvio con la prima risposta | 0,65 s, 69 MB |
+| Memoria privata massima durante l'analisi (limite 300 MB) | 126 MB |
+| Durata per file: mediana, 99%, massima (limite 10 s) | 6 ms, 205 ms, 851 ms |
+| Velocità | 41 MB/s |
+| Programmi e librerie già installati con una corrispondenza | 0 su 2.096 |
+
+- L'analizzatore si avvia solo quando serve e si chiude dopo 30 s: a riposo non pesa.
+- Il campione viene da un solo PC. Che le regole scattino è verificato: sul testo delle regole stesse ne corrispondono 409.
+- **Defender scambia le regole compilate per malware** (`Trojan:JS/Webshell`), perché contengono le stringhe cercate. Per questo il file è cifrato e il testo scaricato va passato a `--compile -` dallo standard input, senza salvarlo. Con il file cifrato Defender non ha segnalato nulla.
+
 ## Percorso dei programmi brevi
 
 Con la sola sessione del kernel, il percorso mancava nel 75% degli avvii, sempre per programmi già terminati. Unendo la fonte `Microsoft-Windows-Kernel-Process`, su 60 s con 100 programmi lampo non è mancato mai.

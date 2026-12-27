@@ -1,9 +1,15 @@
 //! Rule compilation, and the file format of compiled rules.
+//!
+//! Rules quote the malware they look for, so an antivirus takes a file that holds them for that
+//! malware. The payload is therefore encrypted, with its own digest in the header as the key:
+//! that makes it inert, and is neither a secret nor a protection against changes.
 
 use std::fmt;
 use std::io::{self, Write};
 use std::panic::catch_unwind;
 
+use chacha20::ChaCha20;
+use chacha20::cipher::{KeyIvInit, StreamCipher};
 use sha2::{Digest, Sha256};
 
 /// Most messages kept for rejected rules.
@@ -12,7 +18,7 @@ const MAX_REJECTED: usize = 100;
 const MAX_REJECTED_CHARS: usize = 500;
 
 const MAGIC: &[u8; 8] = b"TWRULES\0";
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
 
 /// Compiled rules, ready for analysis.
 pub struct Rules(pub(crate) yara_x::Rules);
@@ -54,6 +60,12 @@ impl fmt::Display for LoadError {
 
 impl std::error::Error for LoadError {}
 
+/// Encrypts or decrypts a payload with its digest. The nonce is fixed because another payload has
+/// another key.
+fn apply_cipher(digest: [u8; 32], payload: &mut [u8]) {
+    ChaCha20::new(&digest.into(), &[0; 12].into()).apply_keystream(payload);
+}
+
 /// Compiles rule texts. A rule that does not compile is left out and reported; the others are
 /// kept. An unterminated string also loses whatever follows it in the same text.
 ///
@@ -90,10 +102,12 @@ impl Rules {
 
     /// Writes the compiled rules, preceded by a header that lets [`Rules::load`] detect damage.
     pub fn save(&self, writer: &mut impl Write) -> io::Result<()> {
-        let payload = self.0.serialize().map_err(io::Error::other)?;
+        let mut payload = self.0.serialize().map_err(io::Error::other)?;
+        let digest: [u8; 32] = Sha256::digest(&payload).into();
+        apply_cipher(digest, &mut payload);
         writer.write_all(MAGIC)?;
         writer.write_all(&FORMAT_VERSION.to_le_bytes())?;
-        writer.write_all(&Sha256::digest(&payload))?;
+        writer.write_all(&digest)?;
         writer.write_all(&payload)?;
         writer.flush()
     }
@@ -114,11 +128,13 @@ impl Rules {
         let (digest, payload) = after_version
             .split_first_chunk::<32>()
             .ok_or(LoadError::Corrupt)?;
+        let mut payload = payload.to_vec();
+        apply_cipher(*digest, &mut payload);
         // Checked first: the engine is not safe against altered input.
-        if Sha256::digest(payload).as_slice() != digest.as_slice() {
+        if Sha256::digest(&payload).as_slice() != digest.as_slice() {
             return Err(LoadError::Corrupt);
         }
-        match catch_unwind(|| yara_x::Rules::deserialize(payload)) {
+        match catch_unwind(|| yara_x::Rules::deserialize(&payload)) {
             Ok(Ok(rules)) => Ok(Self(rules)),
             Ok(Err(error)) => Err(LoadError::Incompatible(error.to_string())),
             Err(_) => Err(LoadError::Incompatible(
@@ -242,6 +258,20 @@ mod tests {
     }
 
     #[test]
+    fn saved_rules_hold_no_text_of_the_rules() {
+        let (rules, bytes) = saved();
+        let holds = |bytes: &[u8], text: &str| {
+            bytes
+                .windows(text.len())
+                .any(|part| part == text.as_bytes())
+        };
+        for text in ["inert.invalid", "heavy", "light"] {
+            assert!(holds(&rules.0.serialize().unwrap(), text), "{text}");
+            assert!(!holds(&bytes, text), "{text}");
+        }
+    }
+
+    #[test]
     fn damaged_files_are_refused() {
         let (_, bytes) = saved();
         let refusal = |bytes: &[u8]| Rules::load(bytes).err();
@@ -300,10 +330,12 @@ mod tests {
         );
 
         // A sound header around content that the engine does not understand.
-        let payload = b"not engine data";
+        let mut payload = *b"not engine data";
+        let digest: [u8; 32] = Sha256::digest(payload).into();
+        apply_cipher(digest, &mut payload);
         let mut foreign = [MAGIC.as_slice(), &FORMAT_VERSION.to_le_bytes()].concat();
-        foreign.extend_from_slice(&Sha256::digest(payload));
-        foreign.extend_from_slice(payload);
+        foreign.extend_from_slice(&digest);
+        foreign.extend_from_slice(&payload);
         assert!(matches!(
             Rules::load(&foreign),
             Err(LoadError::Incompatible(_))

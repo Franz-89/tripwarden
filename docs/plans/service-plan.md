@@ -40,7 +40,7 @@ Dipende da: parte I del Mac ([terzo giro](../handoff/third-round.md)).
 - [ ] Analisi solo con almeno un indizio medio o da `Controlla ora`, da un solo thread insieme a Defender: un altro avvio contemporaneo erediterebbe i canali dell'analizzatore.
 - [x] Defender su richiesta per lo stesso file, leggendo codice di uscita e testo.
 - [ ] Impronte: `Download` via HTTPS senza mai scrivere l'indirizzo nei messaggi. Chiave conservata solo per il sistema.
-- [ ] Misurare memoria e tempi con le regole YARA Forge. Il primo download richiede il consenso dell'utente.
+- [x] Misurare memoria e tempi con le regole YARA Forge ([risultati](../bench.md)). Sul disco le regole restano solo compresse o cifrate, altrimenti Defender le scambia per malware.
 
 ## Compito 3: servizio e messaggi
 

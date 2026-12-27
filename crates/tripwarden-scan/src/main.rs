@@ -53,7 +53,8 @@ fn main() -> ExitCode {
         _ => {
             report(format_args!(
                 "usage: tripwarden-scan --rules <compiled rules>\n       \
-                 tripwarden-scan --compile <rules.yar> --output <compiled rules>"
+                 tripwarden-scan --compile <rules.yar, or - for standard input> \
+                 --output <compiled rules>"
             ));
             USAGE
         }
@@ -99,19 +100,32 @@ fn serve_with(rules_file: &Path) -> u8 {
 }
 
 fn read_bounded(path: &Path) -> Result<Vec<u8>, String> {
+    let file = File::open(path).map_err(|error| error.to_string())?;
+    read_all(file)
+}
+
+fn read_all(source: impl Read) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
-    File::open(path)
-        .and_then(|file| file.take(MAX_RULES_BYTES + 1).read_to_end(&mut bytes))
+    source
+        .take(MAX_RULES_BYTES + 1)
+        .read_to_end(&mut bytes)
         .map_err(|error| error.to_string())?;
     if bytes.len() as u64 > MAX_RULES_BYTES {
-        return Err("the file is too large".into());
+        return Err("the rules are too large".into());
     }
     Ok(bytes)
 }
 
-/// Compiles `source` into `target`, which is replaced only by a complete file.
+/// Compiles `source` into `target`, which is replaced only by a complete file. A `source` of `-`
+/// is standard input: downloaded rules never have to be on the disk as text, where an antivirus
+/// would take them for malware.
 fn compile_file(source: &Path, target: &Path) -> Result<(), String> {
-    let bytes = read_bounded(source).map_err(|error| format!("cannot read the rules: {error}"))?;
+    let bytes = if source == Path::new("-") {
+        read_all(io::stdin().lock())
+    } else {
+        read_bounded(source)
+    }
+    .map_err(|error| format!("cannot read the rules: {error}"))?;
     let text = String::from_utf8(bytes).map_err(|_| "the rules are not valid UTF-8")?;
     let compiled = compile([text.as_str()]);
     if compiled.rules.is_empty() {
