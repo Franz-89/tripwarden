@@ -33,7 +33,9 @@
 **Contenuto**
 - Stati: aperta, risolta, ignorata, sostituita. Una segnalazione aggiornata dal motore dopo la chiusura torna aperta, salvo che sia ignorata e non abbia più azioni.
 - Limiti: 2.000 segnalazioni. Quando serve posto si toglie la più vecchia chiusa; se sono tutte aperte, errore. Le chiuse da più di 90 giorni si tolgono alla riscrittura e all'apertura.
-- Cronologia: ogni voce indica esecuzione, passo, segnalazione, azione, ora ed evento. Le voci con dati per annullare non ancora usati non si tolgono mai; le altre dopo 90 giorni. Limite di 10.000 passi, oltre il quale è errore.
+- Le segnalazioni che ne sostituiscono altre danno un numero di revisione anche a quelle sostituite.
+- Cronologia: ogni voce indica esecuzione, passo, segnalazione, azione, ora ed evento. Le voci con dati per annullare non ancora usati non si tolgono mai; le altre dopo 90 giorni. Limite di 10.000 passi, oltre il quale è errore: si rifiuta solo l'inizio di un passo nuovo, mai un esito. Al massimo 32 voci per passo prima di rifiutare un altro annullamento.
+- Al massimo 1.000 elementi ignorati.
 - Inventario: se ne conserva uno solo, l'ultimo.
 - L'ora arriva sempre da chi chiama.
 
@@ -54,11 +56,11 @@ Ramo `store-file`.
 
 Ramo `store-content`, a partire dal passo 1.
 
-- [ ] Segnalazioni: revisione, stati, sostituzioni, lettura a pagine
-- [ ] Ultimo `id`, anche dopo danni ed eliminazioni
-- [ ] Elementi ignorati e inventario
-- [ ] Cronologia delle azioni e dati per annullare
-- [ ] Limiti: 2.000 segnalazioni, 90 giorni, archivio pieno
+- [x] Segnalazioni: revisione, stati, sostituzioni, lettura a pagine
+- [x] Ultimo `id`, anche dopo danni ed eliminazioni
+- [x] Elementi ignorati e inventario
+- [x] Cronologia delle azioni e dati per annullare
+- [x] Limiti: 2.000 segnalazioni, 90 giorni, archivio pieno
 - [ ] Controlli superati e PR aperta
 
 ## Passo 3: riscrittura e interruzioni

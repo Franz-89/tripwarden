@@ -1,40 +1,298 @@
+use std::collections::BTreeSet;
+use std::ops::Bound;
 use std::path::Path;
 
 use tripwarden_core::Timestamp;
 
-use crate::error::{Error, Problem};
+use crate::error::{Error, Limit, Problem};
 use crate::file::{self, Journal};
+use crate::index::{Index, Place};
 use crate::open;
-use crate::record::{Entry, Record, State};
+use crate::record::{Entry, Record};
+use crate::types::{
+    ActionEntry, FindingEntry, Ignored, Inventory, Outcome, State, StepEntry, StepEvent,
+    StoredFinding,
+};
+use tripwarden_core::{Finding, IgnoreEntry};
+
+/// Findings kept at most; closed ones make room for new ones.
+pub const MAX_FINDINGS: usize = 2000;
+pub const MAX_IGNORED: usize = 1000;
+pub const MAX_STEPS: usize = 10_000;
+/// Largest undo data of one step.
+pub const MAX_UNDO_BYTES: usize = 1 << 20;
+/// Entries of one step beyond which no further attempt to undo it is recorded.
+const MAX_STEP_ENTRIES: usize = 32;
 
 /// What must survive a restart. Only one `Store` may be open on a folder at a time.
 pub struct Store {
     journal: Journal,
-    state: State,
+    index: Index,
 }
 
 impl Store {
     /// Opens the store in an existing folder, or starts an empty one there, and says what had to
     /// be repaired.
-    pub fn open(dir: &Path, _now: Timestamp) -> Result<(Self, Vec<Problem>), Error> {
+    pub fn open(dir: &Path, now: Timestamp) -> Result<(Self, Vec<Problem>), Error> {
         let opened = open::open(dir)?;
-        let store = Self {
+        let mut store = Self {
             journal: opened.journal,
-            state: opened.state,
+            index: opened.state,
         };
+        store.index.prune(now);
         Ok((store, opened.problems))
     }
 
     /// The highest finding id ever used, even if its finding is gone: new ones start above it.
     pub fn last_id(&self) -> u64 {
-        self.state.id
+        self.index.id
     }
 
     pub fn raise_last_id(&mut self, id: u64) -> Result<(), Error> {
-        if id <= self.state.id {
+        if id <= self.index.id {
             return Ok(());
         }
-        self.commit(self.state.revision, id, Record::Mark)
+        self.commit(self.index.revision, id, Record::Mark, false)
+    }
+
+    /// Saves a new finding or the new content of a known one, and returns its revision. It is
+    /// open again unless the user ignored it and it still proposes nothing. The findings it
+    /// supersedes are marked as such.
+    pub fn save_finding(&mut self, finding: &Finding, now: Timestamp) -> Result<u64, Error> {
+        let mut revision = self.index.revision;
+        let mut superseded: Vec<(u64, u64)> = Vec::new();
+        let mut seen = BTreeSet::from([finding.id]);
+        for &id in &finding.supersedes {
+            let known = self.index.findings.get(&id);
+            if seen.insert(id) && known.is_some_and(|known| known.state != State::Superseded) {
+                revision = after(revision)?;
+                superseded.push((id, revision));
+            }
+        }
+        let previous = self.index.findings.get(&finding.id);
+        let state = match previous {
+            Some(known) if known.state == State::Ignored && finding.actions.is_empty() => {
+                State::Ignored
+            }
+            _ => State::Open,
+        };
+        let removed = match previous {
+            Some(_) => Vec::new(),
+            None => self.room_for_a_finding(&superseded)?,
+        };
+        revision = after(revision)?;
+        let record = Record::Finding {
+            revision,
+            state,
+            changed: now,
+            superseded,
+            removed,
+            finding: Box::new(finding.clone()),
+        };
+        self.commit(revision, self.index.id.max(finding.id), record, false)?;
+        Ok(revision)
+    }
+
+    /// The closed findings to remove so that one more fits, oldest first.
+    fn room_for_a_finding(&self, superseded: &[(u64, u64)]) -> Result<Vec<u64>, Error> {
+        let count = self.index.findings.len();
+        if count < MAX_FINDINGS {
+            return Ok(Vec::new());
+        }
+        let mut closed: Vec<_> = self
+            .index
+            .findings
+            .iter()
+            .filter(|&(&id, finding)| {
+                finding.state != State::Open || superseded.iter().any(|&(other, _)| other == id)
+            })
+            .map(|(&id, finding)| (finding.changed, finding.revision, id))
+            .collect();
+        closed.sort_unstable();
+        let needed = count - MAX_FINDINGS + 1;
+        if closed.len() < needed {
+            return Err(Error::Full(Limit::Findings));
+        }
+        Ok(closed
+            .into_iter()
+            .take(needed)
+            .map(|(_, _, id)| id)
+            .collect())
+    }
+
+    /// Returns the revision of the finding, which stays the same if it already had that state.
+    pub fn set_state(&mut self, id: u64, state: State, now: Timestamp) -> Result<u64, Error> {
+        let known = self
+            .index
+            .findings
+            .get(&id)
+            .ok_or(Error::UnknownFinding(id))?;
+        if known.state == state {
+            return Ok(known.revision);
+        }
+        let revision = after(self.index.revision)?;
+        let record = Record::State {
+            finding: id,
+            revision,
+            state,
+            changed: now,
+        };
+        self.commit(revision, self.index.id, record, false)?;
+        Ok(revision)
+    }
+
+    pub fn finding(&self, id: u64) -> Result<Option<StoredFinding>, Error> {
+        let Some(known) = self.index.findings.get(&id) else {
+            return Ok(None);
+        };
+        match self.journal.read(known.place)? {
+            Record::Finding { finding, .. } if finding.id == id => Ok(Some(StoredFinding {
+                entry: FindingEntry {
+                    id,
+                    revision: known.revision,
+                    state: known.state,
+                    changed: known.changed,
+                },
+                finding: *finding,
+            })),
+            _ => Err(Error::Damaged),
+        }
+    }
+
+    /// A page of findings, last changed first. The next page is the one before the revision of
+    /// the last entry.
+    pub fn findings(&self, before: Option<u64>, limit: usize) -> Vec<FindingEntry> {
+        let mut page: Vec<_> = self
+            .index
+            .findings
+            .iter()
+            .filter(|(_, finding)| before.is_none_or(|before| finding.revision < before))
+            .map(|(&id, finding)| FindingEntry {
+                id,
+                revision: finding.revision,
+                state: finding.state,
+                changed: finding.changed,
+            })
+            .collect();
+        page.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.revision));
+        page.truncate(limit);
+        page
+    }
+
+    /// Returns the number that removes the item; an item already there keeps its number.
+    pub fn add_ignored(&mut self, entry: IgnoreEntry, now: Timestamp) -> Result<u64, Error> {
+        if let Some(known) = self.index.ignored.iter().find(|item| item.entry == entry) {
+            return Ok(known.number);
+        }
+        if self.index.ignored.len() >= MAX_IGNORED {
+            return Err(Error::Full(Limit::Ignored));
+        }
+        let number = after(self.index.revision)?;
+        let record = Record::Ignored(Ignored {
+            number,
+            added: now,
+            entry,
+        });
+        self.commit(number, self.index.id, record, false)?;
+        Ok(number)
+    }
+
+    /// `false` when there is no such item.
+    pub fn remove_ignored(&mut self, number: u64) -> Result<bool, Error> {
+        if !self.index.ignored.iter().any(|item| item.number == number) {
+            return Ok(false);
+        }
+        let revision = after(self.index.revision)?;
+        self.commit(revision, self.index.id, Record::Unignored(number), false)?;
+        Ok(true)
+    }
+
+    /// In the order they were added.
+    pub fn ignored(&self) -> &[Ignored] {
+        &self.index.ignored
+    }
+
+    /// A number for a new run of actions, never given before.
+    pub fn start_run(&mut self) -> Result<u64, Error> {
+        let run = after(self.index.revision)?;
+        self.commit(run, self.index.id, Record::Mark, false)?;
+        Ok(run)
+    }
+
+    /// Records what happened to a step. It is on the disk when this returns, so an action may
+    /// be executed knowing that it will be found after a power cut.
+    pub fn record_action(&mut self, entry: ActionEntry) -> Result<(), Error> {
+        if let StepEvent::Finished(Outcome::Done { undo: Some(undo) }) = &entry.event
+            && undo.len() > MAX_UNDO_BYTES
+        {
+            return Err(Error::TooLarge);
+        }
+        let key = (entry.run, entry.step);
+        // Only a step that has not happened yet is refused: an outcome is always accepted.
+        match (self.index.steps.get(&key), &entry.event) {
+            (None, StepEvent::Started) if self.index.steps.len() >= MAX_STEPS => {
+                self.index.prune(entry.at);
+                if self.index.steps.len() >= MAX_STEPS {
+                    return Err(Error::Full(Limit::Steps));
+                }
+            }
+            (Some(step), StepEvent::UndoStarted) if step.places.len() >= MAX_STEP_ENTRIES => {
+                return Err(Error::Full(Limit::Steps));
+            }
+            _ => {}
+        }
+        let id = self.index.id.max(entry.finding);
+        self.commit(self.index.revision, id, Record::Action(entry), true)
+    }
+
+    /// A page of the history, latest run first. The next page is the one before the run and
+    /// step of the last entry.
+    pub fn steps(&self, before: Option<(u64, u32)>, limit: usize) -> Vec<StepEntry> {
+        let end = before.map_or(Bound::Unbounded, Bound::Excluded);
+        self.index
+            .steps
+            .range((Bound::Unbounded, end))
+            .rev()
+            .take(limit)
+            .map(|(&(run, step), index)| StepEntry {
+                run,
+                step,
+                finding: index.finding,
+                at: index.at,
+                undoable: index.undoable,
+            })
+            .collect()
+    }
+
+    /// Everything recorded about a step, in order, undo data included.
+    pub fn step(&self, run: u64, step: u32) -> Result<Vec<ActionEntry>, Error> {
+        let Some(index) = self.index.steps.get(&(run, step)) else {
+            return Ok(Vec::new());
+        };
+        index
+            .places
+            .iter()
+            .map(|&place| match self.journal.read(place)? {
+                Record::Action(entry) if (entry.run, entry.step) == (run, step) => Ok(entry),
+                _ => Err(Error::Damaged),
+            })
+            .collect()
+    }
+
+    /// Replaces the inventory kept before.
+    pub fn save_inventory(&mut self, inventory: Inventory) -> Result<(), Error> {
+        let revision = after(self.index.revision)?;
+        self.commit(revision, self.index.id, Record::Inventory(inventory), false)
+    }
+
+    pub fn inventory(&self) -> Result<Option<Inventory>, Error> {
+        let Some(place) = self.index.inventory else {
+            return Ok(None);
+        };
+        match self.journal.read(place)? {
+            Record::Inventory(inventory) => Ok(Some(inventory)),
+            _ => Err(Error::Damaged),
+        }
     }
 
     /// Returns once everything written so far is on the disk.
@@ -43,14 +301,29 @@ impl Store {
     }
 
     /// Writes one operation and then applies it, as the next opening will.
-    fn commit(&mut self, revision: u64, id: u64, record: Record) -> Result<(), Error> {
+    fn commit(
+        &mut self,
+        revision: u64,
+        id: u64,
+        record: Record,
+        durable: bool,
+    ) -> Result<(), Error> {
         let entry = Entry {
             revision,
             id,
             record,
         };
-        self.journal.append(&file::encode(&entry)?)?;
-        self.state.apply(&entry);
+        let line = file::encode(&entry)?;
+        let place = Place {
+            offset: self.journal.len,
+            len: line.len(),
+        };
+        self.journal.append(&line, durable)?;
+        self.index.apply(entry, place);
         Ok(())
     }
+}
+
+fn after(number: u64) -> Result<u64, Error> {
+    number.checked_add(1).ok_or(Error::Exhausted)
 }

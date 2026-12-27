@@ -1,6 +1,9 @@
-//! What the lines say, and what is known after reading them.
+//! What the lines of the store say.
 
 use serde::{Deserialize, Serialize};
+use tripwarden_core::{Finding, Timestamp};
+
+use crate::types::{ActionEntry, Ignored, Inventory, State};
 
 pub(crate) const VERSION: u32 = 1;
 
@@ -18,43 +21,31 @@ pub(crate) struct Entry {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Record {
     /// First line of every file.
-    Header { version: u32 },
+    Header {
+        version: u32,
+    },
     /// The file holds everything from here on: what came before it is a copy of the older file.
     Complete,
     /// Only moves the two numbers forward.
     Mark,
-}
-
-/// The content of the store as far as it has been read.
-#[derive(Default)]
-pub(crate) struct State {
-    pub revision: u64,
-    pub id: u64,
-}
-
-impl State {
-    /// A line that changes neither number.
-    pub fn entry(&self, record: Record) -> Entry {
-        Entry {
-            revision: self.revision,
-            id: self.id,
-            record,
-        }
-    }
-
-    pub fn apply(&mut self, entry: &Entry) {
-        self.advance(entry.revision, entry.id);
-    }
-
-    pub fn advance(&mut self, revision: u64, id: u64) {
-        self.revision = self.revision.max(revision);
-        self.id = self.id.max(id);
-    }
-
-    /// Text was lost. Each lost line was at least one byte long, so skipping one number per byte
-    /// keeps a number that only that text held from being given out again.
-    pub fn lose(&mut self, bytes: u64) {
-        self.revision = self.revision.saturating_add(bytes);
-        self.id = self.id.saturating_add(bytes);
-    }
+    Finding {
+        revision: u64,
+        state: State,
+        changed: Timestamp,
+        /// Findings this write replaces, each with its new revision.
+        superseded: Vec<(u64, u64)>,
+        /// Closed findings this write removes to make room.
+        removed: Vec<u64>,
+        finding: Box<Finding>,
+    },
+    State {
+        finding: u64,
+        revision: u64,
+        state: State,
+        changed: Timestamp,
+    },
+    Ignored(Ignored),
+    Unignored(u64),
+    Action(ActionEntry),
+    Inventory(Inventory),
 }

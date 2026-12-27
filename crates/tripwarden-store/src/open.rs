@@ -10,21 +10,22 @@ use std::path::Path;
 
 use crate::error::{Error, Problem};
 use crate::file::{self, Journal};
+use crate::index::{Index, Place};
 use crate::line::{self, Next};
-use crate::record::{Entry, Record, State, VERSION};
+use crate::record::{Entry, Record, VERSION};
 
 /// A file shorter than this without any readable line is a header cut while being written.
 const HEADER_BYTES: u64 = 200;
 
 pub(crate) struct Opened {
     pub journal: Journal,
-    pub state: State,
+    pub state: Index,
     pub problems: Vec<Problem>,
 }
 
 struct Loaded {
     generation: u64,
-    state: State,
+    state: Index,
     complete: bool,
     /// Length up to the last newline, and what follows it.
     end: u64,
@@ -51,7 +52,7 @@ pub(crate) fn open(dir: &Path) -> Result<Opened, Error> {
         .into_iter()
         .map(|generation| load(dir, generation))
         .collect::<Result<Vec<_>, Error>>()?;
-    let mut counters = State::default();
+    let mut counters = Index::default();
     for file in &mut files {
         // A file with no readable line at all may have held any number.
         if file.good == 0 && !file.barely_started() {
@@ -88,8 +89,7 @@ pub(crate) fn open(dir: &Path) -> Result<Opened, Error> {
             if journal.len == 0 {
                 start(&mut journal, &state)?;
             } else if behind || file.tail > 0 {
-                journal.append(&file::encode(&state.entry(Record::Mark))?)?;
-                journal.sync()?;
+                journal.append(&file::encode(&state.entry(Record::Mark))?, true)?;
             }
             (journal, state)
         }
@@ -111,11 +111,10 @@ pub(crate) fn open(dir: &Path) -> Result<Opened, Error> {
 }
 
 /// The header and the end of an empty snapshot.
-fn start(journal: &mut Journal, state: &State) -> Result<(), Error> {
+fn start(journal: &mut Journal, state: &Index) -> Result<(), Error> {
     let mut lines = file::header(state.revision, state.id)?;
     lines.push_str(&file::encode(&state.entry(Record::Complete))?);
-    journal.append(&lines)?;
-    journal.sync()?;
+    journal.append(&lines, true)?;
     Ok(())
 }
 
@@ -168,7 +167,7 @@ fn load(dir: &Path, generation: u64) -> Result<Loaded, Error> {
     let mut buffer = Vec::new();
     let mut loaded = Loaded {
         generation,
-        state: State::default(),
+        state: Index::default(),
         complete: false,
         end: 0,
         tail: 0,
@@ -192,7 +191,11 @@ fn load(dir: &Path, generation: u64) -> Result<Loaded, Error> {
                     Some(entry) => {
                         loaded.good += 1;
                         loaded.complete |= matches!(entry.record, Record::Complete);
-                        loaded.state.apply(&entry);
+                        let place = Place {
+                            offset: loaded.end,
+                            len: buffer.len() + 1,
+                        };
+                        loaded.state.apply(entry, place);
                     }
                     None => {
                         loaded.damaged.push(loaded.end);

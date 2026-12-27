@@ -1,0 +1,144 @@
+//! What callers put in and get back.
+
+use serde::{Deserialize, Serialize};
+use tripwarden_core::{Action, AutostartEntry, ExclusionKind, Finding, IgnoreEntry, Timestamp};
+
+/// Where a finding stands. Only open findings are never removed to make room.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    Open,
+    Resolved,
+    Ignored,
+    /// Merged into a later finding.
+    Superseded,
+}
+
+/// A finding in the list, without its content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FindingEntry {
+    pub id: u64,
+    /// Changes with every change of the finding or of its state, and never comes back.
+    pub revision: u64,
+    pub state: State,
+    pub changed: Timestamp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredFinding {
+    pub entry: FindingEntry,
+    pub finding: Finding,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ignored {
+    /// Names this item when it is removed.
+    pub number: u64,
+    pub added: Timestamp,
+    pub entry: IgnoreEntry,
+}
+
+/// The last known autostart entries and Defender exclusions.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Inventory {
+    pub autostarts: Vec<AutostartEntry>,
+    pub exclusions: Vec<(ExclusionKind, String)>,
+}
+
+/// Something that happened to one step of a run of actions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionEntry {
+    /// From [`Store::start_run`](crate::Store::start_run).
+    pub run: u64,
+    pub step: u32,
+    pub finding: u64,
+    pub action: Action,
+    pub at: Timestamp,
+    pub event: StepEvent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepEvent {
+    Started,
+    Finished(Outcome),
+    UndoStarted,
+    UndoFinished(Result<(), Failure>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    /// `undo` is `None` when the action cannot be undone.
+    Done {
+        #[serde(with = "hex")]
+        undo: Option<Vec<u8>>,
+    },
+    AlreadyGone,
+    Failed(Failure),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Failure {
+    AlreadyGone,
+    Changed,
+    Refused,
+    Managed,
+    NotAllowed,
+    Other(i32),
+}
+
+/// A step of the history, without its entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StepEntry {
+    pub run: u64,
+    pub step: u32,
+    pub finding: u64,
+    /// When its latest entry was recorded.
+    pub at: Timestamp,
+    /// It holds undo data that has not been used.
+    pub undoable: bool,
+}
+
+/// Bytes as hexadecimal text: a list of numbers would be twice as long.
+mod hex {
+    use std::fmt::Write;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+
+    pub fn serialize<S: Serializer>(
+        bytes: &Option<Vec<u8>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        bytes
+            .as_ref()
+            .map(|bytes| {
+                let mut text = String::with_capacity(bytes.len() * 2);
+                for byte in bytes {
+                    // Writing to a string cannot fail.
+                    let _ = write!(text, "{byte:02x}");
+                }
+                text
+            })
+            .serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Vec<u8>>, D::Error> {
+        let Some(text) = Option::<String>::deserialize(deserializer)? else {
+            return Ok(None);
+        };
+        let digit = |byte: u8| char::from(byte).to_digit(16);
+        let (pairs, odd) = text.as_bytes().as_chunks::<2>();
+        let bytes = pairs
+            .iter()
+            .map(|&[high, low]| u8::try_from(digit(high)? * 16 + digit(low)?).ok())
+            .collect::<Option<Vec<u8>>>();
+        match bytes {
+            Some(bytes) if odd.is_empty() => Ok(Some(bytes)),
+            _ => Err(de::Error::custom("not hexadecimal")),
+        }
+    }
+}

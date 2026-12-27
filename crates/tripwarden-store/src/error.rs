@@ -9,6 +9,11 @@ pub enum Error {
     NewerVersion {
         version: u32,
     },
+    /// Nothing that may be removed is left to make room.
+    Full(Limit),
+    UnknownFinding(u64),
+    /// The content asked for can no longer be read from the disk.
+    Damaged,
     /// An operation does not fit in one line.
     TooLarge,
     /// No unused number is left.
@@ -24,6 +29,9 @@ impl fmt::Display for Error {
             Self::NewerVersion { version } => {
                 write!(f, "the store has the newer format version {version}")
             }
+            Self::Full(limit) => write!(f, "the store holds no more {limit}"),
+            Self::UnknownFinding(id) => write!(f, "there is no finding {id}"),
+            Self::Damaged => f.write_str("the content cannot be read from the store any more"),
             Self::TooLarge => f.write_str("too large for the store"),
             Self::Exhausted => f.write_str("the store has no unused number left"),
             Self::Broken => f.write_str("the store must be reopened before writing again"),
@@ -43,6 +51,24 @@ impl std::error::Error for Error {
 impl From<io::Error> for Error {
     fn from(error: io::Error) -> Self {
         Self::Io(error)
+    }
+}
+
+/// What the store holds a limited number of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Limit {
+    Findings,
+    Ignored,
+    Steps,
+}
+
+impl fmt::Display for Limit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Findings => "open findings",
+            Self::Ignored => "ignored items",
+            Self::Steps => "steps of actions",
+        })
     }
 }
 

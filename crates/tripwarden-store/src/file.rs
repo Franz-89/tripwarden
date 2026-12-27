@@ -1,10 +1,11 @@
 //! One file of the store, open for appending and for reading lines back.
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::error::Error;
+use crate::index::Place;
 use crate::line;
 use crate::record::{Entry, Record, VERSION};
 
@@ -61,8 +62,8 @@ impl Journal {
         })
     }
 
-    /// Appends whole lines, or nothing.
-    pub fn append(&mut self, lines: &str) -> Result<(), Error> {
+    /// Appends whole lines, or nothing. `durable` waits for the disk before returning.
+    pub fn append(&mut self, lines: &str, durable: bool) -> Result<(), Error> {
         if self.broken {
             return Err(Error::Broken);
         }
@@ -70,12 +71,35 @@ impl Journal {
             .file
             .seek(SeekFrom::Start(self.len))
             .and_then(|_| write(&mut self.file, lines.as_bytes()));
-        if let Err(error) = written {
-            self.broken = self.file.set_len(self.len).is_err();
+        let synced = written.is_ok();
+        let result = written.and_then(|()| if durable { self.sync() } else { Ok(()) });
+        if let Err(error) = result {
+            // After a failed sync the earlier unsynced lines are in doubt too.
+            self.broken = self.file.set_len(self.len).is_err() || synced;
             return Err(error.into());
         }
         self.len += lines.len() as u64;
         Ok(())
+    }
+
+    /// Reads one line again, checking that it is still what was written.
+    pub fn read(&self, place: Place) -> Result<Record, Error> {
+        let mut bytes = vec![0; place.len];
+        let mut file = &self.file;
+        file.seek(SeekFrom::Start(place.offset))?;
+        file.read_exact(&mut bytes).map_err(|error| {
+            if error.kind() == io::ErrorKind::UnexpectedEof {
+                Error::Damaged
+            } else {
+                Error::Io(error)
+            }
+        })?;
+        bytes
+            .strip_suffix(b"\n")
+            .and_then(line::decode)
+            .and_then(|json| serde_json::from_slice::<Entry>(json).ok())
+            .map(|entry| entry.record)
+            .ok_or(Error::Damaged)
     }
 
     pub fn truncate(&mut self, len: u64) -> io::Result<()> {

@@ -22,10 +22,16 @@
 
 mod error;
 mod file;
+mod index;
 mod line;
 mod open;
 mod record;
 mod store;
+mod types;
 
-pub use error::{Error, Problem};
-pub use store::Store;
+pub use error::{Error, Limit, Problem};
+pub use store::{MAX_FINDINGS, MAX_IGNORED, MAX_STEPS, MAX_UNDO_BYTES, Store};
+pub use types::{
+    ActionEntry, Failure, FindingEntry, Ignored, Inventory, Outcome, State, StepEntry, StepEvent,
+    StoredFinding,
+};
