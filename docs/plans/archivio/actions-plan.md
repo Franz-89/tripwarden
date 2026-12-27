@@ -21,7 +21,7 @@
 **Azioni vietate**
 - *File:* servono fatti con la stessa impronta e una firma nota e diversa da `Microsoft`. Se due fatti sullo stesso file si contraddicono, vale il più prudente; anche un fatto senza impronta conta contro, mai a favore.
 - *File di un sospettato:* rifiutato se la segnalazione lo conosce solo tramite programmi `suspected`, cioè nessun indizio né `files` lo cita.
-- *Percorso:* dentro `Windows`, `lossy`, oppure scritto in un modo che potrebbe indicare `Windows` senza dirlo: `..`, barre doppie o rovesciate, prefissi `\\?\` e `\\.\`, condivisioni amministrative, nomi corti, punti o spazi finali, flussi (`:`), caratteri jolly o di controllo. In pratica passa solo un percorso assoluto semplice, su un disco o su una condivisione di rete ordinaria.
+- *Percorso:* dentro `Windows`, `lossy`, oppure scritto in un modo che potrebbe indicare `Windows` senza dirlo: `..`, barre doppie o rovesciate, prefissi `\\?\` e `\\.\`, condivisioni amministrative, punti o spazi finali, flussi (`:`), caratteri jolly o di controllo. In pratica passa solo un percorso assoluto semplice, su un disco o su una condivisione di rete ordinaria. I nomi corti come `NOME~1` sono accettati: `Windows` è già abbastanza breve da non averne uno, e rifiutarli permetterebbe a un programma di evitare la quarantena chiamandosi `a~1.exe`.
 - *Processi:* 0 e 4; quelli critici in `Windows`, o con nome critico e percorso ambiguo o `lossy`; quelli di cui non si conosce il programma, perché non si può escludere che siano critici; quelli solo sospettati.
 - La cartella `Windows` arriva da chi chiama. Se manca, è la radice di un disco o non è un percorso assoluto semplice su un disco, il piano è rifiutato.
 

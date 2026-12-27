@@ -173,14 +173,12 @@ fn is_plain_absolute(text: &str) -> bool {
     names.is_some_and(|names| names.split('\\').all(is_plain_name))
 }
 
-/// Refuses `.` and `..`, the dots and spaces Windows drops, stream names, wildcards and the short
-/// `NAME~1` form of long names.
+/// Refuses `.` and `..`, the dots and spaces Windows drops, stream names and wildcards.
+///
+/// Short names such as `NAME~1` are accepted: `Windows` is short enough to have no such form, and
+/// refusing them would let a program stay out of quarantine by calling itself `a~1.exe`.
 fn is_plain_name(name: &str) -> bool {
     !name.is_empty()
         && !name.ends_with(['.', ' '])
         && !name.contains(|c: char| c.is_control() || r#":*?"<>|"#.contains(c))
-        && !name
-            .as_bytes()
-            .windows(2)
-            .any(|pair| pair[0] == b'~' && pair[1].is_ascii_digit())
 }

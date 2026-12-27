@@ -308,7 +308,6 @@ fn a_path_that_might_mean_windows_is_never_quarantined() {
         r"\\localhost\c$\Windows\tool.exe",
         r"\\127.0.0.1\ADMIN$\tool.exe",
         r"\\server\share",
-        r"C:\WINDOW~1\tool.exe",
         r"C:\Windows.\tool.exe",
         "C:\\Windows \\tool.exe",
         r"C:\Windows::$INDEX_ALLOCATION\tool.exe",
@@ -329,6 +328,9 @@ fn ordinary_paths_outside_windows_are_accepted() {
         r"D:\tools\tool.exe",
         r"\\server\share\folder\tool.exe",
         "C:/Users/user/a ~ b/.hidden/tool.exe",
+        // Such a name must not be a way to stay out of quarantine.
+        r"C:\Users\user\a~1.exe",
+        r"C:\Users\LONGNA~1\tool.exe",
     ] {
         assert_eq!(quarantine_of(path), [], "{path}");
     }
@@ -388,7 +390,6 @@ fn a_critical_name_at_an_ambiguous_path_counts_as_critical() {
         r"\??\C:\Windows\System32\winlogon.exe",
         r"\\?\C:\Windows\System32\csrss.exe",
         r"C:\Users\..\Windows\System32\services.exe",
-        r"C:\WINDOW~1\System32\svchost.exe",
         r"C:\Windows\System32\lsass.exe.",
         r"C:\Windows\System32\lsass.exe::$DATA",
         r"C:lsass.exe",
@@ -413,6 +414,7 @@ fn other_processes_can_be_terminated() {
     for path in [
         PATH,
         r"C:\Users\user\lsass.exe",
+        r"C:\Users\LONGNA~1\lsass.exe",
         r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
     ] {
         assert_eq!(terminate(100, Some(path)), [], "{path}");
