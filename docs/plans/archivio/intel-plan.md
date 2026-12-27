@@ -57,8 +57,8 @@ Ramo `intel-index`.
 
 Ramo `intel-update`, a partire dal passo 1.
 
-- [ ] Chiave e indirizzo che non si possono stampare
-- [ ] Frequenza, conservata tra un avvio e l'altro
-- [ ] Sostituzione solo con un indice completo; scelta dell'ultimo valido; pulizia dei vecchi
-- [ ] Casi: chiave mancante o rifiutata, rete assente, elenco sospetto, scaricamento interrotto
-- [ ] Piano archiviato, controlli superati e PR aperta con il riepilogo di consegna
+- [x] Chiave e indirizzo che non si possono stampare
+- [x] Frequenza, conservata tra un avvio e l'altro
+- [x] Sostituzione solo con un indice completo; scelta dell'ultimo valido; pulizia dei vecchi
+- [x] Casi: chiave mancante o rifiutata, rete assente, elenco sospetto, scaricamento interrotto
+- [x] Piano archiviato, controlli superati e PR aperta con il riepilogo di consegna
