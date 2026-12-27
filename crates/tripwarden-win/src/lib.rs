@@ -1,6 +1,11 @@
 // Reading the inventory needs Windows; parsing and comparing run everywhere.
 pub mod autostart;
 
+// Parsing records and assembling script blocks run everywhere; reading Windows is inside.
+pub mod defender;
+pub mod event_log;
+pub mod powershell;
+
 // The join, path mapping, and process table are pure code, so their tests also run on other systems.
 #[cfg(any(windows, test))]
 mod collector;

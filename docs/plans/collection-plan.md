@@ -82,12 +82,12 @@ pub fn defender_state() -> Option<(bool, Option<bool>)>;                      //
 pub fn detection(record: &LogRecord) -> Option<(String, EventKind)>;          // detection id, event
 ```
 
-- [ ] Un solo `DefenderDetection` per `Detection ID`, dagli eventi 1116 e 1117. `Path` può contenere più voci (`file:_…;process:_…`): si usa il primo file; se c'è solo una riga di comando o AMSI, `target` è `None`.
-- [ ] All'avvio si rileggono i rilevamenti degli ultimi 30 giorni con la loro ora.
-- [ ] 5001 e 5007 servono solo da segnale: si rileggono stato ed esclusioni e si confrontano. Lo stato si legge dal Centro sicurezza di Windows.
-- [ ] `ScriptBlock` da 4104: parti riunite per `ScriptBlockId`, al massimo 64 KB poi `truncated`, parti mancanti consegnate dopo 5 s con `truncated`. Il registro di PowerShell 7 può non esistere: non è un errore. Il testo non viene mai scritto altrove.
-- [ ] 7045 e 5861 fanno rileggere servizi e WMI.
-- [ ] Test con XML inventati per ogni evento, compresi campi mancanti e testo ostile. Test da amministratore: le iscrizioni si aprono e si chiudono senza residui. Commit.
+- [x] Un solo `DefenderDetection` per `Detection ID`, dagli eventi 1116 e 1117. `Path` può contenere più voci (`file:_…;process:_…`): si usa il primo file; se c'è solo una riga di comando o AMSI, `target` è `None`.
+- [x] All'avvio si rileggono i rilevamenti degli ultimi 30 giorni con la loro ora.
+- [x] 5001 e 5007 servono solo da segnale: si rileggono stato ed esclusioni e si confrontano. Lo stato si legge dal Centro sicurezza di Windows.
+- [x] `ScriptBlock` da 4104: parti riunite per `ScriptBlockId`, al massimo 64 KB poi `truncated`, parti mancanti consegnate dopo 5 s con `truncated`. Il registro di PowerShell 7 può non esistere: non è un errore. Il testo non viene mai scritto altrove.
+- [x] 7045 e 5861 fanno rileggere servizi e WMI.
+- [x] Test con XML inventati per ogni evento, compresi campi mancanti e testo ostile. Test da amministratore: le iscrizioni si aprono e si chiudono senza residui. Commit.
 
 ## Compito 4: sorveglianza e sospetti
 
@@ -105,6 +105,7 @@ pub fn detection(record: &LogRecord) -> Option<(String, EventKind)>;          //
 ## Compito 5: misura e revisione
 
 - [ ] Ripetere `bench idle` per 30 minuti e `bench build`, confrontare con [le misure precedenti](../bench.md). Limiti: 1% di un core, 60 MB, 2%.
+- [ ] Spiegare i picchi: con 40-50 avvii al secondo il consumo è variato dallo 0,7% all'11% di un core, sia prima sia dopo il Compito 1 (4 prove da 15 s). Misurare separatamente il calcolo dei fatti sui file, primo sospettato, e se serve limitarne il ritmo.
 - [ ] Un revisore che non ha scritto il codice controlla l'intero ramo; correggere.
 - [ ] CI verde su entrambi i sistemi. Archiviare il piano.
 

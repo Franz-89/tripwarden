@@ -1,12 +1,12 @@
 //! What starts by itself on this PC. The inventory only reads the system.
 
 #[cfg(windows)]
-mod com;
+pub(crate) mod com;
 mod command;
 #[cfg(windows)]
 mod folders;
 #[cfg(windows)]
-mod registry;
+pub(crate) mod registry;
 mod tasks;
 #[cfg(any(windows, test))]
 mod wmi;
@@ -94,6 +94,7 @@ mod system {
     use super::com::Com;
     use super::command::expand;
     use super::{Inventory, SourceError, command_target, folders, registry, tasks, wmi};
+    use crate::file_facts::long_path;
 
     /// Variables that have the same value for every account.
     const MACHINE_VARIABLES: [&str; 11] = [
@@ -142,8 +143,12 @@ mod system {
 
         /// The file `command` runs, looking at the local disks only.
         pub(super) fn target(&self, command: &str) -> Option<WinPath> {
-            command_target(command, &|name| self.get(name), &|path| {
+            let target = command_target(command, &|name| self.get(name), &|path| {
                 !path.starts_with(r"\\") && Path::new(path).is_file()
+            })?;
+            Some(WinPath {
+                text: long_path(target.text),
+                ..target
             })
         }
     }
