@@ -8,7 +8,7 @@ use tripwarden_core::{
     Action, ExclusionKind, Finding, IgnoreEntry, IgnoreScope, Level, RuleId, Timestamp, WinPath,
 };
 
-use crate::file::SPACE;
+use crate::file::{SPACE, SYNCS};
 use crate::{
     ActionEntry, Error, Inventory, MAX_FINDINGS, Outcome, Problem, State, StepEvent, Store,
 };
@@ -316,4 +316,41 @@ fn a_full_disk_while_repairing_does_not_give_numbers_back() {
         let (store, _) = Store::open(dir.path(), NOW).unwrap();
         assert!(store.last_id() > 20, "{space}");
     }
+}
+
+#[test]
+fn a_rewrite_with_a_failed_sync_leaves_the_old_file_valid() {
+    // The snapshot is synced first, then its last line.
+    for works in [0, 1] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, _) = Store::open(dir.path(), NOW).unwrap();
+        prepare(&mut store);
+        let before = view(&store);
+        let old = files(dir.path());
+        SYNCS.set(works);
+        assert!(matches!(store.rewrite(), Err(Error::Io(_))), "{works}");
+        assert_eq!(SYNCS.get(), usize::MAX);
+        assert_eq!(files(dir.path()), old, "{works}");
+        assert_eq!(view(&store), before);
+        // Only the new file was in doubt.
+        store.raise_last_id(50).unwrap();
+        store.flush().unwrap();
+        drop(store);
+        assert_eq!(view(&Store::open(dir.path(), NOW).unwrap().0), before);
+    }
+}
+
+#[test]
+fn a_failed_sync_while_repairing_fails_the_opening() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, _) = Store::open(dir.path(), NOW).unwrap();
+    store.raise_last_id(20).unwrap();
+    drop(store);
+    let path = dir.path().join("store-1.log");
+    let mut bytes = fs::read(&path).unwrap();
+    bytes.extend_from_slice(&[b'x'; 200]);
+    fs::write(&path, &bytes).unwrap();
+    SYNCS.set(0);
+    assert!(matches!(Store::open(dir.path(), NOW), Err(Error::Io(_))));
+    assert!(Store::open(dir.path(), NOW).unwrap().0.last_id() > 20);
 }

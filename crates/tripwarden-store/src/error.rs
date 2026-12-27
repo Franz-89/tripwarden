@@ -18,7 +18,8 @@ pub enum Error {
     TooLarge,
     /// No unused number is left.
     Exhausted,
-    /// An earlier failed write could not be undone: reopen the store before writing again.
+    /// An earlier sync failed, or a failed write could not be undone: reopen the store before
+    /// writing again.
     Broken,
 }
 

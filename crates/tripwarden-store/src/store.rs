@@ -320,7 +320,7 @@ impl Store {
 
     /// Returns once everything written so far is on the disk.
     pub fn flush(&mut self) -> Result<(), Error> {
-        Ok(self.journal.sync()?)
+        self.journal.sync()
     }
 
     /// Writes one operation and then applies it, as the next opening will.
@@ -350,4 +350,53 @@ impl Store {
 
 fn after(number: u64) -> Result<u64, Error> {
     number.checked_add(1).ok_or(Error::Exhausted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::file::SYNCS;
+
+    const NOW: Timestamp = Timestamp(0);
+
+    #[test]
+    fn after_a_failed_flush_nothing_is_declared_saved_until_reopened() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, _) = Store::open(dir.path(), NOW).unwrap();
+        store.raise_last_id(1).unwrap();
+        SYNCS.set(0);
+        assert!(matches!(store.flush(), Err(Error::Io(_))));
+        // The disk may have dropped the data, and answer the next sync with success.
+        assert!(matches!(store.flush(), Err(Error::Broken)));
+        assert!(matches!(store.raise_last_id(2), Err(Error::Broken)));
+        drop(store);
+        let (mut store, _) = Store::open(dir.path(), NOW).unwrap();
+        store.raise_last_id(2).unwrap();
+        store.flush().unwrap();
+    }
+
+    #[test]
+    fn an_action_that_cannot_be_synced_is_not_recorded_and_stops_the_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, _) = Store::open(dir.path(), NOW).unwrap();
+        let path = dir.path().join("store-1.log");
+        let before = std::fs::read(&path).unwrap();
+        let entry = ActionEntry {
+            run: 1,
+            step: 0,
+            finding: 1,
+            action: tripwarden_core::Action::EnableDefender,
+            at: NOW,
+            event: StepEvent::Started,
+        };
+        SYNCS.set(0);
+        assert!(matches!(
+            store.record_action(entry.clone()),
+            Err(Error::Io(_))
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(store.steps(None, 1).is_empty());
+        assert!(matches!(store.record_action(entry), Err(Error::Broken)));
+        assert!(matches!(store.flush(), Err(Error::Broken)));
+    }
 }

@@ -47,6 +47,7 @@
 **Salvataggio**
 - `flush` esegue `sync_data`. La cronologia di un'azione lo esegue sempre da sola prima di rispondere.
 - Dopo un errore di scrittura il file torna alla lunghezza precedente; se non è possibile, l'archivio rifiuta altre scritture finché non si riapre.
+- Dopo un `sync_data` fallito sul file in uso non si scrive più e `flush` non riesce fino alla riapertura: un secondo tentativo potrebbe riuscire anche se i dati sono andati persi.
 
 ## Passo 1: file e recupero
 

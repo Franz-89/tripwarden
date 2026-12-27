@@ -33,8 +33,8 @@ pub(crate) fn header(revision: u64, id: u64) -> Result<String, Error> {
 pub(crate) struct Journal {
     pub file: File,
     pub len: u64,
-    /// A failed write left bytes that could not be removed: appending after them would join
-    /// two lines.
+    /// What the file holds is in doubt: a sync failed, or a failed write left bytes that
+    /// could not be removed and appending after them would join two lines.
     pub broken: bool,
 }
 
@@ -71,12 +71,14 @@ impl Journal {
             .file
             .seek(SeekFrom::Start(self.len))
             .and_then(|_| write(&mut self.file, lines.as_bytes()));
-        let synced = written.is_ok();
-        let result = written.and_then(|()| if durable { self.sync() } else { Ok(()) });
-        if let Err(error) = result {
-            // After a failed sync the earlier unsynced lines are in doubt too.
-            self.broken = self.file.set_len(self.len).is_err() || synced;
+        if let Err(error) = written {
+            self.broken = self.file.set_len(self.len).is_err();
             return Err(error.into());
+        }
+        if durable && let Err(error) = self.sync() {
+            // The line is not saved: whoever reads the file must not find it.
+            let _ = self.file.set_len(self.len);
+            return Err(error);
         }
         self.len += lines.len() as u64;
         Ok(())
@@ -85,7 +87,7 @@ impl Journal {
     /// Puts a line where an interrupted one begins. It is written over those bytes before the
     /// rest is cut off, so that a failure, or a full disk, leaves an incomplete line that the
     /// next opening still sees.
-    pub fn replace_tail(&mut self, start: u64, line: &str) -> io::Result<()> {
+    pub fn replace_tail(&mut self, start: u64, line: &str) -> Result<(), Error> {
         self.file.seek(SeekFrom::Start(start))?;
         write(&mut self.file, line.as_bytes())?;
         self.truncate(start + line.len() as u64)?;
@@ -118,8 +120,16 @@ impl Journal {
         Ok(())
     }
 
-    pub fn sync(&mut self) -> io::Result<()> {
-        self.file.sync_data()
+    /// A failed sync may have dropped the data while the next one reports success, so after
+    /// it nothing more is written or declared saved.
+    pub fn sync(&mut self) -> Result<(), Error> {
+        if self.broken {
+            return Err(Error::Broken);
+        }
+        sync_data(&self.file).map_err(|error| {
+            self.broken = true;
+            error.into()
+        })
     }
 }
 
@@ -149,4 +159,21 @@ fn write(file: &mut File, bytes: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 thread_local! {
     pub(crate) static SPACE: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    pub(crate) static SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
+fn sync_data(file: &File) -> io::Result<()> {
+    // Tests stand in for a failing disk: one sync fails, after that many that work.
+    #[cfg(test)]
+    {
+        let left = SYNCS.get();
+        SYNCS.set(match left {
+            0 | usize::MAX => usize::MAX,
+            _ => left - 1,
+        });
+        if left == 0 {
+            return Err(io::Error::other("sync failed"));
+        }
+    }
+    file.sync_data()
 }
