@@ -1,0 +1,20 @@
+[package]
+name = "xtask"
+description = "Chores of the repository, run with cargo xtask"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+version.workspace = true
+publish = false
+
+[target.'cfg(windows)'.dependencies]
+serde_json.workspace = true
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_Threading",
+] }
+
+[lints]
+workspace = true

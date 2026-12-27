@@ -43,6 +43,8 @@ mod win_cli {
     const WRITER_CHANNEL_CAPACITY: usize = 4096;
     const FACTS_CHANNEL_CAPACITY: usize = 4096;
     const SESSION_NAME: &str = "TripwardenRecord";
+    const USAGE: &str = "usage: tripwarden record --out <file> [--seconds <n>] \
+        [--until-stdin-closes] [--facts]\n--seconds is required without --until-stdin-closes";
 
     #[derive(Debug, PartialEq, Eq)]
     enum Command {
@@ -52,7 +54,9 @@ mod win_cli {
 
     #[derive(Debug, PartialEq, Eq)]
     struct RecordArgs {
-        seconds: u64,
+        /// `None` only together with `until_stdin_closes`.
+        seconds: Option<u64>,
+        until_stdin_closes: bool,
         out: PathBuf,
         facts: bool,
     }
@@ -118,14 +122,14 @@ mod win_cli {
             Ok(Command::Record(record_args)) => run_record(&record_args),
             Err(msg) => {
                 eprintln!("error: {msg}");
-                eprintln!("usage: tripwarden record --seconds <n> --out <file> [--facts]");
+                eprintln!("{USAGE}");
                 ExitCode::from(1)
             }
         }
     }
 
     fn print_usage() {
-        println!("usage: tripwarden record --seconds <n> --out <file> [--facts]");
+        println!("{USAGE}");
     }
 
     /// Returns the value of an `--option=value` argument, without requiring valid Unicode.
@@ -152,6 +156,7 @@ mod win_cli {
         let mut seconds: Option<u64> = None;
         let mut out: Option<PathBuf> = None;
         let mut facts = false;
+        let mut until_stdin_closes = false;
 
         let mut rest = args[1..].iter();
         while let Some(arg) = rest.next() {
@@ -159,6 +164,8 @@ mod win_cli {
                 return Ok(Command::Help);
             } else if arg == "--facts" {
                 facts = true;
+            } else if arg == "--until-stdin-closes" {
+                until_stdin_closes = true;
             } else if arg == "--seconds" {
                 let value = rest
                     .next()
@@ -178,11 +185,14 @@ mod win_cli {
             }
         }
 
-        let seconds = seconds.ok_or_else(|| "missing required option --seconds".to_owned())?;
+        if seconds.is_none() && !until_stdin_closes {
+            return Err("missing required option --seconds".to_owned());
+        }
         let out = out.ok_or_else(|| "missing required option --out".to_owned())?;
 
         Ok(Command::Record(RecordArgs {
             seconds,
+            until_stdin_closes,
             out,
             facts,
         }))
@@ -349,7 +359,7 @@ mod win_cli {
             }
         };
 
-        thread::sleep(Duration::from_secs(args.seconds));
+        wait_for_end(args);
 
         let recording_seconds = window_start.elapsed().as_secs_f64();
         let cpu_at_end = process_cpu_seconds();
@@ -431,6 +441,41 @@ mod win_cli {
         println!("peak_private_mb: {peak_private_mb:.2}");
 
         ExitCode::SUCCESS
+    }
+
+    /// Blocks while the trace records: for `--seconds`, or less if stdin is watched and closes.
+    fn wait_for_end(args: &RecordArgs) {
+        let limit = args.seconds.map(Duration::from_secs);
+        if !args.until_stdin_closes {
+            thread::sleep(limit.unwrap_or_default());
+            return;
+        }
+
+        let (closed_tx, closed_rx) = mpsc::channel::<()>();
+        let reader = thread::Builder::new()
+            .name("tripwarden-stdin".to_owned())
+            .spawn(move || {
+                // A read error counts as closed: nobody can ask us to stop any more.
+                let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
+                drop(closed_tx);
+            });
+        if let Err(err) = reader {
+            eprintln!("failed to spawn stdin thread: {err}");
+            return;
+        }
+
+        // Whoever waits for this line may already be gone; the recording still ends cleanly.
+        let mut stdout = io::stdout();
+        let _ = writeln!(stdout, "recording").and_then(|()| stdout.flush());
+
+        match limit {
+            Some(limit) => {
+                let _ = closed_rx.recv_timeout(limit);
+            }
+            None => {
+                let _ = closed_rx.recv();
+            }
+        }
     }
 
     fn write_json_lines(file: File, rx: mpsc::Receiver<RecordLine>) -> io::Result<()> {
@@ -616,7 +661,8 @@ mod win_cli {
             assert_eq!(
                 parsed,
                 Command::Record(RecordArgs {
-                    seconds: 30,
+                    seconds: Some(30),
+                    until_stdin_closes: false,
                     out: PathBuf::from("events.jsonl"),
                     facts: true,
                 })
@@ -630,7 +676,8 @@ mod win_cli {
             assert_eq!(
                 parsed,
                 Command::Record(RecordArgs {
-                    seconds: 5,
+                    seconds: Some(5),
+                    until_stdin_closes: false,
                     out: PathBuf::from("out.jsonl"),
                     facts: false,
                 })
@@ -658,6 +705,24 @@ mod win_cli {
         }
 
         #[test]
+        fn until_stdin_closes_makes_seconds_optional() {
+            for (extra, seconds) in [(&[][..], None), (&["--seconds", "9"][..], Some(9))] {
+                let mut args = s(&["record", "--until-stdin-closes", "--out", "a.jsonl"]);
+                args.extend(s(extra));
+                assert_eq!(
+                    parse_args(&args),
+                    Ok(Command::Record(RecordArgs {
+                        seconds,
+                        until_stdin_closes: true,
+                        out: PathBuf::from("a.jsonl"),
+                        facts: false,
+                    }))
+                );
+            }
+            assert!(parse_args(&s(&["record", "--until-stdin-closes"])).is_err());
+        }
+
+        #[test]
         fn non_unicode_arguments_are_handled_without_panic() {
             let lone_surrogate = OsString::from_wide(&[0xD800]);
             let mut joined = OsString::from("--out=");
@@ -672,7 +737,8 @@ mod win_cli {
                 assert_eq!(
                     parse_args(&args),
                     Ok(Command::Record(RecordArgs {
-                        seconds: 1,
+                        seconds: Some(1),
+                        until_stdin_closes: false,
                         out: PathBuf::from(&lone_surrogate),
                         facts: false,
                     }))
