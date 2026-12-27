@@ -39,7 +39,7 @@ impl Store {
 
     /// Returns once everything written so far is on the disk.
     pub fn flush(&mut self) -> Result<(), Error> {
-        Ok(self.journal.sync()?)
+        self.journal.sync()
     }
 
     /// Writes one operation and then applies it, as the next opening will.
