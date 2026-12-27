@@ -8,11 +8,11 @@
 
 **Tecnologie:** quelle attuali. Nuove dipendenze solo se indispensabili.
 
-**Progetto:** [documento approvato](../superpowers/specs/2026-12-27-tripwarden-design.md), [definizioni delle regole](../rules.md)
+**Progetto:** [documento approvato](../../superpowers/specs/2026-12-27-tripwarden-design.md), [definizioni delle regole](../../rules.md)
 
 ## Vincoli globali
 
-- Quelli del [piano precedente](archivio/foundation-plan.md): CPU sotto l'1% di un core, codice in inglese, nessun `panic` su dati esterni, nessuna perdita in silenzio, nessun dato personale nel repository.
+- Quelli del [piano precedente](foundation-plan.md): CPU sotto l'1% di un core, codice in inglese, nessun `panic` su dati esterni, nessuna perdita in silenzio, nessun dato personale nel repository.
 - La raccolta **legge soltanto**: non modifica registro, attività pianificate, servizi o impostazioni di Defender.
 - I test sul PC di sviluppo non creano veri avvii automatici né esclusioni: usano chiavi e cartelle di prova. Il resto si prova nella macchina virtuale.
 - Una fonte che non si apre non ferma le altre: è segnalata nello stato.
@@ -104,9 +104,9 @@ pub fn detection(record: &LogRecord) -> Option<(String, EventKind)>;          //
 
 ## Compito 5: misura e revisione
 
-- [ ] Ripetere `bench idle` per 30 minuti e `bench build`, confrontare con [le misure precedenti](../bench.md). Limiti: 1% di un core, 60 MB, 2%.
+- [x] Ripetere `bench idle` per 30 minuti e `bench build`, confrontare con [le misure precedenti](../../bench.md). Limiti: 1% di un core, 60 MB, 2%.
 - [x] Spiegare i picchi: circa il 90% del consumo era il calcolo dei fatti sui file mai visti, soprattutto alla partenza. Ora non supera il 25% di un core su 2 s; i fatti degli avvii automatici arrivano entro i primi minuti.
 - [x] Un revisore che non ha scritto il codice controlla l'intero ramo; correggere.
-- [ ] CI verde su entrambi i sistemi. Archiviare il piano.
+- [x] CI verde su entrambi i sistemi. Archiviare il piano.
 
 Il piano successivo comprende servizio, `Controlla ora`, quarantena e collegamento con le parti del Mac.
