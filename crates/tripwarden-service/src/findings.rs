@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-use tripwarden_core::{Change, FileAnalysis, Finding, Level, RuleId, Subject, Timestamp};
+use tripwarden_core::{Action, Change, FileAnalysis, Finding, Level, RuleId, Subject, Timestamp};
 use tripwarden_protocol::{FindingSummary, News};
 use tripwarden_store::{Error, Limit, MAX_FINDINGS, State};
 
@@ -23,6 +23,10 @@ pub(crate) struct Known {
     content: u64,
     /// Its rules and what they are about, as sorted digests.
     pairs: Vec<u64>,
+    /// When its latest clue was raised.
+    latest: Timestamp,
+    /// Digests of the actions it proposes; all done, when it is resolved.
+    actions: Vec<u64>,
     /// The highest level the user was told about, or knows from an earlier run.
     told: Level,
     /// Findings of earlier runs it takes the place of.
@@ -51,6 +55,8 @@ impl Findings {
                 changed,
                 content: content(finding),
                 pairs,
+                latest: latest(finding),
+                actions: digests(&finding.actions),
                 told: finding.level,
                 replaces: Vec::new(),
             },
@@ -172,6 +178,8 @@ impl Core {
                 changed: now,
                 content,
                 pairs,
+                latest: latest(&finding),
+                actions: digests(&finding.actions),
                 told: told.max(finding.level),
                 replaces: replaces.into_iter().collect(),
             },
@@ -203,7 +211,8 @@ impl Core {
         }
         let nothing_to_do = finding.actions.is_empty();
         if let Some(before) = self.findings.known.get(&finding.id) {
-            let nothing_new = includes(&before.pairs, pairs);
+            // The same clue raised later says that the thing was there again.
+            let nothing_new = includes(&before.pairs, pairs) && latest(finding) <= before.latest;
             let closed = matches!(before.state, State::Resolved | State::Ignored);
             if !closed {
                 return Verdict {
@@ -211,6 +220,8 @@ impl Core {
                     told: before.told,
                 };
             }
+            // The rules may still propose what the user has done already.
+            let nothing_to_do = includes(&before.actions, &digests(&finding.actions));
             if nothing_new && nothing_to_do && finding.level <= before.level {
                 return Verdict {
                     state: before.state,
@@ -405,6 +416,25 @@ pub(crate) fn shown(state: State) -> tripwarden_protocol::State {
         State::Ignored => tripwarden_protocol::State::Ignored,
         State::Superseded => tripwarden_protocol::State::Superseded,
     }
+}
+
+fn latest(finding: &Finding) -> Timestamp {
+    let times = finding.clues.iter().map(|clue| clue.at);
+    times.max().unwrap_or(Timestamp(i64::MIN))
+}
+
+/// Sorted digests, to tell whether a list holds what another one does.
+fn digests(actions: &[Action]) -> Vec<u64> {
+    let mut digests: Vec<u64> = actions
+        .iter()
+        .map(|action| {
+            let mut hasher = DefaultHasher::new();
+            action.hash(&mut hasher);
+            hasher.finish()
+        })
+        .collect();
+    digests.sort_unstable();
+    digests
 }
 
 /// Which rules fired and on what: two findings with the same pairs are about the same thing.

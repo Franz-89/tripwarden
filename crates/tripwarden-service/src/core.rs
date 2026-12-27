@@ -110,6 +110,8 @@ pub struct Core {
     pub(crate) notifier: Notifier,
     pub(crate) analyses: Analyses,
     pub(crate) settings: Settings,
+    /// The Windows folder, whose content no action touches.
+    pub(crate) windows: String,
     /// The end of the service was asked for.
     pub(crate) stopping: bool,
     /// Parts that the caller says have failed.
@@ -139,6 +141,7 @@ impl Core {
             .map_err(|_| OpenError::InvalidWindowsFolder)?;
 
         let archive = Archive::open(config.dir, now);
+        let windows = config.folders.windows.clone();
         let engine = RulesEngine::new(Config {
             folders: config.folders,
             separators: config.separators,
@@ -153,6 +156,7 @@ impl Core {
             notifier: Notifier::default(),
             analyses: Analyses::default(),
             settings: DEFAULTS,
+            windows,
             stopping: false,
             failed: Vec::new(),
             lost: 0,

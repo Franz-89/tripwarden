@@ -2,7 +2,10 @@
 //! already known and told to the user.
 //!
 //! [`Core`] is used by one thread. What must be done outside comes back as a list of [`Output`];
-//! what a program asks of the service is answered by [`Core::handle`].
+//! what a program asks of the service is answered by [`Core::handle`], which reaches the PC only
+//! through the [`System`](tripwarden_actions::System) it is given. Every action is written down
+//! before it runs, so an interruption leaves it in the history as half done, and nothing is
+//! repeated on its own.
 //!
 //! ```
 //! use tripwarden_core::{Event, EventKind, ExclusionKind, Change, Timestamp};
@@ -34,11 +37,13 @@
 
 #![forbid(unsafe_code)]
 
+mod actions;
 mod analysis;
 mod archive;
 mod clock;
 mod core;
 mod findings;
+mod history;
 mod ignore;
 mod inventory;
 mod notify;
@@ -46,6 +51,8 @@ mod requests;
 
 pub use core::{CheckProgress, Core, CoreConfig, OpenError, Output};
 
+#[cfg(test)]
+mod action_tests;
 #[cfg(test)]
 mod request_tests;
 #[cfg(test)]

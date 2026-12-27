@@ -7,7 +7,8 @@ use std::path::PathBuf;
 
 use tripwarden_core::{Finding, IgnoreEntry, Timestamp};
 use tripwarden_store::{
-    Error, FindingEntry, Ignored, Inventory, Problem, Settings, State, Store, StoredFinding,
+    ActionEntry, Error, FindingEntry, Ignored, Inventory, Problem, Settings, State, Store,
+    StoredFinding,
 };
 
 use crate::clock::Timer;
@@ -271,7 +272,17 @@ impl Archive {
         self.sync()
     }
 
-    fn sync(&mut self) -> Result<(), Error> {
+    /// A number for a new run of actions.
+    pub fn start_run(&mut self) -> Result<u64, Error> {
+        self.write(Store::start_run)
+    }
+
+    /// What happened to a step of a run is on the disk when this succeeds.
+    pub fn record_action(&mut self, entry: ActionEntry) -> Result<(), Error> {
+        self.write(|store| store.record_action(entry))
+    }
+
+    pub fn sync(&mut self) -> Result<(), Error> {
         if self.flush() {
             Ok(())
         } else {
@@ -323,7 +334,7 @@ impl Archive {
         if self.store.is_some() && !self.broken {
             if self.write_failed {
                 // Moves a number forward, to find out whether there is room again.
-                let _ = self.write(Store::start_run);
+                let _ = self.start_run();
             }
             return false;
         }
@@ -350,7 +361,7 @@ impl Archive {
         self.store = Some(store);
         self.broken = false;
         // Not trusted until it has written and synced something.
-        if self.write(Store::start_run).is_ok() {
+        if self.start_run().is_ok() {
             self.flush();
         }
         true
