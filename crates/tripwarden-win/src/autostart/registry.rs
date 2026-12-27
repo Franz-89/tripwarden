@@ -1,0 +1,540 @@
+//! Autostart entries kept in the registry. Keys are only ever opened for reading.
+
+use std::ptr;
+
+use tripwarden_core::{AutostartKind, WinPath};
+use windows_sys::Win32::Foundation::{
+    ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS,
+};
+use windows_sys::Win32::System::Registry::{
+    HKEY, HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_READ, KEY_WOW64_64KEY, REG_DWORD, REG_EXPAND_SZ,
+    REG_SZ, RegCloseKey, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW,
+};
+
+use super::{Inventory, Variables, quote};
+
+/// Longest registry value read; autostart commands are far shorter.
+const MAX_DATA_BYTES: u32 = 1024 * 1024;
+/// Longest value name the registry allows, with its terminator.
+const MAX_NAME_UNITS: usize = 16_384;
+
+const RUN_KEYS: [&str; 4] = [
+    r"Software\Microsoft\Windows\CurrentVersion\Run",
+    r"Software\Microsoft\Windows\CurrentVersion\RunOnce",
+    r"Software\Wow6432Node\Microsoft\Windows\CurrentVersion\Run",
+    r"Software\Wow6432Node\Microsoft\Windows\CurrentVersion\RunOnce",
+];
+const WINLOGON: &str = r"Software\Microsoft\Windows NT\CurrentVersion\Winlogon";
+const PROFILES: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList";
+const SERVICES: &str = r"SYSTEM\CurrentControlSet\Services";
+
+#[derive(Debug, PartialEq, Eq)]
+enum Value {
+    Text(String),
+    Number(u32),
+    Other,
+}
+
+fn decode(kind: u32, data: &[u8]) -> Value {
+    match kind {
+        REG_SZ | REG_EXPAND_SZ => {
+            let units: Vec<u16> = data
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&unit| u16::from_le_bytes(unit))
+                .take_while(|&unit| unit != 0)
+                .collect();
+            Value::Text(String::from_utf16_lossy(&units))
+        }
+        REG_DWORD => match data.try_into() {
+            Ok(bytes) => Value::Number(u32::from_le_bytes(bytes)),
+            Err(_) => Value::Other,
+        },
+        _ => Value::Other,
+    }
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn os_error(code: u32) -> String {
+    format!("Win32 error {code}")
+}
+
+/// A key open for reading.
+struct Key(HKEY);
+
+impl Drop for Key {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was opened by `RegOpenKeyExW` and is closed only here.
+        unsafe {
+            RegCloseKey(self.0);
+        }
+    }
+}
+
+impl Key {
+    /// `None` when the key does not exist. `parent` is a root or an open key.
+    fn open(parent: HKEY, path: &str) -> Result<Option<Self>, u32> {
+        let path = wide(path);
+        let mut key: HKEY = ptr::null_mut();
+        // SAFETY: `path` is NUL-terminated and `key` receives the handle.
+        let status = unsafe {
+            RegOpenKeyExW(
+                parent,
+                path.as_ptr(),
+                0,
+                KEY_READ | KEY_WOW64_64KEY,
+                &mut key,
+            )
+        };
+        match status {
+            ERROR_SUCCESS => Ok(Some(Self(key))),
+            ERROR_FILE_NOT_FOUND => Ok(None),
+            code => Err(code),
+        }
+    }
+
+    fn subkeys(&self) -> Result<Vec<String>, u32> {
+        let mut names = Vec::new();
+        // A key name has at most 255 characters.
+        let mut name = [0u16; 256];
+        for index in 0.. {
+            let mut length = name.len() as u32;
+            // SAFETY: `name` holds `length` units; the unused outputs may be null.
+            let status = unsafe {
+                RegEnumKeyExW(
+                    self.0,
+                    index,
+                    name.as_mut_ptr(),
+                    &mut length,
+                    ptr::null(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            };
+            match status {
+                ERROR_SUCCESS => {
+                    names.push(String::from_utf16_lossy(&name[..length as usize]));
+                }
+                ERROR_NO_MORE_ITEMS => break,
+                code => return Err(code),
+            }
+        }
+        Ok(names)
+    }
+
+    fn values(&self) -> Result<Vec<(String, Value)>, u32> {
+        let mut values = Vec::new();
+        let mut name = vec![0u16; MAX_NAME_UNITS];
+        let mut data = vec![0u8; 4096];
+        let mut index = 0;
+        loop {
+            let mut name_length = name.len() as u32;
+            let mut size = data.len() as u32;
+            let mut kind = 0;
+            // SAFETY: `name` and `data` hold the number of units and bytes passed.
+            let status = unsafe {
+                RegEnumValueW(
+                    self.0,
+                    index,
+                    name.as_mut_ptr(),
+                    &mut name_length,
+                    ptr::null(),
+                    &mut kind,
+                    data.as_mut_ptr(),
+                    &mut size,
+                )
+            };
+            let value = match status {
+                ERROR_SUCCESS => decode(kind, &data[..size as usize]),
+                ERROR_NO_MORE_ITEMS => break,
+                // Read the same value again with room for it.
+                ERROR_MORE_DATA if size as usize > data.len() && size <= MAX_DATA_BYTES => {
+                    data.resize(size as usize, 0);
+                    continue;
+                }
+                // Too large to be a command: the name is still not valid, so it is not kept.
+                ERROR_MORE_DATA => {
+                    name_length = 0;
+                    Value::Other
+                }
+                code => return Err(code),
+            };
+            let name = String::from_utf16_lossy(&name[..name_length as usize]);
+            values.push((name, value));
+            index += 1;
+        }
+        Ok(values)
+    }
+
+    fn value(&self, name: &str) -> Result<Option<Value>, u32> {
+        let name = wide(name);
+        let mut data = vec![0u8; 1024];
+        loop {
+            let mut size = data.len() as u32;
+            let mut kind = 0;
+            // SAFETY: `name` is NUL-terminated and `data` holds `size` bytes.
+            let status = unsafe {
+                RegQueryValueExW(
+                    self.0,
+                    name.as_ptr(),
+                    ptr::null(),
+                    &mut kind,
+                    data.as_mut_ptr(),
+                    &mut size,
+                )
+            };
+            match status {
+                ERROR_SUCCESS => return Ok(Some(decode(kind, &data[..size as usize]))),
+                ERROR_FILE_NOT_FOUND => return Ok(None),
+                ERROR_MORE_DATA if size as usize > data.len() && size <= MAX_DATA_BYTES => {
+                    data.resize(size as usize, 0);
+                }
+                ERROR_MORE_DATA => return Ok(Some(Value::Other)),
+                code => return Err(code),
+            }
+        }
+    }
+}
+
+/// Opens a key, reporting a failure; a missing key is not one.
+fn open(root: HKEY, path: &str, location: &str, found: &mut Inventory) -> Option<Key> {
+    match Key::open(root, path) {
+        Ok(key) => key,
+        Err(code) => {
+            found.fail(location, os_error(code));
+            None
+        }
+    }
+}
+
+/// The text of a value; `None` when absent, unreadable (counted) or failed (reported).
+fn text(key: &Key, name: &str, location: &str, found: &mut Inventory) -> Option<String> {
+    match key.value(name) {
+        Ok(Some(Value::Text(text))) => Some(text),
+        Ok(Some(_)) => {
+            found.unreadable += 1;
+            None
+        }
+        Ok(None) => None,
+        Err(code) => {
+            found.fail(location, os_error(code));
+            None
+        }
+    }
+}
+
+/// `Run`, `RunOnce` and Winlogon of the machine.
+pub(super) fn machine(env: &Variables, found: &mut Inventory) {
+    hive(HKEY_LOCAL_MACHINE, "HKLM", "", env, found);
+}
+
+/// `Run`, `RunOnce` and Winlogon of the loaded hive of a user.
+pub(super) fn user(sid: &str, env: &Variables, found: &mut Inventory) {
+    hive(
+        HKEY_USERS,
+        &format!(r"HKU\{sid}"),
+        &format!(r"{sid}\"),
+        env,
+        found,
+    );
+}
+
+fn hive(root: HKEY, display: &str, prefix: &str, env: &Variables, found: &mut Inventory) {
+    for path in RUN_KEYS {
+        let location = format!(r"{display}\{path}");
+        let Some(key) = open(root, &format!("{prefix}{path}"), &location, found) else {
+            continue;
+        };
+        match key.values() {
+            Ok(values) => {
+                for (name, value) in values {
+                    let Value::Text(command) = value else {
+                        found.unreadable += 1;
+                        continue;
+                    };
+                    if !command.trim().is_empty() {
+                        let target = env.target(&command);
+                        found.add(AutostartKind::RunKey, &location, &name, command, target);
+                    }
+                }
+            }
+            Err(code) => found.fail(&location, os_error(code)),
+        }
+    }
+
+    let location = format!(r"{display}\{WINLOGON}");
+    let Some(key) = open(root, &format!("{prefix}{WINLOGON}"), &location, found) else {
+        return;
+    };
+    for name in ["Shell", "Userinit"] {
+        let Some(value) = text(&key, name, &location, found) else {
+            continue;
+        };
+        for command in programs(&value) {
+            let target = env.target(command);
+            found.add(
+                AutostartKind::Winlogon,
+                &location,
+                name,
+                command.to_owned(),
+                target,
+            );
+        }
+    }
+}
+
+/// Winlogon runs each item of a comma separated list.
+fn programs(value: &str) -> impl Iterator<Item = &str> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+}
+
+/// Started with Windows, not a driver and not the copy made for one logon session.
+fn is_automatic_service(start: u32, kind: u32) -> bool {
+    const AUTOMATIC: u32 = 2;
+    const WIN32: u32 = 0x30;
+    const USER_INSTANCE: u32 = 0x80;
+    start == AUTOMATIC && kind & WIN32 != 0 && kind & USER_INSTANCE == 0
+}
+
+pub(super) fn services(env: &Variables, found: &mut Inventory) {
+    let root_location = format!(r"HKLM\{SERVICES}");
+    let Some(services) = open(HKEY_LOCAL_MACHINE, SERVICES, &root_location, found) else {
+        return;
+    };
+    let names = match services.subkeys() {
+        Ok(names) => names,
+        Err(code) => return found.fail(&root_location, os_error(code)),
+    };
+    for name in names {
+        let location = format!(r"{root_location}\{name}");
+        let Some(key) = open(services.0, &name, &location, found) else {
+            continue;
+        };
+        let number = |value: &str| match key.value(value) {
+            Ok(Some(Value::Number(number))) => Ok(Some(number)),
+            Ok(_) => Ok(None),
+            Err(code) => Err(code),
+        };
+        let (start, kind) = match (number("Start"), number("Type")) {
+            (Ok(Some(start)), Ok(Some(kind))) => (start, kind),
+            (Err(code), _) | (_, Err(code)) => {
+                found.fail(&location, os_error(code));
+                continue;
+            }
+            // Keys without both numbers are not services.
+            _ => continue,
+        };
+        if !is_automatic_service(start, kind) {
+            continue;
+        }
+        let Some(command) = text(&key, "ImagePath", &location, found) else {
+            continue;
+        };
+        let mut target = env.target(&image_path(&command));
+        if target.as_ref().is_some_and(is_service_host) {
+            let parameters = format!(r"{location}\Parameters");
+            if let Some(key) = open(key.0, "Parameters", &parameters, found)
+                && let Some(library) = text(&key, "ServiceDll", &parameters, found)
+            {
+                target = env.target(&quote(&library));
+            }
+        }
+        found.add(AutostartKind::Service, &location, &name, command, target);
+    }
+}
+
+/// The service manager reads a path that starts with `System32` from the Windows folder.
+fn image_path(command: &str) -> String {
+    let relative = r"system32\";
+    let trimmed = command.trim_start_matches('"');
+    match trimmed.get(..relative.len()) {
+        Some(head) if head.eq_ignore_ascii_case(relative) => {
+            command.replacen(trimmed, &format!(r"\SystemRoot\{trimmed}"), 1)
+        }
+        _ => command.to_owned(),
+    }
+}
+
+fn is_service_host(path: &WinPath) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("svchost.exe"))
+}
+
+/// A user of this PC and what is needed to read their autostarts.
+pub(super) struct User {
+    pub sid: String,
+    /// Whether the hive is loaded in `HKEY_USERS`.
+    pub loaded: bool,
+    pub env: Variables,
+    /// The startup folder, when the profile folder is known.
+    pub startup: Option<String>,
+}
+
+/// The users with a loaded hive or a profile.
+pub(super) fn users(machine: &Variables, found: &mut Inventory) -> Vec<User> {
+    let loaded: Vec<String> = match Key::open(HKEY_USERS, "") {
+        Ok(Some(key)) => key.subkeys().unwrap_or_else(|code| {
+            found.fail("HKU", os_error(code));
+            Vec::new()
+        }),
+        Ok(None) => Vec::new(),
+        Err(code) => {
+            found.fail("HKU", os_error(code));
+            Vec::new()
+        }
+    };
+    // `.DEFAULT` is another name for the hive of the system account.
+    let mut sids: Vec<String> = loaded
+        .into_iter()
+        .filter(|sid| sid.starts_with("S-") && !sid.ends_with("_Classes"))
+        .collect();
+    let loaded_count = sids.len();
+
+    let location = format!(r"HKLM\{PROFILES}");
+    let profiles = open(HKEY_LOCAL_MACHINE, PROFILES, &location, found);
+    if let Some(profiles) = &profiles {
+        match profiles.subkeys() {
+            Ok(names) => {
+                for sid in names {
+                    // Accounts of people, local or from a domain or the cloud.
+                    let person = sid.starts_with("S-1-5-21-") || sid.starts_with("S-1-12-1-");
+                    if person && !sids.contains(&sid) {
+                        sids.push(sid);
+                    }
+                }
+            }
+            Err(code) => found.fail(&location, os_error(code)),
+        }
+    }
+
+    sids.into_iter()
+        .enumerate()
+        .map(|(index, sid)| {
+            let profile = profiles.as_ref().and_then(|profiles| {
+                let location = format!(r"{location}\{sid}");
+                let key = open(profiles.0, &sid, &location, found)?;
+                let path = text(&key, "ProfileImagePath", &location, found)?;
+                Some(machine.expand(&path))
+            });
+            user_details(sid, index < loaded_count, profile, machine, found)
+        })
+        .collect()
+}
+
+fn user_details(
+    sid: String,
+    loaded: bool,
+    profile: Option<String>,
+    machine: &Variables,
+    found: &mut Inventory,
+) -> User {
+    let mut env = machine.clone();
+    let mut startup = None;
+    if let Some(profile) = profile {
+        env.set("USERPROFILE", profile.clone());
+        env.set("APPDATA", format!(r"{profile}\AppData\Roaming"));
+        env.set("LOCALAPPDATA", format!(r"{profile}\AppData\Local"));
+    }
+    if loaded {
+        let folders =
+            format!(r"{sid}\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders");
+        let location = format!(r"HKU\{folders}");
+        if let Some(key) = open(HKEY_USERS, &folders, &location, found) {
+            // The folders may have been moved.
+            for (value, variable) in [("AppData", "APPDATA"), ("Local AppData", "LOCALAPPDATA")] {
+                if let Some(path) = text(&key, value, &location, found) {
+                    let path = env.expand(&path);
+                    env.set(variable, path);
+                }
+            }
+            startup = text(&key, "Startup", &location, found).map(|path| env.expand(&path));
+        }
+        let variables = format!(r"{sid}\Environment");
+        let location = format!(r"HKU\{variables}");
+        if let Some(key) = open(HKEY_USERS, &variables, &location, found) {
+            for name in ["TEMP", "TMP"] {
+                if let Some(path) = text(&key, name, &location, found) {
+                    let path = env.expand(&path);
+                    env.set(name, path);
+                }
+            }
+        }
+    }
+    let startup = startup.or_else(|| {
+        env.get("APPDATA")
+            .map(|appdata| format!(r"{appdata}\Microsoft\Windows\Start Menu\Programs\Startup"))
+    });
+    User {
+        sid,
+        loaded,
+        env,
+        startup,
+    }
+}
+
+/// The startup folder shared by all users.
+pub(super) fn common_startup(env: &Variables, found: &mut Inventory) -> Option<String> {
+    let path = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders";
+    let location = format!(r"HKLM\{path}");
+    open(HKEY_LOCAL_MACHINE, path, &location, found)
+        .and_then(|key| text(&key, "Common Startup", &location, found))
+        .or_else(|| {
+            env.get("ProgramData")
+                .map(|data| format!(r"{data}\Microsoft\Windows\Start Menu\Programs\Startup"))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use windows_sys::Win32::System::Registry::{REG_BINARY, REG_DWORD, REG_EXPAND_SZ, REG_SZ};
+
+    use super::*;
+
+    #[test]
+    fn decodes_strings_and_numbers_and_nothing_else() {
+        let text: Vec<u8> = "a b\0junk"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(decode(REG_SZ, &text), Value::Text("a b".to_owned()));
+        assert_eq!(
+            decode(REG_EXPAND_SZ, &text[..5]),
+            Value::Text("a ".to_owned())
+        );
+        assert_eq!(decode(REG_DWORD, &[2, 0, 0, 0]), Value::Number(2));
+        assert_eq!(decode(REG_DWORD, &[2]), Value::Other);
+        assert_eq!(decode(REG_BINARY, &text), Value::Other);
+    }
+
+    #[test]
+    fn keeps_automatic_services_only() {
+        for kind in [0x10, 0x20, 0x110, 0x50, 0x60] {
+            assert!(is_automatic_service(2, kind), "{kind:#x}");
+        }
+        // Drivers, per-user instances (renamed at every logon) and services not started alone.
+        for (start, kind) in [
+            (2, 0x1),
+            (2, 0x2),
+            (2, 0xD0),
+            (2, 0xE0),
+            (3, 0x10),
+            (0, 0x20),
+        ] {
+            assert!(!is_automatic_service(start, kind), "{start} {kind:#x}");
+        }
+    }
+
+    #[test]
+    fn splits_the_programs_of_a_winlogon_value() {
+        let items: Vec<&str> = programs(r"C:\Windows\system32\userinit.exe, b.exe,").collect();
+        assert_eq!(items, [r"C:\Windows\system32\userinit.exe", "b.exe"]);
+    }
+}

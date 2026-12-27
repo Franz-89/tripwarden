@@ -1,8 +1,15 @@
+// Reading the inventory needs Windows; parsing and comparing run everywhere.
+pub mod autostart;
+
 // The join, path mapping, and process table are pure code, so their tests also run on other systems.
+#[cfg(any(windows, test))]
+mod collector;
 #[cfg(any(windows, test))]
 mod device_path;
 #[cfg(any(windows, test))]
 mod event;
+#[cfg(any(windows, test))]
+mod facts_worker;
 #[cfg(any(windows, test))]
 mod join;
 #[cfg(any(windows, test))]
@@ -13,6 +20,8 @@ pub mod file_facts;
 #[cfg(windows)]
 pub mod process_trace;
 
+#[cfg(windows)]
+pub use collector::{Collector, CollectorCounters, CollectorOptions, CollectorStats, SourceStatus};
 #[cfg(windows)]
 pub use file_facts::{RawFileFacts, RawSignature, file_facts, map_signature, to_file_facts};
 #[cfg(windows)]

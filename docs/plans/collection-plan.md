@@ -43,10 +43,10 @@ impl Collector {
 }
 ```
 
-- [ ] Spostare da `main.rs` tabella dei processi, conversione in `Event`, calcolo dei fatti e conteggio delle perdite. `record` conserva opzioni e riepilogo, che `xtask` legge.
-- [ ] Se il canale è pieno l'evento è contato e segnalato con `EventsLost` appena torna spazio, non solo alla fine.
-- [ ] I fatti di un file si reinviano se il programma si avvia ed è passata almeno un'ora dall'ultimo invio, senza ricalcolarli se dimensione e data non sono cambiate.
-- [ ] Test: canale pieno; reinvio dopo un'ora con orologio finto; file modificato ricalcolato subito. Test da amministratore esistenti verdi. Commit.
+- [x] Spostare da `main.rs` tabella dei processi, conversione in `Event`, calcolo dei fatti e conteggio delle perdite. `record` conserva opzioni e riepilogo, che `xtask` legge.
+- [x] Se il canale è pieno l'evento è contato e segnalato con `EventsLost` appena torna spazio, non solo alla fine.
+- [x] I fatti di un file si reinviano se il programma si avvia ed è passata almeno un'ora dall'ultimo invio, senza ricalcolarli se dimensione e data non sono cambiate.
+- [x] Test: canale pieno; reinvio dopo un'ora con orologio finto; file modificato ricalcolato subito. Test da amministratore esistenti verdi. Commit.
 
 ## Compito 2: avvii automatici
 
@@ -61,11 +61,11 @@ pub fn diff(before: &[AutostartEntry], after: &[AutostartEntry]) -> Vec<(Change,
 pub fn inventory() -> Inventory;                     // entries, plus the sources that could not be read
 ```
 
-- [ ] Test di `command_target`: virgolette; senza virgolette con spazi, scegliendo come Windows il primo percorso esistente; variabili `%...%`; nome senza cartella cercato in `System32` e `Windows`; prefissi `\??\` e `\SystemRoot\`; comando vuoto o relativo dà `None`.
-- [ ] Test di `parse_task`: UTF-16 con BOM, più azioni, argomenti, azione COM (voce con comando `COM {guid}` e file `None`), XML non valido senza `panic`.
-- [ ] Test di `diff`: ordine irrilevante, comando cambiato, doppioni.
-- [ ] Inventario: `Run` e `RunOnce` di `HKLM` (64 e 32 bit) e di ogni utente caricato in `HKU`; `Shell` e `Userinit` di Winlogon; cartelle di avvio comuni e di ogni utente, con la destinazione dei collegamenti; attività in `System32\Tasks`; servizi con avvio automatico, compreso `ServiceDll`; sottoscrizioni WMI permanenti.
-- [ ] Comando `tripwarden autostarts`: elenca le voci. Sul PC di sviluppo si confronta solo il **numero** per tipo con `Get-ScheduledTask`, `Win32_Service` e WMI. Commit.
+- [x] Test di `command_target`: virgolette; senza virgolette con spazi, scegliendo come Windows il primo percorso esistente; variabili `%...%`; nome senza cartella cercato in `System32` e `Windows`; prefissi `\??\` e `\SystemRoot\`; comando vuoto o relativo dà `None`.
+- [x] Test di `parse_task`: UTF-16 con BOM, più azioni, argomenti, azione COM (voce con comando `COM {guid}` e file `None`), XML non valido senza `panic`.
+- [x] Test di `diff`: ordine irrilevante, comando cambiato, doppioni.
+- [x] Inventario: `Run` e `RunOnce` di `HKLM` (64 e 32 bit) e di ogni utente caricato in `HKU`; `Shell` e `Userinit` di Winlogon; cartelle di avvio comuni e di ogni utente, con la destinazione dei collegamenti; attività in `System32\Tasks`; servizi con avvio automatico, compreso `ServiceDll`; sottoscrizioni WMI permanenti.
+- [x] Comando `tripwarden autostarts`: elenca le voci. Sul PC di sviluppo si confronta solo il **numero** per tipo con `Get-ScheduledTask`, `Win32_Service` e WMI. Commit.
 
 ## Compito 3: Defender e registri eventi
 
@@ -99,6 +99,7 @@ pub fn detection(record: &LogRecord) -> Option<(String, EventKind)>;          //
 - [ ] Alla partenza tutto ciò che esiste è `Present`; con un inventario precedente fornito da chi chiama, le differenze sono `Added` o `Removed` senza sospetti.
 - [ ] I fatti sul file si inviano sempre per i file degli avvii automatici.
 - [ ] Accessi di nuovi utenti: si ricontrolla `HKU` quando cambia.
+- [ ] Aggiungere all'inventario le chiavi `Policies\Explorer\Run`, di sistema e di ogni utente.
 - [ ] `record` registra tutte le fonti e alla fine stampa gli eventi per tipo e lo stato di ogni fonte. Commit.
 
 ## Compito 5: misura e revisione
