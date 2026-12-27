@@ -35,7 +35,7 @@ use windows_sys::Win32::Security::WinTrust::{
     WTHelperGetProvSignerFromChain, WTHelperProvDataFromStateData, WinVerifyTrust,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_HIDDEN, GetFileAttributesW, INVALID_FILE_ATTRIBUTES,
+    FILE_ATTRIBUTE_HIDDEN, GetFileAttributesW, GetLongPathNameW, INVALID_FILE_ATTRIBUTES,
 };
 use windows_sys::core::GUID;
 
@@ -148,6 +148,43 @@ pub fn file_facts(path: &Path) -> RawFileFacts {
 
 fn to_wide_null(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+/// `path` without 8.3 short names (`C:\PROGRA~1`), so that one file always has one path.
+/// Only local paths that may hold a short name touch the disk; when that fails, `path` is returned.
+pub(crate) fn long_path(path: String) -> String {
+    if !path.contains('~') || path.starts_with(r"\\") {
+        return path;
+    }
+    let wide = to_wide_null(OsStr::new(&path));
+    let mut buffer = vec![0u16; 1024];
+    loop {
+        let Ok(size) = u32::try_from(buffer.len()) else {
+            return path;
+        };
+        // SAFETY: `wide` is NUL-terminated and `buffer` holds `size` characters.
+        let len = unsafe { GetLongPathNameW(wide.as_ptr(), buffer.as_mut_ptr(), size) } as usize;
+        // Zero is a failure; a length beyond the buffer is the size needed.
+        if len == 0 || len > 32 * 1024 {
+            return path;
+        }
+        match buffer.get(..len) {
+            Some(long) if len < buffer.len() => return String::from_utf16(long).unwrap_or(path),
+            _ => buffer.resize(len + 1, 0),
+        }
+    }
+}
+
+/// The 8.3 name of `path`, or `None` on a disk that does not create them.
+#[cfg(test)]
+pub(crate) fn short_path(path: &Path) -> Option<String> {
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+    let wide = to_wide_null(path.as_os_str());
+    let mut buffer = [0u16; 1024];
+    // SAFETY: `wide` is NUL-terminated and `buffer` is as long as stated.
+    let len = unsafe { GetShortPathNameW(wide.as_ptr(), buffer.as_mut_ptr(), 1024) } as usize;
+    let short = String::from_utf16(buffer.get(..len)?).ok()?;
+    short.contains('~').then_some(short)
 }
 
 fn query_file_attributes(path: &Path) -> Option<u32> {
@@ -684,6 +721,35 @@ fn extract_signer_name(state_data: HANDLE) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_names_become_long() {
+        let folder =
+            std::env::temp_dir().join(format!("tripwarden long name {}", std::process::id()));
+        std::fs::create_dir_all(&folder).expect("create folder");
+        let program = folder.join("a long program name.exe");
+        std::fs::write(&program, b"x").expect("write program");
+        let short = short_path(&program);
+        let long = short.clone().map(long_path);
+        std::fs::remove_dir_all(&folder).expect("remove folder");
+        if let (Some(short), Some(long)) = (short, long) {
+            assert_ne!(short, long);
+            assert!(!long.contains('~'), "{long}");
+            assert!(long.ends_with("\\a long program name.exe"), "{long}");
+        }
+    }
+
+    #[test]
+    fn paths_without_an_existing_short_name_are_unchanged() {
+        for path in [
+            r"C:\Windows\explorer.exe",
+            r"C:\missing~1\a.exe",
+            r"\\server\share~1\a.exe",
+            "",
+        ] {
+            assert_eq!(long_path(path.to_owned()), path);
+        }
+    }
     use windows_sys::Win32::Foundation::{CRYPT_E_FILE_ERROR, TRUST_E_SYSTEM_ERROR};
 
     #[test]

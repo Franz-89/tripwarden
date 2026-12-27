@@ -192,6 +192,7 @@ mod live {
     use super::{Outbox, to_event};
     use crate::event::RawEvent;
     use crate::facts_worker;
+    use crate::file_facts::long_path;
     use crate::process_table::{ProcessTable, snapshot_processes};
     use crate::process_trace::{ProcessTrace, TraceError, TraceStats};
 
@@ -412,13 +413,15 @@ mod live {
 
     /// Runs on the ETW threads: it must never block.
     fn on_process_event(
-        event: RawEvent,
+        mut event: RawEvent,
         table: &Mutex<ProcessTable>,
         counters: &CollectorCounters,
         facts: Option<&FactsQueue>,
     ) {
         let mut facts_path = None;
-        if let RawEvent::Started(info) = &event {
+        if let RawEvent::Started(info) = &mut event {
+            // A program can be started by its short name; its folder was just read, so this is quick.
+            info.image = info.image.take().map(long_path);
             counters.started.fetch_add(1, Ordering::Relaxed);
             if info.image.is_none() {
                 counters.without_image.fetch_add(1, Ordering::Relaxed);

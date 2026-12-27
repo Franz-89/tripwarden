@@ -29,7 +29,7 @@ const PROFILES: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileLis
 const SERVICES: &str = r"SYSTEM\CurrentControlSet\Services";
 
 #[derive(Debug, PartialEq, Eq)]
-enum Value {
+pub(crate) enum Value {
     Text(String),
     Number(u32),
     Other,
@@ -55,7 +55,7 @@ fn decode(kind: u32, data: &[u8]) -> Value {
     }
 }
 
-fn wide(text: &str) -> Vec<u16> {
+pub(crate) fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
@@ -64,7 +64,7 @@ fn os_error(code: u32) -> String {
 }
 
 /// A key open for reading.
-struct Key(HKEY);
+pub(crate) struct Key(pub(crate) HKEY);
 
 impl Drop for Key {
     fn drop(&mut self) {
@@ -77,7 +77,7 @@ impl Drop for Key {
 
 impl Key {
     /// `None` when the key does not exist. `parent` is a root or an open key.
-    fn open(parent: HKEY, path: &str) -> Result<Option<Self>, u32> {
+    pub(crate) fn open(parent: HKEY, path: &str) -> Result<Option<Self>, u32> {
         let path = wide(path);
         let mut key: HKEY = ptr::null_mut();
         // SAFETY: `path` is NUL-terminated and `key` receives the handle.
@@ -97,7 +97,7 @@ impl Key {
         }
     }
 
-    fn subkeys(&self) -> Result<Vec<String>, u32> {
+    pub(crate) fn subkeys(&self) -> Result<Vec<String>, u32> {
         let mut names = Vec::new();
         // A key name has at most 255 characters.
         let mut name = [0u16; 256];
@@ -127,7 +127,7 @@ impl Key {
         Ok(names)
     }
 
-    fn values(&self) -> Result<Vec<(String, Value)>, u32> {
+    pub(crate) fn values(&self) -> Result<Vec<(String, Value)>, u32> {
         let mut values = Vec::new();
         let mut name = vec![0u16; MAX_NAME_UNITS];
         let mut data = vec![0u8; 4096];
