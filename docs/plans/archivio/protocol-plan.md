@@ -25,10 +25,10 @@
 - `needs_administrator()` e `authorize()` usano un `match` senza caso generico.
 - Chi vuole ignorare qualcosa indica segnalazione, revisione e posizione dell'indizio, e se vale per l'elemento o per la sua cartella. Come per le azioni, mai un percorso.
 - Quarantena, elementi ignorati ed esecuzioni si indicano con il loro numero.
-- Impostazioni: solo quelle già decise dal progetto e che riguardano il servizio.
+- Impostazioni: solo quelle già decise dal progetto e che riguardano il servizio: sola osservazione, registrazione completa degli script, elenchi di impronte, regole YARA. La chiave di abuse.ch è un segreto e nessuna richiesta la trasporta.
 
 **Risposte**
-- Un elenco è fatto di pagine di riassunti; il dettaglio si chiede per una segnalazione alla volta.
+- Ogni elenco, compresi elementi ignorati e quarantena, è fatto di pagine di riassunti (al massimo 100 voci e mai oltre la dimensione di un messaggio); il dettaglio si chiede per una segnalazione alla volta.
 - Gli errori sono codici, senza testo.
 
 ## Passo 1: messaggi e saluto
@@ -38,13 +38,13 @@ Ramo `protocol-frame`.
 - [x] Lettura e scrittura con limiti; lunghezza falsa, zero, enorme
 - [x] Saluto e versione diversa
 - [x] JSON non valido, annidato in profondità, connessione chiusa a ogni byte
-- [ ] Controlli superati e PR aperta
+- [x] Controlli superati e PR aperta
 
 ## Passo 2: richieste, risposte e permessi
 
 Ramo `protocol-requests`, a partire dal passo 1.
 
-- [ ] Richieste e risposte, con campi sconosciuti rifiutati
-- [ ] Permessi: ogni richiesta provata con entrambi i ruoli
-- [ ] Pagine entro il limite di una risposta
-- [ ] Piano archiviato, controlli superati e PR aperta con il riepilogo di consegna
+- [x] Richieste e risposte, con campi sconosciuti rifiutati
+- [x] Permessi: ogni richiesta provata con entrambi i ruoli
+- [x] Pagine entro il limite di una risposta
+- [x] Piano archiviato, controlli superati e PR aperta con il riepilogo di consegna
