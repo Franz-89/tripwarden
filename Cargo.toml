@@ -1,7 +1,11 @@
 [workspace]
 members = ["crates/*", "xtask"]
 # The portable crates: plain `cargo test` and `cargo clippy` also work outside Windows.
-default-members = ["crates/tripwarden-core", "crates/tripwarden-replay"]
+default-members = [
+    "crates/tripwarden-core",
+    "crates/tripwarden-replay",
+    "crates/tripwarden-scan",
+]
 resolver = "3"
 
 [workspace.package]
@@ -19,6 +23,19 @@ sha2 = "0.11"
 tripwarden-core = { path = "crates/tripwarden-core" }
 tripwarden-win = { path = "crates/tripwarden-win" }
 windows-sys = "0.101"
+# Only the modules that published rule sets use: less code exposed to hostile files.
+yara-x = { version = "1.25", default-features = false, features = [
+    "console-module",
+    "constant-folding",
+    "dotnet-module",
+    "elf-module",
+    "exact-atoms",
+    "fast-regexp",
+    "hash-module",
+    "math-module",
+    "pe-module",
+    "string-module",
+] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
