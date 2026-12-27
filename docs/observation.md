@@ -14,3 +14,5 @@ Ogni prova registra gli eventi con `tripwarden record --facts` e li valuta con `
 | Info | 4 | 2 esclusioni ristrette di Defender, 2 programmi non firmati in cartelle insolite | Corrette, senza avviso |
 
 **Modifica:** la sola codifica, quando chi avvia PowerShell è un programma con firma `Trusted`, diventa un indizio debole. Il testo decodificato arriva comunque con `ScriptBlock` e, se scarica ed esegue, resta medio.
+
+**Dopo la modifica**, sulla stessa registrazione: 1 High, 1 Review, 5 Info. Il falso allarme è diventato un'informazione.

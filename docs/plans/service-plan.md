@@ -25,7 +25,7 @@
 
 ## Compito 1: raccolta, regole e archivio insieme
 
-Dipende da: PR 5 e parte E del Mac.
+Dipende da: parte I del Mac ([terzo giro](../handoff/third-round.md)).
 
 - [x] Provare e unire le PR corrette delle parti A, B e D.
 - [ ] Ciclo del servizio: eventi, motore, archivio. Coda limitata; una perdita è un evento.
@@ -47,7 +47,8 @@ Dipende da: PR 5 e parte E del Mac.
 Dipende da: parte F del Mac.
 
 - [ ] Installazione, avvio, arresto e disinstallazione da terminale. Il file delle regole YARA deve essere leggibile dal contenitore (`sandbox::container_sid`). Provare l'analizzatore avviato dal sistema, nella macchina virtuale. Cartella dei dati accessibile solo a sistema e amministratori.
-- [ ] Named pipe: solo locale, ruolo letto dal token di chi si collega, numero di connessioni limitato, nessun'altra applicazione può crearla prima.
+- [x] Named pipe: solo locale, ruolo letto dal token di chi si collega, numero di connessioni limitato, un'altra applicazione che ha già il nome viene riconosciuta.
+- [ ] Segnalare all'utente se il nome della pipe è già occupato: il servizio non può partire. Provare la pipe con il servizio come sistema.
 - [ ] Comandi `tripwarden status` e `check`.
 - [ ] Richieste che cambiano qualcosa: piccolo processo con conferma di amministratore.
 
