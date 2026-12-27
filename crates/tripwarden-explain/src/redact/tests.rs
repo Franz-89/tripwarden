@@ -592,3 +592,39 @@ fn hides_the_keys_carried_in_a_web_address() {
         assert_eq!(redactor().safe_path(input, 500), input);
     }
 }
+
+#[test]
+fn only_the_start_of_an_enormous_text_is_read() {
+    let out = redactor().safe(&format!("tool {}end-marker", "a ".repeat(40_000)), 1000);
+    assert!(
+        out.starts_with("tool a a") && out.ends_with(" […]"),
+        "{out}"
+    );
+    assert!(out.chars().count() <= 1000);
+
+    let started = Instant::now();
+    for piece in ["password=", "pass ", "token (", "\\users\\", "://a@"] {
+        redactor().safe(&piece.repeat(4_000_000 / piece.len()), 500);
+    }
+    assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
+}
+
+#[test]
+fn the_cut_of_an_enormous_text_shows_no_part_of_a_secret() {
+    // What comes first is one long secret, so that the result is short enough
+    // to reach the cut, which falls after `shown` characters of `end`.
+    let cases = [
+        (" sk-abcdefghijklmnopqrstuvwx", 6),
+        (" --password \"abcd efgh\"", 17),
+        (" tool -p 'abcd efgh'", 15),
+        (" net user anna abcdefgh", 19),
+        (r" C:\Users\abcd\x", 13),
+    ];
+    for (end, shown) in cases {
+        let start = "--token=";
+        let filler = "z".repeat(INPUT_CHARS - start.len() - shown);
+        let out = redactor().safe(&format!("{start}{filler}{end}"), 1000);
+        assert!(out.starts_with("--token=[secret]"), "{out}");
+        assert!(!out.contains("abc") && !out.contains("sk-"), "{end}: {out}");
+    }
+}

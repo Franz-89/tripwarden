@@ -8,7 +8,7 @@ use tripwarden_core::{
     ProcessKey, Program, RuleId, Signature, Subject, Timestamp, WinPath,
 };
 
-use crate::redact::{Placeholders, Redactor, hands_address_to_script_host};
+use crate::redact::{INPUT_CHARS, Placeholders, Redactor, hands_address_to_script_host};
 use crate::texts::{Texts, fill, texts};
 
 const NAME_CHARS: usize = 60;
@@ -245,6 +245,10 @@ impl Writer<'_> {
     /// The file name of a path. The whole path is redacted first, so that a
     /// user folder is still recognised as one.
     fn file_name(&self, path: &WinPath) -> Option<String> {
+        // The end of a path that is not read whole is not its file name.
+        if path.text.chars().nth(INPUT_CHARS).is_some() {
+            return None;
+        }
         let redacted = self.redactor.safe_path(&path.text, usize::MAX);
         WinPath::new(redacted).file_name().map(|n| self.name(n))
     }

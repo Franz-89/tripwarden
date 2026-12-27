@@ -2,7 +2,8 @@
 //!
 //! Matching ignores case, quotes, the `^` and backtick escapes and invisible
 //! characters. Callers that show the result clean the text first: [`Redactor::safe`]
-//! does both. All scanning takes time proportional to the length of the text.
+//! does both, and reads no more than `INPUT_CHARS` of the text. All scanning takes
+//! time proportional to the length of the text.
 //! When in doubt, text is replaced.
 //!
 //! Passwords and names with no announcing word are found by their place in a
@@ -21,7 +22,7 @@
 
 use serde::Deserialize;
 
-use crate::clean::{clean, is_invisible, shorten};
+use crate::clean::{clean, is_invisible, keep_start, shorten};
 
 /// The texts written in place of what is removed.
 #[derive(Default, Deserialize)]
@@ -50,6 +51,27 @@ enum Kind {
     Email,
     Secret,
     Encoded,
+}
+
+/// Characters of a text that are analysed: the longest command line Windows
+/// accepts. Anything longer is hostile, and reading it all would cost too much.
+pub(crate) const INPUT_CHARS: usize = 32_767;
+
+/// What is read of `text`, and whether that is not all of it. A secret may
+/// cross the limit, so the word there is dropped whole, and so is a quoted
+/// value left open.
+fn bounded(text: &str) -> (&str, bool) {
+    let Some((limit, _)) = text.char_indices().nth(INPUT_CHARS) else {
+        return (text, false);
+    };
+    let head = &text[..limit];
+    let mut head = &head[..head.rfind(char::is_whitespace).unwrap_or(0)];
+    for quote in ['"', '\''] {
+        if head.matches(quote).count() % 2 == 1 {
+            head = &head[..head.rfind(quote).unwrap_or(0)];
+        }
+    }
+    (head, true)
 }
 
 /// Words that make the name containing them announce a secret.
@@ -344,7 +366,7 @@ fn commands(raw: &[char]) -> Vec<Vec<Word>> {
 
 /// Whether a web address is given to a Windows program that runs scripts.
 pub(crate) fn hands_address_to_script_host(command: &str) -> bool {
-    let raw: Vec<char> = command.chars().collect();
+    let raw: Vec<char> = bounded(command).0.chars().collect();
     commands(&raw).iter().any(|words| {
         let mut host = false;
         words.iter().any(|word| {
@@ -1368,8 +1390,16 @@ impl Redactor {
     }
 
     fn fit(&self, text: &str, max_chars: usize, guess: bool) -> String {
-        let redacted = self.repeat(&clean(text, usize::MAX), guess);
-        shorten(redacted, max_chars, &self.all_placeholders())
+        let (read, cut) = bounded(text);
+        let redacted = self.repeat(&clean(read, usize::MAX), guess);
+        let placeholders = self.all_placeholders();
+        if cut {
+            // Only the start is shown: the end of what was read is where
+            // something may have been cut in two.
+            keep_start(redacted, max_chars, &placeholders)
+        } else {
+            shorten(redacted, max_chars, &placeholders)
+        }
     }
 }
 

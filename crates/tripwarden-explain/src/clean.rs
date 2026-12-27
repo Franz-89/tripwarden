@@ -2,6 +2,8 @@
 
 /// What replaces the middle of a text that is too long.
 const CUT: &str = " […] ";
+/// What says that the end of a text is missing.
+const CUT_END: &str = " […]";
 
 /// Whether a character draws nothing, or changes how the text around it is
 /// drawn (bidirectional controls, zero width characters, tags and so on).
@@ -47,6 +49,21 @@ pub(crate) fn clean(text: &str, max_chars: usize) -> String {
         previous = c;
     }
     shorten(out, max_chars, &[])
+}
+
+/// Keeps the beginning of a text whose end is missing, and says so. The cut
+/// does not fall inside one of the `whole` strings.
+pub(crate) fn keep_start(text: String, max_chars: usize, whole: &[&str]) -> String {
+    let max = max_chars.saturating_sub(CUT_END.chars().count());
+    let mut end = text.char_indices().nth(max).map_or(text.len(), |(i, _)| i);
+    for word in whole.iter().filter(|w| !w.is_empty()) {
+        for (start, found) in text.match_indices(word) {
+            if start < end && end < start + found.len() {
+                end = start;
+            }
+        }
+    }
+    format!("{}{CUT_END}", &text[..end])
 }
 
 /// Keeps the beginning and the end of a long text. Neither cut falls inside one
