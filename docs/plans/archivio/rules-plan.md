@@ -1,6 +1,6 @@
 # Parte A: piano del motore delle regole
 
-**Obiettivo:** `crates/tripwarden-rules`, il motore della sezione 7 del [progetto](../superpowers/specs/2026-12-27-tripwarden-design.md). Riceve eventi e restituisce segnalazioni nuove o aggiornate, secondo le [definizioni delle regole](../rules.md).
+**Obiettivo:** `crates/tripwarden-rules`, il motore della sezione 7 del [progetto](../../superpowers/specs/2026-12-27-tripwarden-design.md). Riceve eventi e restituisce segnalazioni nuove o aggiornate, secondo le [definizioni delle regole](../../rules.md).
 
 **Come è fatto:** tre parti separate.
 
@@ -23,6 +23,8 @@ Dove i documenti lasciano libertà:
 - **Una cartella ignorata** non vale per avvii automatici ed esclusioni: lì si ignora solo l'elemento preciso, come da tabella.
 - **Voce ricreata o ritrovata:** lo stesso avvio automatico, la stessa esclusione o Defender spento non generano doppioni. Se la segnalazione precedente è scaduta, la nuova la sostituisce tramite `supersedes`.
 - **Una segnalazione si ripubblica solo se cambia**, anche nelle azioni: per esempio quando un processo termina.
+- **Azioni solo su ciò che la segnalazione elenca:** un interprete avviato dal programma sospetto, ma non citato da alcun indizio, non viene proposto per la chiusura. L'utente non deve confermare un'azione su un programma che non vede.
+- **`known-malware` con firma Microsoft:** nessuna azione. Un file di Windows in un elenco di malware è più probabilmente un errore dell'elenco.
 - **Orologio del PC spostato:** la memoria si svuota in base all'ora più recente vista, e in ogni caso ha limiti fissi.
 
 ## Passo 1: definizioni
@@ -52,7 +54,7 @@ Ramo `rules-engine`, a partire dal passo 1.
 
 Ramo `rules-actions`, a partire dal passo 2.
 
-- [ ] Azioni proposte e divieti
-- [ ] Elementi ignorati per ogni regola
-- [ ] Prova ripetibile: almeno 100.000 eventi al secondo e memoria limitata con milioni di eventi
-- [ ] Piano archiviato, controlli superati e PR aperta con il riepilogo di consegna
+- [x] Azioni proposte e divieti
+- [x] Elementi ignorati per ogni regola
+- [x] Prova ripetibile: almeno 100.000 eventi al secondo e memoria limitata con milioni di eventi
+- [x] Piano archiviato, controlli superati e PR aperta con il riepilogo di consegna

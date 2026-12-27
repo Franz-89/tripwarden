@@ -5,8 +5,8 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 
 use tripwarden_core::{
     AnalysisOutcome, AutostartEntry, AutostartKind, Change, Clue, Engine, Event, EventKind,
-    ExclusionKind, FileAnalysis, FileFacts, Finding, Level, ProcessKey, Program, RuleId, Signature,
-    Subject, Timestamp, Weight, WinPath,
+    ExclusionKind, FileAnalysis, FileFacts, Finding, IgnoreEntry, Level, ProcessKey, Program,
+    RuleId, Signature, Subject, Timestamp, Weight, WinPath,
 };
 
 use crate::definitions::{
@@ -49,6 +49,8 @@ pub struct Config {
     pub folders: SystemFolders,
     /// Programs that never join the programs they start, in addition to the built-in ones.
     pub separators: Vec<WinPath>,
+    /// Clues the user does not want to hear about again.
+    pub ignored: Vec<IgnoreEntry>,
     /// Id of the first finding; pass one above the last id already stored.
     pub first_id: u64,
 }
@@ -58,6 +60,7 @@ impl Default for Config {
         Self {
             folders: SystemFolders::default(),
             separators: Vec::new(),
+            ignored: Vec::new(),
             first_id: 1,
         }
     }
@@ -86,14 +89,14 @@ pub struct RulesEngine {
 }
 
 /// A process instance. `known` is false when only its key was mentioned so far.
-pub(crate) struct Process {
+struct Process {
     known: bool,
-    pub(crate) parent: Option<ProcessKey>,
-    pub(crate) image: Option<WinPath>,
+    parent: Option<ProcessKey>,
+    image: Option<WinPath>,
     command_line: Option<String>,
-    pub(crate) facts: Option<FileFacts>,
+    facts: Option<FileFacts>,
     at: i64,
-    pub(crate) alive: bool,
+    alive: bool,
     end_seen: bool,
     /// Engine time of the end, or of the first mention for processes never seen starting.
     ended: i64,
@@ -122,7 +125,7 @@ impl Process {
         }
     }
 
-    pub(crate) fn name(&self) -> &str {
+    fn name(&self) -> &str {
         self.image.as_ref().map_or("", program_name)
     }
 
@@ -192,7 +195,7 @@ struct Autostart {
 
 /// A Defender setting that can be the subject of a clue.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum Setting {
+pub(crate) enum Setting {
     DefenderOff,
     Exclusion(ExclusionKind, String),
     Threat(String),
@@ -214,7 +217,7 @@ struct Slot {
 pub(crate) struct Entry {
     pub(crate) clue: Clue,
     /// Direct parent named by the rule.
-    pub(crate) parent: Option<ProcessKey>,
+    parent: Option<ProcessKey>,
     suspects: Vec<ProcessKey>,
     /// Period covered by the clue and its repetitions.
     from: i64,
@@ -356,6 +359,13 @@ impl RulesEngine {
             dirty: BTreeSet::new(),
         }
     }
+
+    /// Replaces the ignore list. It applies to later clues: findings already returned stay.
+    pub fn set_ignored(&mut self, ignored: Vec<IgnoreEntry>) {
+        self.config.ignored = ignored;
+    }
+
+    // --- Events ---------------------------------------------------------------------------------
 
     fn process_started(
         &mut self,
@@ -549,6 +559,8 @@ impl RulesEngine {
                 return;
             }
             slot = std::mem::take(&mut known.slot);
+            // The finding may propose to undo what is about to be replaced.
+            self.dirty.extend(slot.group);
             if unchanged {
                 self.drop_clues(
                     slot.group,
@@ -659,6 +671,9 @@ impl RulesEngine {
         if subjects.is_empty() {
             subjects.extend(same_file.iter().max_by_key(|key| key.started));
         }
+        // A finding holds no more clues than this; the latest instances matter most.
+        subjects.sort_unstable_by_key(|key| std::cmp::Reverse(key.started));
+        subjects.truncate(MAX_CLUES);
         for (rule, weight, detail) in analysis_clues(analysis) {
             for &key in &subjects {
                 // An analysis belongs to the clues that asked for it, however long it took.
@@ -673,7 +688,9 @@ impl RulesEngine {
                 let mut entry = Entry::new(rule, at, Subject::File(path.clone()));
                 entry.clue.weight = weight;
                 entry.clue.detail = detail;
-                self.raise(entry, None);
+                if !self.is_ignored(&entry) {
+                    self.raise(entry, None);
+                }
             }
         }
     }
@@ -781,6 +798,12 @@ impl RulesEngine {
             let mut entry = Entry::new(rule, known.at, Subject::Autostart(known.entry.clone()));
             entry.clue.change = known.slot.change;
             entry.suspects = known.suspects.clone();
+            if self.is_ignored(&entry) {
+                continue;
+            }
+            let Some(known) = self.autostarts.get_mut(key) else {
+                return;
+            };
             let home = known.slot.group;
             let expired = known.slot.expired.take();
             self.raise_replacing(entry, home, expired);
@@ -800,7 +823,7 @@ impl RulesEngine {
             .flatten()
             .filter_map(|id| self.groups.get(id))
             .any(|group| group.entries.iter().any(|other| other.same_clue(&entry)));
-        if !already_raised {
+        if !already_raised && !self.is_ignored(&entry) {
             self.raise(entry, None);
         }
     }
@@ -826,6 +849,9 @@ impl RulesEngine {
     }
 
     fn raise_entry_for_process(&mut self, entry: Entry, key: ProcessKey) {
+        if self.is_ignored(&entry) {
+            return;
+        }
         let process = self.mention(key);
         let first = process.raised.is_empty();
         process.raised.insert(entry.clue.rule);
@@ -838,6 +864,9 @@ impl RulesEngine {
     }
 
     fn raise_for_setting(&mut self, setting: Setting, change: Change, entry: Entry) {
+        if self.is_ignored(&entry) {
+            return;
+        }
         let now = self.now;
         let slot = self.settings.entry(setting.clone()).or_default();
         slot.seen = now;
@@ -1296,13 +1325,14 @@ impl RulesEngine {
         clues.sort_by_key(|clue| clue.at);
         let programs = self.programs(&group.entries);
         let files = self.idle_files(&group.entries, &programs);
+        let level = level(&clues);
         Finding {
             id,
-            level: level(&clues),
+            level,
+            actions: self.actions(level, &clues, &programs),
             clues,
             programs,
             files,
-            actions: Vec::new(),
             supersedes: group.supersedes.iter().copied().collect(),
         }
     }
@@ -1387,6 +1417,41 @@ impl RulesEngine {
 
     pub(crate) fn facts_of(&self, path: &WinPath) -> Option<&FileFacts> {
         self.files.get(path)?.facts.as_ref()
+    }
+
+    pub(crate) fn parent_of(&self, key: ProcessKey) -> Option<ProcessKey> {
+        self.processes.get(&key)?.parent
+    }
+
+    pub(crate) fn program_file(&self, key: ProcessKey) -> Option<(&WinPath, Option<&FileFacts>)> {
+        let process = self.processes.get(&key)?;
+        Some((process.image.as_ref()?, process.facts.as_ref()))
+    }
+
+    pub(crate) fn is_alive(&self, key: ProcessKey) -> bool {
+        self.processes
+            .get(&key)
+            .is_some_and(|process| process.alive)
+    }
+
+    pub(crate) fn separates(&self, key: ProcessKey) -> bool {
+        self.lineage(key).is_separator
+    }
+
+    /// Whether the autostart entry is still there, with the same command.
+    pub(crate) fn is_configured(&self, entry: &AutostartEntry) -> bool {
+        self.autostarts
+            .get(&AutostartKey::new(entry))
+            .is_some_and(|known| {
+                known.entry == *entry && known.slot.change != Some(Change::Removed)
+            })
+    }
+
+    /// Whether the Defender setting a clue is about is still there.
+    pub(crate) fn is_set(&self, clue: &Clue) -> bool {
+        Setting::of(clue)
+            .and_then(|setting| self.settings.get(&setting))
+            .is_some_and(|slot| slot.change != Some(Change::Removed))
     }
 
     fn last_clue_of(&self, key: ProcessKey) -> Option<i64> {
@@ -1610,7 +1675,7 @@ impl Slot {
 }
 
 impl Setting {
-    fn exclusion(kind: ExclusionKind, value: &str) -> Self {
+    pub(crate) fn exclusion(kind: ExclusionKind, value: &str) -> Self {
         let value = value.trim().to_lowercase().replace('/', "\\");
         let value = match kind {
             ExclusionKind::Extension => value.trim_start_matches('.'),

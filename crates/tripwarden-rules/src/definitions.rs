@@ -109,13 +109,17 @@ pub(crate) fn is_shell(name: &str) -> bool {
     listed(tables::SHELLS, name)
 }
 
+/// Programs that Windows does not survive without.
+pub(crate) fn is_critical_process(name: &str) -> bool {
+    listed(tables::CRITICAL_PROCESSES, name)
+}
+
 pub(crate) fn is_powershell(name: &str) -> bool {
     listed(tables::POWERSHELLS, name)
 }
 
 impl SystemFolders {
     /// Inside the Windows folder, `Windows\Temp` included.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn in_windows(&self, path: &WinPath) -> bool {
         is_inside(path, &self.windows)
     }

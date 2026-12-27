@@ -3,6 +3,7 @@
 //! [`RulesEngine`] applies the rules to the events it observes, joins the clues that belong together
 //! and grades the result. It never reads a clock, a file or the network.
 
+mod actions;
 mod definitions;
 mod engine;
 mod tables;

@@ -124,6 +124,11 @@ pub(crate) const SEPARATORS: &[&str] = &[
     "agy",
 ];
 
+/// Never proposed for termination when they run from the Windows folder.
+pub(crate) const CRITICAL_PROCESSES: &[&str] = &[
+    "system", "smss", "csrss", "wininit", "services", "lsass", "winlogon", "svchost",
+];
+
 pub(crate) const SHELLS: &[&str] = &["cmd", "powershell", "pwsh", "bash"];
 
 pub(crate) const POWERSHELLS: &[&str] = &["powershell", "pwsh"];
