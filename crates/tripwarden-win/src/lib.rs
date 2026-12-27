@@ -1,10 +1,14 @@
 // Reading the inventory needs Windows; parsing and comparing run everywhere.
+#[cfg(windows)]
+pub mod analyzer;
 pub mod autostart;
 #[cfg(any(windows, test))]
 mod changes;
 
 // Parsing records and assembling script blocks run everywhere; reading Windows is inside.
 pub mod defender;
+#[cfg(any(windows, test))]
+pub mod defender_scan;
 pub mod event_log;
 pub mod powershell;
 
@@ -33,6 +37,8 @@ mod winpath;
 pub mod file_facts;
 #[cfg(windows)]
 pub mod process_trace;
+#[cfg(windows)]
+pub mod sandbox;
 
 #[cfg(windows)]
 pub use changes::Baseline;

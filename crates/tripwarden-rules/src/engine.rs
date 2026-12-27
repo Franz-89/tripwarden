@@ -1,0 +1,2128 @@
+//! Stateful engine: remembers what the events said, raises clues and joins them into findings.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+use tripwarden_core::{
+    AnalysisOutcome, AutostartEntry, AutostartKind, Change, Clue, Engine, Event, EventKind,
+    ExclusionKind, FileAnalysis, FileFacts, Finding, IgnoreEntry, Level, ProcessKey, Program,
+    RuleId, Signature, Subject, Timestamp, Weight, WinPath,
+};
+
+use crate::actions::is_about_starter;
+use crate::definitions::{
+    SystemFolders, broad_exclusion, downloads_and_runs, hidden_powershell, is_abused_tool,
+    is_document_program, is_interpreter, is_powershell, is_separator_name, is_shell,
+    is_windows_name, launches_hidden_interpreter, program_name,
+};
+use crate::tables::weight;
+
+const MINUTE: i64 = 60_000;
+const DAY: i64 = 24 * 60 * MINUTE;
+/// Clues further apart than this do not add up, and ended processes are forgotten after it.
+const CLUE_WINDOW: i64 = 10 * MINUTE;
+/// A finding accepts new clues for this long after its last one.
+const FINDING_LIFETIME: i64 = DAY;
+const DETECTION_WINDOW: i64 = 30 * DAY;
+/// Facts read this long after a start still describe the file that was started.
+const FACTS_DELAY: i64 = 2 * MINUTE;
+/// Blocks of the same threat that make it a recurring one.
+const DETECTIONS: usize = 3;
+/// Subject of a script whose process is unknown.
+const UNKNOWN_POWERSHELL: &str = "powershell.exe";
+/// How far ahead of the engine's time an event may be and still move it at once.
+const CLOCK_STEP: i64 = 5 * MINUTE;
+const SWEEP_INTERVAL: i64 = 30_000;
+const SWEEP_EVENTS: u32 = 1_000;
+
+const MAX_PROCESSES: usize = 20_000;
+const MAX_FILES: usize = 20_000;
+const MAX_CHANGES: usize = 10_000;
+const MAX_THREATS: usize = 10_000;
+const MAX_FINDINGS: usize = 2_000;
+const MAX_CLUES: usize = 100;
+/// Processes one finding keeps in memory, those above its clues included.
+const MAX_GROUP_PROCESSES: usize = 1_000;
+const MAX_SUSPECTS: usize = 256;
+const MAX_WATCHED: usize = 256;
+const MAX_ANCESTORS: usize = 64;
+const MAX_COMMAND_CHARS: usize = 2_048;
+
+/// What the engine must know about the PC and the user's choices.
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub folders: SystemFolders,
+    /// Programs that never join the programs they start, in addition to the built-in ones.
+    pub separators: Vec<WinPath>,
+    /// Clues the user does not want to hear about again.
+    pub ignored: Vec<IgnoreEntry>,
+    /// Id of the first finding; pass one above the last id already stored.
+    pub first_id: u64,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            folders: SystemFolders::default(),
+            separators: Vec::new(),
+            ignored: Vec::new(),
+            first_id: 1,
+        }
+    }
+}
+
+/// Rules engine of section 7 of the design document.
+pub struct RulesEngine {
+    pub(crate) config: Config,
+    next_id: u64,
+    /// Time by which things are forgotten, taken from the events: the engine has no clock.
+    now: i64,
+    /// Time of an event far ahead of `now`, waiting for another to confirm it.
+    ahead: Option<i64>,
+    /// Date given to what the current event touches: `now`, or the event's own later time.
+    stamp: i64,
+    last_sweep: i64,
+    events_since_sweep: u32,
+    processes: HashMap<ProcessKey, Process>,
+    running: HashMap<u32, ProcessKey>,
+    by_image: HashMap<WinPath, Vec<ProcessKey>>,
+    files: HashMap<WinPath, FileRecord>,
+    autostarts: HashMap<AutostartKey, Autostart>,
+    by_target: HashMap<WinPath, Vec<AutostartKey>>,
+    settings: HashMap<Setting, Slot>,
+    threats: HashMap<String, Vec<i64>>,
+    groups: BTreeMap<u64, Group>,
+    /// For each program file, the findings with processes running it and how many.
+    member_files: HashMap<WinPath, BTreeMap<u64, u32>>,
+    /// Findings whose clues concern a file that no known process runs.
+    file_groups: HashMap<WinPath, BTreeSet<u64>>,
+    dirty: BTreeSet<u64>,
+}
+
+/// A process instance. `known` is false when only its key was mentioned so far.
+struct Process {
+    known: bool,
+    parent: Option<ProcessKey>,
+    image: Option<WinPath>,
+    command_line: Option<String>,
+    facts: Option<FileFacts>,
+    at: i64,
+    alive: bool,
+    end_seen: bool,
+    /// Engine time of the end, or of the first mention for processes never seen starting.
+    ended: i64,
+    raised: BTreeSet<RuleId>,
+    /// Findings that need this process to be remembered.
+    groups: BTreeSet<u64>,
+    /// Children whose rules depend on facts about this process that are still missing.
+    watched: Vec<ProcessKey>,
+}
+
+impl Process {
+    fn mentioned(now: i64) -> Self {
+        Self {
+            known: false,
+            parent: None,
+            image: None,
+            command_line: None,
+            facts: None,
+            at: now,
+            alive: false,
+            end_seen: false,
+            ended: now,
+            raised: BTreeSet::new(),
+            groups: BTreeSet::new(),
+            watched: Vec::new(),
+        }
+    }
+
+    fn name(&self) -> &str {
+        self.image.as_ref().map_or("", program_name)
+    }
+
+    /// Takes facts read after the start; returns whether anything changed. With `replace` they
+    /// describe the file as it was started, otherwise they only fill gaps for the same content.
+    fn learn(&mut self, new: &FileFacts, replace: bool) -> bool {
+        let Some(old) = &mut self.facts else {
+            self.facts = Some(new.clone());
+            return true;
+        };
+        let before = old.clone();
+        if replace && new.sha256.is_some() {
+            *old = new.clone();
+        } else if old.sha256.is_none() || new.sha256.is_none() || old.sha256 == new.sha256 {
+            old.sha256 = old.sha256.or(new.sha256);
+            old.signature = old.signature.take().or_else(|| new.signature.clone());
+            old.from_internet = old.from_internet.or(new.from_internet);
+            old.hidden = old.hidden.or(new.hidden);
+        }
+        *old != before
+    }
+}
+
+#[derive(Default)]
+struct FileRecord {
+    facts: Option<FileFacts>,
+    /// Time of the last facts: they describe every process started before it.
+    read_at: i64,
+    analysis: Option<FileAnalysis>,
+    used: i64,
+}
+
+/// Where an autostart entry is configured, whatever it starts.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct AutostartKey {
+    kind: u8,
+    location: String,
+    name: String,
+}
+
+impl AutostartKey {
+    fn new(entry: &AutostartEntry) -> Self {
+        Self {
+            kind: match entry.kind {
+                AutostartKind::RunKey => 0,
+                AutostartKind::StartupFolder => 1,
+                AutostartKind::ScheduledTask => 2,
+                AutostartKind::Service => 3,
+                AutostartKind::WmiSubscription => 4,
+                AutostartKind::Winlogon => 5,
+            },
+            location: entry.location.to_lowercase(),
+            name: entry.name.to_lowercase(),
+        }
+    }
+}
+
+struct Autostart {
+    entry: AutostartEntry,
+    at: i64,
+    suspects: Vec<ProcessKey>,
+    raised: BTreeSet<RuleId>,
+    /// Clues of a finding that no longer accepts updates.
+    dormant: Vec<Entry>,
+    slot: Slot,
+}
+
+/// A Defender setting that can be the subject of a clue.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum Setting {
+    DefenderOff,
+    Exclusion(ExclusionKind, String),
+    Threat(String),
+}
+
+/// Links something that lasts to the finding it belongs to.
+#[derive(Default)]
+struct Slot {
+    group: Option<u64>,
+    /// Finding that no longer accepts updates; the next one replaces it.
+    expired: Option<u64>,
+    /// Last change that mattered; `Removed` when the thing is no longer there.
+    change: Option<Change>,
+    seen: i64,
+}
+
+/// A clue with what is needed to join it to others.
+#[derive(Clone)]
+pub(crate) struct Entry {
+    pub(crate) clue: Clue,
+    /// Direct parent named by the rule.
+    parent: Option<ProcessKey>,
+    suspects: Vec<ProcessKey>,
+    /// Period covered by the clue and its repetitions.
+    from: i64,
+    to: i64,
+    /// From the process the clue is attributed to up to the top of its family.
+    chain: Vec<ProcessKey>,
+    /// File of the subject, when it can join clues.
+    file: Option<WinPath>,
+    /// Raised before enough was known to tell whether the user ignores it.
+    undecided: bool,
+    /// Found to be ignored after it was raised.
+    ignored: bool,
+    /// Processes this clue makes its finding remember.
+    members: Vec<ProcessKey>,
+    /// Raised by the event being processed.
+    fresh: bool,
+}
+
+impl Entry {
+    fn new(rule: RuleId, at: i64, subject: Subject) -> Self {
+        Self {
+            clue: Clue {
+                rule,
+                weight: weight(rule),
+                at: Timestamp(at),
+                subject,
+                detail: None,
+                change: None,
+            },
+            parent: None,
+            suspects: Vec::new(),
+            from: at,
+            to: at,
+            chain: Vec::new(),
+            file: None,
+            undecided: false,
+            ignored: false,
+            members: Vec::new(),
+            fresh: false,
+        }
+    }
+
+    fn same_clue(&self, other: &Self) -> bool {
+        self.clue.rule == other.clue.rule
+            && self.clue.subject == other.clue.subject
+            && self.clue.detail == other.clue.detail
+    }
+
+    fn near(&self, other: &Self) -> bool {
+        self.from.saturating_sub(other.to) <= CLUE_WINDOW
+            && other.from.saturating_sub(self.to) <= CLUE_WINDOW
+    }
+}
+
+#[derive(Default)]
+struct Group {
+    entries: Vec<Entry>,
+    supersedes: BTreeSet<u64>,
+    /// Processes of the clues, with the number of clues that name each.
+    members: BTreeMap<ProcessKey, u32>,
+    files: Vec<WinPath>,
+    /// Engine time of the last clue.
+    touched: i64,
+    /// Digest of the finding last returned to the caller.
+    reported: Option<u64>,
+}
+
+/// What a clue is about, for telling repetitions apart: a file, whichever process ran it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Thing<'a> {
+    File(&'a WinPath),
+    Other(&'a Subject, Option<&'a str>),
+}
+
+/// Position of a process among its ancestors.
+struct Lineage {
+    chain: Vec<ProcessKey>,
+    /// Process above the chain whose later facts may extend it.
+    boundary: Option<ProcessKey>,
+    is_separator: bool,
+}
+
+struct Links {
+    chain: Vec<ProcessKey>,
+    members: Vec<ProcessKey>,
+    file: Option<WinPath>,
+    /// Files that join this clue to autostart entries, without a time limit.
+    lasting_files: Vec<WinPath>,
+}
+
+impl Engine for RulesEngine {
+    fn observe(&mut self, event: &Event) -> Vec<Finding> {
+        let at = event.at.0;
+        // What a pause made too old is forgotten before the event can join it.
+        if self.advance_clock(at) {
+            self.sweep();
+        }
+        match &event.kind {
+            EventKind::ProcessStarted {
+                process,
+                parent,
+                image,
+                command_line,
+            } => self.process_started(
+                at,
+                *process,
+                *parent,
+                image.as_ref(),
+                command_line.as_deref(),
+            ),
+            EventKind::ProcessEnded { process } => self.process_ended(*process),
+            EventKind::ScriptBlock { process, text, .. } => self.script_block(at, *process, text),
+            EventKind::DefenderDetection { threat, .. } => self.defender_detection(at, threat),
+            EventKind::DefenderState {
+                enabled,
+                replaced_by_other,
+                suspects,
+            } => self.defender_state(at, *enabled, *replaced_by_other, suspects),
+            EventKind::DefenderExclusion {
+                change,
+                kind,
+                value,
+                suspects,
+            } => self.defender_exclusion(at, *change, *kind, value, suspects),
+            EventKind::Autostart {
+                change,
+                entry,
+                suspects,
+            } => self.autostart(at, *change, entry, suspects),
+            EventKind::FileFacts { facts } => self.file_facts(at, facts),
+            EventKind::FileAnalysis { analysis } => self.file_analysis(at, analysis),
+            EventKind::EventsLost { .. } => {}
+        }
+        self.events_since_sweep += 1;
+        if self.now.saturating_sub(self.last_sweep) >= SWEEP_INTERVAL
+            || (self.events_since_sweep >= SWEEP_EVENTS && self.over_limits())
+        {
+            self.sweep();
+        }
+        self.report()
+    }
+}
+
+impl RulesEngine {
+    pub fn new(config: Config) -> Self {
+        Self {
+            next_id: config.first_id,
+            config,
+            now: i64::MIN,
+            ahead: None,
+            stamp: i64::MIN,
+            last_sweep: i64::MIN,
+            events_since_sweep: 0,
+            processes: HashMap::new(),
+            running: HashMap::new(),
+            by_image: HashMap::new(),
+            files: HashMap::new(),
+            autostarts: HashMap::new(),
+            by_target: HashMap::new(),
+            settings: HashMap::new(),
+            threats: HashMap::new(),
+            groups: BTreeMap::new(),
+            member_files: HashMap::new(),
+            file_groups: HashMap::new(),
+            dirty: BTreeSet::new(),
+        }
+    }
+
+    /// Replaces the ignore list. It applies to later clues: findings already returned stay.
+    pub fn set_ignored(&mut self, ignored: Vec<IgnoreEntry>) {
+        self.config.ignored = ignored;
+    }
+
+    /// Moves the engine's time forward. A single event dated far in the future, by a wrong or
+    /// tampered clock, must not make everything look old; after a real pause the next event is
+    /// about as far ahead, and confirms the first.
+    /// Returns whether a pause was just confirmed.
+    fn advance_clock(&mut self, at: i64) -> bool {
+        let mut confirmed = false;
+        if self.now == i64::MIN || at <= self.now.saturating_add(CLOCK_STEP) {
+            self.now = self.now.max(at);
+            self.ahead = None;
+        } else if let Some(first) = self
+            .ahead
+            .filter(|first| first.abs_diff(at) <= CLOCK_STEP.unsigned_abs())
+        {
+            self.now = at.max(first);
+            self.ahead = None;
+            confirmed = true;
+        } else {
+            self.ahead = Some(at);
+        }
+        self.stamp = self.now.max(at);
+        confirmed
+    }
+
+    // --- Events ---------------------------------------------------------------------------------
+
+    fn process_started(
+        &mut self,
+        at: i64,
+        key: ProcessKey,
+        parent: Option<ProcessKey>,
+        image: Option<&WinPath>,
+        command_line: Option<&str>,
+    ) {
+        let mentioned_before = self.processes.contains_key(&key);
+        if self.processes.get(&key).is_some_and(|known| known.known) {
+            return;
+        }
+        // A PID in use belongs to its most recent process: an older one has ended.
+        let newest = match self.running.get(&key.pid).copied() {
+            Some(other) if other.started > key.started => false,
+            Some(other) => {
+                self.process_ended(other);
+                true
+            }
+            None => true,
+        };
+
+        let now = self.stamp;
+        let cached = image.and_then(|path| {
+            let record = self.files.get_mut(path)?;
+            record.used = now;
+            record.facts.clone()
+        });
+        let parent = parent.filter(|&parent| parent != key);
+        let process = self.mention(key);
+        process.known = true;
+        process.at = at;
+        process.parent = parent;
+        process.image = image.cloned();
+        process.command_line = command_line.map(shorten);
+        process.facts = cached;
+        process.alive = newest && !process.end_seen;
+        let joined: Vec<u64> = process.groups.iter().copied().collect();
+        if process.alive {
+            self.running.insert(key.pid, key);
+        }
+        if let Some(path) = image {
+            self.by_image.entry(path.clone()).or_default().push(key);
+            for id in joined {
+                self.index_member(path, id);
+            }
+        }
+
+        let name = image.map_or("", program_name);
+        if let Some(parent) = parent {
+            let parent = self.mention(parent);
+            let waits = (is_interpreter(name) && !parent.known)
+                || (is_abused_tool(name) && signature(parent.facts.as_ref()).is_none());
+            if waits && parent.watched.len() < MAX_WATCHED {
+                parent.watched.push(key);
+            }
+        }
+
+        if let Some(path) = image {
+            self.adopt_file_clues(path, key, at);
+        }
+        if is_powershell(name)
+            && command_line
+                .is_some_and(|text| hidden_powershell(text, true) || downloads_and_runs(text))
+        {
+            self.raise_for_process(RuleId::SuspiciousPowershell, key, at, at);
+        }
+        self.evaluate_process(key);
+        if mentioned_before {
+            self.reconsider_process(key);
+            self.evaluate_watched(key);
+            self.relink_groups_of(key);
+        }
+    }
+
+    fn process_ended(&mut self, key: ProcessKey) {
+        let now = self.stamp;
+        let process = self.mention(key);
+        process.alive = false;
+        process.end_seen = true;
+        process.ended = now;
+        let groups = process.groups.clone();
+        self.dirty.extend(groups);
+        if self.running.get(&key.pid) == Some(&key) {
+            self.running.remove(&key.pid);
+        }
+    }
+
+    fn script_block(&mut self, at: i64, process: Option<ProcessKey>, text: &str) {
+        if !downloads_and_runs(text) {
+            return;
+        }
+        match process {
+            Some(key) => {
+                self.mention(key);
+                self.raise_for_process(RuleId::SuspiciousPowershell, key, at, at);
+            }
+            // Nobody knows which process ran it: name the program, without claiming a folder.
+            None => {
+                let subject = Subject::File(WinPath::new(UNKNOWN_POWERSHELL));
+                self.raise(Entry::new(RuleId::SuspiciousPowershell, at, subject), None);
+            }
+        }
+    }
+
+    fn defender_detection(&mut self, at: i64, threat: &str) {
+        let name = threat.to_lowercase();
+        let times = self.threats.entry(name.clone()).or_default();
+        if times.contains(&at) {
+            return;
+        }
+        times.push(at);
+        times.sort_unstable();
+        if times.len() > DETECTIONS {
+            times.remove(0);
+        }
+        let (first, last) = (times[0], times[times.len() - 1]);
+        if times.len() < DETECTIONS || last.saturating_sub(first) > DETECTION_WINDOW {
+            return;
+        }
+        let mut entry = Entry::new(RuleId::RecurringDetection, last, Subject::Defender);
+        entry.clue.detail = Some(threat.to_owned());
+        self.raise_for_setting(Setting::Threat(name), Change::Added, entry);
+    }
+
+    fn defender_state(
+        &mut self,
+        at: i64,
+        enabled: bool,
+        replaced_by_other: Option<bool>,
+        suspects: &[ProcessKey],
+    ) {
+        // With another antivirus registered, Defender being off is how Windows should be.
+        if enabled || replaced_by_other == Some(true) {
+            self.setting_removed(&Setting::DefenderOff);
+        } else if replaced_by_other == Some(false) {
+            let mut entry = Entry::new(RuleId::DefenderWeakened, at, Subject::Defender);
+            entry.suspects = self.mention_all(suspects);
+            self.raise_for_setting(Setting::DefenderOff, Change::Added, entry);
+        }
+    }
+
+    fn defender_exclusion(
+        &mut self,
+        at: i64,
+        change: Change,
+        kind: ExclusionKind,
+        value: &str,
+        suspects: &[ProcessKey],
+    ) {
+        let setting = Setting::exclusion(kind, value);
+        if change == Change::Removed {
+            self.setting_removed(&setting);
+            return;
+        }
+        let rule = if broad_exclusion(&self.config.folders, kind, value) {
+            RuleId::DefenderWeakened
+        } else {
+            RuleId::DefenderNarrowExclusion
+        };
+        let subject = Subject::Exclusion {
+            kind,
+            value: value.to_owned(),
+        };
+        let mut entry = Entry::new(rule, at, subject);
+        entry.clue.change = Some(change);
+        entry.suspects = self.mention_all(suspects);
+        self.raise_for_setting(setting, change, entry);
+    }
+
+    fn autostart(
+        &mut self,
+        at: i64,
+        change: Change,
+        entry: &AutostartEntry,
+        suspects: &[ProcessKey],
+    ) {
+        let key = AutostartKey::new(entry);
+        let now = self.stamp;
+        if change == Change::Removed {
+            if let Some(known) = self.autostarts.get_mut(&key) {
+                known.slot.change = Some(change);
+                known.slot.seen = now;
+                known.dormant.clear();
+                self.dirty.extend(known.slot.group);
+            }
+            return;
+        }
+
+        let mut slot = Slot::default();
+        if let Some(known) = self.autostarts.get_mut(&key) {
+            known.slot.seen = now;
+            let unchanged = known.entry == *entry;
+            let expired = known.slot.group.is_none() && known.slot.expired.is_some();
+            if unchanged && !expired && !known.slot.is_renewed_by(change) {
+                return;
+            }
+            slot = std::mem::take(&mut known.slot);
+            // The finding may propose to undo what is about to be replaced.
+            self.dirty.extend(slot.group);
+            if unchanged {
+                self.drop_clues(
+                    slot.group,
+                    |clue| matches!(&clue.subject, Subject::Autostart(old) if old == entry),
+                );
+            }
+        }
+        slot.change = Some(change);
+        slot.seen = now;
+        self.forget_autostart(&key);
+        if let Some(target) = &entry.target {
+            self.by_target
+                .entry(target.clone())
+                .or_default()
+                .push(key.clone());
+        }
+        let suspects = self.mention_all(suspects);
+        self.autostarts.insert(
+            key.clone(),
+            Autostart {
+                entry: entry.clone(),
+                at,
+                suspects,
+                raised: BTreeSet::new(),
+                dormant: Vec::new(),
+                slot,
+            },
+        );
+        self.evaluate_autostart(&key);
+        if let Some(target) = &entry.target {
+            self.evaluate_file(target, at);
+        }
+    }
+
+    fn file_facts(&mut self, at: i64, facts: &FileFacts) {
+        let path = &facts.path;
+        let record = self.files.entry(path.clone()).or_default();
+        record.used = self.stamp;
+        let previous_read = record.facts.is_some().then_some(record.read_at);
+        record.read_at = record.read_at.max(at);
+        if record.facts.as_ref() == Some(facts) {
+            return;
+        }
+        if let (Some(new), Some(analysis)) = (&facts.sha256, &record.analysis)
+            && analysis.sha256.is_some_and(|old| old != *new)
+        {
+            record.analysis = None;
+        }
+        record.facts = Some(facts.clone());
+
+        let mut changed = BTreeSet::new();
+        for key in self.by_image.get(path).cloned().unwrap_or_default() {
+            let Some(process) = self.processes.get_mut(&key) else {
+                continue;
+            };
+            let read_since_start = previous_read.is_some_and(|read| read >= process.at);
+            let recent = at.saturating_sub(process.at) <= FACTS_DELAY;
+            if process.learn(facts, !read_since_start && recent) {
+                self.reconsider_process(key);
+                self.evaluate_process(key);
+                self.evaluate_watched(key);
+                if let Some(process) = self.processes.get(&key) {
+                    changed.extend(&process.groups);
+                }
+            }
+        }
+        // Once each, however many processes of the file a finding has.
+        for id in changed {
+            if self.groups.contains_key(&id) {
+                self.relink(id);
+            }
+        }
+        self.evaluate_file(path, at);
+        for key in self.by_target.get(path).cloned().unwrap_or_default() {
+            self.evaluate_autostart(&key);
+            if let Some(group) = self.autostarts.get(&key).and_then(|known| known.slot.group) {
+                self.relink(group);
+            }
+        }
+        let about_file: Vec<u64> = self
+            .file_groups
+            .get(path)
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect();
+        self.reconsider(&about_file, &Subject::File(path.clone()));
+        for group in about_file {
+            self.relink(group);
+        }
+    }
+
+    fn file_analysis(&mut self, at: i64, analysis: &FileAnalysis) {
+        let path = &analysis.path;
+        let record = self.files.entry(path.clone()).or_default();
+        record.used = self.stamp;
+        record.analysis = Some(analysis.clone());
+
+        // Every instance that still runs or is already in a finding, else the latest one.
+        let same_file: Vec<ProcessKey> = self
+            .by_image
+            .get(path)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|key| {
+                let facts = self
+                    .processes
+                    .get(key)
+                    .and_then(|process| process.facts.as_ref());
+                match (facts.and_then(|facts| facts.sha256), analysis.sha256) {
+                    (Some(started), Some(analyzed)) => started == analyzed,
+                    _ => true,
+                }
+            })
+            .collect();
+        let mut subjects: Vec<ProcessKey> = same_file
+            .iter()
+            .copied()
+            .filter(|key| {
+                self.processes
+                    .get(key)
+                    .is_some_and(|process| process.alive || !process.groups.is_empty())
+            })
+            .collect();
+        if subjects.is_empty() {
+            subjects.extend(same_file.iter().max_by_key(|key| key.started));
+        }
+        // A finding holds no more clues than this; the latest instances matter most.
+        subjects.sort_unstable_by_key(|key| std::cmp::Reverse(key.started));
+        subjects.truncate(MAX_CLUES);
+        for (rule, weight, detail) in analysis_clues(analysis) {
+            for &key in &subjects {
+                // An analysis belongs to the clues that asked for it, however long it took.
+                let from = self.last_clue_of(key).map_or(at, |last| last.min(at));
+                let mut entry = Entry::new(rule, at, Subject::Process(key));
+                entry.from = from;
+                entry.clue.weight = weight;
+                entry.clue.detail = detail.clone();
+                self.raise_entry_for_process(entry, key);
+            }
+            if subjects.is_empty() {
+                let mut entry = Entry::new(rule, at, Subject::File(path.clone()));
+                entry.clue.weight = weight;
+                entry.clue.detail = detail;
+                if !self.is_ignored(&entry) {
+                    self.raise(entry, None);
+                }
+            }
+        }
+    }
+
+    // --- Rules ----------------------------------------------------------------------------------
+
+    /// Raises the clues that depend on what is known by now about a process and its parent.
+    fn evaluate_process(&mut self, key: ProcessKey) {
+        let Some(process) = self.processes.get(&key) else {
+            return;
+        };
+        let Some(image) = &process.image else {
+            return;
+        };
+        let at = process.at;
+        let name = process.name();
+        let facts = process.facts.as_ref();
+        let parent = process
+            .parent
+            .and_then(|parent| self.processes.get(&parent))
+            .filter(|parent| parent.known);
+        let mut rules = Vec::new();
+        if is_unsigned(facts)
+            && (self.config.folders.is_unusual(image)
+                || facts.is_some_and(|facts| facts.hidden == Some(true)))
+        {
+            rules.push(RuleId::UnsignedUnusualFolder);
+        }
+        if self.imitates_windows(image, facts) {
+            rules.push(RuleId::SystemNameImitation);
+        }
+        if let Some(parent) = parent {
+            if is_interpreter(name) && is_document_program(parent.name()) {
+                rules.push(RuleId::DocumentSpawnsInterpreter);
+            }
+            if is_abused_tool(name) && is_unsigned(parent.facts.as_ref()) {
+                rules.push(RuleId::AbusedWindowsTool);
+            }
+        }
+        rules.retain(|rule| !process.raised.contains(rule));
+
+        // The file was analyzed during an earlier start and has not changed.
+        let hash = facts.and_then(|facts| facts.sha256);
+        let analyzed: Vec<_> = self
+            .files
+            .get(image)
+            .and_then(|record| record.analysis.as_ref())
+            .filter(|analysis| hash.is_some() && analysis.sha256 == hash)
+            .map(analysis_clues)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(rule, ..)| !process.raised.contains(rule))
+            .collect();
+
+        for rule in rules {
+            self.raise_for_process(rule, key, at, at);
+        }
+        for (rule, weight, detail) in analyzed {
+            let mut entry = Entry::new(rule, at, Subject::Process(key));
+            entry.clue.weight = weight;
+            entry.clue.detail = detail;
+            self.raise_entry_for_process(entry, key);
+        }
+    }
+
+    /// Evaluates the children that were waiting to know more about this process.
+    fn evaluate_watched(&mut self, key: ProcessKey) {
+        let Some(process) = self.processes.get_mut(&key) else {
+            return;
+        };
+        let children = if process.known && signature(process.facts.as_ref()).is_some() {
+            std::mem::take(&mut process.watched)
+        } else {
+            process.watched.clone()
+        };
+        for child in children {
+            self.evaluate_process(child);
+            self.reconsider_process(child);
+        }
+    }
+
+    fn evaluate_autostart(&mut self, key: &AutostartKey) {
+        let Some(known) = self.autostarts.get(key) else {
+            return;
+        };
+        if known.slot.change == Some(Change::Removed) {
+            return;
+        }
+        let entry = &known.entry;
+        let mut rules = Vec::new();
+        if launches_hidden_interpreter(&entry.command, entry.target.as_ref()) {
+            rules.push(RuleId::AutostartHiddenInterpreter);
+        }
+        if let Some(target) = &entry.target
+            && is_unsigned(self.facts_of(target))
+            && self.config.folders.is_user_writable(target)
+        {
+            rules.push(RuleId::AutostartUnsigned);
+        }
+        rules.retain(|rule| !known.raised.contains(rule));
+        for rule in rules {
+            let Some(known) = self.autostarts.get_mut(key) else {
+                return;
+            };
+            known.raised.insert(rule);
+            let mut entry = Entry::new(rule, known.at, Subject::Autostart(known.entry.clone()));
+            entry.clue.change = known.slot.change;
+            entry.suspects = known.suspects.clone();
+            if self.is_ignored(&entry) {
+                continue;
+            }
+            let Some(known) = self.autostarts.get_mut(key) else {
+                return;
+            };
+            let home = known.slot.group;
+            let expired = known.slot.expired.take();
+            self.raise_replacing(entry, home, expired);
+        }
+    }
+
+    /// Raises clues about a file that no known process runs.
+    fn evaluate_file(&mut self, path: &WinPath, at: i64) {
+        if self.by_image.contains_key(path) || !self.imitates_windows(path, self.facts_of(path)) {
+            return;
+        }
+        let entry = Entry::new(RuleId::SystemNameImitation, at, Subject::File(path.clone()));
+        let already_raised = self
+            .file_groups
+            .get(path)
+            .into_iter()
+            .flatten()
+            .filter_map(|id| self.groups.get(id))
+            .any(|group| group.entries.iter().any(|other| other.same_clue(&entry)));
+        if !already_raised && !self.is_ignored(&entry) {
+            self.raise(entry, None);
+        }
+    }
+
+    fn imitates_windows(&self, path: &WinPath, facts: Option<&FileFacts>) -> bool {
+        facts.is_some_and(|facts| facts.signature != Some(Signature::Microsoft))
+            && is_windows_name(program_name(path))
+            && !self.config.folders.in_protected_windows(path)
+    }
+
+    // --- Clues ----------------------------------------------------------------------------------
+
+    fn raise_for_process(&mut self, rule: RuleId, key: ProcessKey, from: i64, to: i64) {
+        let mut entry = Entry::new(rule, to, Subject::Process(key));
+        entry.from = from;
+        if matches!(
+            rule,
+            RuleId::DocumentSpawnsInterpreter | RuleId::AbusedWindowsTool
+        ) {
+            entry.parent = self.processes.get(&key).and_then(|process| process.parent);
+        }
+        self.raise_entry_for_process(entry, key);
+    }
+
+    fn raise_entry_for_process(&mut self, entry: Entry, key: ProcessKey) {
+        if self.is_ignored(&entry) {
+            return;
+        }
+        let process = self.mention(key);
+        let first = process.raised.is_empty();
+        process.raised.insert(entry.clue.rule);
+        let is_shell = is_shell(process.name());
+        self.raise(entry, None);
+        // A shell with a clue of its own no longer separates the programs it starts.
+        if first && is_shell {
+            self.relink_groups_of(key);
+        }
+    }
+
+    fn raise_for_setting(&mut self, setting: Setting, change: Change, entry: Entry) {
+        if self.is_ignored(&entry) {
+            return;
+        }
+        let now = self.stamp;
+        let slot = self.settings.entry(setting.clone()).or_default();
+        slot.seen = now;
+        let home = slot.group;
+        if home.is_some() {
+            let repeated = matches!(setting, Setting::Threat(_));
+            if !repeated && !slot.is_renewed_by(change) {
+                return;
+            }
+        }
+        slot.change = Some(change);
+        let expired = slot.expired.take();
+        self.drop_clues(home, |clue| {
+            clue.rule == entry.clue.rule && Setting::of(clue).as_ref() == Some(&setting)
+        });
+        self.raise_replacing(entry, home, expired);
+    }
+
+    fn setting_removed(&mut self, setting: &Setting) {
+        let now = self.stamp;
+        if let Some(slot) = self.settings.get_mut(setting) {
+            slot.change = Some(Change::Removed);
+            slot.seen = now;
+            self.dirty.extend(slot.group);
+        }
+    }
+
+    fn raise_replacing(&mut self, entry: Entry, home: Option<u64>, expired: Option<u64>) {
+        let id = self.raise(entry, home);
+        if let (Some(expired), Some(group)) = (expired, self.groups.get_mut(&id)) {
+            group.supersedes.insert(expired);
+        }
+    }
+
+    /// Adds a clue to the finding it belongs to, or to a new one, and returns the id.
+    fn raise(&mut self, mut entry: Entry, home: Option<u64>) -> u64 {
+        entry.fresh = true;
+        entry.undecided = self.may_be_ignored_later(&entry);
+        if entry.undecided {
+            self.watch_starter(&entry);
+        }
+        let id = home
+            .filter(|id| self.groups.contains_key(id))
+            .unwrap_or(self.next_id);
+        if id == self.next_id {
+            self.next_id += 1;
+        }
+        self.groups.entry(id).or_default().touched = self.stamp;
+        self.add_entry(id, entry);
+        self.relink(id)
+    }
+
+    fn add_entry(&mut self, id: u64, entry: Entry) {
+        match &entry.clue.subject {
+            Subject::Autostart(target) => {
+                if let Some(known) = self.autostarts.get_mut(&AutostartKey::new(target)) {
+                    known.slot.group = Some(id);
+                }
+            }
+            Subject::File(path) => {
+                self.file_groups.entry(path.clone()).or_default().insert(id);
+            }
+            _ => {
+                if let Some(slot) =
+                    Setting::of(&entry.clue).and_then(|setting| self.settings.get_mut(&setting))
+                {
+                    slot.group = Some(id);
+                }
+            }
+        }
+        let Some(group) = self.groups.get_mut(&id) else {
+            return;
+        };
+        if let Subject::File(path) = &entry.clue.subject
+            && !group.files.contains(path)
+        {
+            group.files.push(path.clone());
+        }
+        if let Some(same) = group.entries.iter_mut().find(|old| old.same_clue(&entry)) {
+            same.from = same.from.min(entry.from);
+            same.to = same.to.max(entry.to);
+            same.clue.at = same.clue.at.min(entry.clue.at);
+            return;
+        }
+        let members = entry.members.clone();
+        group.entries.push(entry);
+        let crowded = group.entries.len() > 4 * MAX_CLUES;
+        for member in members {
+            self.join(id, member);
+        }
+        // Trimmed once the event is done, unless it brings very many clues.
+        if crowded {
+            self.trim(id);
+        }
+    }
+
+    /// Removes clues about to be replaced by a newer version of themselves.
+    fn drop_clues(&mut self, id: Option<u64>, replaced: impl Fn(&Clue) -> bool) {
+        let Some(id) = id else {
+            return;
+        };
+        let Some(group) = self.groups.get_mut(&id) else {
+            return;
+        };
+        let (gone, kept) = std::mem::take(&mut group.entries)
+            .into_iter()
+            .partition::<Vec<_>, _>(|entry| replaced(&entry.clue));
+        group.entries = kept;
+        for member in gone.into_iter().flat_map(|entry| entry.members) {
+            self.leave(id, member);
+        }
+    }
+
+    // --- Limits ---------------------------------------------------------------------------------
+
+    fn join(&mut self, id: u64, member: ProcessKey) {
+        let Some(group) = self.groups.get_mut(&id) else {
+            return;
+        };
+        let clues = group.members.entry(member).or_default();
+        *clues += 1;
+        if *clues > 1 {
+            return;
+        }
+        let process = self.mention(member);
+        process.groups.insert(id);
+        if let Some(image) = process.image.clone() {
+            self.index_member(&image, id);
+        }
+    }
+
+    fn leave(&mut self, id: u64, member: ProcessKey) {
+        let Some(group) = self.groups.get_mut(&id) else {
+            return;
+        };
+        let Some(clues) = group.members.get_mut(&member) else {
+            return;
+        };
+        *clues -= 1;
+        if *clues == 0 {
+            group.members.remove(&member);
+            self.release(id, member);
+        }
+    }
+
+    /// Takes a finding off a process, which may then be forgotten.
+    fn release(&mut self, id: u64, member: ProcessKey) {
+        let Some(process) = self.processes.get_mut(&member) else {
+            return;
+        };
+        process.groups.remove(&id);
+        if let Some(image) = &process.image
+            && let Some(ids) = self.member_files.get_mut(image)
+        {
+            if let Some(count) = ids.get_mut(&id) {
+                *count -= 1;
+                if *count == 0 {
+                    ids.remove(&id);
+                }
+            }
+            if ids.is_empty() {
+                self.member_files.remove(image);
+            }
+        }
+    }
+
+    fn index_member(&mut self, image: &WinPath, id: u64) {
+        *self
+            .member_files
+            .entry(image.clone())
+            .or_default()
+            .entry(id)
+            .or_default() += 1;
+    }
+
+    fn thing<'a>(&'a self, entry: &'a Entry) -> Thing<'a> {
+        let file = match &entry.clue.subject {
+            Subject::File(path) => Some(path),
+            Subject::Process(key) => self.program_file(*key).map(|(image, _)| image),
+            _ => None,
+        };
+        file.map_or(
+            Thing::Other(&entry.clue.subject, entry.clue.detail.as_deref()),
+            Thing::File,
+        )
+    }
+
+    /// The clues of a finding in the order they are given up when it holds too much: repetitions
+    /// of a rule on a file first, then the oldest of the weakest. The last to go are a file the
+    /// finding has just seen for the first time and, before it, the only clue of a rule, on which
+    /// the level depends.
+    fn expendable(&self, entries: &[Entry]) -> Vec<usize> {
+        let rank = |index: usize| {
+            let entry = &entries[index];
+            (entry.clue.weight, entry.to, index)
+        };
+        let things: Vec<Thing> = entries.iter().map(|entry| self.thing(entry)).collect();
+        let mut files: HashMap<Thing, usize> = HashMap::new();
+        // The clue that stands for all repetitions of a rule on a file.
+        let mut survivors: HashMap<(RuleId, Thing), usize> = HashMap::new();
+        for (index, (entry, &thing)) in entries.iter().zip(&things).enumerate() {
+            *files.entry(thing).or_default() += 1;
+            if !entry.ignored {
+                let survivor = survivors.entry((entry.clue.rule, thing)).or_insert(index);
+                if rank(index) > rank(*survivor) {
+                    *survivor = index;
+                }
+            }
+        }
+        let mut rules: HashMap<RuleId, usize> = HashMap::new();
+        for (rule, _) in survivors.keys() {
+            *rules.entry(*rule).or_default() += 1;
+        }
+        let mut order: Vec<(u8, usize)> = entries
+            .iter()
+            .zip(&things)
+            .enumerate()
+            .map(|(index, (entry, &thing))| {
+                let class = if survivors.get(&(entry.clue.rule, thing)) != Some(&index) {
+                    0
+                } else if entry.fresh && files[&thing] == 1 {
+                    3
+                } else if rules[&entry.clue.rule] == 1 {
+                    2
+                } else {
+                    1
+                };
+                (class, index)
+            })
+            .collect();
+        order.sort_by_key(|&(class, index)| (class, rank(index)));
+        order.into_iter().map(|(_, index)| index).collect()
+    }
+
+    /// Brings a finding back within its limits of clues and processes.
+    fn trim(&mut self, id: u64) {
+        let Some(group) = self.groups.get(&id) else {
+            return;
+        };
+        let mut left = group.entries.len();
+        let within =
+            |left: usize, processes: usize| left <= MAX_CLUES && processes <= MAX_GROUP_PROCESSES;
+        if within(left, group.members.len()) {
+            return;
+        }
+        let order = self.expendable(&group.entries);
+        let mut gone = vec![false; group.entries.len()];
+        for index in order {
+            let processes = self.groups.get(&id).map_or(0, |group| group.members.len());
+            if within(left, processes) {
+                break;
+            }
+            let Some(group) = self.groups.get_mut(&id) else {
+                return;
+            };
+            gone[index] = true;
+            left -= 1;
+            for member in std::mem::take(&mut group.entries[index].members) {
+                self.leave(id, member);
+            }
+        }
+        let Some(group) = self.groups.get_mut(&id) else {
+            return;
+        };
+        let mut gone = gone.into_iter();
+        let mut files = Vec::new();
+        group.entries.retain(|entry| {
+            let dropped = gone.next() == Some(true);
+            if dropped && let Subject::File(path) = &entry.clue.subject {
+                files.push(path.clone());
+            }
+            !dropped
+        });
+        files.retain(|path| {
+            !group
+                .entries
+                .iter()
+                .any(|entry| entry.clue.subject == Subject::File(path.clone()))
+        });
+        group.files.retain(|file| !files.contains(file));
+        for path in files {
+            self.forget_file_group(&path, id);
+        }
+    }
+
+    /// Hands clues about a file to the process that turns out to run it.
+    fn adopt_file_clues(&mut self, path: &WinPath, key: ProcessKey, at: i64) {
+        let Some(ids) = self.file_groups.get(path) else {
+            return;
+        };
+        for id in ids.clone() {
+            let Some(group) = self.groups.get_mut(&id) else {
+                continue;
+            };
+            let mut adopted = Vec::new();
+            for entry in &mut group.entries {
+                if entry.clue.subject == Subject::File(path.clone())
+                    && entry.from.saturating_sub(at) <= CLUE_WINDOW
+                    && at.saturating_sub(entry.to) <= CLUE_WINDOW
+                {
+                    entry.clue.subject = Subject::Process(key);
+                    adopted.push(entry.clue.rule);
+                }
+            }
+            if adopted.is_empty() {
+                continue;
+            }
+            let still_named = group
+                .entries
+                .iter()
+                .any(|entry| entry.clue.subject == Subject::File(path.clone()));
+            if !still_named {
+                group.files.retain(|file| file != path);
+                self.forget_file_group(path, id);
+            }
+            self.mention(key).raised.extend(adopted);
+            self.relink(id);
+        }
+    }
+
+    /// Has the parent of a process tell its child's clue when more is known about it.
+    fn watch_starter(&mut self, entry: &Entry) {
+        if let Subject::Process(key) = entry.clue.subject
+            && is_about_starter(entry.clue.rule)
+            && let Some(parent) = self.parent_of(key)
+        {
+            let watched = &mut self.mention(parent).watched;
+            if watched.len() < MAX_WATCHED && !watched.contains(&key) {
+                watched.push(key);
+            }
+        }
+    }
+
+    /// Applies the ignore list to clues about `subject` that could not be checked when raised.
+    fn reconsider(&mut self, ids: &[u64], subject: &Subject) {
+        for &id in ids {
+            let count = self.groups.get(&id).map_or(0, |group| group.entries.len());
+            for index in 0..count {
+                let Some(entry) = self
+                    .groups
+                    .get(&id)
+                    .and_then(|group| group.entries.get(index))
+                    .filter(|entry| entry.undecided && entry.clue.subject == *subject)
+                else {
+                    continue;
+                };
+                let ignored = self.is_ignored(entry);
+                let undecided = !ignored && self.may_be_ignored_later(entry);
+                if undecided {
+                    let entry = entry.clone();
+                    self.watch_starter(&entry);
+                }
+                if let Some(group) = self.groups.get_mut(&id) {
+                    group.entries[index].ignored = ignored;
+                    group.entries[index].undecided = undecided;
+                }
+                if ignored {
+                    self.dirty.insert(id);
+                }
+            }
+        }
+    }
+
+    fn reconsider_process(&mut self, key: ProcessKey) {
+        let Some(process) = self.processes.get(&key) else {
+            return;
+        };
+        let ids: Vec<u64> = process.groups.iter().copied().collect();
+        self.reconsider(&ids, &Subject::Process(key));
+    }
+
+    // --- Groups ---------------------------------------------------------------------------------
+
+    fn lineage(&self, key: ProcessKey) -> Lineage {
+        let mut line = vec![key];
+        let mut above = None;
+        while let Some(parent) = self
+            .processes
+            .get(line.last().unwrap_or(&key))
+            .and_then(|p| p.parent)
+        {
+            let known = self
+                .processes
+                .get(&parent)
+                .is_some_and(|parent| parent.known);
+            if !known || line.len() == MAX_ANCESTORS {
+                above = Some(parent);
+                break;
+            }
+            line.push(parent);
+        }
+
+        // From the top down, because a shell separates only below another separator.
+        let mut root = line.len() - 1;
+        let mut separates = true;
+        for index in (0..line.len()).rev() {
+            if separates {
+                root = index;
+            }
+            separates = self.is_separator(line[index], separates);
+        }
+        let boundary = match line.get(root + 1) {
+            Some(shell) => self
+                .processes
+                .get(shell)
+                .is_some_and(|process| is_shell(process.name()))
+                .then_some(*shell),
+            None => above,
+        };
+        line.truncate(root + 1);
+        Lineage {
+            chain: line,
+            boundary,
+            is_separator: separates,
+        }
+    }
+
+    /// Whether a process starts programs that have nothing to do with each other.
+    fn is_separator(&self, key: ProcessKey, below_separator: bool) -> bool {
+        let Some(process) = self.processes.get(&key) else {
+            return false;
+        };
+        let Some(image) = &process.image else {
+            return false;
+        };
+        let trusted = matches!(
+            signature(process.facts.as_ref()),
+            Some(Signature::Microsoft | Signature::Trusted { .. })
+        ) || self.config.folders.in_protected_windows(image);
+        (is_separator_name(process.name()) && trusted)
+            || self.config.separators.contains(image)
+            || (is_shell(process.name()) && below_separator && process.raised.is_empty())
+    }
+
+    /// Whether clues about this file can be joined: never for files that everything uses, and only
+    /// once the signature is known.
+    fn joins(&self, path: &WinPath, facts: Option<&FileFacts>) -> bool {
+        signature(facts).is_some_and(|signature| *signature != Signature::Microsoft)
+            && !self.config.folders.in_protected_windows(path)
+    }
+
+    fn links(&self, entry: &Entry) -> Links {
+        let lasts = entry.clue.change == Some(Change::Present);
+        let mut links = Links {
+            chain: Vec::new(),
+            members: Vec::new(),
+            file: None,
+            lasting_files: Vec::new(),
+        };
+        let lineage = match (&entry.clue.subject, entry.suspects.as_slice()) {
+            (Subject::Process(key), _) => Some(self.lineage(*key)),
+            (_, [suspect]) if !lasts => {
+                Some(self.lineage(*suspect)).filter(|lineage| !lineage.is_separator)
+            }
+            _ => None,
+        };
+        if let Some(lineage) = lineage {
+            links.members.extend(&lineage.chain);
+            links.members.extend(lineage.boundary);
+            links.chain = lineage.chain;
+        }
+        links.members.extend(entry.parent);
+        links.members.extend(&entry.suspects);
+
+        for key in &links.chain {
+            if let Some(process) = self.processes.get(key)
+                && let Some(image) = &process.image
+                && self.joins(image, process.facts.as_ref())
+            {
+                if entry.clue.subject == Subject::Process(*key) {
+                    links.file = Some(image.clone());
+                }
+                links.lasting_files.push(image.clone());
+            }
+        }
+        match &entry.clue.subject {
+            Subject::File(path) if self.joins(path, self.facts_of(path)) => {
+                links.file = Some(path.clone());
+                links.lasting_files.push(path.clone());
+            }
+            Subject::Autostart(AutostartEntry {
+                target: Some(target),
+                ..
+            }) if self.joins(target, self.facts_of(target)) => {
+                links.lasting_files.push(target.clone());
+            }
+            _ => {}
+        }
+        links
+    }
+
+    /// Joins a group to every group its clues belong with, given what is known now.
+    fn relink(&mut self, id: u64) -> u64 {
+        let mut found = BTreeSet::new();
+        let mut revived = BTreeSet::new();
+        let count = self.groups.get(&id).map_or(0, |group| group.entries.len());
+        for index in 0..count {
+            let Some(entry) = self
+                .groups
+                .get(&id)
+                .and_then(|group| group.entries.get(index))
+            else {
+                break;
+            };
+            let links = self.links(entry);
+            let mut entry = entry.clone();
+            entry.chain = links.chain;
+            entry.file = links.file;
+            self.find_related(&entry, &links.lasting_files, &mut found, &mut revived);
+            let mut members = links.members;
+            members.sort_unstable();
+            members.dedup();
+            let before = std::mem::replace(&mut entry.members, members.clone());
+            if let Some(group) = self.groups.get_mut(&id) {
+                group.entries[index] = entry;
+            }
+            if before != members {
+                // Join first, so that a process kept is never released in between.
+                for member in members {
+                    self.join(id, member);
+                }
+                for member in before {
+                    self.leave(id, member);
+                }
+            }
+        }
+
+        let mut id = id;
+        for other in found {
+            id = self.merge(id, other);
+        }
+        for key in revived {
+            self.revive(id, &key);
+        }
+        self.dirty.insert(id);
+        id
+    }
+
+    fn find_related(
+        &self,
+        entry: &Entry,
+        lasting_files: &[WinPath],
+        found: &mut BTreeSet<u64>,
+        revived: &mut BTreeSet<AutostartKey>,
+    ) {
+        let groups_of = |key: &ProcessKey| {
+            self.processes
+                .get(key)
+                .into_iter()
+                .flat_map(|process| &process.groups)
+                .copied()
+        };
+        let has = |id: u64, matches: &dyn Fn(&Entry) -> bool| {
+            self.groups
+                .get(&id)
+                .is_some_and(|group| group.entries.iter().any(matches))
+        };
+        let running = |path: &WinPath| {
+            self.member_files
+                .get(path)
+                .into_iter()
+                .flat_map(|ids| ids.keys().copied())
+        };
+        let about_file = |path: &WinPath| self.file_groups.get(path).into_iter().flatten().copied();
+
+        // Same family of processes, within the time window.
+        if let Some(root) = entry.chain.last() {
+            found.extend(groups_of(root).filter(|&id| {
+                has(id, &|other| {
+                    other.chain.last() == Some(root) && other.near(entry)
+                })
+            }));
+        }
+        // Same file, within the time window.
+        if let Some(file) = &entry.file {
+            let same = |other: &Entry| other.file.as_ref() == Some(file) && other.near(entry);
+            let mut candidates: BTreeSet<u64> = about_file(file).collect();
+            candidates.extend(running(file));
+            found.extend(candidates.into_iter().filter(|&id| has(id, &same)));
+        }
+        if let Subject::File(path) = &entry.clue.subject {
+            found.extend(about_file(path).filter(|&id| {
+                has(id, &|other| {
+                    other.clue.subject == entry.clue.subject && other.near(entry)
+                })
+            }));
+        }
+        // Autostart entries and what they start, whenever it runs.
+        for file in lasting_files {
+            for key in self.by_target.get(file).into_iter().flatten() {
+                if let Some(known) = self.autostarts.get(key) {
+                    match known.slot.group {
+                        Some(id) => {
+                            found.insert(id);
+                        }
+                        None if !known.dormant.is_empty() => {
+                            revived.insert(key.clone());
+                        }
+                        None => {}
+                    }
+                }
+            }
+            if matches!(entry.clue.subject, Subject::Autostart(_)) {
+                let runs_it = |key: &ProcessKey| {
+                    self.program_file(*key)
+                        .is_some_and(|(image, _)| image == file)
+                };
+                found.extend(
+                    running(file).filter(|&id| has(id, &|other| other.chain.iter().any(runs_it))),
+                );
+                found.extend(about_file(file));
+            }
+        }
+    }
+
+    /// Joins two groups under the lower id, which the caller already knows.
+    fn merge(&mut self, first: u64, second: u64) -> u64 {
+        let (keep, gone) = (first.min(second), first.max(second));
+        if keep == gone || !self.groups.contains_key(&keep) {
+            return first;
+        }
+        let Some(old) = self.groups.remove(&gone) else {
+            return first;
+        };
+        self.dirty.remove(&gone);
+        for path in &old.files {
+            self.forget_file_group(path, gone);
+        }
+        for &member in old.members.keys() {
+            self.release(gone, member);
+        }
+        if let Some(group) = self.groups.get_mut(&keep) {
+            group.touched = group.touched.max(old.touched);
+            group.supersedes.extend(old.supersedes);
+            if old.reported.is_some() {
+                group.supersedes.insert(gone);
+            }
+        }
+        for entry in old.entries {
+            self.add_entry(keep, entry);
+        }
+        keep
+    }
+
+    /// Brings the clues of an autostart entry, whose finding is closed, into a new finding.
+    fn revive(&mut self, id: u64, key: &AutostartKey) {
+        let Some(known) = self.autostarts.get_mut(key) else {
+            return;
+        };
+        let clues = std::mem::take(&mut known.dormant);
+        let expired = known.slot.expired.take();
+        for entry in clues {
+            self.add_entry(id, entry);
+        }
+        if let Some(group) = self.groups.get_mut(&id) {
+            group.supersedes.extend(expired);
+        }
+    }
+
+    fn relink_groups_of(&mut self, key: ProcessKey) {
+        let groups = self
+            .processes
+            .get(&key)
+            .map(|process| process.groups.clone())
+            .unwrap_or_default();
+        for id in groups {
+            // An earlier round may have joined this group to another.
+            if self.groups.contains_key(&id) {
+                self.relink(id);
+            }
+        }
+    }
+
+    // --- Findings -------------------------------------------------------------------------------
+
+    /// Returns the findings touched by the last event that differ from what was last returned.
+    fn report(&mut self) -> Vec<Finding> {
+        let mut findings = Vec::new();
+        for id in std::mem::take(&mut self.dirty) {
+            self.trim(id);
+            if let Some(group) = self.groups.get_mut(&id) {
+                for entry in &mut group.entries {
+                    entry.fresh = false;
+                }
+            }
+            let Some(group) = self
+                .groups
+                .get(&id)
+                .filter(|group| !group.entries.is_empty())
+            else {
+                continue;
+            };
+            let finding = self.finding(id, group);
+            let digest = digest(&finding);
+            if let Some(group) = self.groups.get_mut(&id)
+                && group.reported != Some(digest)
+            {
+                group.reported = Some(digest);
+                findings.push(finding);
+            }
+        }
+        findings
+    }
+
+    fn finding(&self, id: u64, group: &Group) -> Finding {
+        // A finding cannot be taken back: one left with only ignored clues keeps them, and
+        // proposes nothing.
+        let all_ignored = group.entries.iter().all(|entry| entry.ignored);
+        let entries: Vec<&Entry> = group
+            .entries
+            .iter()
+            .filter(|entry| all_ignored || !entry.ignored)
+            .collect();
+        let mut clues: Vec<Clue> = entries.iter().map(|entry| entry.clue.clone()).collect();
+        clues.sort_by_key(|clue| clue.at);
+        let programs = self.programs(&entries);
+        let files = self.idle_files(&entries, &programs);
+        let level = level(&clues);
+        let actions = if all_ignored {
+            Vec::new()
+        } else {
+            self.actions(level, &clues, &programs)
+        };
+        Finding {
+            id,
+            level,
+            actions,
+            clues,
+            programs,
+            files,
+            supersedes: group.supersedes.iter().copied().collect(),
+        }
+    }
+
+    fn programs(&self, entries: &[&Entry]) -> Vec<Program> {
+        let mut named = BTreeMap::new();
+        for suspect in entries.iter().flat_map(|entry| &entry.suspects) {
+            named.insert(*suspect, true);
+        }
+        for entry in entries {
+            if let Subject::Process(key) = entry.clue.subject {
+                named.insert(key, false);
+            }
+            if let Some(parent) = entry.parent {
+                named.insert(parent, false);
+            }
+        }
+        let mut programs: Vec<Program> = named
+            .into_iter()
+            .map(|(key, suspected)| {
+                let process = self.processes.get(&key);
+                Program {
+                    process: key,
+                    parent: process.and_then(|process| process.parent),
+                    image: process.and_then(|process| process.image.clone()),
+                    command_line: process.and_then(|process| process.command_line.clone()),
+                    facts: process.and_then(|process| process.facts.clone()),
+                    suspected,
+                }
+            })
+            .collect();
+        programs.sort_by_key(|program| (program.process.started, program.process.pid));
+        programs
+    }
+
+    /// Facts about the files named by clues that none of the listed programs runs.
+    fn idle_files(&self, entries: &[&Entry], programs: &[Program]) -> Vec<FileFacts> {
+        let mut files: Vec<FileFacts> = Vec::new();
+        for entry in entries {
+            let path = match &entry.clue.subject {
+                Subject::File(path) => path,
+                Subject::Autostart(AutostartEntry {
+                    target: Some(target),
+                    ..
+                }) => target,
+                _ => continue,
+            };
+            let listed = files.iter().any(|facts| facts.path == *path)
+                || programs
+                    .iter()
+                    .any(|program| program.image.as_ref() == Some(path));
+            if !listed {
+                files.push(self.facts_of(path).cloned().unwrap_or_else(|| FileFacts {
+                    path: path.clone(),
+                    sha256: None,
+                    signature: None,
+                    from_internet: None,
+                    hidden: None,
+                }));
+            }
+        }
+        files
+    }
+
+    // --- Memory ---------------------------------------------------------------------------------
+
+    /// The record of a process, created when an event names it for the first time.
+    fn mention(&mut self, key: ProcessKey) -> &mut Process {
+        let now = self.stamp;
+        self.processes
+            .entry(key)
+            .or_insert_with(|| Process::mentioned(now))
+    }
+
+    fn mention_all(&mut self, keys: &[ProcessKey]) -> Vec<ProcessKey> {
+        let keys: Vec<ProcessKey> = keys.iter().copied().take(MAX_SUSPECTS).collect();
+        for key in &keys {
+            self.mention(*key);
+        }
+        keys
+    }
+
+    pub(crate) fn facts_of(&self, path: &WinPath) -> Option<&FileFacts> {
+        self.files.get(path)?.facts.as_ref()
+    }
+
+    pub(crate) fn parent_of(&self, key: ProcessKey) -> Option<ProcessKey> {
+        self.processes.get(&key)?.parent
+    }
+
+    pub(crate) fn program_file(&self, key: ProcessKey) -> Option<(&WinPath, Option<&FileFacts>)> {
+        let process = self.processes.get(&key)?;
+        Some((process.image.as_ref()?, process.facts.as_ref()))
+    }
+
+    pub(crate) fn is_alive(&self, key: ProcessKey) -> bool {
+        self.processes
+            .get(&key)
+            .is_some_and(|process| process.alive)
+    }
+
+    pub(crate) fn separates(&self, key: ProcessKey) -> bool {
+        self.lineage(key).is_separator
+    }
+
+    /// Whether the autostart entry is still there, with the same command.
+    pub(crate) fn is_configured(&self, entry: &AutostartEntry) -> bool {
+        self.autostarts
+            .get(&AutostartKey::new(entry))
+            .is_some_and(|known| {
+                known.entry == *entry && known.slot.change != Some(Change::Removed)
+            })
+    }
+
+    /// Whether the Defender setting a clue is about is still there.
+    pub(crate) fn is_set(&self, clue: &Clue) -> bool {
+        Setting::of(clue)
+            .and_then(|setting| self.settings.get(&setting))
+            .is_some_and(|slot| slot.change != Some(Change::Removed))
+    }
+
+    fn last_clue_of(&self, key: ProcessKey) -> Option<i64> {
+        self.processes
+            .get(&key)?
+            .groups
+            .iter()
+            .filter_map(|id| self.groups.get(id))
+            .flat_map(|group| &group.entries)
+            .filter(|entry| entry.chain.contains(&key))
+            .map(|entry| entry.to)
+            .max()
+    }
+
+    fn forget_file_group(&mut self, path: &WinPath, id: u64) {
+        if let Some(ids) = self.file_groups.get_mut(path) {
+            ids.remove(&id);
+            if ids.is_empty() {
+                self.file_groups.remove(path);
+            }
+        }
+    }
+
+    fn forget_autostart(&mut self, key: &AutostartKey) {
+        if let Some(target) = self
+            .autostarts
+            .remove(key)
+            .and_then(|known| known.entry.target)
+            && let Some(keys) = self.by_target.get_mut(&target)
+        {
+            keys.retain(|other| other != key);
+            if keys.is_empty() {
+                self.by_target.remove(&target);
+            }
+        }
+    }
+
+    fn is_open(&self, group: Option<u64>) -> bool {
+        group.is_some_and(|id| self.groups.contains_key(&id))
+    }
+
+    fn over_limits(&self) -> bool {
+        self.processes.len() > MAX_PROCESSES
+            || self.files.len() > MAX_FILES
+            || self.autostarts.len() > MAX_CHANGES
+            || self.settings.len() > MAX_CHANGES
+            || self.threats.len() > MAX_THREATS
+            || self.groups.len() > MAX_FINDINGS
+    }
+
+    /// Forgets what is too old, then the oldest of whatever is still too much.
+    fn sweep(&mut self) {
+        self.last_sweep = self.now;
+        self.events_since_sweep = 0;
+        let now = self.now;
+
+        let mut closed: Vec<u64> = self
+            .groups
+            .iter()
+            .filter(|(_, group)| now.saturating_sub(group.touched) > FINDING_LIFETIME)
+            .map(|(id, _)| *id)
+            .collect();
+        let by_age = self.groups.iter().map(|(id, group)| (*id, group.touched));
+        closed.extend(oldest(by_age, self.groups.len(), MAX_FINDINGS));
+        for id in closed {
+            self.close_group(id);
+        }
+
+        let mut ended: Vec<ProcessKey> = self
+            .processes
+            .iter()
+            .filter(|(_, process)| {
+                !process.alive
+                    && process.groups.is_empty()
+                    && now.saturating_sub(process.ended) > CLUE_WINDOW
+            })
+            .map(|(key, _)| *key)
+            .collect();
+        self.forget_processes(&ended);
+        ended.clear();
+        // Processes whose end was lost go last.
+        let removable = self
+            .processes
+            .iter()
+            .filter(|(_, process)| process.groups.is_empty())
+            .map(|(key, process)| {
+                let last_seen = if process.alive {
+                    process.at
+                } else {
+                    process.ended
+                };
+                (*key, (process.alive, last_seen))
+            });
+        ended.extend(oldest(removable, self.processes.len(), MAX_PROCESSES));
+        self.forget_processes(&ended);
+
+        let removable = self
+            .files
+            .iter()
+            .filter(|(path, _)| {
+                !self.by_target.contains_key(path) && !self.file_groups.contains_key(path)
+            })
+            .map(|(path, record)| (path, record.used));
+        let unused: Vec<WinPath> = oldest(removable, self.files.len(), MAX_FILES)
+            .into_iter()
+            .cloned()
+            .collect();
+        for path in unused {
+            self.files.remove(&path);
+        }
+
+        let gone: Vec<AutostartKey> = self
+            .autostarts
+            .iter()
+            .filter(|(_, known)| {
+                !self.is_open(known.slot.group) && known.slot.change == Some(Change::Removed)
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        let removable = self
+            .autostarts
+            .iter()
+            .filter(|(_, known)| !self.is_open(known.slot.group))
+            .map(|(key, known)| (key.clone(), known.slot.seen));
+        let unused = oldest(removable, self.autostarts.len(), MAX_CHANGES);
+        for key in gone.iter().chain(&unused) {
+            self.forget_autostart(key);
+        }
+
+        let removable = self
+            .settings
+            .iter()
+            .filter(|(_, slot)| !self.is_open(slot.group))
+            .map(|(setting, slot)| (setting.clone(), slot.seen));
+        for setting in oldest(removable, self.settings.len(), MAX_CHANGES) {
+            self.settings.remove(&setting);
+        }
+
+        self.threats.retain(|_, times| {
+            times
+                .last()
+                .is_some_and(|last| now.saturating_sub(*last) <= DETECTION_WINDOW)
+        });
+        let by_age = self
+            .threats
+            .iter()
+            .map(|(name, times)| (name.clone(), times.last().copied()));
+        for name in oldest(by_age, self.threats.len(), MAX_THREATS) {
+            self.threats.remove(&name);
+        }
+    }
+
+    fn forget_processes(&mut self, keys: &[ProcessKey]) {
+        let mut images = BTreeMap::new();
+        for key in keys {
+            let Some(process) = self.processes.remove(key) else {
+                continue;
+            };
+            if self.running.get(&key.pid) == Some(key) {
+                self.running.remove(&key.pid);
+            }
+            if let Some(image) = process.image {
+                images.insert(image.text.clone(), image);
+            }
+        }
+        for path in images.values() {
+            if let Some(keys) = self.by_image.get_mut(path) {
+                keys.retain(|key| self.processes.contains_key(key));
+                if keys.is_empty() {
+                    self.by_image.remove(path);
+                }
+            }
+        }
+    }
+
+    /// Stops updating a finding. Clues about autostart entries wait for something new to join.
+    fn close_group(&mut self, id: u64) {
+        let Some(group) = self.groups.remove(&id) else {
+            return;
+        };
+        self.dirty.remove(&id);
+        for path in &group.files {
+            self.forget_file_group(path, id);
+        }
+        for &member in group.members.keys() {
+            self.release(id, member);
+        }
+        for mut entry in group.entries {
+            if let Subject::Autostart(target) = &entry.clue.subject {
+                if let Some(known) = self.autostarts.get_mut(&AutostartKey::new(target)) {
+                    known.slot.group = None;
+                    known.slot.expired = Some(id);
+                    if known.entry == *target && known.slot.change != Some(Change::Removed) {
+                        // Its processes may be forgotten by the time it is used again.
+                        entry.chain.clear();
+                        entry.members.clear();
+                        entry.suspects.clear();
+                        known.dormant.push(entry);
+                    }
+                }
+            } else if let Some(slot) =
+                Setting::of(&entry.clue).and_then(|setting| self.settings.get_mut(&setting))
+            {
+                slot.group = None;
+                slot.expired = Some(id);
+            }
+        }
+    }
+}
+
+impl Slot {
+    /// Whether seeing the thing again says something new.
+    fn is_renewed_by(&self, change: Change) -> bool {
+        match self.change {
+            Some(Change::Removed) => true,
+            Some(Change::Present) => change == Change::Added,
+            Some(Change::Added) | None => false,
+        }
+    }
+}
+
+impl Setting {
+    pub(crate) fn exclusion(kind: ExclusionKind, value: &str) -> Self {
+        let value = value.trim().to_lowercase().replace('/', "\\");
+        let value = match kind {
+            ExclusionKind::Extension => value.trim_start_matches('.'),
+            ExclusionKind::Path | ExclusionKind::Process => value.trim_end_matches('\\'),
+        };
+        Self::Exclusion(kind, value.to_owned())
+    }
+
+    /// The setting a clue is about, if any.
+    fn of(clue: &Clue) -> Option<Self> {
+        match &clue.subject {
+            Subject::Exclusion { kind, value } => Some(Self::exclusion(*kind, value)),
+            Subject::Defender if clue.rule == RuleId::RecurringDetection => clue
+                .detail
+                .as_ref()
+                .map(|threat| Self::Threat(threat.to_lowercase())),
+            Subject::Defender => Some(Self::DefenderOff),
+            Subject::Process(_) | Subject::File(_) | Subject::Autostart(_) => None,
+        }
+    }
+}
+
+pub(crate) fn signature(facts: Option<&FileFacts>) -> Option<&Signature> {
+    facts?.signature.as_ref()
+}
+
+pub(crate) fn is_unsigned(facts: Option<&FileFacts>) -> bool {
+    matches!(
+        signature(facts),
+        Some(Signature::Unsigned | Signature::Invalid)
+    )
+}
+
+fn analysis_clues(analysis: &FileAnalysis) -> Vec<(RuleId, Weight, Option<String>)> {
+    let mut clues = Vec::new();
+    if let Some(known) = &analysis.known {
+        let rule = RuleId::KnownMalware;
+        clues.push((rule, weight(rule), known.name.clone()));
+    }
+    if let AnalysisOutcome::Completed { yara } = &analysis.outcome {
+        for found in yara {
+            let rule = RuleId::YaraMatch;
+            clues.push((
+                rule,
+                found.weight.min(weight(rule)),
+                Some(found.rule.clone()),
+            ));
+        }
+    }
+    clues
+}
+
+/// Risk of a set of clues, counting each rule once.
+fn level(clues: &[Clue]) -> Level {
+    let mut rules: BTreeMap<RuleId, Weight> = BTreeMap::new();
+    for clue in clues {
+        let weight = rules.entry(clue.rule).or_insert(clue.weight);
+        *weight = clue.weight.max(*weight);
+    }
+    match (rules.values().max(), rules.len()) {
+        (Some(Weight::Strong), _) | (Some(Weight::Medium), 2..) => Level::High,
+        (Some(Weight::Medium), _) | (Some(Weight::Weak), 2..) => Level::Review,
+        _ => Level::Info,
+    }
+}
+
+fn digest(finding: &Finding) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    finding.level.hash(&mut hasher);
+    finding.clues.hash(&mut hasher);
+    finding.programs.hash(&mut hasher);
+    finding.files.hash(&mut hasher);
+    finding.actions.hash(&mut hasher);
+    finding.supersedes.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Keeps the beginning of very long command lines.
+fn shorten(command: &str) -> String {
+    match command.char_indices().nth(MAX_COMMAND_CHARS) {
+        Some((end, _)) => format!("{}…", &command[..end]),
+        None => command.to_owned(),
+    }
+}
+
+/// When `len` exceeds `limit`, the oldest items to remove so that a tenth of the limit is free.
+fn oldest<K, T: Ord + Copy>(
+    items: impl Iterator<Item = (K, T)>,
+    len: usize,
+    limit: usize,
+) -> Vec<K> {
+    if len <= limit {
+        return Vec::new();
+    }
+    let excess = len - limit + limit / 10;
+    let mut items: Vec<(K, T)> = items.collect();
+    if items.len() > excess {
+        items.select_nth_unstable_by_key(excess, |(_, age)| *age);
+        items.truncate(excess);
+    }
+    items.into_iter().map(|(key, _)| key).collect()
+}

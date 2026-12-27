@@ -1,0 +1,186 @@
+//! Rule weights and name lists. Data only; every entry is matched ignoring case, and program
+//! names are written without the `.exe` suffix.
+
+use tripwarden_core::{RuleId, Weight};
+
+pub(crate) const RULES: &[(RuleId, Weight)] = &[
+    (RuleId::DefenderWeakened, Weight::Strong),
+    (RuleId::DefenderNarrowExclusion, Weight::Weak),
+    (RuleId::KnownMalware, Weight::Strong),
+    (RuleId::SystemNameImitation, Weight::Strong),
+    (RuleId::DocumentSpawnsInterpreter, Weight::Strong),
+    (RuleId::AutostartHiddenInterpreter, Weight::Strong),
+    (RuleId::AbusedWindowsTool, Weight::Medium),
+    (RuleId::AutostartUnsigned, Weight::Medium),
+    (RuleId::SuspiciousPowershell, Weight::Medium),
+    (RuleId::YaraMatch, Weight::Medium),
+    (RuleId::UnsignedUnusualFolder, Weight::Weak),
+    (RuleId::RecurringDetection, Weight::Strong),
+];
+
+/// Default weight of a rule; a rule missing from [`RULES`] counts as weak.
+pub fn weight(rule: RuleId) -> Weight {
+    RULES
+        .iter()
+        .find(|(id, _)| *id == rule)
+        .map_or(Weight::Weak, |(_, weight)| *weight)
+}
+
+pub(crate) const INTERPRETERS: &[&str] = &[
+    "cmd",
+    "powershell",
+    "pwsh",
+    "wscript",
+    "cscript",
+    "mshta",
+    "rundll32",
+    "regsvr32",
+];
+
+/// Programs that start the program named in their arguments. `cmd` is one too, and already an
+/// interpreter.
+pub(crate) const LAUNCHERS: &[&str] = &["start", "conhost", "forfiles", "pcalua"];
+
+/// Interpreters that open the address they are given.
+pub(crate) const ADDRESS_INTERPRETERS: &[&str] = &["mshta", "wscript", "cscript"];
+
+pub(crate) const DOCUMENT_PROGRAMS: &[&str] = &[
+    "winword",
+    "excel",
+    "powerpnt",
+    "outlook",
+    "onenote",
+    "msaccess",
+    "mspub",
+    "visio",
+    "soffice.bin",
+    "acrord32",
+    "acrobat",
+    "foxitpdfreader",
+    "foxitreader",
+    "sumatrapdf",
+];
+
+/// `MSBuild`, `csc`, `vbc` and `cvtres` are left out: ordinary builds run them.
+pub(crate) const ABUSED_TOOLS: &[&str] = &[
+    "addinprocess",
+    "addinprocess32",
+    "addinutil",
+    "regasm",
+    "regsvcs",
+    "installutil",
+    "aspnet_compiler",
+    "jsc",
+];
+
+pub(crate) const WINDOWS_NAMES: &[&str] = &[
+    "svchost",
+    "lsass",
+    "csrss",
+    "smss",
+    "wininit",
+    "winlogon",
+    "services",
+    "explorer",
+    "spoolsv",
+    "taskhostw",
+    "dwm",
+    "conhost",
+    "runtimebroker",
+    "sihost",
+    "ctfmon",
+    "dllhost",
+    "userinit",
+    "fontdrvhost",
+    "cmd",
+    "powershell",
+    "rundll32",
+    "regsvr32",
+    "mshta",
+    "wscript",
+    "cscript",
+];
+
+pub(crate) const SEPARATORS: &[&str] = &[
+    "explorer",
+    "services",
+    "svchost",
+    "taskhostw",
+    "wininit",
+    "winlogon",
+    "userinit",
+    "sihost",
+    "runtimebroker",
+    "wmiprvse",
+    "windowsterminal",
+    "openconsole",
+    "conhost",
+    "code",
+    "devenv",
+    "idea64",
+    "phpstorm64",
+    "webstorm64",
+    "pycharm64",
+    "rustrover64",
+    "claude",
+    "codex",
+    "chatgpt",
+    "agy",
+];
+
+/// Never proposed for termination when they run from the Windows folder.
+pub(crate) const CRITICAL_PROCESSES: &[&str] = &[
+    "system", "smss", "csrss", "wininit", "services", "lsass", "winlogon", "svchost",
+];
+
+pub(crate) const SHELLS: &[&str] = &["cmd", "powershell", "pwsh", "bash"];
+
+pub(crate) const POWERSHELLS: &[&str] = &["powershell", "pwsh"];
+
+/// Extensions whose exclusion lets any program or script through.
+pub(crate) const BROAD_EXTENSIONS: &[&str] = &[
+    "exe", "dll", "sys", "scr", "com", "bat", "cmd", "ps1", "vbs", "vbe", "js", "jse", "wsf",
+    "hta", "msi", "lnk", "jar",
+];
+
+/// Download names, found anywhere in a text.
+pub(crate) const DOWNLOAD_NAMES: &[&str] = &[
+    "downloadstring",
+    "downloadfile",
+    "downloaddata",
+    "invoke-webrequest",
+    "invoke-restmethod",
+    "start-bitstransfer",
+    "net.webclient",
+];
+
+/// Short download names, found only as whole words.
+pub(crate) const DOWNLOAD_ALIASES: &[&str] = &["iwr", "irm"];
+
+/// Execution names, found anywhere in a text.
+pub(crate) const EXECUTE_NAMES: &[&str] = &[
+    "invoke-expression",
+    "start-process",
+    "[scriptblock]::create",
+    "assembly]::load",
+];
+
+/// Short execution names, found only as whole words.
+pub(crate) const EXECUTE_ALIASES: &[&str] = &["iex"];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_rule_has_one_weight() {
+        for (index, (rule, expected)) in RULES.iter().enumerate() {
+            assert!(RULES[index + 1..].iter().all(|(other, _)| other != rule));
+            assert_eq!(weight(*rule), *expected);
+        }
+        assert_eq!(RULES.len(), 12);
+        assert_eq!(weight(RuleId::DefenderNarrowExclusion), Weight::Weak);
+        assert_eq!(weight(RuleId::YaraMatch), Weight::Medium);
+        assert_eq!(weight(RuleId::RecurringDetection), Weight::Strong);
+    }
+}
