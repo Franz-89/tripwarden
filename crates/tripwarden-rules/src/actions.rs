@@ -100,7 +100,9 @@ impl RulesEngine {
         let signature = facts.signature.as_ref()?;
         let allowed = *signature != Signature::Microsoft
             && !facts.path.lossy
-            && !self.config.folders.may_be_in_windows(&facts.path);
+            && !self.config.folders.may_be_in_windows(&facts.path)
+            // A separator the user added, however the finding comes to name its file.
+            && !self.config.separators.contains(&facts.path);
         allowed.then_some(Action::Quarantine {
             path: facts.path.clone(),
             sha256: facts.sha256?,

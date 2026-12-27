@@ -1207,3 +1207,15 @@ fn a_list_replaced_later_does_not_reach_back_when_facts_arrive() {
     b.facts(ROOT, Unsigned);
     assert!(!b.actions().is_empty());
 }
+
+#[test]
+fn the_file_of_a_configured_separator_is_not_quarantined() {
+    let mut b = Bench::with(Config {
+        separators: vec![path(TEMP)],
+        ..Config::default()
+    });
+    let item = entry("n", TEMP, TEMP);
+    b.facts(TEMP, Unsigned);
+    b.autostart(Change::Added, &item);
+    assert_eq!(b.actions(), [Action::RemoveAutostart(item)]);
+}
