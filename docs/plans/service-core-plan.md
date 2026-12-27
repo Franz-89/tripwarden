@@ -108,7 +108,7 @@ Ramo `service-requests`, a partire dal passo 1.
 - [x] Elenchi a pagine, anche con segnalazioni non salvate
 - [x] Ignorare e non ignorare più, con la stessa interpretazione del motore
 - [x] Impostazioni e `Controlla ora`
-- [ ] Controlli superati e PR aperta
+- [x] Controlli superati e PR aperta
 
 ## Passo 3: azioni, annullamento e quarantena
 
