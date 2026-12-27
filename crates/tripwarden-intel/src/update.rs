@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use tripwarden_core::Timestamp;
 
 use crate::index::{HashIndex, IndexError};
-use crate::list::{ListError, build_index};
+use crate::list::{ListError, prepare_index};
 
 /// Largest accepted download.
 const MAX_DOWNLOAD_BYTES: u64 = 256 << 20;
@@ -299,22 +299,23 @@ impl Updater {
         let created = current.map_or(now, |index| {
             now.max(Timestamp(index.created().0.saturating_add(1)))
         });
-        let built =
-            build_index(File::open(download)?, &self.folder, created).map_err(
-                |error| match error {
-                    ListError::Io(error) => UpdateError::Io(error),
-                    other => UpdateError::List(other),
-                },
-            )?;
+        let prepared = prepare_index(File::open(download)?, &self.folder, created).map_err(
+            |error| match error {
+                ListError::Io(error) => UpdateError::Io(error),
+                other => UpdateError::List(other),
+            },
+        )?;
+        // Judged before it has a final name: once it has one, a stop at any moment would leave it
+        // as the index chosen at the next start.
         if let Some(previous) = current.map(HashIndex::len)
-            && built.count.saturating_mul(2) < previous
+            && prepared.count.saturating_mul(2) < previous
         {
-            fs::remove_file(&built.path)?;
             return Err(UpdateError::MuchSmaller {
                 previous,
-                found: built.count,
+                found: prepared.count,
             });
         }
+        let built = prepared.publish(&self.folder, created)?;
         let index = HashIndex::open(&built.path).map_err(|error| match error {
             IndexError::Io(error) => error,
             other => io::Error::other(other),

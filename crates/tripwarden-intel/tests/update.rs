@@ -330,6 +330,27 @@ fn a_much_smaller_list_is_suspicious_and_keeps_the_old_index() {
     assert_eq!(half.len(), 50);
 }
 
+/// A final name is what makes a file the index in use after a restart, so a list still to be judged
+/// must not ask for one: here every name it could get is taken, and naming it first would fail.
+#[test]
+fn a_suspicious_list_is_judged_before_it_is_given_a_name() {
+    let folder = Folder::new();
+    let mut updater = Updater::new(folder.path().into());
+    let mut site = site([list(100), list(49)]);
+    let old = installed(run(&mut updater, START, None, &mut site));
+    // START + DAY is 2027-01-16 08:00:00 UTC.
+    for millis in 0..1000 {
+        let name = format!("malware-20270116-080000{millis:03}.twidx");
+        fs::create_dir(folder.path().join(name)).unwrap();
+    }
+    let result = run(&mut updater, START + DAY, Some(&old), &mut site);
+    assert!(
+        matches!(result, Err(UpdateError::MuchSmaller { .. })),
+        "{result:?}"
+    );
+    no_temporaries(&folder);
+}
+
 #[test]
 fn a_clock_moved_back_does_not_block_updates() {
     let folder = Folder::new();

@@ -92,6 +92,41 @@ pub fn build_index(
     folder: &Path,
     created: Timestamp,
 ) -> Result<Built, ListError> {
+    Ok(prepare_index(source, folder, created)?.publish(folder, created)?)
+}
+
+/// A complete and verified index that still has a temporary name, which no start of the program
+/// takes for the index to use. It is removed unless published.
+pub(crate) struct Prepared {
+    temporary: Temporary,
+    provisional: PathBuf,
+    pub(crate) count: u64,
+    skipped: u64,
+    duplicates: u64,
+}
+
+impl Prepared {
+    /// Gives the index its final name, making it the newest one.
+    pub(crate) fn publish(self, folder: &Path, created: Timestamp) -> io::Result<Built> {
+        let path = free_name(folder, created)?;
+        fs::rename(&self.provisional, &path)?;
+        drop(self.temporary);
+        Ok(Built {
+            path,
+            count: self.count,
+            skipped: self.skipped,
+            duplicates: self.duplicates,
+        })
+    }
+}
+
+/// Everything [`build_index`] does before the new index gets its final name, so that the caller can
+/// still refuse it.
+pub(crate) fn prepare_index(
+    source: impl Read + Seek,
+    folder: &Path,
+    created: Timestamp,
+) -> Result<Prepared, ListError> {
     // Declared first, so that it removes the files after they are closed.
     let mut temporary = Temporary(Vec::new());
     static BUILDS: AtomicU32 = AtomicU32::new(0);
@@ -137,10 +172,9 @@ pub fn build_index(
         other => io::Error::other(other),
     })?;
 
-    let path = free_name(folder, created)?;
-    fs::rename(&provisional, &path)?;
-    Ok(Built {
-        path,
+    Ok(Prepared {
+        temporary,
+        provisional,
         count,
         skipped: tally.invalid,
         duplicates: tally.valid - count,
