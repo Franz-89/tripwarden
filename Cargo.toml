@@ -5,6 +5,7 @@ default-members = [
     "crates/tripwarden-core",
     "crates/tripwarden-explain",
     "crates/tripwarden-intel",
+    "crates/tripwarden-protocol",
     "crates/tripwarden-replay",
     "crates/tripwarden-scan",
 ]

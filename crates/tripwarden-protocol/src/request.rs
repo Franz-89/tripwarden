@@ -1,0 +1,184 @@
+//! What can be asked of the service, and by whom.
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+/// A request with the number its answer will carry, chosen by who asks.
+///
+/// An unknown field refuses the whole request: it may be a condition that this version would
+/// silently ignore.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Call {
+    pub id: u64,
+    pub request: Request,
+}
+
+/// Everything the service can be asked to do.
+///
+/// A request never names a file, a command or a process: it points at something the service
+/// already knows, by its number, so that no caller can aim the service at a target of its choice.
+/// In lists, `cursor` is the [`Page::next`](crate::Page::next) of the page before.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Request {
+    Status,
+    Findings {
+        cursor: Option<u64>,
+        limit: PageLimit,
+    },
+    Finding {
+        id: u64,
+    },
+    History {
+        cursor: Option<u64>,
+        limit: PageLimit,
+    },
+    IgnoredItems {
+        cursor: Option<u64>,
+        limit: PageLimit,
+    },
+    QuarantineList {
+        cursor: Option<u64>,
+        limit: PageLimit,
+    },
+    /// Asks for [`News`](crate::News) on this connection.
+    Subscribe,
+    StartCheck,
+    StopCheck,
+    /// `actions` are positions in the actions of the finding, as it was at `revision`.
+    RunActions {
+        finding: u64,
+        revision: u64,
+        actions: Vec<u32>,
+    },
+    /// `steps` are positions in the steps of the run.
+    Undo {
+        run: u64,
+        steps: Vec<u32>,
+    },
+    RestoreQuarantined {
+        item: u64,
+    },
+    DeleteQuarantined {
+        item: u64,
+    },
+    /// Stops reporting what the clue at position `clue` of the finding was about.
+    AddIgnored {
+        finding: u64,
+        revision: u64,
+        clue: u32,
+        target: IgnoreTarget,
+    },
+    RemoveIgnored {
+        item: u64,
+    },
+    ChangeSetting(Setting),
+    StopProtection,
+}
+
+impl Request {
+    /// Whether it changes something on the PC or in what gets reported.
+    pub fn needs_administrator(&self) -> bool {
+        // No catch-all arm: a new request does not compile until this is decided for it.
+        match self {
+            Self::Status
+            | Self::Findings { .. }
+            | Self::Finding { .. }
+            | Self::History { .. }
+            | Self::IgnoredItems { .. }
+            | Self::QuarantineList { .. }
+            | Self::Subscribe
+            | Self::StartCheck
+            | Self::StopCheck => false,
+            Self::RunActions { .. }
+            | Self::Undo { .. }
+            | Self::RestoreQuarantined { .. }
+            | Self::DeleteQuarantined { .. }
+            | Self::AddIgnored { .. }
+            | Self::RemoveIgnored { .. }
+            | Self::ChangeSetting(_)
+            | Self::StopProtection => true,
+        }
+    }
+}
+
+/// How much an ignore entry covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IgnoreTarget {
+    /// The file, autostart entry or exclusion itself.
+    Item,
+    /// The folder that holds it.
+    Folder,
+}
+
+/// A change to one of the [`Settings`](crate::Settings).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Setting {
+    /// Report only: no action can be run.
+    ObserveOnly(bool),
+    FullScriptLogging(bool),
+    HashLists(bool),
+    YaraRules(bool),
+}
+
+/// How many items one page may hold, from 1 to [`PageLimit::MAX`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u32", into = "u32")]
+pub struct PageLimit(u32);
+
+impl PageLimit {
+    pub const MAX: u32 = 100;
+
+    pub fn new(limit: u32) -> Option<Self> {
+        (1..=Self::MAX).contains(&limit).then_some(Self(limit))
+    }
+
+    pub fn get(self) -> u32 {
+        self.0
+    }
+}
+
+impl TryFrom<u32> for PageLimit {
+    type Error = &'static str;
+
+    fn try_from(limit: u32) -> Result<Self, Self::Error> {
+        Self::new(limit).ok_or("page limit out of range")
+    }
+}
+
+impl From<PageLimit> for u32 {
+    fn from(limit: PageLimit) -> Self {
+        limit.0
+    }
+}
+
+/// Who is on the other end of a connection; the service finds out from the system, never from
+/// what the caller says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Caller {
+    User,
+    Administrator,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Refused;
+
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("this request needs an administrator")
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// Whether `caller` may make `request`.
+pub fn authorize(request: &Request, caller: Caller) -> Result<(), Refused> {
+    if caller == Caller::User && request.needs_administrator() {
+        return Err(Refused);
+    }
+    Ok(())
+}

@@ -2087,6 +2087,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tripwarden-protocol"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tripwarden-core",
+]
+
+[[package]]
 name = "tripwarden-replay"
 version = "0.1.0"
 dependencies = [
