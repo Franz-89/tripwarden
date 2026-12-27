@@ -347,6 +347,8 @@ impl Cursor {
 
 #[cfg(windows)]
 pub use live::LogSubscription;
+#[cfg(windows)]
+pub(crate) use live::Signal;
 
 #[cfg(windows)]
 mod live {
@@ -416,7 +418,7 @@ mod live {
     }
 
     /// A manual reset event object.
-    struct Signal(HANDLE);
+    pub(crate) struct Signal(pub(crate) HANDLE);
 
     // SAFETY: event handles may be used and closed from any thread.
     unsafe impl Send for Signal {}
@@ -424,7 +426,7 @@ mod live {
     unsafe impl Sync for Signal {}
 
     impl Signal {
-        fn new(set: bool) -> Result<Self, LogReadError> {
+        pub(crate) fn new(set: bool) -> Result<Self, LogReadError> {
             // SAFETY: an unnamed event with default security.
             let handle = unsafe { CreateEventW(ptr::null(), 1, i32::from(set), ptr::null()) };
             if handle.is_null() {
@@ -434,7 +436,7 @@ mod live {
             }
         }
 
-        fn set(&self) {
+        pub(crate) fn set(&self) {
             // SAFETY: the handle is open.
             unsafe { SetEvent(self.0) };
         }
@@ -444,7 +446,7 @@ mod live {
             unsafe { ResetEvent(self.0) };
         }
 
-        fn is_set(&self) -> bool {
+        pub(crate) fn is_set(&self) -> bool {
             // SAFETY: the handle is open; no waiting.
             unsafe { WaitForSingleObject(self.0, 0) == WAIT_OBJECT_0 }
         }

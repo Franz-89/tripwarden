@@ -93,14 +93,14 @@ pub fn detection(record: &LogRecord) -> Option<(String, EventKind)>;          //
 
 **File:** creare `crates/tripwarden-win/src/{watch.rs,suspects.rs}`; completare `collector.rs`.
 
-- [ ] `watch.rs`: notifiche per chiavi del registro (sottoalbero compreso) e cartelle, riunite in 500 ms. Dopo ogni notifica si rilegge **solo** quella fonte. La notifica si riattiva prima della rilettura, così nulla si perde nel mezzo.
-- [ ] Test con una chiave `HKCU\Software\TripwardenTest\<casuale>` e una cartella temporanea, rimosse alla fine: aggiunta, modifica, rimozione, 200 modifiche rapide.
-- [ ] `suspects(change, processes, at) -> Vec<ProcessKey>`, pura: prima i processi avviati negli ultimi 10 minuti la cui riga di comando contiene il valore, il nome o il file della modifica; se non ce ne sono, quelli avviati negli ultimi 30 s fuori da `Windows`; se sono più di 5, nessuno. Test per ogni caso.
-- [ ] Alla partenza tutto ciò che esiste è `Present`; con un inventario precedente fornito da chi chiama, le differenze sono `Added` o `Removed` senza sospetti.
-- [ ] I fatti sul file si inviano sempre per i file degli avvii automatici.
-- [ ] Accessi di nuovi utenti: si ricontrolla `HKU` quando cambia.
-- [ ] Aggiungere all'inventario le chiavi `Policies\Explorer\Run`, di sistema e di ogni utente.
-- [ ] `record` registra tutte le fonti e alla fine stampa gli eventi per tipo e lo stato di ogni fonte. Commit.
+- [x] `watch.rs`: notifiche per chiavi del registro (sottoalbero compreso) e cartelle, riunite in 500 ms. Dopo ogni notifica si rilegge **solo** quella fonte. La notifica si riattiva prima della rilettura, così nulla si perde nel mezzo.
+- [x] Test con una chiave `HKCU\Software\TripwardenTest\<casuale>` e una cartella temporanea, rimosse alla fine: aggiunta, modifica, rimozione, 200 modifiche rapide.
+- [x] `suspects(change, processes, at) -> Vec<ProcessKey>`, pura: prima i processi avviati negli ultimi 10 minuti la cui riga di comando contiene il valore, il nome o il file della modifica; se non ce ne sono, quelli avviati negli ultimi 30 s fuori da `Windows`; se sono più di 5, nessuno. Test per ogni caso.
+- [x] Alla partenza tutto ciò che esiste è `Present`; con un inventario precedente fornito da chi chiama, le differenze sono `Added` o `Removed` senza sospetti.
+- [x] I fatti sul file si inviano sempre per i file degli avvii automatici.
+- [x] Accessi di nuovi utenti: si ricontrolla `HKU` quando cambia.
+- [x] Aggiungere all'inventario le chiavi `Policies\Explorer\Run`, di sistema e di ogni utente.
+- [x] `record` registra tutte le fonti e alla fine stampa gli eventi per tipo e lo stato di ogni fonte. Commit.
 
 ## Compito 5: misura e revisione
 

@@ -18,15 +18,17 @@ const MAX_DATA_BYTES: u32 = 1024 * 1024;
 /// Longest value name the registry allows, with its terminator.
 const MAX_NAME_UNITS: usize = 16_384;
 
-const RUN_KEYS: [&str; 4] = [
+pub(crate) const RUN_KEYS: [&str; 6] = [
     r"Software\Microsoft\Windows\CurrentVersion\Run",
     r"Software\Microsoft\Windows\CurrentVersion\RunOnce",
     r"Software\Wow6432Node\Microsoft\Windows\CurrentVersion\Run",
     r"Software\Wow6432Node\Microsoft\Windows\CurrentVersion\RunOnce",
+    r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer\Run",
+    r"Software\Wow6432Node\Microsoft\Windows\CurrentVersion\Policies\Explorer\Run",
 ];
-const WINLOGON: &str = r"Software\Microsoft\Windows NT\CurrentVersion\Winlogon";
+pub(crate) const WINLOGON: &str = r"Software\Microsoft\Windows NT\CurrentVersion\Winlogon";
 const PROFILES: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList";
-const SERVICES: &str = r"SYSTEM\CurrentControlSet\Services";
+pub(crate) const SERVICES: &str = r"SYSTEM\CurrentControlSet\Services";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Value {
@@ -247,24 +249,7 @@ pub(super) fn user(sid: &str, env: &Variables, found: &mut Inventory) {
 fn hive(root: HKEY, display: &str, prefix: &str, env: &Variables, found: &mut Inventory) {
     for path in RUN_KEYS {
         let location = format!(r"{display}\{path}");
-        let Some(key) = open(root, &format!("{prefix}{path}"), &location, found) else {
-            continue;
-        };
-        match key.values() {
-            Ok(values) => {
-                for (name, value) in values {
-                    let Value::Text(command) = value else {
-                        found.unreadable += 1;
-                        continue;
-                    };
-                    if !command.trim().is_empty() {
-                        let target = env.target(&command);
-                        found.add(AutostartKind::RunKey, &location, &name, command, target);
-                    }
-                }
-            }
-            Err(code) => found.fail(&location, os_error(code)),
-        }
+        run_key(root, &format!("{prefix}{path}"), &location, env, found);
     }
 
     let location = format!(r"{display}\{WINLOGON}");
@@ -285,6 +270,34 @@ fn hive(root: HKEY, display: &str, prefix: &str, env: &Variables, found: &mut In
                 target,
             );
         }
+    }
+}
+
+/// The commands of the values of one `Run` key, if it exists.
+pub(crate) fn run_key(
+    root: HKEY,
+    path: &str,
+    location: &str,
+    env: &Variables,
+    found: &mut Inventory,
+) {
+    let Some(key) = open(root, path, location, found) else {
+        return;
+    };
+    match key.values() {
+        Ok(values) => {
+            for (name, value) in values {
+                let Value::Text(command) = value else {
+                    found.unreadable += 1;
+                    continue;
+                };
+                if !command.trim().is_empty() {
+                    let target = env.target(&command);
+                    found.add(AutostartKind::RunKey, location, &name, command, target);
+                }
+            }
+        }
+        Err(code) => found.fail(location, os_error(code)),
     }
 }
 
@@ -369,7 +382,7 @@ fn is_service_host(path: &WinPath) -> bool {
 }
 
 /// A user of this PC and what is needed to read their autostarts.
-pub(super) struct User {
+pub(crate) struct User {
     pub sid: String,
     /// Whether the hive is loaded in `HKEY_USERS`.
     pub loaded: bool,
@@ -379,7 +392,7 @@ pub(super) struct User {
 }
 
 /// The users with a loaded hive or a profile.
-pub(super) fn users(machine: &Variables, found: &mut Inventory) -> Vec<User> {
+pub(crate) fn users(machine: &Variables, found: &mut Inventory) -> Vec<User> {
     let loaded: Vec<String> = match Key::open(HKEY_USERS, "") {
         Ok(Some(key)) => key.subkeys().unwrap_or_else(|code| {
             found.fail("HKU", os_error(code));
@@ -481,7 +494,7 @@ fn user_details(
 }
 
 /// The startup folder shared by all users.
-pub(super) fn common_startup(env: &Variables, found: &mut Inventory) -> Option<String> {
+pub(crate) fn common_startup(env: &Variables, found: &mut Inventory) -> Option<String> {
     let path = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders";
     let location = format!(r"HKLM\{path}");
     open(HKEY_LOCAL_MACHINE, path, &location, found)

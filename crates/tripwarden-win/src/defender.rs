@@ -275,7 +275,7 @@ mod system {
     /// Far more antivirus programs than a PC can have.
     const MAX_PRODUCTS: i32 = 64;
     /// The longest the Security Center may take.
-    const LIMIT: Duration = Duration::from_secs(10);
+    const LIMIT: Duration = Duration::from_secs(8);
 
     /// A string property of a product.
     fn string(product: &Interface, index: usize) -> Option<String> {

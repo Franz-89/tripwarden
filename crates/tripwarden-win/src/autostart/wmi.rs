@@ -62,7 +62,7 @@ mod query {
     use crate::autostart::com::{Com, wmi_objects};
 
     /// The longest the whole query may take.
-    const LIMIT: Duration = Duration::from_secs(10);
+    const LIMIT: Duration = Duration::from_secs(8);
 
     /// Reads every consumer on a thread of its own, so that a stuck WMI service cannot hold
     /// the caller.

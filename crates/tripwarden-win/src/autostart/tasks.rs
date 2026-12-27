@@ -1,7 +1,11 @@
 //! Scheduled tasks, read from their XML files.
 
 #[cfg(windows)]
+use std::collections::BTreeMap;
+#[cfg(windows)]
 use std::fs::File;
+#[cfg(windows)]
+use std::io;
 #[cfg(windows)]
 use std::io::Read;
 #[cfg(windows)]
@@ -14,6 +18,8 @@ use tripwarden_core::{AutostartEntry, AutostartKind};
 
 #[cfg(windows)]
 use super::{Inventory, Variables};
+#[cfg(windows)]
+use crate::changes::under;
 
 /// One entry per action of the task `name`; none when `xml` is not a task definition.
 pub fn parse_task(name: &str, xml: &str) -> Vec<AutostartEntry> {
@@ -186,6 +192,37 @@ pub(super) fn read_folder(folder: &Path, name: &str, env: &Variables, found: &mu
     }
 }
 
+/// Reads again what is named in `changed`, as paths relative to the task folder `root`, each
+/// with whether it appeared, disappeared or was renamed. Returns the names that were read,
+/// which may be tasks or whole folders of them.
+#[cfg(windows)]
+pub(super) fn read_changed(
+    root: &Path,
+    changed: &BTreeMap<String, bool>,
+    env: &Variables,
+    found: &mut Inventory,
+) -> Vec<String> {
+    let mut read: Vec<String> = Vec::new();
+    for (relative, &structural) in changed {
+        let name = format!(r"\{relative}");
+        if read.iter().any(|folder| under(&name, folder)) {
+            continue;
+        }
+        let path = root.join(relative);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_symlink() => continue,
+            // A folder also changes when a file in it does, which is named on its own.
+            Ok(meta) if meta.is_dir() && !structural => continue,
+            Ok(meta) if meta.is_dir() => read_folder(&path, &name, env, found),
+            Ok(_) => read_task(&path, &name, env, found),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => found.fail(&name, err.to_string()),
+        }
+        read.push(name);
+    }
+    read
+}
+
 #[cfg(windows)]
 fn read_task(path: &Path, name: &str, env: &Variables, found: &mut Inventory) {
     let mut bytes = Vec::new();
@@ -204,7 +241,8 @@ fn read_task(path: &Path, name: &str, env: &Variables, found: &mut Inventory) {
                 found.entries.push(entry);
             }
         }
-        Err(err) => found.fail(name, err),
+        // The reason can quote the file.
+        Err(_) => found.fail(name, "invalid task definition".to_owned()),
     }
 }
 

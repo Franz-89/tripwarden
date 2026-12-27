@@ -1,7 +1,7 @@
 //! Joins the event sources and hands their [`Event`]s to the caller over a bounded channel.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -63,6 +63,39 @@ impl Outbox {
             self.lost.fetch_add(1, Ordering::Relaxed);
         }
         queued
+    }
+
+    /// Queues `event`, waiting a while for room unless `give_up`: for what is not urgent and
+    /// comes all at once. It is counted as lost when it still does not fit.
+    pub(crate) fn send_waiting(&self, event: Event, give_up: &AtomicBool) -> bool {
+        let deadline = Instant::now() + CLOSE_WAIT;
+        let mut event = event;
+        loop {
+            let Ok(mut state) = self.state.lock() else {
+                break;
+            };
+            if !state.reported_last {
+                state.report();
+            }
+            let Some(events) = state.events.as_ref() else {
+                break;
+            };
+            match events.try_send(event) {
+                Ok(()) => {
+                    state.reported_last = false;
+                    return true;
+                }
+                Err(TrySendError::Full(back)) => event = back,
+                Err(TrySendError::Disconnected(_)) => break,
+            }
+            drop(state);
+            if give_up.load(Ordering::Acquire) || Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        self.lose();
+        false
     }
 
     /// Counts an event that was lost before it reached the channel.
@@ -181,18 +214,20 @@ fn to_event(table: &mut ProcessTable, raw: RawEvent) -> Option<Event> {
 
 #[cfg(windows)]
 mod live {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TrySendError};
     use std::sync::{Arc, Mutex};
     use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant};
 
-    use tripwarden_core::Event;
+    use tripwarden_core::{Event, EventKind};
 
     use super::{Outbox, to_event};
+    use crate::changes::Baseline;
     use crate::event::RawEvent;
-    use crate::facts_worker;
+    use crate::facts_worker::{self, FactsJob};
     use crate::file_facts::long_path;
+    use crate::monitor::{INBOX_CAPACITY, Message, Monitor, Setup, Shared};
     use crate::process_table::{ProcessTable, snapshot_processes};
     use crate::process_trace::{ProcessTrace, TraceError, TraceStats};
 
@@ -208,8 +243,11 @@ mod live {
     pub struct CollectorOptions {
         /// Name of the ETW session.
         pub session: String,
-        /// Also send the facts of the programs that start.
+        /// Also send the facts of the programs that start. Those of autostart targets are
+        /// always sent.
         pub facts: bool,
+        /// What an earlier run saw, to report what changed since.
+        pub previous: Option<Baseline>,
     }
 
     /// Whether a source is working; `error` is `None` while it is.
@@ -258,7 +296,7 @@ mod live {
     }
 
     /// The queue to the facts thread; emptied to let that thread finish.
-    type FactsQueue = Arc<Mutex<Option<SyncSender<String>>>>;
+    pub(crate) type FactsQueue = Arc<Mutex<Option<SyncSender<FactsJob>>>>;
 
     /// A running thread, stopped by dropping the sender it listens to.
     struct Worker<T> {
@@ -270,8 +308,10 @@ mod live {
     pub struct Collector {
         // Declared first so that dropping a collector stops the trace before the rest.
         trace: ProcessTrace,
+        monitor: Monitor,
         counters: Arc<CollectorCounters>,
-        facts: Option<Worker<FactsQueue>>,
+        facts: Worker<FactsQueue>,
+        facts_stopping: Arc<AtomicBool>,
         loss_report: Worker<mpsc::Sender<()>>,
     }
 
@@ -290,18 +330,16 @@ mod live {
                 without_command_line: AtomicU64::new(0),
             });
 
-            let facts = if options.facts {
-                let (tx, rx) = mpsc::sync_channel(FACTS_CHANNEL_CAPACITY);
-                let facts_outbox = Arc::clone(&outbox);
-                let thread = spawn("tripwarden-facts", move || {
-                    facts_worker::run(rx, &facts_outbox, Instant::now);
-                })?;
-                Some(Worker {
-                    stop: Arc::new(Mutex::new(Some(tx))),
-                    thread,
-                })
-            } else {
-                None
+            let facts_stopping = Arc::new(AtomicBool::new(false));
+            let (tx, rx) = mpsc::sync_channel(FACTS_CHANNEL_CAPACITY);
+            let facts_outbox = Arc::clone(&outbox);
+            let stopping = Arc::clone(&facts_stopping);
+            let thread = spawn("tripwarden-facts", move || {
+                facts_worker::run(rx, &facts_outbox, Instant::now, &stopping);
+            })?;
+            let facts = Worker {
+                stop: Arc::new(Mutex::new(Some(tx))),
+                thread,
             };
 
             let (stop, ticks) = mpsc::channel::<()>();
@@ -318,9 +356,14 @@ mod live {
             let table = Arc::new(Mutex::new(ProcessTable::new(snapshot_processes())));
             let cb_table = Arc::clone(&table);
             let cb_counters = Arc::clone(&counters);
-            let cb_facts = facts.as_ref().map(|worker| Arc::clone(&worker.stop));
+            let cb_facts = options.facts.then(|| Arc::clone(&facts.stop));
+            let shared = Arc::new(Shared::default());
+            let cb_shared = Arc::clone(&shared);
+            let (sender, inbox) = mpsc::sync_channel(INBOX_CAPACITY);
+            let cb_sender = sender.clone();
             let started = ProcessTrace::start(&options.session, move |event| {
-                on_process_event(event, &cb_table, &cb_counters, cb_facts.as_ref());
+                let monitor = (&cb_sender, &*cb_shared);
+                on_process_event(event, &cb_table, &cb_counters, cb_facts.as_ref(), monitor);
             });
             let trace = match started {
                 Ok(trace) => trace,
@@ -336,10 +379,24 @@ mod live {
                 table.seed(snapshot_processes());
             }
 
+            let setup = Setup {
+                outbox: Arc::clone(&outbox),
+                facts: Arc::clone(&facts.stop),
+                table,
+                previous: options.previous,
+                shared,
+            };
+            let monitor = Monitor::start(setup, sender, inbox).map_err(|err| {
+                outbox.close(0);
+                TraceError::from_message(err)
+            })?;
+
             Ok(Self {
                 trace,
+                monitor,
                 counters,
                 facts,
+                facts_stopping,
                 loss_report,
             })
         }
@@ -350,15 +407,15 @@ mod live {
                 name: PROCESSES,
                 error: self.trace.stats().err().map(|err| err.to_string()),
             }];
-            if let Some(facts) = &self.facts {
-                status.push(SourceStatus {
-                    name: FILE_FACTS,
-                    error: facts
-                        .thread
-                        .is_finished()
-                        .then(|| "the file facts thread stopped".to_owned()),
-                });
-            }
+            status.push(SourceStatus {
+                name: FILE_FACTS,
+                error: self
+                    .facts
+                    .thread
+                    .is_finished()
+                    .then(|| "the file facts thread stopped".to_owned()),
+            });
+            status.extend(self.monitor.status());
             status
         }
 
@@ -376,21 +433,24 @@ mod live {
         pub fn stop(self) -> Result<CollectorStats, TraceError> {
             let Self {
                 trace,
+                monitor,
                 counters,
                 facts,
+                facts_stopping,
                 loss_report,
             } = self;
 
             // A failed stop is reported only after the queued events are delivered.
             let stopped = trace.stop();
 
+            // Both are told to end before either is waited for.
+            facts_stopping.store(true, Ordering::Release);
+            monitor.join();
             // Without its sender the facts thread drains its queue and returns.
-            if let Some(facts) = facts {
-                if let Ok(mut queue) = facts.stop.lock() {
-                    queue.take();
-                }
-                let _ = facts.thread.join();
+            if let Ok(mut queue) = facts.stop.lock() {
+                queue.take();
             }
+            let _ = facts.thread.join();
             drop(loss_report.stop);
             let _ = loss_report.thread.join();
 
@@ -417,6 +477,7 @@ mod live {
         table: &Mutex<ProcessTable>,
         counters: &CollectorCounters,
         facts: Option<&FactsQueue>,
+        (monitor, shared): (&SyncSender<Message>, &Shared),
     ) {
         let mut facts_path = None;
         if let RawEvent::Started(info) = &mut event {
@@ -438,13 +499,35 @@ mod live {
 
         let log_event = table.lock().ok().and_then(|mut t| to_event(&mut t, event));
         if let Some(log_event) = log_event {
+            let message = match &log_event.kind {
+                EventKind::ProcessStarted {
+                    process,
+                    image,
+                    command_line,
+                    ..
+                } => Some(Message::Started {
+                    process: *process,
+                    image: image.as_ref().map(|path| path.text.clone()),
+                    command_line: command_line.clone(),
+                }),
+                EventKind::ProcessEnded { process } => Some(Message::Ended {
+                    process: *process,
+                    at: log_event.at,
+                }),
+                _ => None,
+            };
+            if let Some(message) = message
+                && let Err(TrySendError::Full(_)) = monitor.try_send(message)
+            {
+                shared.missed.fetch_add(1, Ordering::Relaxed);
+            }
             counters.outbox.send(log_event);
         }
 
         if let (Some(path), Some(queue)) = (facts_path, facts)
             && let Ok(guard) = queue.lock()
             && let Some(tx) = guard.as_ref()
-            && tx.try_send(path).is_err()
+            && tx.try_send(FactsJob::Started(path)).is_err()
         {
             counters.outbox.lose();
         }
@@ -463,6 +546,8 @@ mod live {
     }
 }
 
+#[cfg(windows)]
+pub(crate) use live::FactsQueue;
 #[cfg(windows)]
 pub use live::{Collector, CollectorCounters, CollectorOptions, CollectorStats, SourceStatus};
 
@@ -545,6 +630,23 @@ mod tests {
     }
 
     #[test]
+    fn what_can_wait_is_queued_when_there_is_room() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let outbox = Outbox::new(tx);
+        let go_on = AtomicBool::new(false);
+        assert!(outbox.send(event(1)));
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| outbox.send_waiting(event(2), &go_on));
+            std::thread::sleep(Duration::from_millis(30));
+            assert_eq!(rx.recv(), Ok(event(1)));
+            assert!(waiting.join().expect("join"));
+        });
+        assert_eq!(outbox.lost(), 0);
+        assert!(!outbox.send_waiting(event(3), &AtomicBool::new(true)));
+        assert_eq!(outbox.lost(), 1);
+    }
+
+    #[test]
     fn a_loss_before_the_channel_is_counted_and_reported() {
         let (tx, rx) = mpsc::sync_channel(1);
         let outbox = Outbox::new(tx);
@@ -564,6 +666,7 @@ mod tests {
         let options = CollectorOptions {
             session: String::new(),
             facts: true,
+            previous: None,
         };
         assert!(Collector::start(options, tx).is_err());
         assert_eq!(rx.recv(), Err(mpsc::RecvError));

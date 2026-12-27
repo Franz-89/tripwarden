@@ -1,5 +1,7 @@
 // Reading the inventory needs Windows; parsing and comparing run everywhere.
 pub mod autostart;
+#[cfg(any(windows, test))]
+mod changes;
 
 // Parsing records and assembling script blocks run everywhere; reading Windows is inside.
 pub mod defender;
@@ -17,14 +19,22 @@ mod event;
 mod facts_worker;
 #[cfg(any(windows, test))]
 mod join;
+#[cfg(windows)]
+mod monitor;
 #[cfg(any(windows, test))]
 pub mod process_table;
+#[cfg(any(windows, test))]
+mod suspects;
+#[cfg(any(windows, test))]
+mod watch;
 
 #[cfg(windows)]
 pub mod file_facts;
 #[cfg(windows)]
 pub mod process_trace;
 
+#[cfg(windows)]
+pub use changes::Baseline;
 #[cfg(windows)]
 pub use collector::{Collector, CollectorCounters, CollectorOptions, CollectorStats, SourceStatus};
 #[cfg(windows)]

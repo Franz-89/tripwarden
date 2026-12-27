@@ -1,8 +1,13 @@
-//! File facts for started programs, computed on a background thread and resent hourly.
+//! File facts for started programs and autostart targets, computed on a background thread and
+//! resent hourly.
 
 use std::collections::HashMap;
 #[cfg(windows)]
+use std::collections::VecDeque;
+#[cfg(windows)]
 use std::path::Path;
+#[cfg(windows)]
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(windows)]
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant, SystemTime};
@@ -24,6 +29,19 @@ use crate::file_facts::{file_facts, to_file_facts};
 const CACHE_CAPACITY: usize = 4096;
 /// Facts of a program that starts are sent again after this long.
 const RESEND_AFTER: Duration = Duration::from_secs(60 * 60);
+/// How long a stopping worker still works on what is queued.
+#[cfg(windows)]
+const CLOSE_LIMIT: Duration = Duration::from_secs(3);
+
+/// A file to examine.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FactsJob {
+    /// The image of a program that started.
+    Started(String),
+    /// The target of an autostart: done when no started program is waiting.
+    Autostart(String),
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FileStamp {
@@ -82,23 +100,66 @@ impl FactsCache {
     }
 }
 
-/// Sends the facts of each path received until the queue closes. `now` is the clock.
+/// Sends the facts of each file received until the queue closes. `now` is the clock. Once
+/// `stopping`, the autostart targets still waiting, and the started programs that cannot be
+/// done within [`CLOSE_LIMIT`], are counted as lost.
 #[cfg(windows)]
-pub(crate) fn run(rx: Receiver<String>, outbox: &Outbox, now: impl Fn() -> Instant) {
+pub(crate) fn run(
+    rx: Receiver<FactsJob>,
+    outbox: &Outbox,
+    now: impl Fn() -> Instant,
+    stopping: &AtomicBool,
+) {
     // SAFETY: enables background I/O and CPU scheduling priority for this worker thread.
-    let background =
+    let mut background =
         unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) != 0 };
+    // Restores normal priority, so that a stop is not held back.
+    let mut foreground = || {
+        if std::mem::take(&mut background) {
+            // SAFETY: undoes the `THREAD_MODE_BACKGROUND_BEGIN` of this thread.
+            unsafe {
+                SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
+            }
+        }
+    };
 
     let mut cache = FactsCache::default();
-    for path in rx {
-        examine(path, &mut cache, outbox, &now);
-    }
-
-    if background {
-        // SAFETY: restores normal thread priority before exit after THREAD_MODE_BACKGROUND_BEGIN.
-        unsafe {
-            SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
+    let (mut started, mut autostart) = (VecDeque::new(), VecDeque::new());
+    let mut deadline = None;
+    loop {
+        while let Ok(job) = rx.try_recv() {
+            sort(job, &mut started, &mut autostart);
         }
+        if stopping.load(Ordering::Acquire) {
+            foreground();
+            // Hundreds of files can be waiting, far more than a stop may take.
+            for _ in autostart.drain(..) {
+                outbox.lose();
+            }
+            let deadline = *deadline.get_or_insert_with(|| Instant::now() + CLOSE_LIMIT);
+            if Instant::now() >= deadline {
+                for _ in started.drain(..) {
+                    outbox.lose();
+                }
+                break;
+            }
+        }
+        match started.pop_front().or_else(|| autostart.pop_front()) {
+            Some(path) => examine(path, &mut cache, outbox, &now),
+            None => match rx.recv() {
+                Ok(job) => sort(job, &mut started, &mut autostart),
+                Err(_) => break,
+            },
+        }
+    }
+    foreground();
+}
+
+#[cfg(windows)]
+fn sort(job: FactsJob, started: &mut VecDeque<String>, autostart: &mut VecDeque<String>) {
+    match job {
+        FactsJob::Started(path) => started.push_back(path),
+        FactsJob::Autostart(path) => autostart.push_back(path),
     }
 }
 
@@ -217,11 +278,13 @@ mod tests {
             let (facts_tx, facts_rx) = mpsc::sync_channel(8);
             let (writer_tx, writer_rx) = mpsc::sync_channel(8);
             for path in paths {
-                facts_tx.send(path.clone()).expect("queue path");
+                facts_tx
+                    .send(FactsJob::Started(path.clone()))
+                    .expect("queue path");
             }
             drop(facts_tx);
             let outbox = Outbox::new(writer_tx);
-            run(facts_rx, &outbox, Instant::now);
+            run(facts_rx, &outbox, Instant::now, &AtomicBool::new(false));
             drop(outbox);
             writer_rx.iter().collect()
         }
@@ -243,11 +306,14 @@ mod tests {
             let clock = Arc::clone(&later);
             let start = Instant::now();
             let handle = thread::spawn(move || {
-                run(facts_rx, &worker_outbox, || {
-                    start + Duration::from_secs(clock.load(Ordering::SeqCst))
-                });
+                let now = || start + Duration::from_secs(clock.load(Ordering::SeqCst));
+                run(facts_rx, &worker_outbox, now, &AtomicBool::new(false));
             });
-            let send = |path: &String| facts_tx.send(path.clone()).expect("send path");
+            let send = |path: &String| {
+                facts_tx
+                    .send(FactsJob::Started(path.clone()))
+                    .expect("send path");
+            };
             let next = || facts_of(writer_rx.recv().expect("receive FileFacts"));
 
             // The sentinel shows that the duplicate before it was processed and skipped.
@@ -325,16 +391,63 @@ mod tests {
             // Room for one event only, and nobody reads while the worker runs.
             let (writer_tx, _writer_rx) = mpsc::sync_channel(1);
             for path in [first, second.clone(), second] {
-                facts_tx.send(path).expect("queue path");
+                facts_tx.send(FactsJob::Started(path)).expect("queue path");
             }
             drop(facts_tx);
             let outbox = Outbox::new(writer_tx);
-            run(facts_rx, &outbox, Instant::now);
+            run(facts_rx, &outbox, Instant::now, &AtomicBool::new(false));
             for path in paths {
                 let _ = std::fs::remove_file(path);
             }
 
             assert_eq!(outbox.lost(), 2, "both sends of b must be tried");
+        }
+
+        #[test]
+        fn autostart_targets_wait_for_started_programs() {
+            let paths = ["order-a", "order-b"].map(|name| {
+                let path = temp(name);
+                std::fs::write(&path, name).expect("write file");
+                path
+            });
+            let [low, high] = paths.each_ref().map(|p| p.to_string_lossy().into_owned());
+            let (facts_tx, facts_rx) = mpsc::sync_channel(8);
+            let (writer_tx, writer_rx) = mpsc::sync_channel(8);
+            for job in [FactsJob::Autostart(low), FactsJob::Started(high.clone())] {
+                facts_tx.send(job).expect("queue path");
+            }
+            drop(facts_tx);
+            run(
+                facts_rx,
+                &Outbox::new(writer_tx),
+                Instant::now,
+                &AtomicBool::new(false),
+            );
+            let first = facts_of(writer_rx.recv().expect("receive FileFacts"));
+            for path in paths {
+                let _ = std::fs::remove_file(path);
+            }
+            assert!(first.path.text.ends_with(&high));
+        }
+
+        #[test]
+        fn a_stop_leaves_the_autostart_targets_and_counts_them() {
+            let (facts_tx, facts_rx) = mpsc::sync_channel(8);
+            let (writer_tx, writer_rx) = mpsc::sync_channel(8);
+            for path in [r"C:\a.exe", r"C:\b.exe"] {
+                facts_tx
+                    .send(FactsJob::Autostart(path.to_owned()))
+                    .expect("queue path");
+            }
+            drop(facts_tx);
+            let outbox = Outbox::new(writer_tx);
+            run(facts_rx, &outbox, Instant::now, &AtomicBool::new(true));
+            assert_eq!(outbox.lost(), 2);
+            outbox.close(0);
+            assert!(matches!(
+                writer_rx.iter().map(|e| e.kind).collect::<Vec<_>>()[..],
+                [EventKind::EventsLost { count: 2 }]
+            ));
         }
 
         #[test]
