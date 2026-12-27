@@ -381,6 +381,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "tripwarden-rules"
+version = "0.1.0"
+dependencies = [
+ "tripwarden-core",
+]
+
+[[package]]
 name = "tripwarden-win"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,13 @@
+[package]
+name = "tripwarden-rules"
+description = "Detection rules and correlation engine for Tripwarden"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+tripwarden-core.workspace = true
+
+[lints]
+workspace = true
