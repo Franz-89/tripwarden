@@ -384,7 +384,9 @@ dependencies = [
 name = "tripwarden-rules"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
  "tripwarden-core",
+ "tripwarden-replay",
 ]
 
 [[package]]

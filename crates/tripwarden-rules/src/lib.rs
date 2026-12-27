@@ -1,8 +1,11 @@
-//! Detection rules for Tripwarden: the data tables and the definitions the rules are built on.
+//! Rules engine for Tripwarden: turns events into findings.
+//!
+//! [`RulesEngine`] applies the rules to the events it observes, joins the clues that belong together
+//! and grades the result. It never reads a clock, a file or the network.
 
-#[allow(dead_code)]
-pub(crate) mod definitions;
-#[allow(dead_code)]
-pub(crate) mod tables;
+mod definitions;
+mod engine;
+mod tables;
 
 pub use definitions::SystemFolders;
+pub use engine::{Config, RulesEngine};

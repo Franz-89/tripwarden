@@ -9,5 +9,9 @@ version.workspace = true
 [dependencies]
 tripwarden-core.workspace = true
 
+[dev-dependencies]
+serde_json.workspace = true
+tripwarden-replay = { path = "../tripwarden-replay" }
+
 [lints]
 workspace = true

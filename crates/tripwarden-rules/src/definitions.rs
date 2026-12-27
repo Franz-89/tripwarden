@@ -115,6 +115,7 @@ pub(crate) fn is_powershell(name: &str) -> bool {
 
 impl SystemFolders {
     /// Inside the Windows folder, `Windows\Temp` included.
+    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn in_windows(&self, path: &WinPath) -> bool {
         is_inside(path, &self.windows)
     }

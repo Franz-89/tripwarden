@@ -15,7 +15,7 @@
 Dove i documenti lasciano libertà:
 
 - **Windows\Temp** è scrivibile da tutti: per separatori, legami tra file e imitazione dei nomi non conta come `Windows`. Per le azioni invece sì: lì dentro non si propone mai nulla sui file.
-- **Ora di un indizio:** quella del comportamento (avvio del processo, modifica), anche se i fatti sul file arrivano dopo. Un'analisi del file si unisce agli indizi già noti di quel programma, anche se è lenta.
+- **Ora di un indizio:** quella del comportamento (avvio del processo, modifica), anche se i fatti sul file arrivano dopo. Un'analisi del file porta invece l'ora in cui è arrivata, e si unisce agli indizi già noti di quel programma anche se è lenta.
 - **Stesso file, entro 10 minuti** (sezione 7): due avvii dello stesso programma, non Microsoft e fuori da `Windows`, formano una sola segnalazione.
 - **Fatti sul file senza processo noto:** l'indizio riguarda il file; se poco dopo arriva l'avvio, passa al processo con lo stesso `id`.
 - **Opzioni di PowerShell:** si leggono come fa PowerShell, fermandosi a `-Command`, `-File` o al primo argomento libero. Così `-e` passato a uno script non conta. `-w 1` equivale a `-w hidden`.
@@ -40,13 +40,13 @@ Ramo `rules-definitions`.
 
 Ramo `rules-engine`, a partire dal passo 1.
 
-- [ ] Memoria di processi e file, con PID riutilizzati ed eventi fuori ordine
-- [ ] Tutte le regole, anche quando i fatti arrivano dopo l'avvio
-- [ ] Gruppi: capostipite, separatori, shell, 10 minuti, legame tramite file, sospetti
-- [ ] Livelli, unione di gruppi con `supersedes`, aggiornamento con lo stesso `id`
-- [ ] Limiti di memoria e scadenze
-- [ ] Tutti gli scenari danno il risultato atteso
-- [ ] Controlli superati e PR aperta
+- [x] Memoria di processi e file, con PID riutilizzati ed eventi fuori ordine
+- [x] Tutte le regole, anche quando i fatti arrivano dopo l'avvio
+- [x] Gruppi: capostipite, separatori, shell, 10 minuti, legame tramite file, sospetti
+- [x] Livelli, unione di gruppi con `supersedes`, aggiornamento con lo stesso `id`
+- [x] Limiti di memoria e scadenze
+- [x] Tutti gli scenari danno il risultato atteso
+- [x] Controlli superati e PR aperta
 
 ## Passo 3: azioni, elementi ignorati e prestazioni
 
