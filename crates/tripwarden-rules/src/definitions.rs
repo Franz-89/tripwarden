@@ -68,6 +68,8 @@ fn listed(list: &[&str], name: &str) -> bool {
 }
 
 fn strip_exe(name: &str) -> &str {
+    // Windows drops trailing dots and spaces when it looks a file up.
+    let name = name.trim_end_matches(['.', ' ']);
     let Some(stem_len) = name.len().checked_sub(4) else {
         return name;
     };
@@ -314,13 +316,49 @@ fn tokens(command: &str) -> Vec<String> {
     tokens
 }
 
+/// The tokens of a command that may start other programs, arranged so that each started program
+/// is a token of its own followed by its arguments.
+fn command_tokens(command: &str) -> Vec<String> {
+    let mut arranged = Vec::new();
+    let (mut after_cmd, mut after_pcalua, mut arguments_next) = (false, false, false);
+    for token in tokens(command) {
+        let option: String = token
+            .chars()
+            .take(2)
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if after_cmd && (option == "/c" || option == "/k") {
+            // `cmd` also takes its command glued to the option.
+            arranged.push(token[..2].to_owned());
+            if token.len() > 2 {
+                arranged.push(token[2..].to_owned());
+            }
+            after_cmd = false;
+        } else if after_pcalua && token.eq_ignore_ascii_case("-c") {
+            // Introduces the arguments of the program `-a` names, and is not one of them.
+            (after_pcalua, arguments_next) = (false, true);
+        } else if std::mem::take(&mut arguments_next) {
+            // All of them may be quoted together.
+            arranged.extend(tokens(&token));
+        } else {
+            after_cmd |= name_in(&token).eq_ignore_ascii_case("cmd");
+            after_pcalua |= name_in(&token).eq_ignore_ascii_case("pcalua");
+            arranged.push(token);
+        }
+    }
+    arranged
+}
+
 /// Removes the escape characters of PowerShell and `cmd`.
 fn unescaped(text: &str) -> String {
     text.chars().filter(|ch| !matches!(ch, '`' | '^')).collect()
 }
 
 fn option_name(token: &str) -> Option<&str> {
-    token.strip_prefix(['-', '/', '\u{2013}', '\u{2014}', '\u{2015}'])
+    // `pwsh` also accepts two dashes.
+    token
+        .strip_prefix("--")
+        .or_else(|| token.strip_prefix(['-', '/', '\u{2013}', '\u{2014}', '\u{2015}']))
 }
 
 fn is_prefix_of(name: &str, full: &str, shortest: usize) -> bool {
@@ -414,7 +452,7 @@ fn any_token(tokens: &[String], depth: usize, found: &impl Fn(&str, &[String]) -
         }
         if depth > 0
             && token.contains(char::is_whitespace)
-            && any_token(&self::tokens(token), depth - 1, found)
+            && any_token(&command_tokens(token), depth - 1, found)
         {
             return true;
         }
@@ -427,13 +465,15 @@ fn any_token(tokens: &[String], depth: usize, found: &impl Fn(&str, &[String]) -
 /// the command line belongs to a PowerShell process; otherwise it is any text, such as the command
 /// of an autostart entry, and PowerShell is looked for anywhere in it.
 pub(crate) fn hidden_powershell(command: &str, whole_command_is_powershell: bool) -> bool {
-    let tokens = tokens(&unescaped(command));
+    let command = unescaped(command);
     if whole_command_is_powershell {
-        hidden_options(own_arguments(&tokens))
+        hidden_options(own_arguments(&tokens(&command)))
     } else {
-        any_token(&tokens, NESTED_COMMANDS, &|token, after| {
-            is_powershell(name_in(token)) && hidden_options(after)
-        })
+        any_token(
+            &command_tokens(&command),
+            NESTED_COMMANDS,
+            &|token, after| is_powershell(name_in(token)) && hidden_options(after),
+        )
     }
 }
 
@@ -463,17 +503,21 @@ pub(crate) fn downloads_and_runs(text: &str) -> bool {
 /// Whether an autostart entry runs an interpreter with a hidden command, a download that is then
 /// run, or a web address handed to `mshta`, `wscript` or `cscript`.
 pub(crate) fn launches_hidden_interpreter(command: &str, target: Option<&WinPath>) -> bool {
-    let tokens = tokens(&unescaped(command));
+    let tokens = command_tokens(&unescaped(command));
     let target = target.map_or("", program_name);
     let first = tokens.first().map_or("", |token| name_in(token));
-    if !is_interpreter(target) && !is_interpreter(first) {
-        return false;
-    }
     let names = |list: &[&str]| {
         any_token(&tokens, NESTED_COMMANDS, &|token, _| {
             listed(list, name_in(token))
         })
     };
+    let starts_another = listed(tables::LAUNCHERS, target) || listed(tables::LAUNCHERS, first);
+    if !is_interpreter(target)
+        && !is_interpreter(first)
+        && !(starts_another && names(tables::INTERPRETERS))
+    {
+        return false;
+    }
     // The command may hold only the arguments of a PowerShell target.
     let arguments_only = is_powershell(target) && !names(tables::POWERSHELLS);
     let has_address = || {
@@ -751,6 +795,85 @@ mod tests {
         ] {
             assert!(!launches_hidden_interpreter(command, target), "{command}");
         }
+    }
+
+    #[test]
+    fn interpreters_are_found_behind_programs_that_start_another() {
+        let hidden =
+            |command: &str, target: &str| launches_hidden_interpreter(command, Some(&path(target)));
+        for (command, target) in [
+            (
+                "conhost.exe --headless powershell -w hidden -c ok",
+                r"C:\Windows\System32\conhost.exe",
+            ),
+            (
+                r#"forfiles /p C:\Windows /m notepad.exe /c "powershell -w hidden -c ok""#,
+                r"C:\Windows\System32\forfiles.exe",
+            ),
+            (
+                "pcalua.exe -a powershell.exe -c -w hidden -c ok",
+                r"C:\Windows\System32\pcalua.exe",
+            ),
+            (
+                r#"pcalua -a powershell -c "-nop -w hidden""#,
+                r"C:\Windows\System32\pcalua.exe",
+            ),
+            (
+                "pcalua -a mshta -c http://example.invalid/a",
+                r"C:\Windows\System32\pcalua.exe",
+            ),
+        ] {
+            assert!(hidden(command, target), "{command}");
+        }
+        for (command, target) in [
+            (
+                "conhost.exe --headless app.exe -w hidden",
+                r"C:\Tools\conhost.exe",
+            ),
+            (
+                "pcalua.exe -a app.exe -c -w hidden",
+                r"C:\Windows\System32\pcalua.exe",
+            ),
+        ] {
+            assert!(!hidden(command, target), "{command}");
+        }
+    }
+
+    #[test]
+    fn a_command_glued_to_the_cmd_option_is_read() {
+        for command in [
+            "cmd /cpowershell -w hidden",
+            "cmd.exe /s /cpowershell -w hidden",
+            "cmd /Kpowershell.exe -enc AAAA",
+            r#"cmd /c"powershell -w hidden""#,
+        ] {
+            assert!(launches_hidden_interpreter(command, None), "{command}");
+        }
+        assert!(!launches_hidden_interpreter(
+            "app /cpowershell -w hidden",
+            None
+        ));
+    }
+
+    #[test]
+    fn trailing_dots_and_spaces_do_not_hide_a_program_name() {
+        for command in [
+            "powershell.exe. -w hidden",
+            "powershell. -w hidden",
+            r#""powershell.exe " -w hidden"#,
+            r#"cmd. /c "pwsh.exe.. -w hidden""#,
+        ] {
+            assert!(launches_hidden_interpreter(command, None), "{command}");
+        }
+        assert_eq!(program_name(&path(r"C:\x\powershell.exe. ")), "powershell");
+    }
+
+    #[test]
+    fn double_dash_options_are_read_as_pwsh_reads_them() {
+        for command in ["pwsh --enc AAAA", "pwsh --w hidden"] {
+            assert!(hidden_powershell(command, true), "{command}");
+        }
+        assert!(!hidden_powershell("pwsh -- -w hidden", true));
     }
 
     #[test]

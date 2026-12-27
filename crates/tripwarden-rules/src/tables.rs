@@ -37,6 +37,10 @@ pub(crate) const INTERPRETERS: &[&str] = &[
     "regsvr32",
 ];
 
+/// Programs that start the program named in their arguments. `cmd` is one too, and already an
+/// interpreter.
+pub(crate) const LAUNCHERS: &[&str] = &["start", "conhost", "forfiles", "pcalua"];
+
 /// Interpreters that open the address they are given.
 pub(crate) const ADDRESS_INTERPRETERS: &[&str] = &["mshta", "wscript", "cscript"];
 
