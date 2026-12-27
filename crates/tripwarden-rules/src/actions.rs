@@ -1,0 +1,211 @@
+//! Proposed actions and the clues the user chose to ignore.
+
+use tripwarden_core::{
+    Action, AutostartEntry, Clue, FileFacts, IgnoreScope, Level, Program, RuleId, Signature,
+    Subject, Weight, WinPath,
+};
+
+use crate::definitions::{
+    has_parent_step, is_abused_tool, is_critical_process, is_interpreter, program_name,
+};
+use crate::engine::{Entry, RulesEngine, Setting, is_unsigned, signature};
+
+impl RulesEngine {
+    /// Actions that undo what the clues describe. Nothing is proposed for programs that were only
+    /// running at the time, for separators, or for anything already undone.
+    pub(crate) fn actions(
+        &self,
+        level: Level,
+        clues: &[Clue],
+        programs: &[Program],
+    ) -> Vec<Action> {
+        if level == Level::Info {
+            return Vec::new();
+        }
+        let mut terminate = Vec::new();
+        let mut quarantine = Vec::new();
+        let mut settings = Vec::new();
+
+        for program in programs.iter().filter(|program| !program.suspected) {
+            let Some(image) = &program.image else {
+                continue;
+            };
+            if self.separates(program.process) {
+                continue;
+            }
+            let facts = program.facts.as_ref();
+            let known = is_known_malware(clues, &Subject::Process(program.process))
+                && signature(facts) != Some(&Signature::Microsoft);
+            let unwanted = known || is_unsigned(facts);
+            if unwanted {
+                quarantine.extend(self.quarantine(facts));
+            }
+            let name = program_name(image);
+            if (unwanted || is_interpreter(name) || is_abused_tool(name))
+                && self.is_alive(program.process)
+                && !(is_critical_process(name) && self.config.folders.may_be_in_windows(image))
+            {
+                terminate.push(Action::TerminateProcess(program.process));
+            }
+        }
+
+        for clue in clues {
+            match &clue.subject {
+                Subject::Process(_) => {}
+                Subject::File(path) => {
+                    let facts = self.facts_of(path);
+                    if is_unsigned(facts) || is_known_malware(clues, &clue.subject) {
+                        quarantine.extend(self.quarantine(facts));
+                    }
+                }
+                Subject::Autostart(entry) => {
+                    if self.is_configured(entry) {
+                        settings.push(Action::RemoveAutostart(entry.clone()));
+                    }
+                    let facts = entry.target.as_ref().and_then(|path| self.facts_of(path));
+                    if is_unsigned(facts) {
+                        quarantine.extend(self.quarantine(facts));
+                    }
+                }
+                Subject::Exclusion { kind, value } => {
+                    let worth_removing =
+                        clue.rule == RuleId::DefenderWeakened || level == Level::High;
+                    if worth_removing && self.is_set(clue) {
+                        settings.push(Action::RemoveExclusion {
+                            kind: *kind,
+                            value: value.clone(),
+                        });
+                    }
+                }
+                Subject::Defender => {
+                    if clue.rule == RuleId::DefenderWeakened && self.is_set(clue) {
+                        settings.push(Action::EnableDefender);
+                    }
+                }
+            }
+        }
+
+        let mut actions: Vec<Action> = Vec::new();
+        for action in terminate.into_iter().chain(quarantine).chain(settings) {
+            if !actions.contains(&action) {
+                actions.push(action);
+            }
+        }
+        actions
+    }
+
+    /// Quarantine of a file, only when its content is known and it cannot be part of Windows.
+    fn quarantine(&self, facts: Option<&FileFacts>) -> Option<Action> {
+        let facts = facts?;
+        let signature = facts.signature.as_ref()?;
+        let allowed = *signature != Signature::Microsoft
+            && !facts.path.lossy
+            && !self.config.folders.may_be_in_windows(&facts.path)
+            // A separator the user added, however the finding comes to name its file.
+            && !self.config.separators.contains(&facts.path);
+        allowed.then_some(Action::Quarantine {
+            path: facts.path.clone(),
+            sha256: facts.sha256?,
+        })
+    }
+
+    /// Whether the user asked not to be told about this clue.
+    pub(crate) fn is_ignored(&self, entry: &Entry) -> bool {
+        let clue = &entry.clue;
+        self.config
+            .ignored
+            .iter()
+            .filter(|ignored| ignored.rule == clue.rule)
+            .any(|ignored| match (&ignored.scope, &clue.subject) {
+                (IgnoreScope::Autostart(ignored), Subject::Autostart(entry)) => {
+                    same_autostart(ignored, entry)
+                }
+                (
+                    IgnoreScope::Exclusion { kind, value },
+                    Subject::Exclusion {
+                        kind: clue_kind,
+                        value: clue_value,
+                    },
+                ) => Setting::exclusion(*kind, value) == Setting::exclusion(*clue_kind, clue_value),
+                (IgnoreScope::File { path, sha256 }, _) => {
+                    self.responsible_file(clue).is_some_and(|(image, facts)| {
+                        image == path && facts.and_then(|facts| facts.sha256) == Some(*sha256)
+                    })
+                }
+                (IgnoreScope::Folder(folder), _) => {
+                    clue.weight < Weight::Strong
+                        && self.responsible_file(clue).is_some_and(|(image, _)| {
+                            !has_parent_step(image) && image.starts_with_folder(&folder.text)
+                        })
+                }
+                _ => false,
+            })
+    }
+
+    /// Whether the ignore list names this rule by file or folder, and the file it would be
+    /// matched against is not fully known yet.
+    pub(crate) fn may_be_ignored_later(&self, entry: &Entry) -> bool {
+        let clue = &entry.clue;
+        self.config.ignored.iter().any(|ignored| {
+            ignored.rule == clue.rule
+                && matches!(
+                    ignored.scope,
+                    IgnoreScope::File { .. } | IgnoreScope::Folder(_)
+                )
+        }) && self
+            .responsible_file(clue)
+            .and_then(|(_, facts)| facts?.sha256)
+            .is_none()
+    }
+
+    /// The file the user can ignore for a clue: the program itself, or the one that started it
+    /// when the clue is about how a Windows tool is used.
+    fn responsible_file<'a>(
+        &'a self,
+        clue: &'a Clue,
+    ) -> Option<(&'a WinPath, Option<&'a FileFacts>)> {
+        if matches!(
+            clue.rule,
+            RuleId::AutostartUnsigned
+                | RuleId::AutostartHiddenInterpreter
+                | RuleId::DefenderNarrowExclusion
+                | RuleId::DefenderWeakened
+                | RuleId::RecurringDetection
+        ) {
+            return None;
+        }
+        let by_parent = is_about_starter(clue.rule);
+        match &clue.subject {
+            Subject::Process(key) if by_parent => self.program_file(self.parent_of(*key)?),
+            Subject::Process(key) => self.program_file(*key),
+            Subject::File(path) if !by_parent => Some((path, self.facts_of(path))),
+            _ => None,
+        }
+    }
+}
+
+/// Rules about how a Windows tool is used, which the user ignores by the program that uses it.
+pub(crate) fn is_about_starter(rule: RuleId) -> bool {
+    matches!(
+        rule,
+        RuleId::AbusedWindowsTool
+            | RuleId::SuspiciousPowershell
+            | RuleId::DocumentSpawnsInterpreter
+    )
+}
+
+fn is_known_malware(clues: &[Clue], subject: &Subject) -> bool {
+    clues
+        .iter()
+        .any(|clue| clue.rule == RuleId::KnownMalware && clue.subject == *subject)
+}
+
+/// Same place and same command, ignoring case.
+fn same_autostart(first: &AutostartEntry, second: &AutostartEntry) -> bool {
+    let same = |a: &str, b: &str| a.to_lowercase() == b.to_lowercase();
+    first.kind == second.kind
+        && same(&first.location, &second.location)
+        && same(&first.name, &second.name)
+        && same(&first.command, &second.command)
+        && first.target == second.target
+}

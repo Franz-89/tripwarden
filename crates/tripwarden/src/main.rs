@@ -12,6 +12,9 @@ fn main() -> ExitCode {
 }
 
 #[cfg(windows)]
+mod evaluate;
+
+#[cfg(windows)]
 mod win_cli {
     use std::collections::BTreeMap;
     use std::ffi::{OsStr, OsString};
@@ -42,13 +45,15 @@ mod win_cli {
     const SESSION_NAME: &str = "TripwardenRecord";
     const USAGE: &str = "usage: tripwarden record --out <file> [--seconds <n>] \
         [--until-stdin-closes] [--facts]\n--seconds is required without --until-stdin-closes\n       \
-        tripwarden autostarts [--count]";
+        tripwarden autostarts [--count]\n       \
+        tripwarden evaluate <recording> [--details]";
 
     #[derive(Debug, PartialEq, Eq)]
     enum Command {
         Help,
         Record(RecordArgs),
         Autostarts { count_only: bool },
+        Evaluate { recording: PathBuf, details: bool },
     }
 
     #[derive(Debug, PartialEq, Eq)]
@@ -82,6 +87,18 @@ mod win_cli {
             }
             Ok(Command::Record(record_args)) => run_record(&record_args),
             Ok(Command::Autostarts { count_only }) => run_autostarts(count_only),
+            Ok(Command::Evaluate { recording, details }) => {
+                let mut out = BufWriter::new(io::stdout().lock());
+                let result = crate::evaluate::evaluate(&recording, details, &mut out)
+                    .and_then(|()| out.flush().map_err(|error| error.to_string()));
+                match result {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(message) => {
+                        eprintln!("{message}");
+                        ExitCode::from(1)
+                    }
+                }
+            }
             Err(msg) => {
                 eprintln!("error: {msg}");
                 eprintln!("{USAGE}");
@@ -109,6 +126,10 @@ mod win_cli {
 
         if subcommand == "autostarts" {
             return parse_autostarts(&args[1..]);
+        }
+
+        if subcommand == "evaluate" {
+            return parse_evaluate(&args[1..]);
         }
 
         if subcommand != "record" {
@@ -254,6 +275,27 @@ mod win_cli {
             AutostartKind::WmiSubscription => "wmi_subscription",
             AutostartKind::Winlogon => "winlogon",
         }
+    }
+
+    fn parse_evaluate(args: &[OsString]) -> Result<Command, String> {
+        let mut recording = None;
+        let mut details = false;
+        for arg in args {
+            if arg == "-h" || arg == "--help" {
+                return Ok(Command::Help);
+            } else if arg == "--details" {
+                details = true;
+            } else if recording.is_none()
+                && !arg.is_empty()
+                && !arg.as_encoded_bytes().starts_with(b"-")
+            {
+                recording = Some(PathBuf::from(arg));
+            } else {
+                return Err(format!("unknown argument '{}'", arg.display()));
+            }
+        }
+        let recording = recording.ok_or_else(|| "missing the recording".to_owned())?;
+        Ok(Command::Evaluate { recording, details })
     }
 
     fn parse_out(value: &OsStr) -> Result<PathBuf, String> {
@@ -644,6 +686,25 @@ mod win_cli {
                 assert_eq!(parse_args(&s(args)), Ok(Command::Autostarts { count_only }));
             }
             assert!(parse_args(&s(&["autostarts", "--bogus"])).is_err());
+        }
+
+        #[test]
+        fn parses_evaluate() {
+            for (args, details) in [
+                (&["evaluate", "a.jsonl"][..], false),
+                (&["evaluate", "--details", "a.jsonl"], true),
+            ] {
+                let recording = PathBuf::from("a.jsonl");
+                let expected = Command::Evaluate { recording, details };
+                assert_eq!(parse_args(&s(args)), Ok(expected));
+            }
+            for args in [
+                &["evaluate"][..],
+                &["evaluate", "a", "b"],
+                &["evaluate", "--x"],
+            ] {
+                assert!(parse_args(&s(args)).is_err(), "{args:?}");
+            }
         }
 
         #[test]

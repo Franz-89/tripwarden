@@ -1,0 +1,15 @@
+[package]
+name = "tripwarden-protocol"
+description = "Messages between the Tripwarden service and its interface"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tripwarden-core.workspace = true
+
+[lints]
+workspace = true

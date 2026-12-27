@@ -1,0 +1,72 @@
+# Tripwarden: piano del servizio
+
+> **Per chi esegue:** usare superpowers:subagent-driven-development o superpowers:executing-plans, un compito alla volta. I passi usano `- [ ]`.
+
+**Obiettivo:** un servizio Windows che raccoglie, collega gli indizi, conserva le segnalazioni ed esegue le azioni confermate, usabile da terminale. L'interfaccia grafica viene dopo.
+
+**Architettura:** il servizio unisce `Collector`, `RulesEngine`, archivio e messaggi. L'analizzatore è un processo separato con privilegi minimi. Le azioni passano solo da richieste di un amministratore.
+
+**Progetto:** [documento approvato](../superpowers/specs/2026-12-27-tripwarden-design.md), [regole](../rules.md), [secondo giro del Mac](../handoff/second-round.md)
+
+## Vincoli globali
+
+- Limiti: 1% di un core e 60 MB in tutto a riposo, analizzatore escluso perché si chiude da solo.
+- Sul PC di sviluppo non si installa il servizio, non si creano avvii automatici né esclusioni e non si eseguono azioni reali. Queste prove si fanno nella macchina virtuale.
+- Il servizio non interpreta mai il contenuto di un file sospetto e non apre percorsi di rete.
+- Una parte che si guasta non ferma le altre e risulta nello stato.
+
+## Attenzione particolare
+
+- Arresto improvviso durante un'azione: al riavvio si vede il passo rimasto a metà, senza ripeterlo. (Compito 4)
+- File sostituito tra la segnalazione e la quarantena: l'azione si ferma. (Compito 4)
+- Un utente normale che chiede un'azione o finge di essere l'interfaccia: rifiutato. (Compito 3)
+- Raffica di eventi con il motore lento: memoria limitata, perdita contata. (Compito 1)
+- PC sospeso e riattivato, ora cambiata: nessuna raffica di segnalazioni. (Compito 1)
+
+## Compito 1: raccolta, regole e archivio insieme
+
+Dipende da: PR 5 e parte E del Mac.
+
+- [x] Provare e unire le PR corrette delle parti A, B e D.
+- [ ] Ciclo del servizio: eventi, motore, archivio. Coda limitata; una perdita è un evento.
+- [ ] Alla partenza: inventario precedente dall'archivio, ultimo `id`, elementi ignorati.
+- [ ] Conservare i fatti sui file tra un avvio e l'altro, con le stesse verifiche di identità della memoria attuale.
+- [x] Eventi veri di questo PC attraverso il motore per 30 minuti, senza installare nulla: [osservazione](../observation.md).
+
+## Compito 2: analisi dei file
+
+- [x] Avviare `tripwarden-scan` con privilegi minimi, senza rete, 300 MB di memoria e chiusura insieme al servizio.
+- [x] Il servizio apre il file e invia solo il contenuto. I file solo online non si scaricano.
+- [ ] Analisi solo con almeno un indizio medio o da `Controlla ora`, da un solo thread insieme a Defender: un altro avvio contemporaneo erediterebbe i canali dell'analizzatore.
+- [x] Defender su richiesta per lo stesso file, leggendo codice di uscita e testo.
+- [ ] Impronte: `Download` via HTTPS senza mai scrivere l'indirizzo nei messaggi. Chiave conservata solo per il sistema.
+- [ ] Misurare memoria e tempi con le regole YARA Forge. Il primo download richiede il consenso dell'utente.
+
+## Compito 3: servizio e messaggi
+
+Dipende da: parte F del Mac.
+
+- [ ] Installazione, avvio, arresto e disinstallazione da terminale. Il file delle regole YARA deve essere leggibile dal contenitore (`sandbox::container_sid`). Provare l'analizzatore avviato dal sistema, nella macchina virtuale. Cartella dei dati accessibile solo a sistema e amministratori.
+- [ ] Named pipe: solo locale, ruolo letto dal token di chi si collega, numero di connessioni limitato, nessun'altra applicazione può crearla prima.
+- [ ] Comandi `tripwarden status` e `check`.
+- [ ] Richieste che cambiano qualcosa: piccolo processo con conferma di amministratore.
+
+## Compito 4: azioni e quarantena
+
+Dipende da: parti G e H del Mac.
+
+- [ ] Implementare `System` su Windows: processo aperto e verificato con la sua ora di avvio; file verificato e spostato tramite lo stesso handle, ricontrollando su di esso che non stia in `Windows` (giunzioni). Una richiesta alla volta.
+- [ ] Copia di avvii automatici ed esclusioni prima di rimuoverli; ripristino identico.
+- [ ] Defender gestito da un'organizzazione: esito `Managed`.
+- [ ] Ogni azione, il suo annullamento e un arresto a metà provati nella macchina virtuale.
+
+## Compito 5: `Controlla ora`
+
+- [ ] Inventario completo più estensioni dei browser installate dall'esterno, proxy, file `hosts` e collegamenti dei browser.
+- [ ] Interrompibile, bassa priorità, avanzamento. Su questo PC: durata, consumo e falsi allarmi.
+
+## Compito 6: verifica
+
+- [ ] Macchina virtuale: l'utente autorizza e attiva Hyper-V; simulazioni innocue per ogni regola media e forte.
+- [ ] Misure del servizio completo. Revisione di un agente che non ha scritto il codice.
+- [ ] CI verde. Archiviare il piano.
