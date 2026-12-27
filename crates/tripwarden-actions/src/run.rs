@@ -8,23 +8,23 @@ use crate::plan::{Plan, Refused};
 
 /// The real system, implemented where the actions happen.
 ///
-/// The bytes returned in [`Done`] are all [`System::undo`] gets back. They end up in the history,
-/// which limits their size: an action whose undo data would not fit should fail without doing
-/// anything, because a step that is done but cannot be written down stays marked as interrupted.
+/// An action that returns an error must have left the system as it was: nothing is undone for it.
+///
+/// The bytes returned by [`System::prepare`] are all [`System::undo`] gets back. They are written
+/// in the history before the action runs; if they are too large to be recorded, it does not run.
 pub trait System {
-    fn terminate(&mut self, process: &ProcessKey) -> Result<Done, Failure>;
-    fn quarantine(&mut self, path: &WinPath, sha256: &Sha256) -> Result<Done, Failure>;
-    fn remove_autostart(&mut self, entry: &AutostartEntry) -> Result<Done, Failure>;
-    fn remove_exclusion(&mut self, kind: ExclusionKind, value: &str) -> Result<Done, Failure>;
-    fn enable_defender(&mut self) -> Result<Done, Failure>;
+    /// Reads what is needed to undo `action`, changing nothing. `None` when it cannot be undone.
+    /// On an error the action is not run and the error is its outcome.
+    fn prepare(&mut self, action: &Action) -> Result<Option<Vec<u8>>, Failure>;
+    fn terminate(&mut self, process: &ProcessKey) -> Result<(), Failure>;
+    fn quarantine(&mut self, path: &WinPath, sha256: &Sha256) -> Result<(), Failure>;
+    fn remove_autostart(&mut self, entry: &AutostartEntry) -> Result<(), Failure>;
+    fn remove_exclusion(&mut self, kind: ExclusionKind, value: &str) -> Result<(), Failure>;
+    fn enable_defender(&mut self) -> Result<(), Failure>;
+    /// Restores what `undo` describes. After an interruption nobody knows whether the change it
+    /// describes happened, or whether an earlier undo of it took effect: in both cases this must
+    /// leave the system in the state described and succeed.
     fn undo(&mut self, undo: &[u8]) -> Result<(), Failure>;
-}
-
-/// What a successful action leaves behind.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Done {
-    /// `None` when the action cannot be undone.
-    pub undo: Option<Vec<u8>>,
 }
 
 /// Why an action or an undo did not happen.
@@ -55,8 +55,8 @@ pub struct StepReport {
     pub positions: Vec<usize>,
     /// `None` when the step did not run because it could not be recorded first.
     pub outcome: Option<Outcome>,
-    /// `false` when the history does not hold the outcome. If the step ran, this report is then
-    /// the only place with its undo data.
+    /// `false` when the history does not hold the outcome. If the step ran, it stays there as
+    /// half done, with the data to undo it.
     pub recorded: bool,
 }
 
@@ -73,14 +73,14 @@ impl Report {
     pub fn succeeded(&self) -> bool {
         self.refused.is_empty()
             && self.steps.iter().all(|step| {
-                step.recorded
-                    && matches!(step.outcome, Some(Outcome::Done(_) | Outcome::AlreadyGone))
+                step.recorded && matches!(step.outcome, Some(Outcome::Done | Outcome::AlreadyGone))
             })
     }
 }
 
-/// Runs the steps in order. `record` is called before each step and again with its outcome; a step
-/// that cannot be recorded first does not run. A failed step does not stop the others.
+/// Runs the steps in order. For each one `record` is called with the data to undo it, before
+/// anything changes, and again with the outcome; a step that cannot be recorded first does not
+/// run. A failed step does not stop the others.
 pub fn run<E>(
     plan: &Plan,
     system: &mut impl System,
@@ -97,8 +97,16 @@ pub fn run<E>(
                 })
                 .is_ok()
             };
-            let (outcome, recorded) = if save(StepEvent::Started) {
-                let outcome = execute(system, &step.action);
+            let (undo, ready) = match system.prepare(&step.action) {
+                Ok(undo) => (undo, Ok(())),
+                Err(failure) => (None, Err(failure)),
+            };
+            let (outcome, recorded) = if save(StepEvent::Started { undo }) {
+                let outcome = match ready.and_then(|()| execute(system, &step.action)) {
+                    Ok(()) => Outcome::Done,
+                    Err(Failure::AlreadyGone) => Outcome::AlreadyGone,
+                    Err(failure) => Outcome::Failed(failure),
+                };
                 let recorded = save(StepEvent::Finished(outcome.clone()));
                 (Some(outcome), recorded)
             } else {
@@ -120,17 +128,12 @@ pub fn run<E>(
     }
 }
 
-fn execute(system: &mut impl System, action: &Action) -> Outcome {
-    let result = match action {
+fn execute(system: &mut impl System, action: &Action) -> Result<(), Failure> {
+    match action {
         Action::TerminateProcess(process) => system.terminate(process),
         Action::Quarantine { path, sha256 } => system.quarantine(path, sha256),
         Action::RemoveAutostart(entry) => system.remove_autostart(entry),
         Action::RemoveExclusion { kind, value } => system.remove_exclusion(*kind, value),
         Action::EnableDefender => system.enable_defender(),
-    };
-    match result {
-        Ok(done) => Outcome::Done(done),
-        Err(Failure::AlreadyGone) => Outcome::AlreadyGone,
-        Err(failure) => Outcome::Failed(failure),
     }
 }

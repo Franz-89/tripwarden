@@ -14,10 +14,8 @@ pub enum Skip {
     Unknown,
     /// The history gives this step two different actions.
     Damaged,
-    /// The step, or an earlier undo of it, has no recorded end: see [`crate::resume`].
-    Interrupted,
     AlreadyUndone,
-    /// The step closed a process, failed, or left nothing to restore from.
+    /// The step closed a process, changed nothing, or left nothing to restore from.
     NothingToRestore,
 }
 
@@ -61,8 +59,9 @@ impl UndoReport {
     }
 }
 
-/// Undoes, last first, all the steps of the history or only those in `steps`. Every undo is
-/// recorded before and after, and a successful one is never repeated.
+/// Undoes, last first, all the steps of the history or only those in `steps`, including those
+/// left half done. Every undo is recorded before and after; one recorded as successful is never
+/// repeated, while one without a recorded end is tried again.
 pub fn undo<E>(
     history: &[Record],
     steps: Option<&[u32]>,
@@ -118,13 +117,13 @@ pub fn undo<E>(
 fn restorable<'a>(state: &State<'a>) -> Result<&'a [u8], Skip> {
     if state.damaged {
         Err(Skip::Damaged)
-    } else if state.running || (state.undoing && !state.restored) {
-        Err(Skip::Interrupted)
     } else if state.restored {
         Err(Skip::AlreadyUndone)
     } else {
         state
             .undo
+            // Half done counts as possibly changed.
+            .filter(|_| state.running || state.done)
             // A closed process cannot come back, whatever a record claims.
             .filter(|_| !matches!(state.action, Action::TerminateProcess(_)))
             .ok_or(Skip::NothingToRestore)

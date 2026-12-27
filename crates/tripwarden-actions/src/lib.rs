@@ -51,5 +51,5 @@ mod undo;
 pub use checks::Refusal;
 pub use history::{Interrupted, Outcome, Phase, Record, StepEvent, resume};
 pub use plan::{Plan, PlanError, Refused, Step, plan};
-pub use run::{Done, Failure, Report, StepReport, System, run};
+pub use run::{Failure, Report, StepReport, System, run};
 pub use undo::{Skip, UndoReport, UndoResult, UndoStep, undo};

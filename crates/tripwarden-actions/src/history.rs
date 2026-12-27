@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use tripwarden_core::Action;
 
-use crate::run::{Done, Failure};
+use crate::run::Failure;
 
 /// One entry of the history of a run. The history passed back to [`resume`] and [`crate::undo`]
 /// must be that of a single run: step numbers start again from zero in every plan.
@@ -20,7 +20,10 @@ pub struct Record {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StepEvent {
-    Started,
+    /// Written before anything changes. `undo` is what [`crate::System::prepare`] read.
+    Started {
+        undo: Option<Vec<u8>>,
+    },
     Finished(Outcome),
     UndoStarted,
     UndoFinished(Result<(), Failure>),
@@ -30,7 +33,7 @@ pub enum StepEvent {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
-    Done(Done),
+    Done,
     /// There was nothing left to do; this counts as success.
     AlreadyGone,
     Failed(Failure),
@@ -51,16 +54,19 @@ pub struct Interrupted {
     pub phase: Phase,
 }
 
-/// Lists, by step number, the steps left half done. Nothing is retried: whoever knows the system
-/// checks what happened and records `Finished` or `UndoFinished`.
+/// Lists, by step number, the steps left half done. Nothing is retried on its own: whoever knows
+/// the system can record `Finished` or `UndoFinished` after checking what happened, or call
+/// [`crate::undo`]. A step already restored is not half done any more.
 pub fn resume(history: &[Record]) -> Vec<Interrupted> {
     states(history)
         .into_iter()
         .filter_map(|(step, state)| {
-            let phase = if state.running {
-                Phase::Execution
-            } else if state.undoing && !state.restored {
+            let phase = if state.restored {
+                return None;
+            } else if state.undoing {
                 Phase::Undo
+            } else if state.running {
+                Phase::Execution
             } else {
                 return None;
             };
@@ -80,6 +86,8 @@ pub(crate) struct State<'a> {
     pub damaged: bool,
     /// Started without a later end.
     pub running: bool,
+    /// Some attempt succeeded. A failed one changed nothing.
+    pub done: bool,
     /// Undo started without a later end.
     pub undoing: bool,
     /// An undo succeeded once; nothing takes this back.
@@ -96,19 +104,23 @@ pub(crate) fn states(history: &[Record]) -> BTreeMap<u32, State<'_>> {
             action: &record.action,
             damaged: false,
             running: false,
+            done: false,
             undoing: false,
             restored: false,
             undo: None,
         });
         state.damaged |= *state.action != record.action;
         match &record.event {
-            StepEvent::Started => state.running = true,
-            StepEvent::Finished(outcome) => {
-                state.running = false;
+            StepEvent::Started { undo } => {
+                state.running = true;
                 // The first data describes the system as it was before anything was done.
-                if let Outcome::Done(Done { undo: Some(undo) }) = outcome {
+                if let Some(undo) = undo {
                     state.undo.get_or_insert(undo);
                 }
+            }
+            StepEvent::Finished(outcome) => {
+                state.running = false;
+                state.done |= *outcome == Outcome::Done;
             }
             StepEvent::UndoStarted => state.undoing = true,
             StepEvent::UndoFinished(result) => {
