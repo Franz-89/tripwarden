@@ -15,7 +15,7 @@ use crate::directory::check_one_entry;
 use crate::index::{FIELDS_LEN, HashIndex, IndexError, header_fields};
 
 /// Largest accepted list, once uncompressed.
-const MAX_LIST_BYTES: u64 = 512 << 20;
+pub(crate) const MAX_LIST_BYTES: u64 = 512 << 20;
 /// Bytes of a line that are looked at; a hash line is far shorter.
 const MAX_LINE_BYTES: usize = 256;
 /// Temporary files the hashes are split into, by their top 6 bits, so that each can be sorted in

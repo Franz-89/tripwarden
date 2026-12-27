@@ -21,12 +21,17 @@ use std::sync::{Mutex, PoisonError};
 use sha2::{Digest, Sha256 as Hasher};
 use tripwarden_core::{HashLookup, KnownMalware, MalwareSource, Sha256, Timestamp};
 
+use crate::list::MAX_LIST_BYTES;
+
 const MAGIC: &[u8; 8] = b"TWHASHES";
 const VERSION: u32 = 1;
 /// Length of the header fields covered by the digest, which follows them.
 pub(crate) const FIELDS_LEN: usize = 28;
 const HEADER_LEN: usize = FIELDS_LEN + 32;
 const HASH_LEN: u64 = 32;
+/// Most hashes [`crate::build_index`] can put in an index: every line of the longest list it
+/// accepts, 64 digits and a newline, the last one perhaps without it.
+const MAX_HASHES: u64 = (MAX_LIST_BYTES + 1) / 65;
 /// Hashes read at once while verifying: 64 KiB.
 const VERIFY_HASHES: u64 = 2048;
 /// Largest number of hashes read at once by a lookup: 4 KiB.
@@ -53,6 +58,8 @@ pub enum IndexError {
     UnsupportedVersion(u32),
     /// Wrong length, order or digest.
     Corrupt,
+    /// No hashes, or more than any list gives.
+    Count(u64),
 }
 
 impl fmt::Display for IndexError {
@@ -64,6 +71,7 @@ impl fmt::Display for IndexError {
                 write!(f, "unsupported hash index version {version}")
             }
             Self::Corrupt => f.write_str("corrupt hash index"),
+            Self::Count(count) => write!(f, "a hash index cannot hold {count} hashes"),
         }
     }
 }
@@ -114,12 +122,15 @@ impl HashIndex {
         let (count, rest) = rest.split_first_chunk().ok_or(IndexError::Corrupt)?;
         let (created, digest) = rest.split_first_chunk().ok_or(IndexError::Corrupt)?;
         let count = u64::from_le_bytes(*count);
-        // Positions are stored as `u32`, which also keeps the expected length from overflowing.
-        if digest.len() != 32
-            || count > u64::from(u32::MAX)
-            || length != HEADER_LEN as u64 + count * HASH_LEN
-        {
+        let expected = count
+            .checked_mul(HASH_LEN)
+            .and_then(|hashes| hashes.checked_add(HEADER_LEN as u64));
+        if digest.len() != 32 || expected != Some(length) {
             return Err(IndexError::Corrupt);
+        }
+        // Refused before the hashes are read. The limit also lets positions be stored as `u32`.
+        if count == 0 || count > MAX_HASHES {
+            return Err(IndexError::Count(count));
         }
 
         let mut hasher = Hasher::new();

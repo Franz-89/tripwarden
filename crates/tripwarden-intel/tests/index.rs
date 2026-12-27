@@ -179,3 +179,27 @@ fn refuses_a_corrupt_index() {
     sign(&mut repeated);
     assert!(corrupt(&repeated));
 }
+
+#[test]
+fn refuses_an_impossible_number_of_hashes() {
+    let mut empty = valid_index()[..60].to_vec();
+    empty[12..20].copy_from_slice(&0u64.to_le_bytes());
+    sign(&mut empty);
+    assert!(matches!(open_bytes(&empty), Err(IndexError::Count(0))));
+
+    // The longest list accepted holds one hash every 65 of its 512 MiB. The file is sparse, and
+    // is refused from its header and length, without reading the hashes.
+    let count: u64 = ((512 << 20) + 1) / 65 + 1;
+    let folder = Folder::new();
+    let path = folder.path().join("large");
+    let mut header = valid_index()[..60].to_vec();
+    header[12..20].copy_from_slice(&count.to_le_bytes());
+    fs::write(&path, header).unwrap();
+    let file = fs::File::options().write(true).open(&path).unwrap();
+    file.set_len(60 + count * 32).unwrap();
+    let result = HashIndex::open(&path);
+    assert!(
+        matches!(result, Err(IndexError::Count(found)) if found == count),
+        "{result:?}"
+    );
+}
