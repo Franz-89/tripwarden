@@ -13,6 +13,7 @@ fn main() -> ExitCode {
 
 #[cfg(windows)]
 mod win_cli {
+    use std::collections::BTreeMap;
     use std::ffi::{OsStr, OsString};
     use std::fs::File;
     use std::io::{self, BufWriter, Write};
@@ -23,7 +24,7 @@ mod win_cli {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use tripwarden_core::{AutostartKind, Event, write_event, write_header};
+    use tripwarden_core::{AutostartKind, Event, EventKind, write_event, write_header};
     use tripwarden_win::autostart::{Inventory, inventory};
     use tripwarden_win::{Collector, CollectorOptions};
     use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
@@ -333,6 +334,7 @@ mod win_cli {
         let options = CollectorOptions {
             session: SESSION_NAME.to_owned(),
             facts: args.facts,
+            previous: None,
         };
         let window_start = Instant::now();
         let cpu_at_start = process_cpu_seconds();
@@ -342,27 +344,34 @@ mod win_cli {
                 // The channel is closed: let the writer finish before removing its empty file.
                 let _ = writer_handle.join();
                 let _ = std::fs::remove_file(&args.out);
-                if err.is_access_denied() {
-                    eprintln!("Run this command as administrator.");
-                    return ExitCode::from(2);
-                }
-                eprintln!("failed to start process trace: {err}");
-                return ExitCode::from(1);
+                return trace_failed(err.is_access_denied(), &err.to_string());
             }
         };
+
+        // A recording without the processes is not one: as before, it does not happen.
+        if let Some(err) = collector.trace_error() {
+            let denied = err.is_access_denied();
+            let message = err.to_string();
+            // The writer ends once the collector has released the channel.
+            let _ = collector.stop();
+            let _ = writer_handle.join();
+            let _ = std::fs::remove_file(&args.out);
+            return trace_failed(denied, &message);
+        }
 
         wait_for_end(args);
 
         let recording_seconds = window_start.elapsed().as_secs_f64();
         let cpu_at_end = process_cpu_seconds();
         let drain_start = Instant::now();
+        let sources = collector.status();
 
         // A failed stop is reported only after the queued lines are safely on disk.
         let counters = collector.counters();
         let stop_result = collector.stop();
 
-        match writer_handle.join() {
-            Ok(Ok(())) => {}
+        let written = match writer_handle.join() {
+            Ok(Ok(written)) => written,
             Ok(Err(err)) => {
                 eprintln!("failed while writing '{}': {err}", args.out.display());
                 return ExitCode::from(1);
@@ -371,7 +380,7 @@ mod win_cli {
                 eprintln!("writer thread terminated unexpectedly");
                 return ExitCode::from(1);
             }
-        }
+        };
 
         let stats = match stop_result {
             Ok(stats) => stats,
@@ -417,8 +426,28 @@ mod win_cli {
         println!("cpu_percent_core: {cpu_percent_core:.2}%");
         println!("cpu_seconds_total: {cpu_total:.4}");
         println!("peak_private_mb: {peak_private_mb:.2}");
+        // After the lines above, which `xtask` reads.
+        for (name, count) in written {
+            println!("events_{name}: {count}");
+        }
+        for source in sources {
+            let state = source
+                .error
+                .map_or_else(|| "ok".to_owned(), |error| one_line(&error));
+            println!("source_{}: {state}", source.name);
+        }
 
         ExitCode::SUCCESS
+    }
+
+    /// Says why nothing is recorded.
+    fn trace_failed(access_denied: bool, error: &str) -> ExitCode {
+        if access_denied {
+            eprintln!("Run this command as administrator.");
+            return ExitCode::from(2);
+        }
+        eprintln!("failed to start process trace: {error}");
+        ExitCode::from(1)
     }
 
     /// Blocks while the trace records: for `--seconds`, or less if stdin is watched and closes.
@@ -456,13 +485,35 @@ mod win_cli {
         }
     }
 
-    fn write_event_log(file: File, rx: mpsc::Receiver<Event>) -> io::Result<()> {
+    /// Writes every event and returns how many there were of each type.
+    fn write_event_log(
+        file: File,
+        rx: mpsc::Receiver<Event>,
+    ) -> io::Result<BTreeMap<&'static str, u64>> {
         let mut writer = BufWriter::new(file);
         write_header(&mut writer)?;
+        let mut written = BTreeMap::new();
         for event in rx {
             write_event(&mut writer, &event)?;
+            *written.entry(type_name(&event.kind)).or_default() += 1;
         }
-        writer.flush()
+        writer.flush()?;
+        Ok(written)
+    }
+
+    fn type_name(kind: &EventKind) -> &'static str {
+        match kind {
+            EventKind::ProcessStarted { .. } => "process_started",
+            EventKind::ProcessEnded { .. } => "process_ended",
+            EventKind::ScriptBlock { .. } => "script_block",
+            EventKind::DefenderDetection { .. } => "defender_detection",
+            EventKind::DefenderState { .. } => "defender_state",
+            EventKind::DefenderExclusion { .. } => "defender_exclusion",
+            EventKind::Autostart { .. } => "autostart",
+            EventKind::FileFacts { .. } => "file_facts",
+            EventKind::FileAnalysis { .. } => "file_analysis",
+            EventKind::EventsLost { .. } => "events_lost",
+        }
     }
 
     fn is_elevated() -> bool {

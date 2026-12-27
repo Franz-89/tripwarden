@@ -4,6 +4,8 @@ Per un agente Claude che lavora su un Mac. Il primo agente lavora su Windows: ra
 
 Tripwarden è un programma **difensivo**. Non serve e non si usa mai malware vero: solo eventi inventati e file innocui creati dai test.
 
+> **Stato:** le parti A, B, C e D sono consegnate. Le correzioni da fare sono nella [prima revisione](review-1.md); dopo viene il [secondo giro di lavoro](second-round.md).
+
 ## Da leggere, in quest'ordine
 
 1. Questo documento.

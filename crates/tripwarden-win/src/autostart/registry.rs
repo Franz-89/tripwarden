@@ -4,29 +4,33 @@ use std::ptr;
 
 use tripwarden_core::{AutostartKind, WinPath};
 use windows_sys::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS,
+    ERROR_BUSY, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, FILETIME,
 };
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_READ, KEY_WOW64_64KEY, REG_DWORD, REG_EXPAND_SZ,
-    REG_SZ, RegCloseKey, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW,
+    REG_SZ, RegCloseKey, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW, RegQueryInfoKeyW,
+    RegQueryValueExW,
 };
 
 use super::{Inventory, Variables, quote};
+use crate::winpath::canonical;
 
 /// Longest registry value read; autostart commands are far shorter.
 const MAX_DATA_BYTES: u32 = 1024 * 1024;
 /// Longest value name the registry allows, with its terminator.
 const MAX_NAME_UNITS: usize = 16_384;
 
-const RUN_KEYS: [&str; 4] = [
+pub(crate) const RUN_KEYS: [&str; 6] = [
     r"Software\Microsoft\Windows\CurrentVersion\Run",
     r"Software\Microsoft\Windows\CurrentVersion\RunOnce",
     r"Software\Wow6432Node\Microsoft\Windows\CurrentVersion\Run",
     r"Software\Wow6432Node\Microsoft\Windows\CurrentVersion\RunOnce",
+    r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer\Run",
+    r"Software\Wow6432Node\Microsoft\Windows\CurrentVersion\Policies\Explorer\Run",
 ];
-const WINLOGON: &str = r"Software\Microsoft\Windows NT\CurrentVersion\Winlogon";
+pub(crate) const WINLOGON: &str = r"Software\Microsoft\Windows NT\CurrentVersion\Winlogon";
 const PROFILES: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList";
-const SERVICES: &str = r"SYSTEM\CurrentControlSet\Services";
+pub(crate) const SERVICES: &str = r"SYSTEM\CurrentControlSet\Services";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Value {
@@ -63,6 +67,25 @@ fn os_error(code: u32) -> String {
     format!("Win32 error {code}")
 }
 
+/// Most times a key that keeps changing is listed again.
+const REREADS: usize = 3;
+
+/// What `read` gives while the key, whose last write time `stamp` tells, does not change:
+/// an enumeration can skip an item when others are added or removed during it.
+fn stable<T>(
+    mut stamp: impl FnMut() -> Result<u64, u32>,
+    mut read: impl FnMut() -> Result<T, u32>,
+) -> Result<T, u32> {
+    for _ in 0..=REREADS {
+        let before = stamp()?;
+        let found = read();
+        if stamp()? == before {
+            return found;
+        }
+    }
+    Err(ERROR_BUSY)
+}
+
 /// A key open for reading.
 pub(crate) struct Key(pub(crate) HKEY);
 
@@ -97,7 +120,43 @@ impl Key {
         }
     }
 
+    /// When a value or subkey was last written, added or removed.
+    fn last_write(&self) -> Result<u64, u32> {
+        let mut time = FILETIME::default();
+        // SAFETY: the key is open; only the time is asked for, the other outputs may be null.
+        let status = unsafe {
+            RegQueryInfoKeyW(
+                self.0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut time,
+            )
+        };
+        match status {
+            ERROR_SUCCESS => {
+                Ok((u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime))
+            }
+            code => Err(code),
+        }
+    }
+
     pub(crate) fn subkeys(&self) -> Result<Vec<String>, u32> {
+        stable(|| self.last_write(), || self.list_subkeys())
+    }
+
+    pub(crate) fn values(&self) -> Result<Vec<(String, Value)>, u32> {
+        stable(|| self.last_write(), || self.list_values())
+    }
+
+    fn list_subkeys(&self) -> Result<Vec<String>, u32> {
         let mut names = Vec::new();
         // A key name has at most 255 characters.
         let mut name = [0u16; 256];
@@ -127,7 +186,7 @@ impl Key {
         Ok(names)
     }
 
-    pub(crate) fn values(&self) -> Result<Vec<(String, Value)>, u32> {
+    fn list_values(&self) -> Result<Vec<(String, Value)>, u32> {
         let mut values = Vec::new();
         let mut name = vec![0u16; MAX_NAME_UNITS];
         let mut data = vec![0u8; 4096];
@@ -171,7 +230,7 @@ impl Key {
         Ok(values)
     }
 
-    fn value(&self, name: &str) -> Result<Option<Value>, u32> {
+    pub(crate) fn value(&self, name: &str) -> Result<Option<Value>, u32> {
         let name = wide(name);
         let mut data = vec![0u8; 1024];
         loop {
@@ -247,24 +306,7 @@ pub(super) fn user(sid: &str, env: &Variables, found: &mut Inventory) {
 fn hive(root: HKEY, display: &str, prefix: &str, env: &Variables, found: &mut Inventory) {
     for path in RUN_KEYS {
         let location = format!(r"{display}\{path}");
-        let Some(key) = open(root, &format!("{prefix}{path}"), &location, found) else {
-            continue;
-        };
-        match key.values() {
-            Ok(values) => {
-                for (name, value) in values {
-                    let Value::Text(command) = value else {
-                        found.unreadable += 1;
-                        continue;
-                    };
-                    if !command.trim().is_empty() {
-                        let target = env.target(&command);
-                        found.add(AutostartKind::RunKey, &location, &name, command, target);
-                    }
-                }
-            }
-            Err(code) => found.fail(&location, os_error(code)),
-        }
+        run_key(root, &format!("{prefix}{path}"), &location, env, found);
     }
 
     let location = format!(r"{display}\{WINLOGON}");
@@ -285,6 +327,34 @@ fn hive(root: HKEY, display: &str, prefix: &str, env: &Variables, found: &mut In
                 target,
             );
         }
+    }
+}
+
+/// The commands of the values of one `Run` key, if it exists.
+pub(crate) fn run_key(
+    root: HKEY,
+    path: &str,
+    location: &str,
+    env: &Variables,
+    found: &mut Inventory,
+) {
+    let Some(key) = open(root, path, location, found) else {
+        return;
+    };
+    match key.values() {
+        Ok(values) => {
+            for (name, value) in values {
+                let Value::Text(command) = value else {
+                    found.unreadable += 1;
+                    continue;
+                };
+                if !command.trim().is_empty() {
+                    let target = env.target(&command);
+                    found.add(AutostartKind::RunKey, location, &name, command, target);
+                }
+            }
+        }
+        Err(code) => found.fail(location, os_error(code)),
     }
 }
 
@@ -369,7 +439,7 @@ fn is_service_host(path: &WinPath) -> bool {
 }
 
 /// A user of this PC and what is needed to read their autostarts.
-pub(super) struct User {
+pub(crate) struct User {
     pub sid: String,
     /// Whether the hive is loaded in `HKEY_USERS`.
     pub loaded: bool,
@@ -379,7 +449,7 @@ pub(super) struct User {
 }
 
 /// The users with a loaded hive or a profile.
-pub(super) fn users(machine: &Variables, found: &mut Inventory) -> Vec<User> {
+pub(crate) fn users(machine: &Variables, found: &mut Inventory) -> Vec<User> {
     let loaded: Vec<String> = match Key::open(HKEY_USERS, "") {
         Ok(Some(key)) => key.subkeys().unwrap_or_else(|code| {
             found.fail("HKU", os_error(code));
@@ -455,7 +525,8 @@ fn user_details(
                     env.set(variable, path);
                 }
             }
-            startup = text(&key, "Startup", &location, found).map(|path| env.expand(&path));
+            startup =
+                text(&key, "Startup", &location, found).map(|path| canonical(&env.expand(&path)));
         }
         let variables = format!(r"{sid}\Environment");
         let location = format!(r"HKU\{variables}");
@@ -481,7 +552,7 @@ fn user_details(
 }
 
 /// The startup folder shared by all users.
-pub(super) fn common_startup(env: &Variables, found: &mut Inventory) -> Option<String> {
+pub(crate) fn common_startup(env: &Variables, found: &mut Inventory) -> Option<String> {
     let path = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders";
     let location = format!(r"HKLM\{path}");
     open(HKEY_LOCAL_MACHINE, path, &location, found)
@@ -490,6 +561,7 @@ pub(super) fn common_startup(env: &Variables, found: &mut Inventory) -> Option<S
             env.get("ProgramData")
                 .map(|data| format!(r"{data}\Microsoft\Windows\Start Menu\Programs\Startup"))
         })
+        .map(|path| canonical(&path))
 }
 
 #[cfg(test)]
@@ -512,6 +584,34 @@ mod tests {
         assert_eq!(decode(REG_DWORD, &[2, 0, 0, 0]), Value::Number(2));
         assert_eq!(decode(REG_DWORD, &[2]), Value::Other);
         assert_eq!(decode(REG_BINARY, &text), Value::Other);
+    }
+
+    #[test]
+    fn a_key_that_changes_while_it_is_listed_is_listed_again() {
+        let mut stamps = [1, 2, 2, 2].into_iter();
+        let mut reads = 0;
+        let read = stable(
+            || Ok(stamps.next().unwrap_or(2)),
+            || {
+                reads += 1;
+                Ok(reads)
+            },
+        );
+        assert_eq!(read, Ok(2));
+        let mut stamp = 0;
+        let mut reads = 0;
+        let read = stable(
+            || {
+                stamp += 1;
+                Ok(stamp)
+            },
+            || {
+                reads += 1;
+                Ok(())
+            },
+        );
+        assert!(read.is_err());
+        assert_eq!(reads, 4);
     }
 
     #[test]

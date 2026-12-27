@@ -1,6 +1,6 @@
 //! Startup folders and the shortcuts in them.
 
-use std::io;
+use std::io::{self, Read};
 use std::path::Path;
 
 use tripwarden_core::{AutostartKind, WinPath};
@@ -8,13 +8,14 @@ use tripwarden_core::{AutostartKind, WinPath};
 use super::com::read_shortcut;
 use super::{Inventory, Variables, quote};
 use crate::file_facts::long_path;
+use crate::winpath::{canonical, is_local};
 
 /// Adds what the startup folder `folder` runs; a folder that does not exist runs nothing.
 /// The caller keeps COM started on this thread.
 pub(super) fn read_folder(folder: &Path, env: &Variables, found: &mut Inventory) {
     let location = folder.to_string_lossy().into_owned();
     // Opening a network folder would reach the network.
-    if location.starts_with(r"\\") {
+    if !is_local(&location) {
         return found.fail(&location, "network folder, not read".to_owned());
     }
     let entries = match std::fs::read_dir(folder) {
@@ -45,11 +46,12 @@ pub(super) fn read_folder(folder: &Path, env: &Variables, found: &mut Inventory)
         let (command, target) = if !is_shortcut {
             let target = WinPath {
                 lossy: text.contains(char::REPLACEMENT_CHARACTER),
-                text: long_path(text.clone()),
+                text: long_path(canonical(&text)),
             };
             (quote(&text), Some(target))
         } else {
-            match read_shortcut(&path) {
+            let shortcut = is_local(&text).then(|| read_shortcut(&path)).flatten();
+            match shortcut {
                 Some((program, arguments)) => {
                     let program = quote(&env.expand(&program));
                     let target = env.target(&program);
@@ -59,7 +61,12 @@ pub(super) fn read_folder(folder: &Path, env: &Variables, found: &mut Inventory)
                     };
                     (command, target)
                 }
-                None => (quote(&text), None),
+                None => {
+                    if is_local(&text) && in_use(&path) {
+                        found.busy.push((location.clone(), name.clone()));
+                    }
+                    (quote(&text), None)
+                }
             }
         };
         found.add(
@@ -72,11 +79,61 @@ pub(super) fn read_folder(folder: &Path, env: &Variables, found: &mut Inventory)
     }
 }
 
+/// Whether a file that is there cannot be read now, as when someone holds it open.
+fn in_use(path: &Path) -> bool {
+    const SHARING_VIOLATION: i32 = 32;
+    const LOCK_VIOLATION: i32 = 33;
+    // Reading a little is enough: a byte range lock covers the start of so small a file.
+    let read = std::fs::File::open(path)
+        .and_then(|file| file.take(64 * 1024).read_to_end(&mut Vec::new()));
+    read.is_err_and(|err| matches!(err.raw_os_error(), Some(SHARING_VIOLATION | LOCK_VIOLATION)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::autostart::com::{Com, create_shortcut};
     use crate::file_facts::short_path;
+
+    #[test]
+    fn a_folder_that_leads_to_the_network_is_not_opened() {
+        let temp = long_path(std::env::temp_dir().to_string_lossy().into_owned());
+        let link = Path::new(&temp).join(format!("tripwarden-link-{}", std::process::id()));
+        // Making a link only stores its text: nothing is asked to the network.
+        if std::os::windows::fs::symlink_dir(r"\\tripwarden.invalid\share", &link).is_err() {
+            return println!("no right to create links: not tested");
+        }
+        let mut found = Inventory::default();
+        read_folder(&link, &Variables::default(), &mut found);
+        std::fs::remove_dir(&link).expect("remove link");
+        assert!(found.entries.is_empty());
+        assert_eq!(found.failed.len(), 1);
+        assert_eq!(found.failed[0].error, "network folder, not read");
+    }
+
+    #[test]
+    fn a_shortcut_in_use_is_marked() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let folder = std::env::temp_dir().join(format!("tripwarden-busy-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).expect("create folder");
+        let link = folder.join("a.lnk");
+        std::fs::write(&link, b"x").expect("write link");
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&link)
+            .expect("lock the link");
+        let mut found = Inventory::default();
+        read_folder(&folder, &Variables::default(), &mut found);
+        drop(lock);
+        let mut free = Inventory::default();
+        read_folder(&folder, &Variables::default(), &mut free);
+        std::fs::remove_dir_all(&folder).expect("remove folder");
+        assert_eq!(found.busy.len(), 1);
+        assert_eq!(found.busy[0].1, "a.lnk");
+        // A broken shortcut that can be read is not in use.
+        assert!(free.busy.is_empty());
+    }
 
     #[test]
     fn lists_files_and_resolves_shortcuts() {

@@ -93,20 +93,20 @@ pub fn detection(record: &LogRecord) -> Option<(String, EventKind)>;          //
 
 **File:** creare `crates/tripwarden-win/src/{watch.rs,suspects.rs}`; completare `collector.rs`.
 
-- [ ] `watch.rs`: notifiche per chiavi del registro (sottoalbero compreso) e cartelle, riunite in 500 ms. Dopo ogni notifica si rilegge **solo** quella fonte. La notifica si riattiva prima della rilettura, così nulla si perde nel mezzo.
-- [ ] Test con una chiave `HKCU\Software\TripwardenTest\<casuale>` e una cartella temporanea, rimosse alla fine: aggiunta, modifica, rimozione, 200 modifiche rapide.
-- [ ] `suspects(change, processes, at) -> Vec<ProcessKey>`, pura: prima i processi avviati negli ultimi 10 minuti la cui riga di comando contiene il valore, il nome o il file della modifica; se non ce ne sono, quelli avviati negli ultimi 30 s fuori da `Windows`; se sono più di 5, nessuno. Test per ogni caso.
-- [ ] Alla partenza tutto ciò che esiste è `Present`; con un inventario precedente fornito da chi chiama, le differenze sono `Added` o `Removed` senza sospetti.
-- [ ] I fatti sul file si inviano sempre per i file degli avvii automatici.
-- [ ] Accessi di nuovi utenti: si ricontrolla `HKU` quando cambia.
-- [ ] Aggiungere all'inventario le chiavi `Policies\Explorer\Run`, di sistema e di ogni utente.
-- [ ] `record` registra tutte le fonti e alla fine stampa gli eventi per tipo e lo stato di ogni fonte. Commit.
+- [x] `watch.rs`: notifiche per chiavi del registro (sottoalbero compreso) e cartelle, riunite in 500 ms. Dopo ogni notifica si rilegge **solo** quella fonte. La notifica si riattiva prima della rilettura, così nulla si perde nel mezzo.
+- [x] Test con una chiave `HKCU\Software\TripwardenTest\<casuale>` e una cartella temporanea, rimosse alla fine: aggiunta, modifica, rimozione, 200 modifiche rapide.
+- [x] `suspects(change, processes, at) -> Vec<ProcessKey>`, pura: prima i processi avviati negli ultimi 10 minuti la cui riga di comando contiene il valore, il nome o il file della modifica; se non ce ne sono, quelli avviati negli ultimi 30 s fuori da `Windows`; se sono più di 5, nessuno. Test per ogni caso.
+- [x] Alla partenza tutto ciò che esiste è `Present`; con un inventario precedente fornito da chi chiama, le differenze sono `Added` o `Removed` senza sospetti.
+- [x] I fatti sul file si inviano sempre per i file degli avvii automatici.
+- [x] Accessi di nuovi utenti: si ricontrolla `HKU` quando cambia.
+- [x] Aggiungere all'inventario le chiavi `Policies\Explorer\Run`, di sistema e di ogni utente.
+- [x] `record` registra tutte le fonti e alla fine stampa gli eventi per tipo e lo stato di ogni fonte. Commit.
 
 ## Compito 5: misura e revisione
 
 - [ ] Ripetere `bench idle` per 30 minuti e `bench build`, confrontare con [le misure precedenti](../bench.md). Limiti: 1% di un core, 60 MB, 2%.
-- [ ] Spiegare i picchi: con 40-50 avvii al secondo il consumo è variato dallo 0,7% all'11% di un core, sia prima sia dopo il Compito 1 (4 prove da 15 s). Misurare separatamente il calcolo dei fatti sui file, primo sospettato, e se serve limitarne il ritmo.
-- [ ] Un revisore che non ha scritto il codice controlla l'intero ramo; correggere.
+- [x] Spiegare i picchi: circa il 90% del consumo era il calcolo dei fatti sui file mai visti, soprattutto alla partenza. Ora non supera il 25% di un core su 2 s; i fatti degli avvii automatici arrivano entro i primi minuti.
+- [x] Un revisore che non ha scritto il codice controlla l'intero ramo; correggere.
 - [ ] CI verde su entrambi i sistemi. Archiviare il piano.
 
 Il piano successivo comprende servizio, `Controlla ora`, quarantena e collegamento con le parti del Mac.

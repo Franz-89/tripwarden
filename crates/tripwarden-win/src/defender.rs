@@ -64,11 +64,15 @@ fn entries(path: &str) -> impl Iterator<Item = (&str, &str)> {
         .filter_map(move |((_, start), end)| path[start..end].split_once(":_"))
 }
 
-/// The first file of a `Path` field, `None` when there is none that can be told for sure.
+/// The first file of a `Path` field that can be told for sure, `None` when there is none.
 fn first_file(path: &str) -> Option<String> {
     for (kind, value) in entries(path) {
         match kind.to_ascii_lowercase().as_str() {
-            "file" | "containerfile" | "webfile" => return file_path(value),
+            "file" | "containerfile" | "webfile" => {
+                if let Some(path) = file_path(value) {
+                    return Some(path);
+                }
+            }
             // Free text: what follows it cannot be trusted to be another entry.
             "cmdline" | "amsi" => return None,
             _ => {}
@@ -114,6 +118,13 @@ impl SeenDetections {
         }
     }
 
+    /// Calls `send` for an `id` not known yet, and remembers it when `send` accepts it.
+    pub fn once(&mut self, id: &str, send: impl FnOnce() -> bool) {
+        if !self.ids.contains(id) && send() {
+            self.insert(id);
+        }
+    }
+
     /// Remembers `id`; `true` when it was not known.
     pub fn insert(&mut self, id: &str) -> bool {
         if self.ids.contains(id) {
@@ -130,6 +141,8 @@ impl SeenDetections {
     }
 }
 
+#[cfg(windows)]
+pub(crate) use system::{DEFENDER_KEY, POLICY_KEY};
 #[cfg(windows)]
 pub use system::{Exclusions, defender_state, exclusions, read_exclusions};
 
@@ -193,18 +206,17 @@ mod system {
 
     use tripwarden_core::ExclusionKind;
     use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, SysStringLen};
-    use windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE;
+    use windows_sys::Win32::System::Registry::{HKEY, HKEY_LOCAL_MACHINE};
     use windows_sys::core::{BSTR, GUID, HRESULT};
 
     use super::{Product, summarize};
     use crate::autostart::com::{Com, Interface, Text};
-    use crate::autostart::registry::Key;
+    use crate::autostart::registry::{Key, Value};
     use crate::event_log::LogReadError;
 
-    const EXCLUSION_KEYS: [&str; 2] = [
-        r"SOFTWARE\Microsoft\Windows Defender\Exclusions",
-        r"SOFTWARE\Policies\Microsoft\Windows Defender\Exclusions",
-    ];
+    /// The keys of Defender on this PC and of the policy for it: changes below them matter.
+    pub(crate) const DEFENDER_KEY: &str = r"SOFTWARE\Microsoft\Windows Defender";
+    pub(crate) const POLICY_KEY: &str = r"SOFTWARE\Policies\Microsoft\Windows Defender";
 
     /// The exclusions of Defender.
     #[derive(Debug, Default)]
@@ -229,10 +241,27 @@ mod system {
 
     /// Like [`exclusions`], also counting those of kinds it leaves out.
     pub fn read_exclusions() -> Result<Exclusions, LogReadError> {
+        read_exclusions_in(HKEY_LOCAL_MACHINE, DEFENDER_KEY, POLICY_KEY)
+    }
+
+    /// The exclusions below the local and the policy key of Defender.
+    fn read_exclusions_in(
+        root: HKEY,
+        local: &str,
+        policy: &str,
+    ) -> Result<Exclusions, LogReadError> {
         let mut found = Exclusions::default();
         let mut seen = HashSet::new();
-        for path in EXCLUSION_KEYS {
-            let Some(key) = Key::open(HKEY_LOCAL_MACHINE, path).map_err(registry_error)? else {
+        // The policy can make the exclusions set on this PC count for nothing.
+        let merge_disabled = match Key::open(root, policy).map_err(registry_error)? {
+            Some(key) => key
+                .value("DisableLocalAdminMerge")
+                .map_err(registry_error)?,
+            None => None,
+        } == Some(Value::Number(1));
+        let paths = [local, policy].map(|key| format!(r"{key}\Exclusions"));
+        for path in &paths[usize::from(merge_disabled)..] {
+            let Some(key) = Key::open(root, path).map_err(registry_error)? else {
                 continue;
             };
             for subkey in key.subkeys().map_err(registry_error)? {
@@ -275,7 +304,7 @@ mod system {
     /// Far more antivirus programs than a PC can have.
     const MAX_PRODUCTS: i32 = 64;
     /// The longest the Security Center may take.
-    const LIMIT: Duration = Duration::from_secs(10);
+    const LIMIT: Duration = Duration::from_secs(8);
 
     /// A string property of a product.
     fn string(product: &Interface, index: usize) -> Option<String> {
@@ -365,6 +394,42 @@ mod system {
             return None;
         }
         summarize(&receiver.recv_timeout(LIMIT).ok()?.ok()?)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use windows_sys::Win32::System::Registry::HKEY_CURRENT_USER;
+
+        use super::*;
+        use crate::watch::system_tests::TestKey;
+
+        #[test]
+        fn local_exclusions_do_not_count_when_the_policy_says_so() {
+            let key = TestKey::new();
+            key.create(r"\local\Exclusions\Paths");
+            key.create(r"\policy\Exclusions\Paths");
+            key.below(r"\local\Exclusions\Paths")
+                .set_and_keep("C:\\local", "0");
+            key.below(r"\policy\Exclusions\Paths")
+                .set_and_keep("C:\\policy", "0");
+            let read = || {
+                let local = format!(r"{}\local", key.0);
+                let policy = format!(r"{}\policy", key.0);
+                let found = read_exclusions_in(HKEY_CURRENT_USER, &local, &policy);
+                let mut values: Vec<String> = found
+                    .expect("read")
+                    .entries
+                    .into_iter()
+                    .map(|e| e.1)
+                    .collect();
+                values.sort();
+                values
+            };
+            assert_eq!(read(), [r"C:\local", r"C:\policy"]);
+            key.below(r"\policy")
+                .set_number_and_keep("DisableLocalAdminMerge", 1);
+            assert_eq!(read(), [r"C:\policy"]);
+        }
     }
 }
 

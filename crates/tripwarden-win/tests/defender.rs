@@ -96,6 +96,12 @@ fn the_first_file_is_the_target() {
         (r"file:_C:\a;b.exe", r"C:\a;b.exe"),
         (r"file:_C:\a; b.exe; process:_pid:1", r"C:\a; b.exe"),
         (r"file:_C:\a.txt:stream", r"C:\a.txt:stream"),
+        // An entry that cannot be used does not hide the next one.
+        (r"file:_relative.exe; file:_C:\b.exe", r"C:\b.exe"),
+        (
+            r"file:_C:\a.exe; C:\x.exe; webfile:_D:\b.exe|u",
+            r"D:\b.exe",
+        ),
     ] {
         assert_eq!(found(path).as_deref(), Some(expected), "{path}");
     }
@@ -120,6 +126,22 @@ fn no_target_rather_than_a_wrong_one() {
     ] {
         assert_eq!(found(path), None, "{path}");
     }
+}
+
+#[test]
+fn a_detection_is_seen_only_once_it_was_accepted() {
+    let mut seen = SeenDetections::with_capacity(2);
+    let mut asked = 0;
+    let mut report = |accepted| {
+        seen.once("a", || {
+            asked += 1;
+            accepted
+        });
+    };
+    report(false);
+    report(true);
+    report(true);
+    assert_eq!(asked, 2);
 }
 
 #[test]

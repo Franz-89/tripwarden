@@ -318,6 +318,7 @@ mod tests {
                         yara: vec![YaraMatch {
                             rule: "r".into(),
                             weight: Weight::Medium,
+                            author: None,
                         }],
                     },
                     known: Some(KnownMalware {

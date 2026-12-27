@@ -4,6 +4,9 @@ use std::collections::HashMap;
 
 use tripwarden_core::{ProcessKey, Timestamp};
 
+#[cfg(windows)]
+use crate::collector::Running;
+
 /// How long an exited process is kept for child start events delivered late (10 seconds).
 pub const ENDED_RETENTION_MS: i64 = 10_000;
 
@@ -79,16 +82,24 @@ impl ProcessTable {
 /// Captures a snapshot of currently running processes and their creation times.
 #[cfg(windows)]
 pub fn snapshot_processes() -> Vec<ProcessKey> {
+    running_processes().into_iter().map(|p| p.key).collect()
+}
+
+/// The running processes with what is known of each without reading its memory; the command
+/// lines are not among it.
+#[cfg(windows)]
+pub(crate) fn running_processes() -> Vec<Running> {
     use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
     };
     use windows_sys::Win32::System::Threading::{
-        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     };
 
     use crate::event::filetime_to_unix_ms;
+    use crate::file_facts::long_path;
 
     struct HandleGuard(HANDLE);
     impl Drop for HandleGuard {
@@ -119,6 +130,7 @@ pub fn snapshot_processes() -> Vec<ProcessKey> {
     }
 
     let mut out = Vec::new();
+    let mut name = vec![0u16; 32 * 1024];
     loop {
         let pid = entry.th32ProcessID;
         if pid != 0 {
@@ -137,9 +149,21 @@ pub fn snapshot_processes() -> Vec<ProcessKey> {
                 if ok != 0 {
                     let ticks = ((u64::from(creation.dwHighDateTime) << 32)
                         | u64::from(creation.dwLowDateTime)) as i64;
-                    out.push(ProcessKey {
-                        pid,
-                        started: Timestamp(filetime_to_unix_ms(ticks)),
+                    let mut length = name.len() as u32;
+                    // SAFETY: the handle is open and `name` holds `length` units.
+                    let named = unsafe {
+                        QueryFullProcessImageNameW(handle, 0, name.as_mut_ptr(), &mut length)
+                    } != 0;
+                    out.push(Running {
+                        key: ProcessKey {
+                            pid,
+                            started: Timestamp(filetime_to_unix_ms(ticks)),
+                        },
+                        parent_pid: Some(entry.th32ParentProcessID).filter(|&parent| parent != 0),
+                        image: named
+                            .then(|| String::from_utf16_lossy(&name[..length as usize]))
+                            .map(long_path),
+                        command_line: None,
                     });
                 }
             }

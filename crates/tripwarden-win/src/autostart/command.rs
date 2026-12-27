@@ -1,6 +1,16 @@
 //! Which file a command line runs.
 
+use std::cell::Cell;
+
 use tripwarden_core::WinPath;
+
+use crate::winpath::canonical;
+
+/// Longest command line looked into, before and after its variables are replaced, and most
+/// files asked for: a user can write anything in their own keys.
+pub(crate) const MAX_COMMAND_BYTES: usize = 32 * 1024;
+const MAX_EXPANDED_BYTES: usize = 64 * 1024;
+const MAX_PROBES: usize = 64;
 
 /// The file that Windows would run for `command`, or `None` when that is not certain.
 /// `env` gives the value of a variable and `exists` says whether a file is there.
@@ -9,8 +19,16 @@ pub fn command_target(
     env: &dyn Fn(&str) -> Option<String>,
     exists: &dyn Fn(&str) -> bool,
 ) -> Option<WinPath> {
-    let expanded = expand(command, env);
+    if command.len() > MAX_COMMAND_BYTES {
+        return None;
+    }
+    let expanded = expand_within(command, env, MAX_EXPANDED_BYTES)?;
     let text = expanded.trim();
+    let probes = Cell::new(0);
+    let exists = &|path: &str| {
+        probes.set(probes.get() + 1);
+        probes.get() <= MAX_PROBES && exists(path)
+    };
     let path = match text.strip_prefix('"') {
         Some(rest) => quoted(rest.split('"').next()?, env, exists)?,
         // Windows tries each prefix that ends at a space, shortest first.
@@ -19,6 +37,7 @@ pub fn command_target(
             .filter(|(_, c)| c.is_whitespace())
             .map(|(end, _)| end)
             .chain([text.len()])
+            .take(MAX_PROBES)
             .find_map(|end| unquoted(text[..end].trim_end(), env, exists))?,
     };
     Some(WinPath {
@@ -33,11 +52,12 @@ fn quoted(
     env: &dyn Fn(&str) -> Option<String>,
     exists: &dyn Fn(&str) -> bool,
 ) -> Option<String> {
-    let path = normalize(path, env)?;
+    let raw = normalize(path, env)?;
+    let path = canonical(&raw);
     if !is_absolute(&path) {
-        return search(&path, env, exists);
+        return search(&raw, env, exists);
     }
-    if has_extension(&path) || exists(&path) {
+    if has_extension(&raw) || exists(&path) {
         return Some(path);
     }
     let program = format!("{path}.exe");
@@ -51,10 +71,10 @@ fn unquoted(
     exists: &dyn Fn(&str) -> bool,
 ) -> Option<String> {
     let path = normalize(prefix, env)?;
-    if !is_absolute(&path) {
+    if !is_absolute(&canonical(&path)) {
         return search(&path, env, exists);
     }
-    let path = with_extension(path);
+    let path = canonical(&with_extension(path));
     exists(&path).then_some(path)
 }
 
@@ -75,16 +95,11 @@ fn search(
         .find(|path| exists(path))
 }
 
-/// Removes the NT prefixes; `None` when a variable is left unresolved.
+/// Replaces the `\SystemRoot\` prefix; `None` when a variable is left unresolved.
 fn normalize(path: &str, env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
     if has_variable(path) {
         return None;
     }
-    let path = path.strip_prefix(r"\??\").unwrap_or(path);
-    let path = match path.strip_prefix(r"\\?\") {
-        Some(rest) if is_absolute(rest) && !rest.starts_with('\\') => rest,
-        _ => path,
-    };
     let root = r"\SystemRoot\";
     match path.get(..root.len()) {
         Some(head) if head.eq_ignore_ascii_case(root) => {
@@ -94,9 +109,15 @@ fn normalize(path: &str, env: &dyn Fn(&str) -> Option<String>) -> Option<String>
     }
 }
 
-/// Replaces each known `%name%`; unknown ones stay as they are, as Windows leaves them.
+#[cfg(any(windows, test))]
+/// Replaces each known `%name%`; unknown ones stay as they are, as Windows leaves them. A text
+/// that would grow beyond the limit of a command is left as it is.
 pub(crate) fn expand(text: &str, env: &dyn Fn(&str) -> Option<String>) -> String {
-    let mut out = String::with_capacity(text.len());
+    expand_within(text, env, MAX_EXPANDED_BYTES).unwrap_or_else(|| text.to_owned())
+}
+
+fn expand_within(text: &str, env: &dyn Fn(&str) -> Option<String>, limit: usize) -> Option<String> {
+    let mut out = String::new();
     let mut rest = text;
     while let Some(start) = rest.find('%') {
         out.push_str(&rest[..start]);
@@ -115,9 +136,12 @@ pub(crate) fn expand(text: &str, env: &dyn Fn(&str) -> Option<String>) -> String
                 rest = after;
             }
         }
+        if out.len() > limit {
+            return None;
+        }
     }
     out.push_str(rest);
-    out
+    (out.len() <= limit).then_some(out)
 }
 
 /// Whether `path` still holds something that looks like `%name%`.
@@ -257,6 +281,45 @@ mod tests {
             target(r#""\\?\C:\Windows\System32\s.exe""#, &[file]),
             Some(file.to_owned())
         );
+    }
+
+    #[test]
+    fn a_target_has_one_canonical_form_before_it_is_looked_for() {
+        for command in [
+            r#""C:\Windows\..\Program Files\App\a.exe""#,
+            r#""C:\\Program Files\\App\\a.exe" -x"#,
+            "\"C:/Program Files/App/a.exe\"",
+            r#""\\?\C:\Program Files\App\a.exe""#,
+            r#""C:\Program Files\App\a.exe. ""#,
+            r"C:\Program Files\.\App\a.exe. -x",
+            r"C:/Program Files//App/a -x",
+        ] {
+            assert_eq!(target(command, &[APP]), Some(APP.to_owned()), "{command}");
+        }
+    }
+
+    #[test]
+    fn huge_commands_are_not_looked_into() {
+        let asked = Cell::new(0);
+        let exists = |_: &str| {
+            asked.set(asked.get() + 1);
+            false
+        };
+        let spaced = format!(r"C:\{}", "a ".repeat(2000));
+        assert_eq!(command_target(&spaced, &env, &exists), None);
+        assert!(asked.get() <= MAX_PROBES, "{}", asked.get());
+
+        // Only the 70th prefix is a file: it is beyond the cap.
+        let many = format!(r"C:\{}a.exe", "a ".repeat(70));
+        assert_eq!(target(&many, &[&many]), None);
+
+        let long = format!("\"C:\\a.exe\" {}", "x".repeat(MAX_COMMAND_BYTES));
+        assert_eq!(target(&long, &[]), None);
+
+        let large = |_: &str| Some("x".repeat(20 * 1024));
+        let command = "\"C:\\a.exe\" %a% %a% %a% %a%";
+        assert_eq!(command_target(command, &large, &exists), None);
+        assert_eq!(expand(command, &large), command);
     }
 
     #[test]
