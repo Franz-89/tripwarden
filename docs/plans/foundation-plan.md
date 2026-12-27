@@ -48,22 +48,23 @@ pub struct RawFileFacts { pub sha256: Option<[u8; 32]>, pub signed: Option<bool>
 pub fn file_facts(path: &std::path::Path) -> RawFileFacts;
 ```
 
-- [ ] Workspace con `members = ["crates/*"]`; i crate Windows sono vuoti sugli altri sistemi grazie a `#![cfg(windows)]` e a dipendenze per piattaforma.
-- [ ] Test `facts_of_missing_file_are_unknown`: tutti i campi `None`. Test `facts_of_system_binary`: `C:\Windows\System32\notepad.exe` ha `signed == Some(true)`, che copre le firme nei cataloghi di Windows.
-- [ ] Implementare `file_facts` con `WinVerifyTrust` (file e catalogo, senza interfaccia e senza controlli in rete), `Zone.Identifier` per la provenienza.
-- [ ] Test `#[ignore]`, da amministratore: `sees_short_lived_process` avvia 50 volte `cmd /c exit <n>` e pretende 50 `Started`, con riga di comando in almeno 49, e 0 eventi persi.
-- [ ] Test `#[ignore]`, da amministratore: `restarts_after_a_leaked_session` avvia due volte la stessa sessione senza `stop` e la seconda funziona.
-- [ ] Implementare `ProcessTrace` con `ferrisetw` (`KernelTrace`, `PROCESS_PROVIDER`), nome di sessione proprio e `ControlTraceW` per gli eventi persi. Le firme si calcolano in un thread a bassa priorità, una volta per file finché dimensione e data non cambiano.
-- [ ] Comando `tripwarden record --seconds <n> --out <file> [--facts]`: scrive righe JSON provvisorie e alla fine stampa ricevuti, persi, tempo di CPU e memoria privata del processo. Senza privilegi termina con codice 2 e un messaggio chiaro.
-- [ ] Verifica: test normali verdi; test `#[ignore]` verdi da amministratore. Commit.
+- [x] Workspace con `members = ["crates/*"]`; i crate Windows sono vuoti sugli altri sistemi grazie a `#![cfg(windows)]` e a dipendenze per piattaforma.
+- [x] Test `facts_of_missing_file_are_unknown`: tutti i campi `None`. Test `facts_of_system_binary`: `C:\Windows\System32\notepad.exe` ha `signed == Some(true)`, che copre le firme nei cataloghi di Windows.
+- [x] Implementare `file_facts` con `WinVerifyTrust` (file e catalogo, senza interfaccia e senza controlli in rete), `Zone.Identifier` per la provenienza.
+- [x] Test `#[ignore]`, da amministratore: `sees_short_lived_process` avvia 50 volte `cmd /c exit <n>` e pretende 50 `Started`, con riga di comando in almeno 49, e 0 eventi persi.
+- [x] Test `#[ignore]`, da amministratore: `restarts_after_a_leaked_session` avvia due volte la stessa sessione senza `stop` e la seconda funziona.
+- [x] Implementare `ProcessTrace` con `ferrisetw` (`KernelTrace`, `PROCESS_PROVIDER`), nome di sessione proprio e `ControlTraceW` per gli eventi persi. Le firme si calcolano in un thread a bassa priorità, una volta per file finché dimensione e data non cambiano.
+- [x] Comando `tripwarden record --seconds <n> --out <file> [--facts]`: scrive righe JSON provvisorie e alla fine stampa ricevuti, persi, tempo di CPU e memoria privata del processo. Senza privilegi termina con codice 2 e un messaggio chiaro.
+- [x] Verifica: test normali verdi; test `#[ignore]` verdi da amministratore. Commit.
+- Aggiunto rispetto al piano: una seconda fonte ETW per il percorso dei programmi brevi (`join.rs`, `device_path.rs`), `parent_pid` facoltativo, contatore `undecoded`, opzione `record --until-stdin-closes`.
 
 ## Compito 2: misure e decisione
 
 **File:** creare `xtask/{Cargo.toml,src/main.rs}`, `.cargo/config.toml`, `docs/bench.md`.
 
-- [ ] `cargo xtask bench idle --minutes 30`: avvia `record --facts` e riporta CPU media in percentuale di un core logico e memoria privata massima.
-- [ ] `cargo xtask bench build --project <cartella> --runs 5`: compilazioni pulite in una cartella `target` temporanea, alternate con e senza raccolta, mediane e differenza percentuale. Non tocca la cartella `target` del progetto.
-- [ ] Verificare Defender su richiesta: `MpCmdRun.exe -Scan -ScanType 3 -File <file> -DisableRemediation` su un EICAR composto al momento in una cartella temporanea. Annotare codice di uscita, durata ed effetto delle esclusioni.
+- [x] `cargo xtask bench idle --minutes 30`: avvia `record --facts` e riporta CPU media in percentuale di un core logico e memoria privata massima.
+- [x] `cargo xtask bench build --project <cartella> --runs 5`: compilazioni pulite in una cartella `target` temporanea, alternate con e senza raccolta, mediane e differenza percentuale. Non tocca la cartella `target` del progetto.
+- [x] Verificare Defender su richiesta: `MpCmdRun.exe -Scan -ScanType 3 -File <file> -DisableRemediation` su un EICAR composto al momento in una cartella temporanea. Annotare codice di uscita, durata ed effetto delle esclusioni.
 - [ ] Eseguire le misure e scrivere i risultati in `docs/bench.md`, senza nomi di file o programmi del PC.
 - [ ] **Decisione:** CPU a riposo sotto l'1%, memoria sotto 60 MB (il resto serve a servizio e icona), compilazione entro il 2%, nessun evento perso. Se un limite non è rispettato, fermarsi e parlarne con l'utente. Commit.
 
