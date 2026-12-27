@@ -28,7 +28,7 @@ const MAX_PENDING_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PARTS: u32 = 1024;
 /// Longest block identifier; PowerShell writes a GUID.
 const MAX_ID_BYTES: usize = 128;
-/// Completed blocks remembered, so that a repeated part does not start them again.
+/// Delivered blocks remembered, so that a repeated part does not start them again.
 const REMEMBERED: usize = 256;
 
 /// The text of a script block, whole or in part.
@@ -174,10 +174,6 @@ impl ScriptAssembler {
         }
         if pending.parts.len() as u64 == u64::from(pending.total) {
             self.deliver(&key, out);
-            if self.done.len() == REMEMBERED {
-                self.done.pop_front();
-            }
-            self.done.push_back(key);
         }
         while self.pending.len() > MAX_PENDING || self.bytes > MAX_PENDING_BYTES {
             let oldest = self.pending.iter().min_by_key(|(_, p)| p.last);
@@ -206,6 +202,11 @@ impl ScriptAssembler {
         if let Some(pending) = self.pending.remove(key) {
             self.bytes -= pending.bytes;
             out.push(pending.block(key.0));
+            // Parts that come late, whether it was whole or not, do not start it again.
+            if self.done.len() == REMEMBERED {
+                self.done.pop_front();
+            }
+            self.done.push_back(key.clone());
         }
     }
 }

@@ -27,6 +27,7 @@ pub mod process_table;
 mod suspects;
 #[cfg(any(windows, test))]
 mod watch;
+mod winpath;
 
 #[cfg(windows)]
 pub mod file_facts;

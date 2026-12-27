@@ -222,7 +222,7 @@ impl Parsed {
 }
 
 /// `YYYY-MM-DDTHH:MM:SS[.fraction]Z`, with up to nine decimals.
-fn parse_time(text: &str) -> Option<Timestamp> {
+pub(crate) fn parse_time(text: &str) -> Option<Timestamp> {
     let text = text.strip_suffix('Z')?;
     let (whole, fraction) = match text.split_once('.') {
         Some((whole, fraction)) if (1..=9).contains(&fraction.len()) => (whole, fraction),
@@ -271,12 +271,15 @@ fn parse_time(text: &str) -> Option<Timestamp> {
 
 /// How far a channel has been read, to skip what was delivered and to notice what was lost.
 #[cfg(any(windows, test))]
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Cursor {
     /// Highest record consumed.
     position: u64,
     /// Records up to here were consumed by an earlier subscription.
     floor: u64,
+    /// The latest time of a consumed record, or of the start; and what it was at the floor.
+    latest: Timestamp,
+    floor_time: Timestamp,
 }
 
 #[cfg(any(windows, test))]
@@ -297,15 +300,23 @@ enum Gap {
 
 #[cfg(any(windows, test))]
 impl Cursor {
-    fn new(position: u64) -> Self {
-        Self { position, floor: 0 }
+    /// A cursor after record `position`, started at time `at`.
+    fn new(position: u64, at: Timestamp) -> Self {
+        Self {
+            position,
+            floor: 0,
+            latest: at,
+            floor_time: at,
+        }
     }
 
-    fn take(&mut self, record: u64) -> Take {
-        if record <= self.floor {
+    fn take(&mut self, record: u64, at: Timestamp) -> Take {
+        // A later record with an old number is of a log that started again after a clear.
+        if record <= self.floor && at <= self.floor_time {
             return Take::Seen;
         }
         let restarted = record <= self.position;
+        self.latest = self.latest.max(at);
         if restarted {
             self.floor = 0;
         }
@@ -342,6 +353,7 @@ impl Cursor {
             self.position = 0;
         }
         self.floor = self.position;
+        self.floor_time = self.latest;
     }
 }
 
@@ -377,6 +389,7 @@ mod live {
         Cursor, Gap, LogReadError, LogRecord, LogStatus, MAX_XML_BYTES, Take, parse_record,
     };
     use crate::autostart::registry::wide;
+    use crate::collector::now_timestamp;
 
     /// How often the log is looked at when nothing is signalled, to notice a cleared one.
     const POLL_MS: u32 = 5_000;
@@ -544,6 +557,8 @@ mod live {
         channel: Vec<u16>,
         query: Vec<u16>,
         since: Option<Timestamp>,
+        /// When the subscription began.
+        started: Timestamp,
         on_record: F,
         cursor: Cursor,
         /// Whether everything in the log had been read at the last look.
@@ -626,6 +641,8 @@ mod live {
                 None => {}
             }
             self.cursor.restart(gap.as_ref());
+            // Reading from the oldest record must not deliver what came before the start.
+            self.since.get_or_insert(self.started);
             self.caught_up = false;
             self.subscription = None;
             let flags = EvtSubscribeStartAtOldestRecord;
@@ -690,7 +707,7 @@ mod live {
                         self.note(|status| status.unreadable += 1);
                         continue;
                     };
-                    match self.cursor.take(record.record) {
+                    match self.cursor.take(record.record, record.at) {
                         Take::Seen => continue,
                         Take::Restarted => {
                             restarted = true;
@@ -735,15 +752,13 @@ mod live {
                 return Err(LogReadError::Os(ERROR_INVALID_PARAMETER));
             }
             let (channel, query) = (wide(channel), wide(&query(ids)));
-            // Read before subscribing: a later record is never taken for an old one.
-            let before = range(&channel).map_err(error)?;
-            let (position, flags) = match since {
-                Some(_) => (0, EvtSubscribeStartAtOldestRecord),
-                None => (
-                    before.map_or(0, |(_, newest)| newest),
-                    EvtSubscribeToFutureEvents,
-                ),
+            // Nothing is asked about the log before this: a record that arrived in between
+            // would not be delivered. The first look finds how far the log goes.
+            let flags = match since {
+                Some(_) => EvtSubscribeStartAtOldestRecord,
+                None => EvtSubscribeToFutureEvents,
             };
+            let started = now_timestamp();
             // Set from the start, so the first look happens at once.
             let signal = Signal::new(true)?;
             let subscription = subscribe(&signal, &channel, &query, flags).map_err(error)?;
@@ -754,7 +769,8 @@ mod live {
                 query,
                 since,
                 on_record,
-                cursor: Cursor::new(position),
+                cursor: Cursor::new(0, started),
+                started,
                 caught_up: false,
                 subscription: Some(subscription),
                 signal,
@@ -839,29 +855,40 @@ mod tests {
 
     #[test]
     fn records_are_taken_once_and_a_restarted_log_is_noticed() {
-        let mut cursor = Cursor::new(10);
-        assert_eq!(cursor.take(11), Take::New);
-        assert_eq!(cursor.take(15), Take::New);
-        assert_eq!(cursor.take(2), Take::Restarted);
-        assert_eq!(cursor.take(3), Take::New);
+        let mut cursor = Cursor::new(10, Timestamp(0));
+        assert_eq!(cursor.take(11, Timestamp(11)), Take::New);
+        assert_eq!(cursor.take(15, Timestamp(15)), Take::New);
+        assert_eq!(cursor.take(2, Timestamp(2)), Take::Restarted);
+        assert_eq!(cursor.take(3, Timestamp(3)), Take::New);
     }
 
     #[test]
     fn a_log_read_again_skips_what_was_consumed() {
-        let mut cursor = Cursor::new(0);
-        cursor.take(7);
+        let mut cursor = Cursor::new(0, Timestamp(0));
+        cursor.take(7, Timestamp(7));
         cursor.restart(Some(&Gap::Rotated));
-        assert_eq!(cursor.take(6), Take::Seen);
-        assert_eq!(cursor.take(7), Take::Seen);
-        assert_eq!(cursor.take(9), Take::New);
+        assert_eq!(cursor.take(6, Timestamp(6)), Take::Seen);
+        assert_eq!(cursor.take(7, Timestamp(7)), Take::Seen);
+        assert_eq!(cursor.take(9, Timestamp(9)), Take::New);
         // After a clear every record is new.
         cursor.restart(Some(&Gap::Cleared));
-        assert_eq!(cursor.take(1), Take::New);
+        assert_eq!(cursor.take(1, Timestamp(1)), Take::New);
+    }
+
+    #[test]
+    fn a_new_generation_is_not_hidden_by_the_floor_of_the_old_one() {
+        let mut cursor = Cursor::new(0, Timestamp(0));
+        cursor.take(5, Timestamp(10));
+        cursor.take(7, Timestamp(20));
+        // Cleared and already longer than before when it is noticed: nobody saw the clear.
+        cursor.restart(None);
+        assert_eq!(cursor.take(1, Timestamp(100)), Take::Restarted);
+        assert_eq!(cursor.take(2, Timestamp(101)), Take::New);
     }
 
     #[test]
     fn a_cleared_or_rotated_log_is_told_apart() {
-        let mut cursor = Cursor::new(0);
+        let mut cursor = Cursor::new(0, Timestamp(0));
         assert_eq!(cursor.check(None), None);
         assert_eq!(cursor.check(Some((500, 600))), None);
         cursor.caught_up(20);

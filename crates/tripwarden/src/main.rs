@@ -344,14 +344,20 @@ mod win_cli {
                 // The channel is closed: let the writer finish before removing its empty file.
                 let _ = writer_handle.join();
                 let _ = std::fs::remove_file(&args.out);
-                if err.is_access_denied() {
-                    eprintln!("Run this command as administrator.");
-                    return ExitCode::from(2);
-                }
-                eprintln!("failed to start process trace: {err}");
-                return ExitCode::from(1);
+                return trace_failed(err.is_access_denied(), &err.to_string());
             }
         };
+
+        // A recording without the processes is not one: as before, it does not happen.
+        if let Some(err) = collector.trace_error() {
+            let denied = err.is_access_denied();
+            let message = err.to_string();
+            // The writer ends once the collector has released the channel.
+            let _ = collector.stop();
+            let _ = writer_handle.join();
+            let _ = std::fs::remove_file(&args.out);
+            return trace_failed(denied, &message);
+        }
 
         wait_for_end(args);
 
@@ -432,6 +438,16 @@ mod win_cli {
         }
 
         ExitCode::SUCCESS
+    }
+
+    /// Says why nothing is recorded.
+    fn trace_failed(access_denied: bool, error: &str) -> ExitCode {
+        if access_denied {
+            eprintln!("Run this command as administrator.");
+            return ExitCode::from(2);
+        }
+        eprintln!("failed to start process trace: {error}");
+        ExitCode::from(1)
     }
 
     /// Blocks while the trace records: for `--seconds`, or less if stdin is watched and closes.

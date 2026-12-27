@@ -238,7 +238,7 @@ fn read_task(path: &Path, name: &str, env: &Variables, found: &mut Inventory) {
         Ok(actions) => {
             for Action { mut entry, program } in actions {
                 entry.target = program.and_then(|program| env.target(&program));
-                found.entries.push(entry);
+                found.push(entry);
             }
         }
         // The reason can quote the file.

@@ -2,6 +2,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::ptr;
@@ -35,9 +36,14 @@ use windows_sys::Win32::Security::WinTrust::{
     WTHelperGetProvSignerFromChain, WTHelperProvDataFromStateData, WinVerifyTrust,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_HIDDEN, GetFileAttributesW, GetLongPathNameW, INVALID_FILE_ATTRIBUTES,
+    FILE_ATTRIBUTE_HIDDEN, FILE_BASIC_INFO, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FileBasicInfo,
+    FileIdInfo, GetFileAttributesW, GetFileInformationByHandleEx, GetLongPathNameW,
+    INVALID_FILE_ATTRIBUTES,
 };
 use windows_sys::core::GUID;
+
+use crate::facts_worker::FileStamp;
+use crate::winpath::is_local;
 
 /// Maximum bytes read from a `:Zone.Identifier` alternate data stream.
 const MAX_ZONE_IDENTIFIER_BYTES: u64 = 8 * 1024;
@@ -146,6 +152,43 @@ pub fn file_facts(path: &Path) -> RawFileFacts {
     }
 }
 
+/// The identity of the file at `path` as it is now; only its attributes are read, which
+/// works also while another program holds it locked.
+pub(crate) fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let file = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    let handle = file.as_raw_handle();
+    let mut basic = FILE_BASIC_INFO::default();
+    // SAFETY: the handle is open and the structure has the size passed for this class.
+    let basic_read = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileBasicInfo,
+            (&raw mut basic).cast(),
+            size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    } != 0;
+    let mut id = FILE_ID_INFO::default();
+    // SAFETY: as above.
+    let id_read = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileIdInfo,
+            (&raw mut id).cast(),
+            size_of::<FILE_ID_INFO>() as u32,
+        )
+    } != 0;
+    Some(FileStamp {
+        size: meta.len(),
+        modified: meta.modified().ok(),
+        id: id_read.then_some((id.VolumeSerialNumber, id.FileId.Identifier)),
+        changed: basic_read.then_some(basic.ChangeTime),
+    })
+}
+
 fn to_wide_null(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(std::iter::once(0)).collect()
 }
@@ -153,7 +196,7 @@ fn to_wide_null(s: &OsStr) -> Vec<u16> {
 /// `path` without 8.3 short names (`C:\PROGRA~1`), so that one file always has one path.
 /// Only local paths that may hold a short name touch the disk; when that fails, `path` is returned.
 pub(crate) fn long_path(path: String) -> String {
-    if !path.contains('~') || path.starts_with(r"\\") {
+    if !path.contains('~') || !is_local(&path) {
         return path;
     }
     let wide = to_wide_null(OsStr::new(&path));

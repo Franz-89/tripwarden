@@ -38,6 +38,19 @@ impl Known {
         self.read
     }
 
+    /// Puts what was last known in the place of the entries in `fresh` whose file was in use:
+    /// `busy` names them by location and name.
+    pub(crate) fn hold_busy(&self, fresh: &mut Vec<AutostartEntry>, busy: &[(String, String)]) {
+        for (location, name) in busy {
+            let named = |e: &AutostartEntry| e.location == *location && e.name == *name;
+            if !self.entries.iter().any(named) {
+                continue;
+            }
+            fresh.retain(|e| !named(e));
+            fresh.extend(self.entries.iter().filter(|e| named(e)).cloned());
+        }
+    }
+
     /// Takes a reading of the part of the source that `in_scope` accepts, where `failed` could
     /// not be read. What is at a failed place, or what `keep` accepts, stays as it was.
     pub(crate) fn update(
@@ -290,6 +303,20 @@ mod tests {
             [(Change::Removed, a)]
         );
         assert_eq!(update(&mut known, &[b], &[]), []);
+    }
+
+    #[test]
+    fn an_entry_whose_file_is_in_use_stays_as_it_was() {
+        let (known_one, placeholder) = (entry("f", "real"), entry("f", "placeholder"));
+        let mut known = Known::new(None);
+        update(&mut known, std::slice::from_ref(&known_one), &[]);
+        let mut fresh = vec![placeholder.clone()];
+        known.hold_busy(&mut fresh, &[("f".to_owned(), "n".to_owned())]);
+        assert_eq!(update(&mut known, &fresh, &[]), []);
+        // One never read is what could be told of it.
+        let mut fresh = vec![placeholder.clone()];
+        Known::new(None).hold_busy(&mut fresh, &[("f".to_owned(), "n".to_owned())]);
+        assert_eq!(fresh, [placeholder]);
     }
 
     #[test]

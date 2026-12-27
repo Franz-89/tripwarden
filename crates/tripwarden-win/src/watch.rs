@@ -105,6 +105,31 @@ impl<K: Ord + Copy> Debounce<K> {
     }
 }
 
+/// How long before a target that cannot be watched is tried again, at first and at most.
+const RETRY_FIRST: Duration = Duration::from_secs(5);
+const RETRY_MOST: Duration = Duration::from_secs(60);
+
+/// When a target that could not be watched is tried again: each failure waits twice as long.
+#[derive(Debug, Clone, Copy)]
+struct Retry {
+    at: Instant,
+    delay: Duration,
+}
+
+impl Retry {
+    fn new(now: Instant) -> Self {
+        Self {
+            at: now + RETRY_FIRST,
+            delay: RETRY_FIRST,
+        }
+    }
+
+    fn failed(&mut self, now: Instant) {
+        self.delay = (self.delay * 2).min(RETRY_MOST);
+        self.at = now + self.delay;
+    }
+}
+
 /// The names in a buffer of `FILE_NOTIFY_INFORMATION` records; `None` when it does not hold
 /// whole records.
 fn parse_notifications(buffer: &[u8]) -> Files {
@@ -143,6 +168,7 @@ mod live {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
     use std::thread::{self, JoinHandle};
+    use std::time::Instant;
 
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_KEY_DELETED, GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
@@ -160,14 +186,13 @@ mod live {
     };
     use windows_sys::Win32::System::Threading::{INFINITE, WaitForMultipleObjects};
 
-    use super::{Files, parse_notifications};
+    use super::{Files, Retry, parse_notifications};
     use crate::autostart::registry::{Key, wide};
     use crate::event_log::Signal;
+    use crate::winpath::is_local;
 
     /// Targets one thread waits for, leaving room for the stop signal.
     const PER_THREAD: usize = 63;
-    /// How often a target that could not be watched is tried again.
-    const RETRY_MS: u32 = 5_000;
     /// Attempts to watch something that keeps appearing and disappearing.
     const ATTEMPTS: usize = 8;
     /// Size of the buffer of a directory, in 32-bit words; more changes than fit are reported
@@ -205,12 +230,18 @@ mod live {
         Folder { path: String, subtree: bool },
     }
 
+    /// What Windows writes while a read is pending.
+    struct Io {
+        overlapped: OVERLAPPED,
+        buffer: [u32; BUFFER_WORDS],
+    }
+
     /// A pending `ReadDirectoryChangesW`.
     struct Directory {
         handle: HANDLE,
-        /// Written by Windows while a read is pending, as is `overlapped`.
-        buffer: Box<[u32]>,
-        overlapped: Box<OVERLAPPED>,
+        /// Owned, and reached only through this pointer: no reference to it is made and it
+        /// does not move while Windows may write to it. Freed in `drop`.
+        io: *mut Io,
         pending: bool,
         subtree: bool,
         filter: u32,
@@ -236,31 +267,34 @@ mod live {
 
         /// Takes ownership of `handle`; `event` is set when something changed.
         fn new(handle: HANDLE, event: &Signal, subtree: bool, filter: u32) -> Result<Self, u32> {
+            // SAFETY: zeros are a valid `OVERLAPPED` and a valid buffer of numbers.
+            let mut io = unsafe { Box::<Io>::new_zeroed().assume_init() };
+            io.overlapped.hEvent = event.0;
             let mut directory = Self {
                 handle,
-                buffer: vec![0; BUFFER_WORDS].into_boxed_slice(),
-                overlapped: Box::default(),
+                io: Box::into_raw(io),
                 pending: false,
                 subtree,
                 filter,
             };
-            directory.overlapped.hEvent = event.0;
             directory.read()?;
             Ok(directory)
         }
 
+        /// Asks for the next changes; only called when no read is pending.
         fn read(&mut self) -> Result<(), u32> {
-            // SAFETY: the buffer and the overlapped structure are boxed, and `drop` waits for
-            // the read to end before they are freed. The event is reset by this call.
+            // SAFETY: `io` is valid until `drop`, which waits for the read to end before
+            // freeing it. The pointers are made without references. The event is reset by
+            // this call.
             let started = unsafe {
                 ReadDirectoryChangesW(
                     self.handle,
-                    self.buffer.as_mut_ptr().cast(),
-                    (self.buffer.len() * 4) as u32,
+                    (&raw mut (*self.io).buffer).cast(),
+                    (BUFFER_WORDS * 4) as u32,
                     i32::from(self.subtree),
                     self.filter,
                     ptr::null_mut(),
-                    &mut *self.overlapped,
+                    &raw mut (*self.io).overlapped,
                     None,
                 )
             };
@@ -277,18 +311,22 @@ mod live {
         fn completed(&mut self) -> Result<Files, ()> {
             let mut bytes = 0;
             // SAFETY: the read on this handle and structure has signalled its end.
-            let done =
-                unsafe { GetOverlappedResult(self.handle, &*self.overlapped, &mut bytes, 0) };
-            self.pending = false;
+            let done = unsafe {
+                GetOverlappedResult(self.handle, &raw const (*self.io).overlapped, &mut bytes, 0)
+            };
             if done == 0 {
+                // Still pending, as far as `drop` is concerned.
                 return Err(());
             }
+            self.pending = false;
             // Nothing returned means that there were too many changes to list.
             if bytes == 0 {
                 return Ok(None);
             }
-            let data: Vec<u8> = self
-                .buffer
+            // SAFETY: the read has ended, so nothing writes to the buffer until the next one,
+            // which is asked for after this reference is gone.
+            let buffer = unsafe { &(*self.io).buffer };
+            let data: Vec<u8> = buffer
                 .iter()
                 .flat_map(|word| word.to_le_bytes())
                 .take(bytes as usize)
@@ -299,15 +337,22 @@ mod live {
 
     impl Drop for Directory {
         fn drop(&mut self) {
-            // SAFETY: a pending read is cancelled and waited for before its memory is freed,
-            // and the handle is closed only here.
+            // SAFETY: a pending read is cancelled and waited for before its memory is freed;
+            // the pointer comes from `Box::into_raw`, and it and the handle are released only
+            // here.
             unsafe {
                 if self.pending {
-                    CancelIoEx(self.handle, &*self.overlapped);
+                    CancelIoEx(self.handle, &raw const (*self.io).overlapped);
                     let mut bytes = 0;
-                    GetOverlappedResult(self.handle, &*self.overlapped, &mut bytes, 1);
+                    GetOverlappedResult(
+                        self.handle,
+                        &raw const (*self.io).overlapped,
+                        &mut bytes,
+                        1,
+                    );
                 }
                 CloseHandle(self.handle);
+                drop(Box::from_raw(self.io));
             }
         }
     }
@@ -390,7 +435,7 @@ mod live {
 
     fn arm_folder(path: &Path, subtree: bool) -> Option<Armed> {
         // Opening a network folder would reach the network.
-        if path.to_string_lossy().starts_with(r"\\") {
+        if !is_local(&path.to_string_lossy()) {
             return None;
         }
         let parts: Vec<&Path> = path.ancestors().collect();
@@ -430,6 +475,8 @@ mod live {
         tag: T,
         target: Target,
         armed: Option<Armed>,
+        /// Set while the target is not watched.
+        retry: Option<Retry>,
     }
 
     impl<T: Copy> Slot<T> {
@@ -469,7 +516,13 @@ mod live {
             .into_iter()
             .map(|(tag, target)| {
                 let armed = arm(&target);
-                Slot { tag, target, armed }
+                let retry = armed.is_none().then(|| Retry::new(Instant::now()));
+                Slot {
+                    tag,
+                    target,
+                    armed,
+                    retry,
+                }
             })
             .collect();
         let mut counted = 0;
@@ -488,11 +541,12 @@ mod live {
                         .filter_map(|s| s.armed.as_ref().map(|a| a.event.0)),
                 )
                 .collect();
-            let timeout = if handles.len() > slots.len() {
-                INFINITE
-            } else {
-                RETRY_MS
-            };
+            let now = Instant::now();
+            let next = slots.iter().filter_map(|s| s.retry.map(|r| r.at)).min();
+            let timeout = next.map_or(INFINITE, |at| {
+                // Rounded up, so that the wait does not end just before it is due.
+                at.saturating_duration_since(now).as_millis() as u32 + 1
+            });
             // SAFETY: at most 64 handles, all open: the events live in `slots`, which does not
             // change during the wait.
             let woken = unsafe {
@@ -507,12 +561,20 @@ mod live {
                 match &slot.armed {
                     Some(armed) if armed.event.is_set() => slot.fire(&mut notify),
                     Some(_) => {}
-                    None => {
+                    None if slot.retry.is_some_and(|r| r.at <= Instant::now()) => {
                         slot.armed = arm(&slot.target);
                         if slot.armed.is_some() {
                             notify(slot.tag, None);
+                        } else if let Some(retry) = &mut slot.retry {
+                            retry.failed(Instant::now());
                         }
                     }
+                    None => {}
+                }
+                match (&slot.armed, slot.retry) {
+                    (Some(_), _) => slot.retry = None,
+                    (None, None) => slot.retry = Some(Retry::new(Instant::now())),
+                    (None, Some(_)) => {}
                 }
             }
             count(slots.iter().filter(|slot| slot.armed.is_none()).count());
@@ -656,6 +718,21 @@ mod tests {
     }
 
     #[test]
+    fn a_target_that_cannot_be_watched_is_tried_less_and_less_often() {
+        let start = Instant::now();
+        let mut retry = Retry::new(start);
+        assert_eq!(retry.at, start + RETRY_FIRST);
+        let mut waits = Vec::new();
+        let mut now = retry.at;
+        for _ in 0..6 {
+            retry.failed(now);
+            waits.push((retry.at - now).as_secs());
+            now = retry.at;
+        }
+        assert_eq!(waits, [10, 20, 40, 60, 60, 60]);
+    }
+
+    #[test]
     fn notification_records_are_read_within_their_buffer() {
         let record = |next: u32, action: u32, name: &str| {
             let units: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
@@ -685,7 +762,7 @@ mod tests {
 }
 
 #[cfg(all(test, windows))]
-mod system_tests {
+pub(crate) mod system_tests {
     use std::path::PathBuf;
     use std::ptr;
     use std::sync::mpsc::{self, Receiver};
@@ -693,8 +770,9 @@ mod system_tests {
 
     use tripwarden_core::{AutostartEntry, Change};
     use windows_sys::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
-        RegCreateKeyExW, RegDeleteKeyValueW, RegDeleteKeyW, RegDeleteTreeW, RegSetKeyValueW,
+        HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
+        RegCloseKey, RegCreateKeyExW, RegDeleteKeyValueW, RegDeleteKeyW, RegDeleteTreeW,
+        RegSetKeyValueW,
     };
 
     use super::*;
@@ -711,14 +789,14 @@ mod system_tests {
     }
 
     /// A key of this test, removed with everything in it even when the test fails.
-    struct TestKey(String);
+    pub(crate) struct TestKey(pub(crate) String);
 
     impl TestKey {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Self(format!(r"{PARENT}\{}", unique()))
         }
 
-        fn create(&self, below: &str) {
+        pub(crate) fn create(&self, below: &str) {
             let path = wide(&format!("{}{below}", self.0));
             let mut key: HKEY = ptr::null_mut();
             // SAFETY: creates a key of this test under `HKCU`; the handle is closed at once.
@@ -754,6 +832,28 @@ mod system_tests {
                     (data.len() * 2) as u32,
                 )
             };
+            assert_eq!(status, 0);
+        }
+
+        /// A key below this one, set by the `_and_keep` methods: only `self` removes it.
+        pub(crate) fn below(&self, below: &str) -> Self {
+            Self(format!("{}{below}", self.0))
+        }
+
+        pub(crate) fn set_number_and_keep(self, name: &str, number: u32) {
+            let (path, name) = (wide(&self.0), wide(name));
+            // SAFETY: NUL-terminated strings and a 32-bit value.
+            let status = unsafe {
+                RegSetKeyValueW(
+                    HKEY_CURRENT_USER,
+                    path.as_ptr(),
+                    name.as_ptr(),
+                    REG_DWORD,
+                    (&raw const number).cast(),
+                    4,
+                )
+            };
+            std::mem::forget(self);
             assert_eq!(status, 0);
         }
 
@@ -931,7 +1031,7 @@ mod system_tests {
 
     impl TestKey {
         /// Sets a value in a key owned by another guard.
-        fn set_and_keep(self, name: &str, data: &str) {
+        pub(crate) fn set_and_keep(self, name: &str, data: &str) {
             self.set(name, data);
             std::mem::forget(self);
         }

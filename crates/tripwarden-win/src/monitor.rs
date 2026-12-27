@@ -31,8 +31,11 @@ const TICK: Duration = Duration::from_millis(250);
 const STATUS_EVERY: Duration = Duration::from_secs(1);
 /// Loaded users are looked at this often, in case their notification was missed.
 const USERS_EVERY: Duration = Duration::from_secs(60);
-/// Defender, WMI and whatever failed are read again this often.
+/// Every source is read again and every watch is set up again this often: the safety net for
+/// whatever notification was missed, and for watched places that moved.
 const CHECK_EVERY: Duration = Duration::from_secs(10 * 60);
+/// How long after a startup folder held a file in use it is read again.
+const BUSY_AGAIN: Duration = Duration::from_secs(30);
 /// Detections this old are reported at the start.
 const DETECTION_HISTORY_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 
@@ -222,6 +225,8 @@ struct State {
     status_at: Instant,
     users_at: Instant,
     check_at: Instant,
+    /// Set while a file of a startup folder was in use, with the time of the change.
+    busy: Option<(Instant, Option<Timestamp>)>,
 }
 
 impl State {
@@ -265,6 +270,7 @@ impl State {
             status_at: now,
             users_at: now + USERS_EVERY,
             check_at: now + CHECK_EVERY,
+            busy: None,
             recent: RecentProcesses::new(&windows, std::process::id()),
             started: now,
             env,
@@ -298,10 +304,10 @@ impl State {
             .collect();
         let detections = LogSubscription::start(defender::CHANNEL, &ids, Some(history), move |r| {
             if let Some((id, kind)) = defender::detection(&r) {
-                if seen.insert(&id) {
-                    let event = Event { at: r.at, kind };
-                    outbox.send_waiting(event, &shared.stop);
-                }
+                // Not seen until it is accepted: its other record can still report it.
+                seen.once(&id, || {
+                    outbox.send_waiting(Event { at: r.at, kind }, &shared.stop)
+                });
             } else if defender::CHANGE_IDS.contains(&r.id) && r.at >= since {
                 let _ = sender.send(changed(Item::Defender, r.at));
             }
@@ -390,6 +396,13 @@ impl State {
             .collect();
         targets.push((Item::Users, key(Root::Machine, SHELL_FOLDERS, false)));
         targets.push((Item::Users, key(Root::Users, "", false)));
+        // The exclusions, and the policy that can make the local ones count for nothing.
+        let exclusions = format!(r"{}\Exclusions", defender::DEFENDER_KEY);
+        targets.push((Item::Defender, key(Root::Machine, &exclusions, true)));
+        targets.push((
+            Item::Defender,
+            key(Root::Machine, defender::POLICY_KEY, true),
+        ));
         targets.push((Item::Services, key(Root::Machine, registry::SERVICES, true)));
         if let Some(path) = common_startup(&self.env, &mut Inventory::default()) {
             targets.push((
@@ -562,23 +575,31 @@ impl State {
         }
         if now >= self.check_at {
             self.check_at = now + CHECK_EVERY;
-            let failed = |name| self.errors.get(name).is_some_and(|e| !e.is_empty());
-            let items = [
-                (Item::Defender, true),
-                (Item::Wmi, true),
-                (Item::Users, failed("registry") || failed("startup_folders")),
-                (Item::Tasks, failed("scheduled_tasks")),
-                (Item::Services, failed("services")),
-            ];
-            for (item, wanted) in items {
-                if wanted {
-                    self.debounce.push(item, None, None, now);
-                }
+            self.rearm();
+            for item in EVERY_SOURCE {
+                self.debounce.push(item, None, None, now);
             }
+        }
+        if let Some((_, at)) = self.busy.filter(|&(due, _)| now >= due) {
+            self.busy = None;
+            self.debounce.push(Item::Folders, None, at, now);
         }
         if now >= self.status_at {
             self.status_at = now + STATUS_EVERY;
             self.publish();
+        }
+    }
+
+    /// Watches every place again: one that moved, or was renamed or replaced, is followed to
+    /// its old name. The new watchers start before the old ones stop.
+    fn rearm(&mut self) {
+        self.errors.remove("watch");
+        let targets = self.machine_targets();
+        if let Some(watcher) = self.watch(targets) {
+            self.machine_watcher = Some(watcher);
+        }
+        if let Some(watcher) = self.watch(self.user_targets.clone()) {
+            self.user_watcher = Some(watcher);
         }
     }
 
@@ -665,6 +686,8 @@ impl State {
         if folders || joined {
             let mut found = Inventory::default();
             autostart::read_folders(&self.env, &users, &mut found);
+            self.folders.hold_busy(&mut found.entries, &found.busy);
+            self.busy = (!found.busy.is_empty()).then(|| (Instant::now() + BUSY_AGAIN, at));
             let users_failed = !listed.failed.is_empty();
             let common = common_startup(&self.env, &mut Inventory::default());
             let was_read = |location: &str| {
@@ -691,7 +714,11 @@ impl State {
                 .folders
                 .update(found.entries, &found.failed, |_| true, elsewhere);
             changes.extend(as_present(told));
-            self.errors.insert("startup_folders", places(&found.failed));
+            let mut errors = places(&found.failed);
+            errors.extend(found.busy.iter().map(|(location, name)| {
+                (format!(r"{location}\{name}"), "shortcut in use".to_owned())
+            }));
+            self.errors.insert("startup_folders", errors);
         }
         self.hold(changes, at);
     }
@@ -850,7 +877,7 @@ impl State {
         if let Some(path) = target
             && let Ok(queue) = self.facts.lock()
             && let Some(queue) = queue.as_ref()
-            && queue.try_send(FactsJob::Autostart(path.text)).is_err()
+            && queue.try_send(FactsJob::Background(path.text)).is_err()
         {
             self.outbox.lose();
         }
@@ -948,4 +975,33 @@ fn log_error(status: LogStatus) -> Option<String> {
     (cleared + rotated + unreadable > 0).then(|| {
         format!("records missed: cleared {cleared}, overwritten {rotated}, unreadable {unreadable}")
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only reads the system.
+    #[test]
+    fn every_source_is_read_again_from_time_to_time() {
+        let (events, _received) = mpsc::sync_channel(8);
+        let (sender, _inbox) = mpsc::sync_channel(INBOX_CAPACITY);
+        let setup = Setup {
+            outbox: Arc::new(Outbox::new(events)),
+            facts: Arc::default(),
+            table: Arc::new(Mutex::new(ProcessTable::default())),
+            previous: None,
+            shared: Arc::default(),
+        };
+        let mut state = State::new(setup, sender);
+        let now = Instant::now() + CHECK_EVERY;
+        state.periodic(now);
+        let due: Vec<Item> = state
+            .debounce
+            .due(now + Duration::from_secs(5))
+            .into_iter()
+            .map(|(item, ..)| item)
+            .collect();
+        assert_eq!(due, EVERY_SOURCE);
+    }
 }

@@ -83,6 +83,15 @@ fn a_missing_part_is_waited_for_five_seconds_after_the_last_one() {
 }
 
 #[test]
+fn a_block_delivered_early_is_not_delivered_again() {
+    let mut a = ScriptAssembler::default();
+    assert!(push(&mut a, &part("x", 1, 2, "a"), 0).is_empty());
+    assert_eq!(texts(&expire(&mut a, 5_000)), [("a", true)]);
+    assert!(push(&mut a, &part("x", 2, 2, "b"), 6_000).is_empty());
+    assert!(expire(&mut a, 60_000).is_empty());
+}
+
+#[test]
 fn text_is_cut_at_a_character_boundary() {
     // Three bytes each: the limit falls inside a character.
     let big = "€".repeat(MAX_TEXT_BYTES / 3 + 10);
