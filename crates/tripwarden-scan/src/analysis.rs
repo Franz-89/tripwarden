@@ -24,6 +24,8 @@ const MAX_MATCHES: usize = 100;
 const MAX_MATCHES_PER_PATTERN: usize = 100_000;
 /// A rule whose `score` metadata reaches this value is a medium clue; any other is a weak one.
 const MEDIUM_SCORE: f64 = 75.0;
+/// Longest rule author reported, in characters.
+const MAX_AUTHOR_CHARS: usize = 200;
 
 /// Compares `content` with `rules`. `path` only labels the result. Matches are not known malware:
 /// `known` is always `None`.
@@ -80,7 +82,7 @@ fn scan(rules: &Rules, content: &[u8], max_time: Duration) -> Result<Vec<YaraMat
         .map(|rule| YaraMatch {
             rule: rule.identifier().to_owned(),
             weight: weight(rule.metadata()),
-            author: None,
+            author: author(rule.metadata()),
         })
         .collect();
     matches.sort_by(|a, b| b.weight.cmp(&a.weight).then_with(|| a.rule.cmp(&b.rule)));
@@ -102,6 +104,22 @@ fn weight<'a>(mut metadata: impl Iterator<Item = (&'a str, MetaValue<'a>)>) -> W
     } else {
         Weight::Weak
     }
+}
+
+/// The first `author` metadata that is a text with something in it; a rule can repeat the entry.
+/// Control characters inside the name are kept, as in other names: whoever displays it escapes
+/// them.
+fn author<'a>(mut metadata: impl Iterator<Item = (&'a str, MetaValue<'a>)>) -> Option<String> {
+    metadata.find_map(|(name, value)| {
+        let text = match value {
+            MetaValue::String(text) if name == "author" => text.into(),
+            // A text with escapes that are not UTF-8 still names somebody.
+            MetaValue::Bytes(bytes) if name == "author" => String::from_utf8_lossy(bytes),
+            _ => return None,
+        };
+        let text = text.trim();
+        (!text.is_empty()).then(|| text.chars().take(MAX_AUTHOR_CHARS).collect())
+    })
 }
 
 /// Turns a failed or panicking scan into `NotAnalyzed`.
@@ -198,6 +216,32 @@ mod tests {
         for (name, meta, weight) in cases {
             let rules = rules(&format!("rule {name} {{ meta: {meta} condition: true }}"));
             assert_eq!(matches(&run(&rules, b"x")), [(name, weight)]);
+        }
+    }
+
+    #[test]
+    fn author_comes_from_the_metadata() {
+        let long = "è".repeat(201);
+        let cut = "è".repeat(200);
+        let cases = [
+            (r#"author = "Ann Example""#.to_owned(), Some("Ann Example")),
+            (r#"author = "  Ann \t""#.to_owned(), Some("Ann")),
+            (format!(r#"author = "{long}""#), Some(cut.as_str())),
+            (r#"author = "Ann\nBo""#.to_owned(), Some("Ann\nBo")),
+            (r#"author = "Ren\xe9""#.to_owned(), Some("Ren\u{fffd}")),
+            (r#"author = "" author = "Bo""#.to_owned(), Some("Bo")),
+            (r#"author = "Ann" author = "Bo""#.to_owned(), Some("Ann")),
+            (r#"author = " \t ""#.to_owned(), None),
+            ("author = 7".to_owned(), None),
+            ("author = true".to_owned(), None),
+            ("score = 80".to_owned(), None),
+        ];
+        for (meta, author) in cases {
+            let rules = rules(&format!("rule r {{ meta: {meta} condition: true }}"));
+            let AnalysisOutcome::Completed { yara } = run(&rules, b"x").outcome else {
+                panic!("not analyzed: {meta}");
+            };
+            assert_eq!(yara[0].author.as_deref(), author, "{meta}");
         }
     }
 
