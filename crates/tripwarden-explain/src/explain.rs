@@ -1,11 +1,11 @@
 //! What a finding means, in the reader's language.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 use tripwarden_core::{
     Action, AutostartEntry, AutostartKind, Change, Clue, ExclusionKind, FileFacts, Finding, Level,
-    ProcessKey, Program, RuleId, Signature, Subject, Timestamp, WinPath,
+    ProcessKey, Program, RuleId, Signature, Subject, Timestamp, Weight, WinPath,
 };
 
 use crate::redact::{INPUT_CHARS, Placeholders, Redactor, hands_address_to_script_host};
@@ -364,21 +364,23 @@ impl Writer<'_> {
     /// The strongest clues, told in the order they happened.
     fn summary(&self, clues: &[(&Clue, String)]) -> String {
         let joining = &self.texts.joining;
-        let mut seen = HashSet::new();
-        let distinct: Vec<&(&Clue, String)> = clues
-            .iter()
-            .filter(|(clue, clause)| seen.insert((clue.rule, clause.as_str())))
-            .collect();
-        // A repeated clue counts with the greatest weight it has.
-        let weight = |of: &(&Clue, String)| {
-            clues
-                .iter()
-                .filter(|(clue, clause)| clue.rule == of.0.rule && *clause == of.1)
-                .map(|(clue, _)| clue.weight)
-                .max()
-        };
+        // A repeated clue counts once, with the greatest weight it has.
+        let mut at = HashMap::new();
+        let mut distinct: Vec<&(&Clue, String)> = Vec::new();
+        let mut weights: Vec<Weight> = Vec::new();
+        for entry @ (clue, clause) in clues {
+            let i = *at
+                .entry((clue.rule, clause.as_str()))
+                .or_insert(distinct.len());
+            if i == distinct.len() {
+                distinct.push(entry);
+                weights.push(clue.weight);
+            } else {
+                weights[i] = weights[i].max(clue.weight);
+            }
+        }
         let mut chosen: Vec<usize> = (0..distinct.len()).collect();
-        chosen.sort_by_cached_key(|&i| std::cmp::Reverse(weight(distinct[i])));
+        chosen.sort_by_key(|&i| std::cmp::Reverse(weights[i]));
         chosen.truncate(SUMMARY_CLUES);
         chosen.sort_unstable();
 

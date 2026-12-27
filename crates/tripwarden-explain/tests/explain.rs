@@ -876,3 +876,17 @@ fn an_address_handed_to_a_script_host_is_not_called_hidden() {
         );
     }
 }
+
+#[test]
+fn many_clues_are_summarised_in_linear_time() {
+    let clues: Vec<Clue> = (0..100_000)
+        .map(|i| {
+            let subject = exclusion(ExclusionKind::Path, &format!("d{i}"));
+            clue(RuleId::DefenderNarrowExclusion, Weight::Weak, 0, subject)
+        })
+        .collect();
+    let started = Instant::now();
+    explain(&finding(clues, Vec::new()), &context(Language::English));
+    // Reading every clue once for each clue takes minutes in a debug build.
+    assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
+}
