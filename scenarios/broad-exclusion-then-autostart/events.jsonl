@@ -1,0 +1,7 @@
+{"tripwarden_events":1}
+{"at":1700000000000,"kind":{"type":"process_started","process":{"pid":2100,"started":1700000000000},"image":{"text":"C:\\Users\\user\\Downloads\\setup.exe"},"command_line":"setup.exe"}}
+{"at":1700000000300,"kind":{"type":"file_facts","facts":{"path":{"text":"C:\\Users\\user\\Downloads\\setup.exe"},"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","signature":"unsigned","from_internet":true,"hidden":false}}}
+{"at":1700000005000,"kind":{"type":"defender_exclusion","change":"added","kind":"extension","value":".exe","suspects":[{"pid":2100,"started":1700000000000}]}}
+{"at":1700000035000,"kind":{"type":"autostart","change":"added","entry":{"kind":"run_key","location":"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run","name":"Updater","command":"\"C:\\Users\\user\\AppData\\Roaming\\Updater\\updater.exe\"","target":{"text":"C:\\Users\\user\\AppData\\Roaming\\Updater\\updater.exe"}},"suspects":[{"pid":2100,"started":1700000000000}]}}
+{"at":1700000035500,"kind":{"type":"file_facts","facts":{"path":{"text":"C:\\Users\\user\\AppData\\Roaming\\Updater\\updater.exe"},"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab","signature":"unsigned","from_internet":false,"hidden":false}}}
+{"at":1700000037000,"kind":{"type":"process_ended","process":{"pid":2100,"started":1700000000000}}}

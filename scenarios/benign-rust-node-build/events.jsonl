@@ -1,0 +1,15 @@
+{"tripwarden_events":1}
+{"at":1700000000000,"kind":{"type":"process_started","process":{"pid":3100,"started":1700000000000},"image":{"text":"C:\\Windows\\System32\\cmd.exe"},"command_line":"cmd.exe"}}
+{"at":1700000000050,"kind":{"type":"file_facts","facts":{"path":{"text":"C:\\Windows\\System32\\cmd.exe"},"sha256":"d100000000000000000000000000000000000000000000000000000000000001","signature":"microsoft","from_internet":false,"hidden":false}}}
+{"at":1700000000200,"kind":{"type":"process_started","process":{"pid":3101,"started":1700000000200},"parent":{"pid":3100,"started":1700000000000},"image":{"text":"C:\\Users\\user\\.cargo\\bin\\cargo.exe"},"command_line":"cargo.exe build"}}
+{"at":1700000000300,"kind":{"type":"file_facts","facts":{"path":{"text":"C:\\Users\\user\\.cargo\\bin\\cargo.exe"},"sha256":"d100000000000000000000000000000000000000000000000000000000000002","signature":"unsigned","from_internet":false,"hidden":false}}}
+{"at":1700000000500,"kind":{"type":"process_started","process":{"pid":3102,"started":1700000000500},"parent":{"pid":3101,"started":1700000000200},"image":{"text":"C:\\Users\\user\\projects\\demo\\target\\debug\\build\\demo\\build-script-build.exe"},"command_line":"build-script-build.exe"}}
+{"at":1700000000600,"kind":{"type":"file_facts","facts":{"path":{"text":"C:\\Users\\user\\projects\\demo\\target\\debug\\build\\demo\\build-script-build.exe"},"sha256":"d100000000000000000000000000000000000000000000000000000000000003","signature":"unsigned","from_internet":false,"hidden":false}}}
+{"at":1700000000900,"kind":{"type":"process_started","process":{"pid":3103,"started":1700000000900},"parent":{"pid":3101,"started":1700000000200},"image":{"text":"C:\\Users\\user\\AppData\\Local\\Temp\\rustc-probe.exe"},"command_line":"rustc-probe.exe --version"}}
+{"at":1700000000950,"kind":{"type":"file_facts","facts":{"path":{"text":"C:\\Users\\user\\AppData\\Local\\Temp\\rustc-probe.exe"},"sha256":"d100000000000000000000000000000000000000000000000000000000000004","signature":"unsigned","from_internet":false,"hidden":false}}}
+{"at":1700000001100,"kind":{"type":"process_ended","process":{"pid":3103,"started":1700000000900}}}
+{"at":1700000001200,"kind":{"type":"process_ended","process":{"pid":3102,"started":1700000000500}}}
+{"at":1700000001400,"kind":{"type":"process_started","process":{"pid":3104,"started":1700000001400},"parent":{"pid":3100,"started":1700000000000},"image":{"text":"C:\\Program Files\\nodejs\\node.exe"},"command_line":"node.exe scripts/build.mjs"}}
+{"at":1700000001450,"kind":{"type":"file_facts","facts":{"path":{"text":"C:\\Program Files\\nodejs\\node.exe"},"sha256":"d100000000000000000000000000000000000000000000000000000000000005","signature":{"trusted":{"signer":"OpenJS Foundation"}},"from_internet":false,"hidden":false}}}
+{"at":1700000001900,"kind":{"type":"process_ended","process":{"pid":3104,"started":1700000001400}}}
+{"at":1700000002000,"kind":{"type":"process_ended","process":{"pid":3101,"started":1700000000200}}}

@@ -1,0 +1,5 @@
+{
+  "max_level": "info",
+  "rules": ["unsigned-unusual-folder"],
+  "note": "Section 7 gives dev tools no blanket exemption; the unsigned temp probe triggers only the weak unsigned-unusual-folder clue (Info, history only, no notification)."
+}

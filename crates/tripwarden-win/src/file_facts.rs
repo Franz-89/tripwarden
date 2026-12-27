@@ -7,6 +7,7 @@ use std::path::Path;
 use std::ptr;
 
 use sha2::{Digest, Sha256};
+use tripwarden_core::{FileFacts, Sha256 as CoreSha256, Signature, WinPath};
 use windows_sys::Win32::Foundation::{
     CERT_E_CHAINING, CERT_E_CRITICAL, CERT_E_EXPIRED, CERT_E_INVALID_NAME, CERT_E_INVALID_POLICY,
     CERT_E_ISSUERCHAINING, CERT_E_MALFORMED, CERT_E_PATHLENCONST, CERT_E_PURPOSE, CERT_E_REVOKED,
@@ -50,10 +51,63 @@ const HASH_BUFFER_SIZE: usize = 64 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawFileFacts {
     pub sha256: Option<[u8; 32]>,
-    pub signed: Option<bool>,
-    pub signer: Option<String>,
+    pub signature: Option<RawSignature>,
     pub from_internet: Option<bool>,
     pub hidden: Option<bool>,
+}
+
+/// What Windows says about the signature of a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RawSignature {
+    /// `signer` is `None` when the certificate name could not be read.
+    Valid {
+        signer: Option<String>,
+    },
+    /// Present, but the digest, the certificate chain or the trust decision is bad.
+    Invalid,
+    Absent,
+}
+
+/// Maps a raw signature into [`Signature`].
+///
+/// Returns `Signature::Microsoft` only when the signature is valid and issued by Microsoft;
+/// an unevaluated signature, or a valid one with no readable signer, remains `None`.
+pub fn map_signature(raw: Option<RawSignature>) -> Option<Signature> {
+    match raw? {
+        RawSignature::Absent => Some(Signature::Unsigned),
+        RawSignature::Invalid => Some(Signature::Invalid),
+        RawSignature::Valid { signer } => {
+            let signer = signer?;
+            if is_microsoft_signer(&signer) {
+                Some(Signature::Microsoft)
+            } else {
+                Some(Signature::Trusted { signer })
+            }
+        }
+    }
+}
+
+fn is_microsoft_signer(signer: &str) -> bool {
+    matches!(
+        signer.trim(),
+        "Microsoft Corporation"
+            | "Microsoft Windows"
+            | "Microsoft Windows Publisher"
+            | "Microsoft Windows Component Publisher"
+            | "Microsoft Windows Hardware Compatibility Publisher"
+            | "Microsoft Windows Early Launch Anti-malware Publisher"
+    )
+}
+
+/// Converts [`RawFileFacts`] gathered from Windows into the shared [`FileFacts`] type.
+pub fn to_file_facts(path: WinPath, raw: RawFileFacts) -> FileFacts {
+    FileFacts {
+        path,
+        sha256: raw.sha256.map(CoreSha256),
+        signature: map_signature(raw.signature),
+        from_internet: raw.from_internet,
+        hidden: raw.hidden,
+    }
 }
 
 /// Inspects `path` and returns its hash, signature status, Mark of the Web, and hidden status.
@@ -74,8 +128,7 @@ pub fn file_facts(path: &Path) -> RawFileFacts {
     let Ok(mut file) = File::open(path) else {
         return RawFileFacts {
             sha256: None,
-            signed: None,
-            signer: None,
+            signature: None,
             from_internet,
             hidden,
         };
@@ -83,12 +136,11 @@ pub fn file_facts(path: &Path) -> RawFileFacts {
 
     let sha256 = compute_sha256(&mut file);
     let _ = file.seek(SeekFrom::Start(0));
-    let (signed, signer) = verify_signature(path, &mut file);
+    let signature = verify_signature(path, &mut file);
 
     RawFileFacts {
         sha256,
-        signed,
-        signer,
+        signature,
         from_internet,
         hidden,
     }
@@ -385,11 +437,13 @@ fn unverified_catalog_verdict(
     saw_bad: bool,
     saw_unevaluated: bool,
     enumeration_completed: bool,
-) -> Option<bool> {
+) -> Option<RawSignature> {
     if saw_unevaluated {
         None
-    } else if saw_bad || enumeration_completed {
-        Some(false)
+    } else if saw_bad {
+        Some(RawSignature::Invalid)
+    } else if enumeration_completed {
+        Some(RawSignature::Absent)
     } else {
         None
     }
@@ -406,7 +460,7 @@ fn verify_failure(guard: &mut WinTrustGuard) -> Option<TrustFailure> {
     Some(classify_trust_failure(status, last_error))
 }
 
-fn verify_signature(path: &Path, file: &mut File) -> (Option<bool>, Option<String>) {
+fn verify_signature(path: &Path, file: &mut File) -> Option<RawSignature> {
     let wide_path = to_wide_null(path.as_os_str());
     let file_handle = file.as_raw_handle() as HANDLE;
 
@@ -426,9 +480,13 @@ fn verify_signature(path: &Path, file: &mut File) -> (Option<bool>, Option<Strin
 
     let mut guard = WinTrustGuard::new(data);
     match verify_failure(&mut guard) {
-        None => return (Some(true), extract_signer_name(guard.state_data())),
-        Some(TrustFailure::Bad) => return (Some(false), None),
-        Some(TrustFailure::Unevaluated) => return (None, None),
+        None => {
+            return Some(RawSignature::Valid {
+                signer: extract_signer_name(guard.state_data()),
+            });
+        }
+        Some(TrustFailure::Bad) => return Some(RawSignature::Invalid),
+        Some(TrustFailure::Unevaluated) => return None,
         Some(TrustFailure::Unsigned) => {}
     }
     drop(guard);
@@ -437,10 +495,7 @@ fn verify_signature(path: &Path, file: &mut File) -> (Option<bool>, Option<Strin
     verify_catalog_signature(&wide_path, file_handle)
 }
 
-fn verify_catalog_signature(
-    wide_path: &[u16],
-    file_handle: HANDLE,
-) -> (Option<bool>, Option<String>) {
+fn verify_catalog_signature(wide_path: &[u16], file_handle: HANDLE) -> Option<RawSignature> {
     let mut cat_admin: isize = 0;
     // SAFETY: acquires a SHA-256 catalog admin context; released by `CatAdminGuard`.
     let acquired = unsafe {
@@ -453,7 +508,7 @@ fn verify_catalog_signature(
         )
     };
     if acquired == 0 || cat_admin == 0 {
-        return (None, None);
+        return None;
     }
     let _admin_guard = CatAdminGuard(cat_admin);
 
@@ -472,11 +527,11 @@ fn verify_catalog_signature(
         // SAFETY: reads the thread-local Win32 error code.
         let err = unsafe { GetLastError() };
         if err != ERROR_INSUFFICIENT_BUFFER || hash_len == 0 {
-            return (None, None);
+            return None;
         }
     }
     if hash_len == 0 {
-        return (None, None);
+        return None;
     }
 
     let mut hash = vec![0u8; hash_len as usize];
@@ -491,7 +546,7 @@ fn verify_catalog_signature(
         )
     };
     if hashed == 0 {
-        return (None, None);
+        return None;
     }
     hash.truncate(hash_len as usize);
 
@@ -534,18 +589,21 @@ fn verify_catalog_signature(
 
         let mut guard = WinTrustGuard::new(data);
         match verify_failure(&mut guard) {
-            None => return (Some(true), extract_signer_name(guard.state_data())),
-            Some(TrustFailure::Unsigned | TrustFailure::Bad) => saw_bad = true,
+            None => {
+                return Some(RawSignature::Valid {
+                    signer: extract_signer_name(guard.state_data()),
+                });
+            }
+            Some(TrustFailure::Bad) => saw_bad = true,
+            // A catalog without a signature of its own vouches for nothing.
+            Some(TrustFailure::Unsigned) => {}
             Some(TrustFailure::Unevaluated) => saw_unevaluated = true,
         }
     }
 
     // SAFETY: reads the thread-local error code set by the final CryptCATAdminEnumCatalogFromHash.
     let enumeration_completed = unsafe { GetLastError() } == ERROR_NOT_FOUND;
-    (
-        unverified_catalog_verdict(saw_bad, saw_unevaluated, enumeration_completed),
-        None,
-    )
+    unverified_catalog_verdict(saw_bad, saw_unevaluated, enumeration_completed)
 }
 
 fn encode_hex_upper_wide(bytes: &[u8]) -> Vec<u16> {
@@ -655,11 +713,43 @@ mod tests {
     }
 
     #[test]
-    fn unevaluated_catalog_leaves_the_signature_unknown() {
+    fn catalog_verdict_tells_invalid_from_absent_and_unknown() {
+        use RawSignature::{Absent, Invalid};
         assert_eq!(unverified_catalog_verdict(false, true, true), None);
         assert_eq!(unverified_catalog_verdict(true, true, true), None);
-        assert_eq!(unverified_catalog_verdict(true, false, true), Some(false));
-        assert_eq!(unverified_catalog_verdict(false, false, true), Some(false));
+        assert_eq!(unverified_catalog_verdict(true, false, true), Some(Invalid));
+        assert_eq!(unverified_catalog_verdict(false, false, true), Some(Absent));
         assert_eq!(unverified_catalog_verdict(false, false, false), None);
+    }
+
+    #[test]
+    fn maps_raw_signature_to_core_signature() {
+        let valid = |signer: &str| {
+            Some(RawSignature::Valid {
+                signer: Some(signer.into()),
+            })
+        };
+        assert_eq!(map_signature(None), None);
+        assert_eq!(
+            map_signature(Some(RawSignature::Absent)),
+            Some(Signature::Unsigned)
+        );
+        assert_eq!(
+            map_signature(Some(RawSignature::Invalid)),
+            Some(Signature::Invalid)
+        );
+        for signer in ["Microsoft Windows", "Microsoft Corporation"] {
+            assert_eq!(map_signature(valid(signer)), Some(Signature::Microsoft));
+        }
+        assert_eq!(
+            map_signature(valid("Example Software Ltd")),
+            Some(Signature::Trusted {
+                signer: "Example Software Ltd".into()
+            })
+        );
+        assert_eq!(
+            map_signature(Some(RawSignature::Valid { signer: None })),
+            None
+        );
     }
 }

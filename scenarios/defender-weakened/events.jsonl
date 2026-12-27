@@ -1,0 +1,5 @@
+{"tripwarden_events":1}
+{"at":1700000000000,"kind":{"type":"process_started","process":{"pid":1100,"started":1700000000000},"image":{"text":"C:\\Users\\user\\apps\\tweaker.exe"},"command_line":"tweaker.exe --apply"}}
+{"at":1700000000200,"kind":{"type":"file_facts","facts":{"path":{"text":"C:\\Users\\user\\apps\\tweaker.exe"},"sha256":"1111111111111111111111111111111111111111111111111111111111111111","signature":"unsigned","from_internet":false,"hidden":false}}}
+{"at":1700000001000,"kind":{"type":"defender_state","enabled":false,"replaced_by_other":false,"suspects":[{"pid":1100,"started":1700000000000}]}}
+{"at":1700000001500,"kind":{"type":"process_ended","process":{"pid":1100,"started":1700000000000}}}

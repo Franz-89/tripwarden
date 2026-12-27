@@ -81,13 +81,13 @@ pub struct ProcessKey { pub pid: u32, pub started: Timestamp }
 pub struct WinPath { pub text: String, pub lossy: bool }
 pub struct Sha256(pub [u8; 32]);                     // hex in JSON
 pub struct Event { pub at: Timestamp, pub kind: EventKind }
-pub enum Change { Added, Removed }
+pub enum Change { Added, Removed, Present }          // Present: found by an inventory
 pub enum EventKind {
     ProcessStarted { process: ProcessKey, parent: Option<ProcessKey>, image: Option<WinPath>, command_line: Option<String> },
     ProcessEnded { process: ProcessKey },
     ScriptBlock { process: Option<ProcessKey>, text: String, truncated: bool },
     DefenderDetection { threat: String, target: Option<String> },
-    DefenderState { enabled: bool, replaced_by_other: Option<bool> },
+    DefenderState { enabled: bool, replaced_by_other: Option<bool>, suspects: Vec<ProcessKey> },
     DefenderExclusion { change: Change, kind: ExclusionKind, value: String, suspects: Vec<ProcessKey> },
     Autostart { change: Change, entry: AutostartEntry, suspects: Vec<ProcessKey> },
     FileFacts { facts: FileFacts },
@@ -107,8 +107,9 @@ pub struct FileAnalysis { pub sha256: Sha256, pub outcome: AnalysisOutcome, pub 
 pub enum Weight { Weak, Medium, Strong }
 pub enum Level { Info, Review, High }                // ordered
 pub enum Subject { Process(ProcessKey), File(WinPath), Exclusion { kind: ExclusionKind, value: String }, Autostart(AutostartEntry), Defender }
-pub struct Clue { pub rule: RuleId, pub weight: Weight, pub at: Timestamp, pub subject: Subject }
-pub struct Finding { pub id: u64, pub level: Level, pub clues: Vec<Clue>, pub actions: Vec<Action> }
+pub struct Clue { pub rule: RuleId, pub weight: Weight, pub at: Timestamp, pub subject: Subject, pub detail: Option<String> }
+pub struct Program { pub process: ProcessKey, pub parent: Option<ProcessKey>, pub image: Option<WinPath>, pub command_line: Option<String>, pub facts: Option<FileFacts> }
+pub struct Finding { pub id: u64, pub level: Level, pub clues: Vec<Clue>, pub programs: Vec<Program>, pub actions: Vec<Action> }
 pub enum Action { TerminateProcess(ProcessKey), Quarantine { path: WinPath, sha256: Sha256 }, RemoveAutostart(AutostartEntry), RemoveExclusion { kind: ExclusionKind, value: String }, EnableDefender }
 pub enum IgnoreScope { File { path: WinPath, sha256: Sha256 }, Folder(WinPath) }
 pub struct IgnoreEntry { pub rule: RuleId, pub scope: IgnoreScope }
@@ -119,10 +120,10 @@ pub trait Engine { fn observe(&mut self, event: &Event) -> Vec<Finding>; }   // 
 
 `RuleId` ha una variante per riga della tabella nella sezione 7 del progetto, in JSON con trattini: `defender-weakened`, `defender-narrow-exclusion`, `known-malware`, `system-name-imitation`, `document-spawns-interpreter`, `autostart-hidden-interpreter`, `abused-windows-tool`, `autostart-unsigned`, `suspicious-powershell`, `yara-match`, `unsigned-unusual-folder`, `recurring-detection`.
 
-- [ ] Test: ogni variante di `EventKind` sopravvive a JSON e ritorno; un campo assente diventa `None`; `Level::Info < Review < High`; stesso PID con ora di avvio diversa dà `ProcessKey` diversi; `WinPath::from_wide` con un surrogato isolato ha `lossy == true`; `Sha256` rifiuta un esadecimale di lunghezza errata.
-- [ ] Implementare i tipi, con `WinPath::from_wide(&[u16])`, `file_name()`, `starts_with_folder(&str)` senza distinzione tra maiuscole e minuscole e con `\` su ogni sistema.
-- [ ] Correggere i tipi con quanto emerso dal compito 1 e convertire `record` a `Event`.
-- [ ] Verifica su Windows, poi `cargo check -p tripwarden-core --target aarch64-apple-darwin`. Commit.
+- [x] Test: ogni variante di `EventKind` sopravvive a JSON e ritorno; un campo assente diventa `None`; `Level::Info < Review < High`; stesso PID con ora di avvio diversa dà `ProcessKey` diversi; `WinPath::from_wide` con un surrogato isolato ha `lossy == true`; `Sha256` rifiuta un esadecimale di lunghezza errata.
+- [x] Implementare i tipi, con `WinPath::from_wide(&[u16])`, `file_name()`, `starts_with_folder(&str)` senza distinzione tra maiuscole e minuscole e con `\` su ogni sistema.
+- [x] Correggere i tipi con quanto emerso dal compito 1 e convertire `record` a `Event`.
+- [x] Verifica su Windows, poi `cargo check -p tripwarden-core --target aarch64-apple-darwin`. Commit.
 
 ## Compito 4: registrazione e riesecuzione
 
@@ -140,11 +141,11 @@ pub fn replay(engine: &mut dyn Engine, events: impl Iterator<Item = Result<Event
 pub fn check(findings: &[Finding], expected: &Expected) -> Result<(), Mismatch>;
 ```
 
-- [ ] Test: versione 2 rifiutata con messaggio che cita le due versioni; riga corrotta segnalata con il suo numero; file vuoto rifiutato; `check` elenca regole mancanti e inattese.
-- [ ] Implementare lettura, scrittura, `replay` e il programma `tripwarden-replay <file>`, che per ora usa un motore senza regole e stampa il riepilogo degli eventi.
-- [ ] Scrivere a mano gli scenari della sezione 11: uno per ogni regola media o forte, i quattro aggiuntivi e i cinque che non devono dare notifiche. Utente `user`, domini `.invalid`, comandi inerti.
-- [ ] Test `every_scenario_is_readable`: ogni cartella ha i due file, eventi in ordine di tempo, e nessun testo contiene percorsi `C:\Users\` diversi da `C:\Users\user`.
-- [ ] Verifica che Defender non segnali la cartella `scenarios`. Commit.
+- [x] Test: versione 2 rifiutata con messaggio che cita le due versioni; riga corrotta segnalata con il suo numero; file vuoto rifiutato; `check` elenca regole mancanti e inattese.
+- [x] Implementare lettura, scrittura, `replay` e il programma `tripwarden-replay <file>`, che per ora usa un motore senza regole e stampa il riepilogo degli eventi.
+- [x] Scrivere a mano gli scenari della sezione 11: uno per ogni regola media o forte, i quattro aggiuntivi e i cinque che non devono dare notifiche. Utente `user`, domini `.invalid`, comandi inerti.
+- [x] Test `every_scenario_is_readable`: ogni cartella ha i due file, eventi in ordine di tempo, e nessun testo contiene percorsi `C:\Users\` diversi da `C:\Users\user`.
+- [x] Verifica che Defender non segnali la cartella `scenarios`. Commit.
 
 ## Compito 5: CI e consegna al Mac
 

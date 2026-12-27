@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    paths:
+      - 'crates/**'
+      - 'xtask/**'
+      - 'scenarios/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.cargo/**'
+      - '.config/**'
+      - '.github/workflows/ci.yml'
+      - '!**/*.md'
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ !contains(fromJSON('["refs/heads/main","refs/heads/master","refs/heads/develop"]'), github.ref) }}
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Format, lint, test, build
+    runs-on: windows-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      checks: write
+    steps:
+      - uses: actions/checkout@v7
+
+      # Reads rust-toolchain.toml, caches the cargo build and registers problem
+      # matchers so rustc, clippy and rustfmt messages become file:line annotations.
+      - id: install
+        uses: actions-rust-lang/setup-rust-toolchain@v2
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+
+      - name: Format
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: cargo clippy --workspace --all-targets --quiet -- -D warnings
+
+      - name: Tests
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: cargo nextest run --workspace --profile ci
+
+      - name: Test annotations
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        uses: mikepenz/action-junit-report@v6
+        with:
+          report_paths: target/nextest/ci/junit.xml
+          annotate_only: true
+          require_tests: true
+
+      - name: Release build
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: cargo build --release --workspace --quiet

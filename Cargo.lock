@@ -358,10 +358,26 @@ dependencies = [
 name = "tripwarden"
 version = "0.1.0"
 dependencies = [
- "serde",
- "serde_json",
+ "tripwarden-core",
  "tripwarden-win",
  "windows-sys",
+]
+
+[[package]]
+name = "tripwarden-core"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "tripwarden-replay"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tripwarden-core",
 ]
 
 [[package]]
@@ -370,6 +386,7 @@ version = "0.1.0"
 dependencies = [
  "ferrisetw",
  "sha2",
+ "tripwarden-core",
  "windows-sys",
 ]
 

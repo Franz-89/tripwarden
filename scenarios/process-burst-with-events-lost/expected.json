@@ -1,0 +1,5 @@
+{
+  "max_level": null,
+  "rules": [],
+  "note": "Lost events during a benign process burst are reported in status rather than as a threat finding."
+}

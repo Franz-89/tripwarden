@@ -1,0 +1,5 @@
+{
+  "max_level": null,
+  "rules": [],
+  "note": "Both the installer in Downloads and its Program Files autostart target have valid trusted signatures, so no section 7 rule fires."
+}

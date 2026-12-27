@@ -1,0 +1,5 @@
+{"tripwarden_events":1}
+{"at":1700000000000,"kind":{"type":"process_started","process":{"pid":3500,"started":1700000000000},"image":{"text":"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"},"command_line":"powershell.exe -NoProfile -Command \"# placeholder for project exclusion\""}}
+{"at":1700000000100,"kind":{"type":"file_facts","facts":{"path":{"text":"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"},"sha256":"d500000000000000000000000000000000000000000000000000000000000001","signature":"microsoft","from_internet":false,"hidden":false}}}
+{"at":1700000000800,"kind":{"type":"defender_exclusion","change":"added","kind":"path","value":"C:\\Users\\user\\projects\\demo\\target","suspects":[{"pid":3500,"started":1700000000000}]}}
+{"at":1700000001200,"kind":{"type":"process_ended","process":{"pid":3500,"started":1700000000000}}}

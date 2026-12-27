@@ -1,10 +1,12 @@
-// The join and path mapping are pure code, so their tests also run on other systems.
+// The join, path mapping, and process table are pure code, so their tests also run on other systems.
 #[cfg(any(windows, test))]
 mod device_path;
 #[cfg(any(windows, test))]
 mod event;
 #[cfg(any(windows, test))]
 mod join;
+#[cfg(any(windows, test))]
+pub mod process_table;
 
 #[cfg(windows)]
 pub mod file_facts;
@@ -12,6 +14,8 @@ pub mod file_facts;
 pub mod process_trace;
 
 #[cfg(windows)]
-pub use file_facts::{RawFileFacts, file_facts};
+pub use file_facts::{RawFileFacts, RawSignature, file_facts, map_signature, to_file_facts};
+#[cfg(windows)]
+pub use process_table::{ProcessTable, snapshot_processes};
 #[cfg(windows)]
 pub use process_trace::{ProcessTrace, RawEvent, RawProcess, TraceError, TraceStats};

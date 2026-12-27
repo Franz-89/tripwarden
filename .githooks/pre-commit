@@ -1,0 +1,21 @@
+#!/bin/sh
+# Refuses a commit whose staged Rust is not formatted. It checks what is staged, not the
+# working tree, and never edits or stages files.
+# Enable once per clone with: git config core.hooksPath .githooks
+
+PATH="$HOME/.cargo/bin:$PATH"
+git diff --cached --name-only --diff-filter=ACMR -z -- '*.rs' |
+    xargs -0 sh -c '
+        status=0
+        for file do
+            # On standard input rustfmt exits 0 on a difference and only prints it.
+            diff=$(git show ":0:$file" | rustfmt --edition 2024 --check) && [ -z "$diff" ] || {
+                echo "pre-commit: not formatted as staged: $file" >&2
+                status=1
+            }
+        done
+        exit $status
+    ' sh || {
+    echo "pre-commit: commit refused. Run cargo fmt --all, stage the changes and commit again." >&2
+    exit 1
+}

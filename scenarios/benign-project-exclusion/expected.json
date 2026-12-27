@@ -1,0 +1,5 @@
+{
+  "max_level": "info",
+  "rules": ["defender-narrow-exclusion"],
+  "note": "Section 7 scores a narrow single-folder exclusion as a weak clue (defender-narrow-exclusion), which stays at Info in history with no notification."
+}

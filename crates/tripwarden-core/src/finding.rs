@@ -1,0 +1,165 @@
+//! Rule identifiers, clue weights, findings, and the rules engine trait.
+
+use serde::{Deserialize, Serialize};
+
+use crate::action::Action;
+use crate::event::{AutostartEntry, Event, ExclusionKind, ProcessKey, Timestamp, WinPath};
+use crate::file::FileFacts;
+
+/// Strength of a single detection clue (`Weak < Medium < Strong`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Weight {
+    Weak,
+    Medium,
+    Strong,
+}
+
+/// Risk level of a finding, ordered `Info < Review < High`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Level {
+    Info,
+    Review,
+    High,
+}
+
+/// Stable kebab-case identifier for each detection rule in Tripwarden.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RuleId {
+    DefenderWeakened,
+    DefenderNarrowExclusion,
+    KnownMalware,
+    SystemNameImitation,
+    DocumentSpawnsInterpreter,
+    AutostartHiddenInterpreter,
+    AbusedWindowsTool,
+    AutostartUnsigned,
+    SuspiciousPowershell,
+    YaraMatch,
+    UnsignedUnusualFolder,
+    RecurringDetection,
+}
+
+/// Tagged entity that a [`Clue`] concerns.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Subject {
+    Process(ProcessKey),
+    File(WinPath),
+    Exclusion { kind: ExclusionKind, value: String },
+    Autostart(AutostartEntry),
+    Defender,
+}
+
+/// One rule firing produced from an observed event; `detail` is the name given by the source
+/// (Defender threat, hash-list family or YARA rule), `None` when the source gives no name.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Clue {
+    pub rule: RuleId,
+    pub weight: Weight,
+    pub at: Timestamp,
+    pub subject: Subject,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// A process named by a clue, so that a finding can be explained without the event log; every
+/// `None` field means that fact is unknown.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Program {
+    pub process: ProcessKey,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<ProcessKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<WinPath>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_line: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facts: Option<FileFacts>,
+}
+
+/// Correlated clues and proposed remediation actions; updated findings reuse the same `id`.
+/// `programs` holds every process named by a clue (empty when none is) and empty `actions` means
+/// nothing is proposed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Finding {
+    pub id: u64,
+    pub level: Level,
+    pub clues: Vec<Clue>,
+    #[serde(default)]
+    pub programs: Vec<Program>,
+    pub actions: Vec<Action>,
+}
+
+/// Stateful rules and correlation engine; returns new or updated findings (same `id` on update).
+pub trait Engine {
+    fn observe(&mut self, event: &Event) -> Vec<Finding>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event::AutostartKind;
+
+    #[test]
+    fn levels_are_ordered_and_rule_ids_use_kebab_case() {
+        assert!(Level::Info < Level::Review && Level::Review < Level::High);
+        let cases = [
+            (RuleId::DefenderWeakened, "\"defender-weakened\""),
+            (
+                RuleId::DefenderNarrowExclusion,
+                "\"defender-narrow-exclusion\"",
+            ),
+            (RuleId::KnownMalware, "\"known-malware\""),
+            (RuleId::SystemNameImitation, "\"system-name-imitation\""),
+            (
+                RuleId::DocumentSpawnsInterpreter,
+                "\"document-spawns-interpreter\"",
+            ),
+            (
+                RuleId::AutostartHiddenInterpreter,
+                "\"autostart-hidden-interpreter\"",
+            ),
+            (RuleId::AbusedWindowsTool, "\"abused-windows-tool\""),
+            (RuleId::AutostartUnsigned, "\"autostart-unsigned\""),
+            (RuleId::SuspiciousPowershell, "\"suspicious-powershell\""),
+            (RuleId::YaraMatch, "\"yara-match\""),
+            (RuleId::UnsignedUnusualFolder, "\"unsigned-unusual-folder\""),
+            (RuleId::RecurringDetection, "\"recurring-detection\""),
+        ];
+        for (rule, json) in cases {
+            assert_eq!(serde_json::to_string(&rule).unwrap(), json);
+            assert_eq!(serde_json::from_str::<RuleId>(json).unwrap(), rule);
+        }
+    }
+
+    #[test]
+    fn subject_variants_round_trip() {
+        let subjects = [
+            Subject::Process(ProcessKey {
+                pid: 9,
+                started: Timestamp(1_700_000_000_000),
+            }),
+            Subject::File(WinPath::new(r"C:\Users\user\a.exe")),
+            Subject::Exclusion {
+                kind: ExclusionKind::Path,
+                value: r"C:\".into(),
+            },
+            Subject::Autostart(AutostartEntry {
+                kind: AutostartKind::Service,
+                location: r"HKLM\Services\Demo".into(),
+                name: "Demo".into(),
+                command: r"C:\Users\user\a.exe".into(),
+                target: None,
+            }),
+            Subject::Defender,
+        ];
+        for subject in subjects {
+            let back: Subject =
+                serde_json::from_str(&serde_json::to_string(&subject).unwrap()).unwrap();
+            assert_eq!(back, subject);
+        }
+    }
+}

@@ -1,0 +1,4 @@
+{"tripwarden_events":1}
+{"at":1700000000000,"kind":{"type":"defender_detection","threat":"Trojan:Win32/SimulatedTest!example","target":"C:\\Users\\user\\AppData\\Local\\Temp\\drop1.exe"}}
+{"at":1700432000000,"kind":{"type":"defender_detection","threat":"Trojan:Win32/SimulatedTest!example","target":"C:\\Users\\user\\AppData\\Local\\Temp\\drop2.exe"}}
+{"at":1701036800000,"kind":{"type":"defender_detection","threat":"Trojan:Win32/SimulatedTest!example","target":"C:\\Users\\user\\AppData\\Local\\Temp\\drop3.exe"}}

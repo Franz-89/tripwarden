@@ -1,0 +1,5 @@
+{
+  "max_level": "high",
+  "rules": ["autostart-hidden-interpreter"],
+  "note": "An inventory finds the entry after the fact: no suspect process, same risk."
+}

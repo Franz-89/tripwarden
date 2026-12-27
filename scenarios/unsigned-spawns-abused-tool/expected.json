@@ -1,0 +1,5 @@
+{
+  "max_level": "high",
+  "rules": ["unsigned-unusual-folder", "abused-windows-tool"],
+  "note": "An unsigned binary in Downloads (weak) spawning RegAsm.exe (medium) combines two correlated clues into a high-risk finding per section 7."
+}

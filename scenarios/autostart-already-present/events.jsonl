@@ -1,0 +1,3 @@
+{"tripwarden_events":1}
+{"at":1700000000000,"kind":{"type":"autostart","change":"present","entry":{"kind":"scheduled_task","location":"\\UserTasks","name":"SyncHelper","command":"powershell.exe -WindowStyle Hidden -EncodedCommand <encoded>","target":{"text":"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"}}}}
+{"at":1700000000200,"kind":{"type":"file_facts","facts":{"path":{"text":"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"},"sha256":"d700000000000000000000000000000000000000000000000000000000000001","signature":"microsoft","from_internet":false,"hidden":false}}}

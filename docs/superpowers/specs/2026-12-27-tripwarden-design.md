@@ -105,7 +105,7 @@ Un gruppo parte dal programma sconosciuto più in alto nella catena e non risale
 |---|---|---|
 | Informazione | Un indizio debole | Solo nella cronologia |
 | Da controllare | Più indizi deboli o uno medio | Icona cambiata, nessuna notifica |
-| Rischio alto | Un indizio forte o una combinazione | Notifica |
+| Rischio alto | Un indizio forte, oppure uno medio insieme a un'altra regola | Notifica |
 
 | Regola | Peso |
 |---|---|

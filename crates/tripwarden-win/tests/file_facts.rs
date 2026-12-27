@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use sha2::{Digest, Sha256};
-use tripwarden_win::{RawFileFacts, file_facts};
+use tripwarden_win::{RawFileFacts, RawSignature, file_facts};
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, SetFileAttributesW,
 };
@@ -65,8 +65,7 @@ fn facts_of_missing_file_are_unknown() {
         facts,
         RawFileFacts {
             sha256: None,
-            signed: None,
-            signer: None,
+            signature: None,
             from_internet: None,
             hidden: None,
         }
@@ -78,15 +77,10 @@ fn facts_of_system_binary() {
     let path = Path::new(r"C:\Windows\System32\notepad.exe");
     let facts = file_facts(path);
 
-    assert_eq!(
-        facts.signed,
-        Some(true),
-        "notepad.exe should be catalog-signed"
-    );
     assert!(
-        facts.signer.as_deref().is_some_and(|s| !s.is_empty()),
-        "expected non-empty signer for notepad.exe, got {:?}",
-        facts.signer
+        matches!(&facts.signature, Some(RawSignature::Valid { signer: Some(s) }) if !s.is_empty()),
+        "notepad.exe should be catalog-signed with a named signer, got {:?}",
+        facts.signature
     );
     assert!(facts.sha256.is_some(), "expected SHA-256 for notepad.exe");
     assert_eq!(facts.from_internet, Some(false));
@@ -107,8 +101,7 @@ fn facts_of_unsigned_file_motw_and_hidden() {
     let expected_hash: [u8; 32] = Sha256::digest(payload).into();
     let facts = file_facts(&file_path);
     assert_eq!(facts.sha256, Some(expected_hash));
-    assert_eq!(facts.signed, Some(false));
-    assert_eq!(facts.signer, None);
+    assert_eq!(facts.signature, Some(RawSignature::Absent));
     assert_eq!(facts.from_internet, Some(false));
     assert_eq!(facts.hidden, Some(false));
 

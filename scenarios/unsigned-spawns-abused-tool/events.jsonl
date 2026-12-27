@@ -1,0 +1,7 @@
+{"tripwarden_events":1}
+{"at":1700000000000,"kind":{"type":"process_started","process":{"pid":2200,"started":1700000000000},"image":{"text":"C:\\Users\\user\\Downloads\\loader.exe"},"command_line":"loader.exe"}}
+{"at":1700000000200,"kind":{"type":"file_facts","facts":{"path":{"text":"C:\\Users\\user\\Downloads\\loader.exe"},"sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","signature":"unsigned","from_internet":true,"hidden":false}}}
+{"at":1700000001000,"kind":{"type":"process_started","process":{"pid":2201,"started":1700000001000},"parent":{"pid":2200,"started":1700000000000},"image":{"text":"C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\RegAsm.exe"},"command_line":"RegAsm.exe C:\\Users\\user\\Downloads\\helper.dll"}}
+{"at":1700000001100,"kind":{"type":"file_facts","facts":{"path":{"text":"C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\RegAsm.exe"},"sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbc","signature":"microsoft","from_internet":false,"hidden":false}}}
+{"at":1700000001500,"kind":{"type":"process_ended","process":{"pid":2201,"started":1700000001000}}}
+{"at":1700000001600,"kind":{"type":"process_ended","process":{"pid":2200,"started":1700000000000}}}

@@ -1,0 +1,8 @@
+{"tripwarden_events":1}
+{"at":1700000000000,"kind":{"type":"process_started","process":{"pid":3200,"started":1700000000000},"image":{"text":"C:\\Windows\\explorer.exe"},"command_line":"explorer.exe"}}
+{"at":1700000000050,"kind":{"type":"file_facts","facts":{"path":{"text":"C:\\Windows\\explorer.exe"},"sha256":"d200000000000000000000000000000000000000000000000000000000000001","signature":"microsoft","from_internet":false,"hidden":false}}}
+{"at":1700000000300,"kind":{"type":"process_started","process":{"pid":3201,"started":1700000000300},"parent":{"pid":3200,"started":1700000000000},"image":{"text":"C:\\Users\\user\\Downloads\\ExampleAppSetup.exe"},"command_line":"ExampleAppSetup.exe"}}
+{"at":1700000000500,"kind":{"type":"file_facts","facts":{"path":{"text":"C:\\Users\\user\\Downloads\\ExampleAppSetup.exe"},"sha256":"d200000000000000000000000000000000000000000000000000000000000002","signature":{"trusted":{"signer":"Example Software Ltd"}},"from_internet":true,"hidden":false}}}
+{"at":1700000002000,"kind":{"type":"autostart","change":"added","entry":{"kind":"run_key","location":"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run","name":"ExampleApp","command":"\"C:\\Program Files\\ExampleApp\\updater.exe\"","target":{"text":"C:\\Program Files\\ExampleApp\\updater.exe"}},"suspects":[{"pid":3201,"started":1700000000300}]}}
+{"at":1700000002100,"kind":{"type":"file_facts","facts":{"path":{"text":"C:\\Program Files\\ExampleApp\\updater.exe"},"sha256":"d200000000000000000000000000000000000000000000000000000000000003","signature":{"trusted":{"signer":"Example Software Ltd"}},"from_internet":false,"hidden":false}}}
+{"at":1700000003000,"kind":{"type":"process_ended","process":{"pid":3201,"started":1700000000300}}}

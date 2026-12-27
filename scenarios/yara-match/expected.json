@@ -1,0 +1,4 @@
+{
+  "max_level": "review",
+  "rules": ["yara-match"]
+}

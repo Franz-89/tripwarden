@@ -1,0 +1,42 @@
+# The crates that do not depend on Windows (default-members in Cargo.toml).
+name: Portable crates on macOS
+
+on:
+  push:
+    paths:
+      - 'crates/**'
+      - '!crates/tripwarden/**'
+      - '!crates/tripwarden-win/**'
+      - '!crates/tripwarden-ui/**'
+      - 'scenarios/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.config/**'
+      - '.github/workflows/portable-macos.yml'
+      - '!**/*.md'
+  workflow_dispatch:
+
+concurrency:
+  group: portable-macos-${{ github.ref }}
+  cancel-in-progress: ${{ !contains(fromJSON('["refs/heads/main","refs/heads/master","refs/heads/develop"]'), github.ref) }}
+
+permissions:
+  contents: read
+
+jobs:
+  portable-macos:
+    name: Portable tests (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+
+      - name: Tests
+        run: cargo nextest run

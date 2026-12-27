@@ -1,0 +1,171 @@
+//! File digest, signature, static facts, and analysis types.
+
+use std::fmt;
+use std::str::FromStr;
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+
+use crate::event::WinPath;
+use crate::finding::Weight;
+
+/// A 32-byte SHA-256 digest, serialized as 64 lowercase hex characters in JSON.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Sha256(pub [u8; 32]);
+
+/// Error returned when a [`Sha256`] hex string has the wrong length or non-hex characters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sha256ParseError;
+
+impl fmt::Display for Sha256ParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("expected 64 hexadecimal characters for SHA-256")
+    }
+}
+
+impl std::error::Error for Sha256ParseError {}
+
+impl fmt::Display for Sha256 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut buf = [0u8; 64];
+        for (i, &byte) in self.0.iter().enumerate() {
+            buf[i * 2] = HEX[(byte >> 4) as usize];
+            buf[i * 2 + 1] = HEX[(byte & 0x0f) as usize];
+        }
+        f.write_str(std::str::from_utf8(&buf).unwrap_or_default())
+    }
+}
+
+impl FromStr for Sha256 {
+    type Err = Sha256ParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let bytes = s.as_bytes();
+        if bytes.len() != 64 {
+            return Err(Sha256ParseError);
+        }
+        let mut out = [0u8; 32];
+        for (slot, pair) in out.iter_mut().zip(bytes.as_chunks::<2>().0) {
+            let hi = hex_nibble(pair[0]).ok_or(Sha256ParseError)?;
+            let lo = hex_nibble(pair[1]).ok_or(Sha256ParseError)?;
+            *slot = (hi << 4) | lo;
+        }
+        Ok(Self(out))
+    }
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+impl Serialize for Sha256 {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for Sha256 {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(de::Error::custom)
+    }
+}
+
+/// Authenticode or catalog signature verdict for a file.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Signature {
+    Microsoft,
+    Trusted { signer: String },
+    Invalid,
+    Unsigned,
+}
+
+/// Static facts gathered for a file; any `None` field means unknown (e.g. unreadable or vanished).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FileFacts {
+    pub path: WinPath,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<Sha256>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<Signature>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_internet: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden: Option<bool>,
+}
+
+/// Origin of a known-malware match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MalwareSource {
+    Defender,
+    HashList,
+}
+
+/// Known-malware identification; `name` is `None` if the source reported no family name.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct KnownMalware {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub source: MalwareSource,
+}
+
+/// One YARA rule hit from file analysis (weight at most `Weight::Medium`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct YaraMatch {
+    pub rule: String,
+    pub weight: Weight,
+}
+
+/// Result of running the sandboxed analyzer; `NotAnalyzed` is never treated as clean.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum AnalysisOutcome {
+    Completed {
+        #[serde(default)]
+        yara: Vec<YaraMatch>,
+    },
+    NotAnalyzed {
+        reason: String,
+    },
+}
+
+/// Deeper analysis outcome for a file digest; `known` is `None` when not matched as known malware.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FileAnalysis {
+    pub sha256: Sha256,
+    pub outcome: AnalysisOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known: Option<KnownMalware>,
+}
+
+/// Known-malware hash lookup; returns `None` when `hash` is not present.
+pub trait HashLookup {
+    fn lookup(&self, hash: &Sha256) -> Option<KnownMalware>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sha256_round_trips_as_hex_and_rejects_bad_lengths() {
+        let hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let digest: Sha256 = serde_json::from_str(&format!("\"{hex}\"")).unwrap();
+        assert_eq!(
+            serde_json::to_string(&digest).unwrap(),
+            format!("\"{hex}\"")
+        );
+        assert_eq!(hex.to_ascii_uppercase().parse::<Sha256>().unwrap(), digest);
+        assert!(serde_json::from_str::<Sha256>("\"abcd\"").is_err());
+        assert!(serde_json::from_str::<Sha256>(&format!("\"{hex}00\"")).is_err());
+        assert!(serde_json::from_str::<Sha256>(&format!("\"{}\"", "g".repeat(64))).is_err());
+    }
+}

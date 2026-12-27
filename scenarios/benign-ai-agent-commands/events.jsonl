@@ -1,0 +1,12 @@
+{"tripwarden_events":1}
+{"at":1700000000000,"kind":{"type":"process_started","process":{"pid":3400,"started":1700000000000},"image":{"text":"C:\\Users\\user\\AppData\\Local\\Programs\\ai-cli\\agent.exe"},"command_line":"agent.exe"}}
+{"at":1700000000100,"kind":{"type":"file_facts","facts":{"path":{"text":"C:\\Users\\user\\AppData\\Local\\Programs\\ai-cli\\agent.exe"},"sha256":"d400000000000000000000000000000000000000000000000000000000000001","signature":{"trusted":{"signer":"Example AI Tools Inc"}},"from_internet":false,"hidden":false}}}
+{"at":1700000000500,"kind":{"type":"process_started","process":{"pid":3401,"started":1700000000500},"parent":{"pid":3400,"started":1700000000000},"image":{"text":"C:\\Program Files\\Git\\cmd\\git.exe"},"command_line":"git.exe status"}}
+{"at":1700000000550,"kind":{"type":"file_facts","facts":{"path":{"text":"C:\\Program Files\\Git\\cmd\\git.exe"},"sha256":"d400000000000000000000000000000000000000000000000000000000000002","signature":{"trusted":{"signer":"Git for Windows"}},"from_internet":false,"hidden":false}}}
+{"at":1700000000800,"kind":{"type":"process_ended","process":{"pid":3401,"started":1700000000500}}}
+{"at":1700000001000,"kind":{"type":"process_started","process":{"pid":3402,"started":1700000001000},"parent":{"pid":3400,"started":1700000000000},"image":{"text":"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"},"command_line":"powershell.exe -NoProfile -Command \"Get-Date\""}}
+{"at":1700000001050,"kind":{"type":"file_facts","facts":{"path":{"text":"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"},"sha256":"d400000000000000000000000000000000000000000000000000000000000003","signature":"microsoft","from_internet":false,"hidden":false}}}
+{"at":1700000001300,"kind":{"type":"process_ended","process":{"pid":3402,"started":1700000001000}}}
+{"at":1700000001500,"kind":{"type":"process_started","process":{"pid":3403,"started":1700000001500},"parent":{"pid":3400,"started":1700000000000},"image":{"text":"C:\\Users\\user\\AppData\\Local\\Temp\\unit-probe.exe"},"command_line":"unit-probe.exe --self-check"}}
+{"at":1700000001550,"kind":{"type":"file_facts","facts":{"path":{"text":"C:\\Users\\user\\AppData\\Local\\Temp\\unit-probe.exe"},"sha256":"d400000000000000000000000000000000000000000000000000000000000004","signature":"unsigned","from_internet":false,"hidden":false}}}
+{"at":1700000001900,"kind":{"type":"process_ended","process":{"pid":3403,"started":1700000001500}}}

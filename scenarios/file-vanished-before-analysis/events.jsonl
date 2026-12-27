@@ -1,0 +1,4 @@
+{"tripwarden_events":1}
+{"at":1700000000000,"kind":{"type":"process_started","process":{"pid":2300,"started":1700000000000},"image":{"text":"C:\\Users\\user\\AppData\\Local\\Temp\\ephemeral.exe"},"command_line":"ephemeral.exe"}}
+{"at":1700000000025,"kind":{"type":"process_ended","process":{"pid":2300,"started":1700000000000}}}
+{"at":1700000000150,"kind":{"type":"file_facts","facts":{"path":{"text":"C:\\Users\\user\\AppData\\Local\\Temp\\ephemeral.exe"}}}}

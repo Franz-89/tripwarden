@@ -1,0 +1,5 @@
+{"tripwarden_events":1}
+{"at":1700000000000,"kind":{"type":"process_started","process":{"pid":3600,"started":1700000000000},"image":{"text":"C:\\Users\\user\\Downloads\\OtherAntivirusSetup.exe"},"command_line":"OtherAntivirusSetup.exe"}}
+{"at":1700000000200,"kind":{"type":"file_facts","facts":{"path":{"text":"C:\\Users\\user\\Downloads\\OtherAntivirusSetup.exe"},"sha256":"d600000000000000000000000000000000000000000000000000000000000001","signature":{"trusted":{"signer":"Example Security Ltd"}},"from_internet":true,"hidden":false}}}
+{"at":1700000002000,"kind":{"type":"defender_state","enabled":false,"replaced_by_other":true,"suspects":[{"pid":3600,"started":1700000000000}]}}
+{"at":1700000002500,"kind":{"type":"process_ended","process":{"pid":3600,"started":1700000000000}}}
