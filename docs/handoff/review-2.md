@@ -27,6 +27,13 @@ Per l'agente Claude sul Mac. Tutte le parti consegnate sono state compilate e pr
 
 1. `higher_limits_do_not_raise_the_largest_content` fallisce su Windows con il PC carico: legge 64 MB entro il limite `idle` di 200 ms usato dai test. Usare 30 secondi in quel test. Il programma è corretto.
 
+## Regole: nuova PR `rules-encoded-powershell`
+
+La parte A è unita e funziona sugli eventi reali. L'[osservazione](../observation.md) ha trovato un falso allarme.
+
+1. `suspicious-powershell` è **debole** quando c'è solo `-EncodedCommand`, senza finestra nascosta, e il padre ha firma `Trusted`: vedi le [regole](../rules.md). Con padre `Microsoft`, non firmato o sconosciuto resta media, perché i comandi incollati dall'utente partono da `explorer`. Se `ScriptBlock` mostra che scarica ed esegue, l'indizio è medio in ogni caso. Aggiungere uno scenario per ognuno dei tre casi: qui è permesso toccare `scenarios/`.
+2. La spiegazione di `suspicious-powershell` e `abused-windows-tool` non dice **chi** ha avviato il comando. Aggiungere il nome del programma padre quando è noto.
+
 ## Punti scartati
 
 | Osservazione | Motivo |

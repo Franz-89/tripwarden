@@ -27,11 +27,11 @@
 
 Dipende da: PR 5 e parte E del Mac.
 
-- [ ] Provare e unire le PR corrette delle parti A, B e D.
+- [x] Provare e unire le PR corrette delle parti A, B e D.
 - [ ] Ciclo del servizio: eventi, motore, archivio. Coda limitata; una perdita è un evento.
 - [ ] Alla partenza: inventario precedente dall'archivio, ultimo `id`, elementi ignorati.
 - [ ] Conservare i fatti sui file tra un avvio e l'altro, con le stesse verifiche di identità della memoria attuale.
-- [ ] Eventi veri di questo PC attraverso il motore per 30 minuti, senza installare nulla: contare le segnalazioni per livello e regola, esaminare ogni falso allarme.
+- [x] Eventi veri di questo PC attraverso il motore per 30 minuti, senza installare nulla: [osservazione](../observation.md).
 
 ## Compito 2: analisi dei file
 
