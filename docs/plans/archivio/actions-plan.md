@@ -20,22 +20,23 @@
 
 **Azioni vietate**
 - *File:* servono fatti con la stessa impronta e una firma nota e diversa da `Microsoft`. Se due fatti sullo stesso file si contraddicono, vale il più prudente; anche un fatto senza impronta conta contro, mai a favore.
-- *File di un sospettato:* rifiutato se la segnalazione lo conosce solo tramite programmi `suspected`, cioè nessun indizio né `files` lo cita.
+- *File di un sospettato:* rifiutato se quel contenuto è legato alla segnalazione solo tramite programmi `suspected`. Lo sciolgono `files` o un programma non sospettato con la stessa impronta (un fatto senza impronta non conta), oppure un indizio che nomina il percorso, perché gli indizi non hanno impronta.
 - *Percorso:* dentro `Windows`, `lossy`, oppure scritto in un modo che potrebbe indicare `Windows` senza dirlo: `..`, barre doppie o rovesciate, prefissi `\\?\` e `\\.\`, condivisioni amministrative, punti o spazi finali, flussi (`:`), caratteri jolly o di controllo. In pratica passa solo un percorso assoluto semplice, su un disco o su una condivisione di rete ordinaria. I nomi corti come `NOME~1` sono accettati: `Windows` è già abbastanza breve da non averne uno, e rifiutarli permetterebbe a un programma di evitare la quarantena chiamandosi `a~1.exe`.
-- *Processi:* 0 e 4; quelli critici in `Windows`, o con nome critico e percorso ambiguo o `lossy`; quelli di cui non si conosce il programma, perché non si può escludere che siano critici; quelli solo sospettati.
+- *Processi:* 0 e 4; quelli critici in `Windows` e, con lo stesso criterio, i componenti che avviano o servono i programmi dell'utente (`explorer`, `dwm`, `conhost` e simili, motivo `SystemComponent`); questi nomi con percorso ambiguo o `lossy`; quelli di cui non si conosce il programma, perché non si può escludere che siano critici; quelli solo sospettati.
 - La cartella `Windows` arriva da chi chiama. Se manca, è la radice di un disco o non è un percorso assoluto semplice su un disco, il piano è rifiutato.
 
 **Esecuzione**
-- `record` riceve ogni passo prima e dopo. Se fallisce prima, il passo non si esegue. Se fallisce dopo, il passo è fatto: l'esito lo segnala e contiene i dati per annullare, che altrimenti andrebbero persi.
+- Per ogni passo: `System::prepare` legge i dati per annullare senza modificare nulla, `record` registra l'inizio con quei dati, l'azione viene eseguita, `record` registra l'esito. Se `prepare` fallisce il passo non si esegue e l'errore è l'esito. Se l'inizio non si può registrare, il passo non si esegue.
 - La cronologia passata a `undo` e `resume` è quella di una sola esecuzione: i numeri dei passi ripartono da zero a ogni piano.
-- Dati per annullare troppo grandi per l'archivio (oltre 1 MB): è `record` a fallire dopo il passo. L'esito dice che il passo non è registrato e conserva i dati; nella cronologia resta iniziato, quindi `resume` lo elenca. Chi implementa `System` deve rifiutare l'azione prima di eseguirla se i dati non ci starebbero.
+- Dati per annullare oltre il limite dell'archivio (1 MB): la registrazione dell'inizio fallisce, quindi il passo non si esegue.
+- Un'azione che restituisce un errore deve aver lasciato il sistema com'era.
 - `AlreadyGone` conta come riuscito nell'esecuzione. Nell'annullamento è un errore: ciò che si voleva ripristinare non c'è più.
 
 **Annullamento**
 - Parte dalla cronologia, in ordine inverso, per tutti i passi o solo per quelli indicati.
-- Un annullamento riuscito non si ripete; uno fallito si può ritentare.
-- Un passo rimasto a metà non si annulla da solo: `resume` lo elenca, chi conosce il sistema ne verifica lo stato e registra l'esito.
-- Cronologia danneggiata, lettura prudente: inizio mancante ma esito presente, il passo si può annullare; dati ripetuti, valgono i primi; un annullamento riuscito resta tale; due azioni diverse con lo stesso numero, il passo è `Damaged` e non si tocca.
+- Un annullamento registrato come riuscito non si ripete; uno fallito o senza esito registrato si può ritentare.
+- Un passo rimasto a metà si può annullare: `System::undo` deve accettare anche una modifica mai avvenuta o già annullata. `resume` lo elenca finché non ha un esito o non è stato annullato.
+- Cronologia danneggiata, lettura prudente: senza l'inizio non ci sono dati e non si ripristina nulla; più inizi, valgono i primi dati; un annullamento riuscito resta tale; due azioni diverse con lo stesso numero, il passo è `Damaged` e non si tocca.
 - `UndoReport::succeeded` accetta i passi saltati perché già annullati o senza nulla da ripristinare.
 
 ## Passo 1: piano e controlli
