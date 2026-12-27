@@ -378,6 +378,20 @@ fn an_unreadable_timing_file_counts_as_never() {
     }
 }
 
+/// The record is one number: a file that grew past that is not read whole, nor believed.
+#[test]
+fn only_the_beginning_of_the_timing_file_is_read() {
+    let folder = Folder::new();
+    let content = format!("{:>65}", START + HOUR);
+    fs::write(folder.path().join("malware-update.txt"), content).unwrap();
+    installed(run(
+        &mut Updater::new(folder.path().into()),
+        START,
+        None,
+        &mut site([list(3)]),
+    ));
+}
+
 #[test]
 fn does_not_download_if_the_time_cannot_be_recorded() {
     let folder = Folder::new();

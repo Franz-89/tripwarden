@@ -13,7 +13,7 @@
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -31,6 +31,8 @@ const MAX_WAIT: i64 = 48 * HOUR;
 /// File holding the time of the next permitted download, and the name it is written under first.
 const SCHEDULE: &str = "malware-update.txt";
 const SCHEDULE_PROVISIONAL: &str = "malware-update.tmp";
+/// Far more than a number of milliseconds takes.
+const MAX_SCHEDULE_BYTES: u64 = 64;
 
 /// The user's key for the download site.
 #[derive(Clone, PartialEq, Eq)]
@@ -329,7 +331,16 @@ impl Updater {
 
     /// The recorded time of the next permitted download. A missing or damaged record is none.
     fn scheduled(&self) -> Option<i64> {
-        let text = fs::read_to_string(self.folder.join(SCHEDULE)).ok()?;
+        let mut text = String::new();
+        // One byte more than the limit tells a record that is too long from one that just fits.
+        File::open(self.folder.join(SCHEDULE))
+            .ok()?
+            .take(MAX_SCHEDULE_BYTES + 1)
+            .read_to_string(&mut text)
+            .ok()?;
+        if text.len() as u64 > MAX_SCHEDULE_BYTES {
+            return None;
+        }
         text.trim().parse().ok()
     }
 
