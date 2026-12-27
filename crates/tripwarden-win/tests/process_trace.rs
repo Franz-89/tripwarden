@@ -85,6 +85,37 @@ fn sees_short_lived_process() {
         with_cmd_line >= 49,
         "expected command line in at least 49 of 50 processes, got {with_cmd_line}"
     );
+
+    let with_image = matching
+        .iter()
+        .filter(|p| {
+            p.image
+                .as_deref()
+                .is_some_and(|path| path.to_ascii_lowercase().ends_with(r"\cmd.exe"))
+        })
+        .count();
+    assert!(
+        with_image >= 49,
+        "expected the image path in at least 49 of 50 processes, got {with_image}"
+    );
+}
+
+#[test]
+#[ignore = "needs administrator rights"]
+fn failing_to_start_the_second_session_stops_the_first() {
+    // The longest name ferrisetw accepts is 200 characters: the derived one does not fit.
+    let session = format!(
+        "{:x<196}",
+        format!("tripwarden-test-{}-", std::process::id())
+    );
+
+    assert!(ProcessTrace::start(&session, |_| {}).is_err());
+
+    let running = ferrisetw::trace::query_running_trace_names().expect("list sessions");
+    assert!(
+        !running.iter().any(|name| name.to_string_lossy() == session),
+        "the first session was left running"
+    );
 }
 
 #[test]
