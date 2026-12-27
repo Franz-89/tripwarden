@@ -8,7 +8,7 @@
 
 **Tecnologie:** Rust 1.100 (edizione 2024), `ferrisetw` 1.2, `windows-sys` 0.101, `serde` e `serde_json` 1, cargo-nextest, GitHub Actions.
 
-**Progetto:** [documento approvato](../superpowers/specs/2026-12-27-tripwarden-design.md)
+**Progetto:** [documento approvato](../../superpowers/specs/2026-12-27-tripwarden-design.md)
 
 ## Vincoli globali
 
@@ -151,9 +151,9 @@ pub fn check(findings: &[Finding], expected: &Expected) -> Result<(), Mismatch>;
 
 **File:** creare `.github/workflows/{ci.yml,portable-macos.yml}`, `.githooks/pre-commit`, `docs/handoff/second-agent.md`; modificare `README.md`.
 
-- [ ] CI Windows: formato, clippy, nextest, build. CI macOS: solo i crate comuni, quando cambiano. Azioni e versioni come in `unhoard`.
-- [ ] `default-members` limitato ai crate comuni, così `cargo test` funziona sul Mac senza opzioni.
-- [ ] Documento per il secondo agente: cosa leggere, le parti A (`rules`), B (`intel`), C (`scan`) e D (`explain`, con la richiesta all'AI come ultimo passo), casi obbligatori presi dal progetto, confini, modo di lavorare, consegna. Deve bastare da solo, con il repository.
-- [ ] Un subagente che non conosce il progetto legge il documento e riferisce che cosa gli manca per iniziare; correggere.
-- [ ] Push, CI verde su entrambi i sistemi. Commit.
-- [ ] Spostare questo piano in `docs/plans/archivio/` e dare all'utente il messaggio da passare al Mac.
+- [x] CI Windows: formato, clippy, nextest, build. CI macOS: solo i crate comuni, quando cambiano. Azioni e versioni come in `unhoard`.
+- [x] `default-members` limitato ai crate comuni, così `cargo test` funziona sul Mac senza opzioni.
+- [x] Documento per il secondo agente: cosa leggere, le parti A (`rules`), B (`intel`), C (`scan`) e D (`explain`, con la richiesta all'AI come ultimo passo), casi obbligatori presi dal progetto, confini, modo di lavorare, consegna. Deve bastare da solo, con il repository.
+- [x] Un subagente che non conosce il progetto legge il documento e riferisce che cosa gli manca per iniziare; correggere.
+- [x] Push, CI verde su entrambi i sistemi. Commit.
+- [x] Spostare questo piano in `docs/plans/archivio/` e dare all'utente il messaggio da passare al Mac.

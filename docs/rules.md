@@ -35,6 +35,8 @@ I confronti ignorano maiuscole e minuscole. `Windows`, `Program Files`, `Users` 
 | `unsigned-unusual-folder` | Si avvia un programma non firmato da una cartella insolita |
 | `recurring-detection` | Terzo `DefenderDetection` con la stessa `threat` in 30 giorni |
 
+Per `document-spawns-interpreter` e `abused-windows-tool` il soggetto dell'indizio è il figlio. Anche il padre diretto è citato: sta in `programs` con `suspected: false`.
+
 **Esclusione ampia:**
 - *Percorso:* la radice di un disco; `Users`, `Windows`, `System32`, `ProgramData`, `Program Files`; la cartella di un utente e, al suo interno, `AppData`, `Local`, `Roaming`, `Temp`, `Downloads`, `Desktop`, `Documents`; oppure un percorso con un carattere jolly in una delle prime tre cartelle. Un `\*` finale si ignora. Le sottocartelle di queste sono limitate.
 - *Estensione:* `exe`, `dll`, `sys`, `scr`, `com`, `bat`, `cmd`, `ps1`, `vbs`, `vbe`, `js`, `jse`, `wsf`, `hta`, `msi`, `lnk`, `jar`, con o senza punto.
@@ -44,10 +46,10 @@ I confronti ignorano maiuscole e minuscole. `Windows`, `Program Files`, `Users` 
 
 1. Un indizio su un processo appartiene al gruppo del suo **capostipite**: si risale di padre in padre finché il padre è sconosciuto o è un separatore.
 2. **Separatori:** `explorer`, `services`, `svchost`, `taskhostw`, `wininit`, `winlogon`, `userinit`, `sihost`, `RuntimeBroker`, `WmiPrvSE`, `WindowsTerminal`, `OpenConsole`, `conhost`, `Code`, `devenv`, `idea64`, `phpstorm64`, `webstorm64`, `pycharm64`, `rustrover64`, `claude`, `codex`, `ChatGPT`, `agy`. Valgono solo con firma `Microsoft` o `Trusted`, o se stanno in `Windows`: un falso `explorer.exe` non separa nulla. Chi crea il motore può aggiungerne altri, per percorso completo.
-3. Una shell (`cmd`, `powershell`, `pwsh`, `bash`) è un separatore solo se il suo padre è un separatore o è sconosciuto: è il terminale dell'utente. Se l'ha avviata un altro programma, fa parte della catena.
+3. Una shell (`cmd`, `powershell`, `pwsh`, `bash`) è un separatore solo se il suo padre è un separatore o è sconosciuto: è il terminale dell'utente. Se l'ha avviata un altro programma, o se ha un indizio proprio, fa parte della catena: un PowerShell nascosto resta unito a ciò che lancia.
 4. Un indizio entra nel gruppo se dista al massimo 10 minuti dall'ultimo indizio del gruppo. Altrimenti ne inizia uno nuovo.
-5. **File:** un avvio automatico si unisce, senza limite di tempo, al gruppo dei processi con lo stesso percorso. Non uniscono mai i file firmati Microsoft o in `Windows`, altrimenti tutto ciò che usa PowerShell finirebbe insieme.
-6. **Sospetti:** un solo processo in `suspects` unisce l'indizio al suo gruppo. Con più sospetti l'indizio resta da solo. In entrambi i casi compaiono in `programs` con `suspected: true`, salvo che siano citati anche da un altro indizio.
+5. **File:** un avvio automatico si unisce, senza limite di tempo, al gruppo dei processi con lo stesso percorso. Non uniscono mai i file firmati Microsoft o in `Windows`, altrimenti tutto ciò che usa PowerShell finirebbe insieme. Il legame nasce solo quando la firma è nota.
+6. **Sospetti:** un solo processo in `suspects` unisce l'indizio al suo gruppo. Con più sospetti, o se l'unico è un separatore, l'indizio resta da solo. In entrambi i casi compaiono in `programs` con `suspected: true`, salvo che siano citati anche da un altro indizio.
 7. Se un legame unisce due gruppi già segnalati, resta l'`id` più basso e l'altro va in `supersedes`.
 
 `Change::Present` fa scattare le regole, ma l'indizio si unisce ad altri solo tramite il file.
@@ -57,7 +59,7 @@ I confronti ignorano maiuscole e minuscole. `Windows`, `Program Files`, `Users` 
 - Processi terminati e indizi: dimenticati dopo 10 minuti, se il gruppo non ha prodotto segnalazioni.
 - Fatti sui file: gli ultimi 20.000 percorsi. Il servizio li reinvia almeno ogni ora per i programmi che si avviano, e sempre per i file degli avvii automatici.
 - Avvii automatici: 10.000. Rilevamenti di Defender: 30 giorni; all'avvio il servizio reinvia lo storico.
-- Segnalazioni: aggiornabili per 24 ore dall'ultimo indizio.
+- Segnalazioni: aggiornabili per 24 ore dall'ultimo indizio. Se più tardi un indizio si collega allo stesso avvio automatico, nasce una segnalazione nuova con entrambi gli indizi e la vecchia va in `supersedes`.
 
 ## Azioni proposte
 
