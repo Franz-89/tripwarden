@@ -1131,3 +1131,19 @@ fn a_path_with_dot_dot_is_never_inside_windows_or_program_files() {
     b.yara(escaping, Weight::Medium);
     assert_eq!(b.rules(), [YaraMatch]);
 }
+
+// ------------------------------------------------------------------------- another antivirus
+
+#[test]
+fn another_antivirus_taking_over_withdraws_enabling_defender() {
+    let mut b = Bench::new();
+    b.defender(false, false);
+    let id = b.only().id;
+    b.defender(false, true);
+    assert_eq!(b.only().id, id);
+    assert!(b.actions().is_empty(), "{:#?}", b.actions());
+    // Should it leave again, Defender off is news once more.
+    b.defender(false, false);
+    assert_eq!(b.only().id, id);
+    assert_eq!(b.actions(), [Action::EnableDefender]);
+}

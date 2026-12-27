@@ -494,7 +494,8 @@ impl RulesEngine {
         replaced_by_other: Option<bool>,
         suspects: &[ProcessKey],
     ) {
-        if enabled {
+        // With another antivirus registered, Defender being off is how Windows should be.
+        if enabled || replaced_by_other == Some(true) {
             self.setting_removed(&Setting::DefenderOff);
         } else if replaced_by_other == Some(false) {
             let mut entry = Entry::new(RuleId::DefenderWeakened, at, Subject::Defender);
