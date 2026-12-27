@@ -43,7 +43,7 @@ Tipi, lettura e scrittura su `Read` e `Write` qualsiasi. La named pipe e il cont
 
 **Decisioni prese**
 - Un messaggio: lunghezza su 4 byte little endian, poi JSON. Massimo 1 MB per una richiesta, 8 MB per una risposta. Il primo scambio dichiara la versione.
-- `trait`, non stringhe: ogni richiesta dichiara `needs_administrator()`, e il compilatore obbliga a deciderlo per ogni richiesta nuova.
+- Le richieste sono un `enum`, non stringhe: ognuna dichiara `needs_administrator()` con un `match` senza caso generico, e il compilatore obbliga a deciderlo per ogni richiesta nuova.
 
 | Richiesta | Amministratore |
 |---|---|
