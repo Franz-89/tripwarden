@@ -1,0 +1,373 @@
+//! The one structure that the service runs.
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::path::PathBuf;
+
+use tripwarden_actions::plan;
+use tripwarden_core::{Engine, Event, EventKind, FileAnalysis, Finding, Level, Timestamp, WinPath};
+use tripwarden_protocol::{News, Part, Settings, Status};
+use tripwarden_rules::{Config, RulesEngine, SystemFolders};
+use tripwarden_store::{Error, Inventory, Problem, State};
+
+use crate::analysis::Analyses;
+use crate::archive::Archive;
+use crate::findings::Findings;
+use crate::inventory;
+use crate::notify::Notifier;
+
+/// How the service behaves until the user changes it.
+const DEFAULTS: Settings = Settings {
+    observe_only: true,
+    full_script_logging: false,
+    hash_lists: false,
+    yara_rules: true,
+};
+
+/// In the order in which the status lists them.
+const PARTS: [Part; 5] = [
+    Part::Collector,
+    Part::Analyzer,
+    Part::HashLists,
+    Part::YaraRules,
+    Part::Store,
+];
+
+/// What the core must know about the PC.
+#[derive(Debug, Clone)]
+pub struct CoreConfig {
+    /// The folder of the store: it must exist, and only the service may write in it.
+    pub dir: PathBuf,
+    pub folders: SystemFolders,
+    /// Programs that never join the programs they start, in addition to the built-in ones.
+    pub separators: Vec<WinPath>,
+}
+
+/// Why the core cannot work at all. A store that cannot be read is not among the reasons:
+/// protection goes on without it, and the status says so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenError {
+    /// Without the Windows folder, system files could not be told apart.
+    InvalidWindowsFolder,
+}
+
+impl fmt::Display for OpenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidWindowsFolder => {
+                f.write_str("the Windows folder must be an absolute folder on a drive")
+            }
+        }
+    }
+}
+
+impl std::error::Error for OpenError {}
+
+/// Something to be done outside the core.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Output {
+    /// For every subscriber.
+    News(News),
+    /// Show a notification: the finding is new, or has risen to this level. Never for `Info`.
+    Notify {
+        finding: u64,
+        level: Level,
+        /// Other findings of this level held back since the last notification.
+        more: u32,
+    },
+    /// Analyse a file and give the result to [`Core::analyzed`], also when it could not be
+    /// analysed: the next file is asked for only then.
+    Analyze { path: WinPath },
+    /// Apply these settings.
+    SettingsChanged(Settings),
+}
+
+/// How a full check of the PC is going.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckProgress {
+    /// It started, or went on.
+    Running { done: u32, total: u32 },
+    /// Everything was read.
+    Complete,
+    /// It ended before reading everything.
+    Stopped,
+}
+
+/// Joins rules, store and messages. It has no clock, thread or network of its own: the time
+/// comes from the caller, and what must be done outside is returned as a list of [`Output`].
+pub struct Core {
+    pub(crate) engine: RulesEngine,
+    pub(crate) archive: Archive,
+    pub(crate) findings: Findings,
+    pub(crate) inventory: inventory::Inventory,
+    pub(crate) notifier: Notifier,
+    pub(crate) analyses: Analyses,
+    settings: Settings,
+    /// Parts that the caller says have failed.
+    failed: Vec<Part>,
+    lost: u64,
+    /// Of the lost events, those that the reading under way makes up for.
+    lost_before: u64,
+    /// The check under way.
+    check: Option<(u32, u32)>,
+    /// The status last told.
+    told: Status,
+}
+
+impl Core {
+    pub fn open(config: CoreConfig, now: Timestamp) -> Result<(Self, Vec<Output>), OpenError> {
+        // The folder is used for the first action, when it is too late to find it wrong.
+        let nothing = Finding {
+            id: 0,
+            level: Level::Info,
+            clues: Vec::new(),
+            programs: Vec::new(),
+            files: Vec::new(),
+            actions: Vec::new(),
+            supersedes: Vec::new(),
+        };
+        plan(&nothing, &[], &config.folders.windows)
+            .map_err(|_| OpenError::InvalidWindowsFolder)?;
+
+        let archive = Archive::open(config.dir, now);
+        let engine = RulesEngine::new(Config {
+            folders: config.folders,
+            separators: config.separators,
+            ignored: Vec::new(),
+            first_id: archive.first_id(),
+        });
+        let mut core = Self {
+            engine,
+            archive,
+            findings: Findings::default(),
+            inventory: inventory::Inventory::default(),
+            notifier: Notifier::default(),
+            analyses: Analyses::default(),
+            settings: DEFAULTS,
+            failed: Vec::new(),
+            lost: 0,
+            lost_before: 0,
+            check: None,
+            told: Status {
+                protecting: true,
+                check_running: false,
+                open_review: 0,
+                open_high: 0,
+                lost_events: 0,
+                failed_parts: Vec::new(),
+                settings: DEFAULTS,
+            },
+        };
+        core.load();
+        core.told = core.status();
+        let outputs = vec![Output::SettingsChanged(core.settings)];
+        Ok((core, outputs))
+    }
+
+    /// Takes from the store what earlier runs left.
+    fn load(&mut self) {
+        let Some(store) = self.archive.store() else {
+            return;
+        };
+        for entry in store.findings(None, usize::MAX) {
+            let earlier = entry.id < self.archive.first_id();
+            if !earlier || entry.state == State::Superseded || self.findings.has(entry.id) {
+                continue;
+            }
+            // A damaged one stays in the store and is compared with nothing.
+            if let Ok(Some(stored)) = store.finding(entry.id) {
+                self.findings
+                    .add_earlier(&stored.finding, entry.state, entry.changed);
+            }
+        }
+        let ignored = store.ignored().iter().map(|item| item.entry.clone());
+        self.engine.set_ignored(ignored.collect());
+        self.inventory.load(store.inventory().unwrap_or_default());
+    }
+
+    /// The autostart entries and exclusions known so far, for a collector that can tell by
+    /// itself what changed since. `None` until everything has been listed once.
+    pub fn inventory(&self) -> Option<Inventory> {
+        self.inventory.content()
+    }
+
+    /// The collector has declared everything that exists when it started. Until then an
+    /// interruption leaves no inventory: a partial one would make the rest look added later.
+    pub fn inventory_read(&mut self) {
+        self.inventory.is_whole();
+    }
+
+    /// Takes an event of the collector.
+    pub fn observe(&mut self, event: &Event, now: Timestamp) -> Vec<Output> {
+        let mut out = Vec::new();
+        match &event.kind {
+            EventKind::FileAnalysis { analysis } => {
+                self.take_analysis(event.at, analysis.clone(), now, &mut out);
+            }
+            EventKind::EventsLost { count } => {
+                self.lost = self.lost.saturating_add(*count);
+                self.apply(event, now, &mut out);
+            }
+            _ => {
+                let translated = self.inventory.observe(event);
+                self.apply(translated.as_ref().unwrap_or(event), now, &mut out);
+            }
+        }
+        self.ask_for_analysis(now, &mut out);
+        out
+    }
+
+    /// Takes the result of an analysis, asked for with [`Output::Analyze`] or not.
+    pub fn analyzed(&mut self, analysis: FileAnalysis, now: Timestamp) -> Vec<Output> {
+        let mut out = Vec::new();
+        self.take_analysis(now, analysis, now, &mut out);
+        self.ask_for_analysis(now, &mut out);
+        out
+    }
+
+    fn take_analysis(
+        &mut self,
+        at: Timestamp,
+        analysis: FileAnalysis,
+        now: Timestamp,
+        out: &mut Vec<Output>,
+    ) {
+        let copies = self.analyses.answer(&analysis);
+        for analysis in std::iter::once(analysis).chain(copies) {
+            let kind = EventKind::FileAnalysis { analysis };
+            self.apply(&Event { at, kind }, now, out);
+        }
+    }
+
+    /// Gives an event to the rules, then the results already known for the files they found.
+    fn apply(&mut self, event: &Event, now: Timestamp, out: &mut Vec<Output>) {
+        let mut results: VecDeque<FileAnalysis> = VecDeque::new();
+        for finding in self.engine.observe(event) {
+            results.extend(self.accept(finding, now, out));
+        }
+        // Every place of a content gets its result once, so this ends.
+        while let Some(analysis) = results.pop_front() {
+            let kind = EventKind::FileAnalysis { analysis };
+            for finding in self.engine.observe(&Event { at: event.at, kind }) {
+                results.extend(self.accept(finding, now, out));
+            }
+        }
+    }
+
+    fn ask_for_analysis(&mut self, now: Timestamp, out: &mut Vec<Output>) {
+        if let Some(path) = self.analyses.next(now) {
+            out.push(Output::Analyze { path });
+        }
+    }
+
+    /// A part of the service stopped working, or works again.
+    pub fn part_failed(&mut self, part: Part, failed: bool) -> Vec<Output> {
+        self.failed.retain(|&other| other != part);
+        if failed {
+            self.failed.push(part);
+        }
+        if part == Part::Analyzer {
+            self.analyses.stopped = failed;
+        }
+        let mut out = Vec::new();
+        self.tell_status(&mut out);
+        out
+    }
+
+    /// Events were lost before they could be observed.
+    pub fn lost(&mut self, events: u64) -> Vec<Output> {
+        self.lost = self.lost.saturating_add(events);
+        Vec::new()
+    }
+
+    /// Follows a full check of the PC.
+    pub fn check(&mut self, progress: CheckProgress) -> Vec<Output> {
+        let mut out = Vec::new();
+        match progress {
+            CheckProgress::Running { done, total } => {
+                if self.check.is_none() {
+                    self.lost_before = self.lost;
+                }
+                if self.check != Some((done, total)) {
+                    self.check = Some((done, total));
+                    out.push(Output::News(News::CheckProgress { done, total }));
+                }
+            }
+            CheckProgress::Complete => {
+                // What was lost while it read may be about what it had read already.
+                if self.check.take().is_some() {
+                    self.lost = self.lost.saturating_sub(self.lost_before);
+                }
+            }
+            CheckProgress::Stopped => self.check = None,
+        }
+        self.tell_status(&mut out);
+        out
+    }
+
+    /// What does not depend on events; to be called about once a second.
+    pub fn tick(&mut self, now: Timestamp) -> Vec<Output> {
+        let mut out = self.notifier.tick(now);
+        if self.archive.is_due(now) {
+            if self.archive.recover(now) {
+                self.load();
+                self.inventory.save_again();
+            }
+            self.save_waiting(now, &mut out);
+        }
+        if self.inventory.is_due(now) {
+            self.save_inventory(now);
+        }
+        self.archive.flush();
+        self.ask_for_analysis(now, &mut out);
+        self.tell_status(&mut out);
+        out
+    }
+
+    fn save_inventory(&mut self, now: Timestamp) {
+        if let Some(content) = self.inventory.content() {
+            let result = self.archive.save_inventory(content);
+            // Too large: it would fail in the same way until it changes.
+            let again = !matches!(result, Ok(()) | Err(Error::TooLarge));
+            self.inventory.saved(now, again);
+        }
+    }
+
+    /// Damage found in the store and repaired, for the log of the service.
+    pub fn take_problems(&mut self) -> Vec<Problem> {
+        self.archive.take_problems()
+    }
+
+    /// Saves what is still in memory; `false` when something could not be saved.
+    pub fn close(mut self, now: Timestamp) -> bool {
+        self.save_waiting(now, &mut Vec::new());
+        if self.inventory.is_unsaved() {
+            self.save_inventory(now);
+        }
+        self.archive.flush() && !self.archive.is_failing()
+    }
+
+    pub(crate) fn status(&self) -> Status {
+        let is_failed = |part: &Part| {
+            self.failed.contains(part) || (*part == Part::Store && self.archive.is_failing())
+        };
+        let (open_review, open_high) = self.findings.open();
+        Status {
+            protecting: !self.failed.contains(&Part::Collector),
+            check_running: self.check.is_some(),
+            open_review,
+            open_high,
+            lost_events: self.lost,
+            failed_parts: PARTS.into_iter().filter(is_failed).collect(),
+            settings: self.settings,
+        }
+    }
+
+    pub(crate) fn tell_status(&mut self, out: &mut Vec<Output>) {
+        let status = self.status();
+        if status != self.told {
+            self.told = status.clone();
+            out.push(Output::News(News::Status(status)));
+        }
+    }
+}
