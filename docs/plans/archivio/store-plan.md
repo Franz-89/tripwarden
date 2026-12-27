@@ -19,6 +19,7 @@
 - **Un'operazione, una riga:** dopo un'interruzione c'è tutta o non c'è. Gli effetti, come le segnalazioni sostituite, si ricavano rileggendo la riga.
 - **Lunghezza massima di una riga:** 8 MiB, controllata prima di allocare. Una segnalazione più grande dà errore.
 - **Apertura:** vale la generazione più alta con la riga `complete`; se nessuna l'ha, la più bassa, perché quella successiva era ancora in preparazione. Una generazione superata si elimina; se il sistema non lo permette, si riprova alla prossima apertura.
+- **Riscrittura interrotta:** se il file scelto ha la riga `complete` e nessuna riga rovinata, un file più alto senza `complete` si elimina, anche rovinato. Fa eccezione quello usato dopo l'istantanea (righe con numeri diversi tra loro, o cronologia che il file scelto non ha): ha perso la riga `complete` dopo, e si conserva come `.damaged`.
 - **Riga finale incompleta:** si toglie troncando il file, e si segnala. I contatori avanzati si riscrivono subito. **Riga rovinata altrove:** si salta e si segnala.
 - **File senza nemmeno una riga leggibile**, più lungo di un'intestazione interrotta: non si tronca, diventa `.damaged` e si parte da un file nuovo.
 - **Riparazione:** il nuovo segno sui contatori si scrive sopra la riga incompleta prima di tagliare il resto, così un disco pieno non fa perdere l'avanzamento.
@@ -39,7 +40,7 @@
 - Stati: aperta, risolta, ignorata, sostituita. Una segnalazione aggiornata dal motore dopo la chiusura torna aperta, salvo che sia ignorata e non abbia più azioni.
 - Limiti: 2.000 segnalazioni. Quando serve posto si toglie la più vecchia chiusa; se sono tutte aperte, errore. Le chiuse da più di 90 giorni si tolgono alla riscrittura e all'apertura.
 - Le segnalazioni che ne sostituiscono altre danno un numero di revisione anche a quelle sostituite.
-- Cronologia: ogni voce indica esecuzione, passo, segnalazione, azione, ora ed evento. Le voci con dati per annullare non ancora usati non si tolgono mai; le altre dopo 90 giorni. Limite di 10.000 passi, oltre il quale è errore: si rifiuta solo l'inizio di un passo nuovo, mai un esito. Al massimo 32 voci per passo prima di rifiutare un altro annullamento.
+- Cronologia: ogni voce indica esecuzione, passo, segnalazione, azione, ora ed evento. I dati per annullare si registrano all'inizio del passo, prima di cambiare qualcosa: il passo è annullabile da subito, anche se rimasto a metà, e smette con `AlreadyGone`, con un fallimento o con un annullamento riuscito. Se un passo si riavvia valgono i primi dati. I passi annullabili non si tolgono mai; gli altri dopo 90 giorni. Dati troppo grandi fanno rifiutare l'inizio. Limite di 10.000 passi, oltre il quale è errore: si rifiuta solo l'inizio di un passo nuovo, mai un esito. Al massimo 32 voci per passo prima di rifiutare un altro annullamento.
 - Al massimo 1.000 elementi ignorati.
 - Inventario: se ne conserva uno solo, l'ultimo.
 - L'ora arriva sempre da chi chiama.
