@@ -2,6 +2,28 @@
 
 Banco di prova: Windows 10 Pro 19045, 12 processori logici, SSD SATA, Microsoft Defender attivo. Le percentuali di CPU si riferiscono a **un** core logico. I comandi vanno eseguiti da amministratore.
 
+## Raccolta completa
+
+2026-12-27, commit 3046bd1, tutte le fonti attive, `record --facts`. Limiti: 1% di CPU, 60 MB, 2% di rallentamento. **Rispettati.**
+
+| 30 minuti con il PC in uso | Solo processi | Raccolta completa |
+|---|---:|---:|
+| Eventi ricevuti | 11.524 | 8.580 |
+| Persi | 0 | 0 |
+| CPU | 0,20% | 0,62% |
+| Memoria privata massima | 5,41 MB | 12,74 MB |
+
+| Compilazione, 5 coppie | Mediana | Minimo | Massimo |
+|---|---:|---:|---:|
+| Senza raccolta | 18,36 s | 18,00 s | 21,45 s |
+| Con raccolta | 18,65 s | 18,24 s | 18,95 s |
+
+- Rallentamento **+1,60%**. È il caso peggiore: la raccolta riparte a ogni compilazione e ripete ogni volta l'esame iniziale, circa 5 s di CPU.
+- In queste prove brevi risultano "persi" circa 150 eventi ciascuna. In una prova dedicata erano i file degli avvii automatici ancora in coda all'arresto; in 30 minuti sono zero. Qui la causa non è stata verificata di nuovo.
+- L'esame iniziale si eviterà conservando i risultati tra un avvio e l'altro del servizio.
+
+Le sezioni seguenti riguardano la prima versione, con i soli processi.
+
 ## Rallentamento delle compilazioni
 
 Limite: 2%. Risultato: **+0,18%**, inferiore alla variazione tra una compilazione e l'altra.
