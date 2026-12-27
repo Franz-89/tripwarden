@@ -1,5 +1,7 @@
 // Reading the inventory needs Windows; parsing and comparing run everywhere.
 #[cfg(windows)]
+mod access;
+#[cfg(windows)]
 pub mod actions;
 #[cfg(windows)]
 pub mod analyzer;
@@ -11,6 +13,8 @@ mod changes;
 pub mod defender;
 #[cfg(any(windows, test))]
 pub mod defender_scan;
+#[cfg(windows)]
+pub mod download;
 pub mod event_log;
 pub mod powershell;
 
@@ -43,6 +47,8 @@ pub mod pipe;
 pub mod process_trace;
 #[cfg(windows)]
 pub mod sandbox;
+#[cfg(windows)]
+pub mod secret_key;
 
 #[cfg(windows)]
 pub use changes::Baseline;

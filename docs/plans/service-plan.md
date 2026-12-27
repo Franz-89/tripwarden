@@ -39,7 +39,7 @@ Dipende da: parte I del Mac ([terzo giro](../handoff/third-round.md)).
 - [x] Il servizio apre il file e invia solo il contenuto. I file solo online non si scaricano.
 - [ ] Analisi solo con almeno un indizio medio o da `Controlla ora`, da un solo thread insieme a Defender: un altro avvio contemporaneo erediterebbe i canali dell'analizzatore.
 - [x] Defender su richiesta per lo stesso file, leggendo codice di uscita e testo.
-- [ ] Impronte: `Download` via HTTPS senza mai scrivere l'indirizzo nei messaggi. Chiave conservata solo per il sistema.
+- [x] Impronte: `Download` via HTTPS senza mai scrivere l'indirizzo nei messaggi. Chiave conservata solo per il sistema.
 - [x] Misurare memoria e tempi con le regole YARA Forge ([risultati](../bench.md)). Sul disco le regole restano solo compresse o cifrate, altrimenti Defender le scambia per malware.
 
 ## Compito 3: servizio e messaggi
@@ -62,7 +62,7 @@ Dipende da: parti G e H del Mac.
 - [x] Defender gestito da un'organizzazione: esito `Managed`.
 - [ ] Ogni azione, il suo annullamento e un arresto a metà provati nella macchina virtuale.
 - [ ] Nella macchina virtuale: servizi, attività pianificate, WMI e preferenze di Defender reali (test ignorati in `actions/tests/machine.rs`).
-- [ ] Limite di tempo per i servizi, le attività pianificate e i file che un altro programma trattiene: un'azione bloccata non deve fermare il servizio.
+- [ ] Azioni su un thread separato con un limite di tempo: servizi, attività pianificate o file che un altro programma trattiene non devono fermare il servizio. Finché una è bloccata, le altre sono rifiutate.
 
 Limiti noti: un file con più nomi (collegamenti fisici) non va in quarantena; cifratura e compressione NTFS non si conservano; un'attività o un servizio viene disattivato, mai eliminato.
 

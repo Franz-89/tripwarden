@@ -2210,6 +2210,7 @@ dependencies = [
  "sha2 0.11.3",
  "tripwarden-actions",
  "tripwarden-core",
+ "tripwarden-intel",
  "tripwarden-protocol",
  "tripwarden-quarantine",
  "windows-sys 0.101.0",

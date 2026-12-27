@@ -8,7 +8,6 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -23,19 +22,10 @@ use tripwarden_quarantine::{
 use windows_sys::Wdk::Storage::FileSystem::{FILE_CREATE, FILE_NON_DIRECTORY_FILE, FILE_OPEN};
 use windows_sys::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, ERROR_DISK_FULL, ERROR_FILE_CORRUPT, ERROR_FILE_EXISTS, GENERIC_ALL,
-    GENERIC_READ, GENERIC_WRITE, GetLastError, LocalFree,
-};
-use windows_sys::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
-    SE_FILE_OBJECT,
+    GENERIC_READ, GENERIC_WRITE, GetLastError,
 };
 use windows_sys::Win32::Security::Cryptography::{
     BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
-};
-use windows_sys::Win32::Security::{
-    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, GetAce, INHERIT_ONLY_ACE,
-    IsWellKnownSid, OWNER_SECURITY_INFORMATION, PSID, WinBuiltinAdministratorsSid,
-    WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD,
@@ -46,6 +36,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 use super::relative::{self, Folders, Missing, Open};
 use super::{Hook, Places, Stage, failure, file, win32};
+use crate::access::{self, Descriptor};
 use crate::file_facts::signature_of;
 use crate::winpath::{canonical, is_local, is_online_only, literal};
 
@@ -114,37 +105,6 @@ impl Folder {
     }
 }
 
-/// A security descriptor made from text, freed when dropped.
-struct Descriptor(*mut std::ffi::c_void);
-
-impl Descriptor {
-    fn new(sddl: &str) -> Result<Self, Failure> {
-        let sddl: Vec<u16> = sddl.encode_utf16().chain([0]).collect();
-        let mut descriptor = ptr::null_mut();
-        // SAFETY: a NUL-terminated string; `descriptor` receives memory freed on drop.
-        let converted = unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                sddl.as_ptr(),
-                SDDL_REVISION_1,
-                &mut descriptor,
-                ptr::null_mut(),
-            )
-        };
-        if converted == 0 {
-            // SAFETY: the error of the call above.
-            return Err(win32(unsafe { GetLastError() }));
-        }
-        Ok(Self(descriptor))
-    }
-}
-
-impl Drop for Descriptor {
-    fn drop(&mut self) {
-        // SAFETY: allocated by the conversion, freed once.
-        unsafe { LocalFree(self.0) };
-    }
-}
-
 /// Opens the quarantine folder, making it and the folder it is in first when `create`; `None`
 /// when it is not there.
 ///
@@ -157,14 +117,14 @@ fn folder(places: &Places, create: bool) -> Result<Option<Folder>, Failure> {
         return Err(Failure::Refused);
     }
     let text = canonical(&text);
-    let descriptor = Descriptor::new(FOLDER_SDDL)?;
+    let descriptor = Descriptor::new(FOLDER_SDDL).map_err(|error| failure(&error))?;
     let (parent, name) = text.rsplit_once('\\').ok_or(Failure::Refused)?;
     // Not directly in the root of a drive, which this program does not own.
     if parent.len() <= 2 {
         return Err(Failure::Refused);
     }
     let missing = match create {
-        true => Missing::MakeLast(descriptor.0.cast()),
+        true => Missing::MakeLast(descriptor.as_ptr().cast()),
         false => Missing::Fail,
     };
     let above = match relative::folders(parent, missing) {
@@ -178,10 +138,8 @@ fn folder(places: &Places, create: bool) -> Result<Option<Folder>, Failure> {
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(literal(parent))
         .map_err(|error| failure(&error))?;
-    if !trusted_folder(
-        &reading,
-        FILE_DELETE_CHILD | DELETE | WRITE_DAC | WRITE_OWNER | GENERIC_ALL,
-    )? {
+    let forbidden = FILE_DELETE_CHILD | DELETE | WRITE_DAC | WRITE_OWNER | GENERIC_ALL;
+    if !access::trusted(&reading, forbidden).map_err(|error| failure(&error))? {
         return Err(Failure::Refused);
     }
     let how = Open {
@@ -196,7 +154,7 @@ fn folder(places: &Places, create: bool) -> Result<Option<Folder>, Failure> {
             if !create {
                 return Ok(None);
             }
-            relative::create_folder_in(above.last(), name, &how, descriptor.0.cast())
+            relative::create_folder_in(above.last(), name, &how, descriptor.as_ptr().cast())
                 .or_else(|error| relative::open_in(above.last(), name, &how).map_err(|_| error))
                 .map_err(|error| failure(&error))?
         }
@@ -205,7 +163,7 @@ fn folder(places: &Places, create: bool) -> Result<Option<Folder>, Failure> {
     let attributes = file::information(&held)?.dwFileAttributes;
     if attributes & FILE_ATTRIBUTE_DIRECTORY == 0
         || attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
-        || !trusted_folder(&held, u32::MAX)?
+        || !access::trusted(&held, u32::MAX).map_err(|error| failure(&error))?
     {
         return Err(Failure::Refused);
     }
@@ -214,73 +172,6 @@ fn folder(places: &Places, create: bool) -> Result<Option<Folder>, Failure> {
         _above: above,
         held,
     }))
-}
-
-/// Whether the folder belongs to the system or to administrators and grants to others none of
-/// the rights in `forbidden`.
-fn trusted_folder(folder: &File, forbidden: u32) -> Result<bool, Failure> {
-    let mut owner: PSID = ptr::null_mut();
-    let mut dacl: *mut ACL = ptr::null_mut();
-    let mut descriptor = ptr::null_mut();
-    // SAFETY: the handle has `READ_CONTROL`; `owner` and `dacl` point into `descriptor`, freed
-    // once below.
-    let status = unsafe {
-        GetSecurityInfo(
-            folder.as_raw_handle(),
-            SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-            &mut owner,
-            ptr::null_mut(),
-            &mut dacl,
-            ptr::null_mut(),
-            &mut descriptor,
-        )
-    };
-    if status != 0 {
-        return Err(win32(status));
-    }
-    let trusted = |sid: PSID| {
-        // SAFETY: `sid` points to an identifier inside the descriptor.
-        unsafe {
-            IsWellKnownSid(sid, WinLocalSystemSid) != 0
-                || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0
-        }
-    };
-    // A missing list grants everything to everyone.
-    let mut safe = !owner.is_null() && trusted(owner) && !dacl.is_null();
-    if safe {
-        // SAFETY: the list is valid; each entry asked for is within its count.
-        unsafe {
-            for index in 0..u32::from((*dacl).AceCount) {
-                let mut ace = ptr::null_mut();
-                if GetAce(dacl, index, &mut ace) == 0 {
-                    safe = false;
-                    break;
-                }
-                // Allowing entries (0) must name a trusted account, denying ones (1) only take
-                // away; any other kind is not understood.
-                let header = ace.cast::<ACE_HEADER>();
-                safe = match (*header).AceType {
-                    0 => {
-                        let allowed = ace.cast::<ACCESS_ALLOWED_ACE>();
-                        // An entry only for what is made inside says nothing of the folder
-                        // itself, unless every right is forbidden.
-                        let inherited_only = u32::from((*header).AceFlags) & INHERIT_ONLY_ACE != 0;
-                        trusted((&raw mut (*allowed).SidStart).cast())
-                            || (forbidden != u32::MAX
-                                && (inherited_only || (*allowed).Mask & forbidden == 0))
-                    }
-                    kind => kind == 1,
-                };
-                if !safe {
-                    break;
-                }
-            }
-        }
-    }
-    // SAFETY: allocated by `GetSecurityInfo`, freed once.
-    unsafe { LocalFree(descriptor) };
-    Ok(safe)
 }
 
 /// A file that fails after a number of bytes, as a full disk does; outside tests there is no
