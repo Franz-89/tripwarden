@@ -131,13 +131,17 @@ pub fn file_facts(path: &Path) -> RawFileFacts {
         None
     };
 
+    let unread = RawFileFacts {
+        sha256: None,
+        signature: None,
+        from_internet,
+        hidden,
+    };
+    if file_attrs.is_some_and(crate::winpath::is_online_only) {
+        return unread;
+    }
     let Ok(mut file) = File::open(path) else {
-        return RawFileFacts {
-            sha256: None,
-            signature: None,
-            from_internet,
-            hidden,
-        };
+        return unread;
     };
 
     let sha256 = compute_sha256(&mut file);
@@ -159,6 +163,11 @@ pub(crate) fn file_stamp(path: &Path) -> Option<FileStamp> {
         .access_mode(FILE_READ_ATTRIBUTES)
         .open(path)
         .ok()?;
+    stamp_of(&file)
+}
+
+/// [`file_stamp`] of a file that is already open.
+pub(crate) fn stamp_of(file: &File) -> Option<FileStamp> {
     let meta = file.metadata().ok()?;
     let handle = file.as_raw_handle();
     let mut basic = FILE_BASIC_INFO::default();

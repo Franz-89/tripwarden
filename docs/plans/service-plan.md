@@ -35,9 +35,10 @@ Dipende da: PR 5 e parte E del Mac.
 
 ## Compito 2: analisi dei file
 
-- [ ] Avviare `tripwarden-scan` con privilegi minimi, senza rete, 300 MB di memoria e chiusura insieme al servizio.
-- [ ] Il servizio apre il file e invia solo il contenuto. Analisi solo con almeno un indizio medio o da `Controlla ora`.
-- [ ] Defender su richiesta per lo stesso file, leggendo codice di uscita e testo.
+- [x] Avviare `tripwarden-scan` con privilegi minimi, senza rete, 300 MB di memoria e chiusura insieme al servizio.
+- [x] Il servizio apre il file e invia solo il contenuto. I file solo online non si scaricano.
+- [ ] Analisi solo con almeno un indizio medio o da `Controlla ora`, da un solo thread insieme a Defender: un altro avvio contemporaneo erediterebbe i canali dell'analizzatore.
+- [x] Defender su richiesta per lo stesso file, leggendo codice di uscita e testo.
 - [ ] Impronte: `Download` via HTTPS senza mai scrivere l'indirizzo nei messaggi. Chiave conservata solo per il sistema.
 - [ ] Misurare memoria e tempi con le regole YARA Forge. Il primo download richiede il consenso dell'utente.
 
@@ -45,7 +46,7 @@ Dipende da: PR 5 e parte E del Mac.
 
 Dipende da: parte F del Mac.
 
-- [ ] Installazione, avvio, arresto e disinstallazione da terminale. Cartella dei dati accessibile solo a sistema e amministratori.
+- [ ] Installazione, avvio, arresto e disinstallazione da terminale. Il file delle regole YARA deve essere leggibile dal contenitore (`sandbox::container_sid`). Provare l'analizzatore avviato dal sistema, nella macchina virtuale. Cartella dei dati accessibile solo a sistema e amministratori.
 - [ ] Named pipe: solo locale, ruolo letto dal token di chi si collega, numero di connessioni limitato, nessun'altra applicazione può crearla prima.
 - [ ] Comandi `tripwarden status` e `check`.
 - [ ] Richieste che cambiano qualcosa: piccolo processo con conferma di amministratore.

@@ -2058,6 +2058,8 @@ version = "0.1.0"
 dependencies = [
  "ferrisetw",
  "quick-xml",
+ "serde",
+ "serde_json",
  "sha2 0.11.3",
  "tripwarden-core",
  "windows-sys 0.101.0",

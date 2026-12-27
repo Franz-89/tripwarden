@@ -1,6 +1,9 @@
 //! One canonical form for the paths found on this PC, and whether looking at one would touch
 //! the network.
 
+#[cfg(windows)]
+use tripwarden_core::WinPath;
+
 /// Most links followed before a path is given up.
 #[cfg(any(windows, test))]
 const MAX_LINKS: usize = 32;
@@ -164,6 +167,68 @@ pub(crate) fn is_local(path: &str) -> bool {
         ))
     };
     stays_local(path, &remote, &link)
+}
+
+/// Whether a file with these attributes keeps its content elsewhere, as OneDrive does: reading it
+/// would download it.
+#[cfg(windows)]
+pub(crate) fn is_online_only(attributes: u32) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
+    };
+    let elsewhere = FILE_ATTRIBUTE_OFFLINE
+        | FILE_ATTRIBUTE_RECALL_ON_OPEN
+        | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+    attributes & elsewhere != 0
+}
+
+/// Opens the file at `path` to read its content, for the service: only a file on a disk of this
+/// PC, letter by letter, not through a symbolic link or other reparse point at its end, and
+/// shared so that no other program is disturbed.
+#[cfg(windows)]
+pub(crate) fn open_local_file(path: &WinPath) -> Result<std::fs::File, OpenError> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+    if path.lossy || path.text.contains(['\0', '/']) {
+        return Err(OpenError::NotAccepted("The path cannot be used as it is."));
+    }
+    let literal = literal(&path.text);
+    if !literal.to_str().is_some_and(is_local) {
+        return Err(OpenError::NotAccepted(
+            "The file is not on a disk of this PC.",
+        ));
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(literal)
+        .map_err(OpenError::System)?;
+    let attributes = file
+        .metadata()
+        .map_err(OpenError::System)?
+        .file_attributes();
+    if attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(OpenError::NotAccepted(
+            "It is a folder or a link, not a file.",
+        ));
+    }
+    if is_online_only(attributes) {
+        return Err(OpenError::NotAccepted(
+            "The content of the file is not on this PC.",
+        ));
+    }
+    Ok(file)
+}
+
+/// Why [`open_local_file`] gave no file.
+#[cfg(windows)]
+#[derive(Debug)]
+pub(crate) enum OpenError {
+    /// The service does not open such a path; the reason is a sentence.
+    NotAccepted(&'static str),
+    System(std::io::Error),
 }
 
 #[cfg(test)]
