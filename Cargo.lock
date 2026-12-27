@@ -2077,6 +2077,9 @@ name = "tripwarden"
 version = "0.1.0"
 dependencies = [
  "tripwarden-core",
+ "tripwarden-explain",
+ "tripwarden-replay",
+ "tripwarden-rules",
  "tripwarden-win",
  "windows-sys 0.101.0",
 ]
