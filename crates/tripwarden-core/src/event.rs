@@ -312,7 +312,8 @@ mod tests {
             },
             EventKind::FileAnalysis {
                 analysis: FileAnalysis {
-                    sha256: h,
+                    path: WinPath::new(r"C:\Users\user\sample.exe"),
+                    sha256: Some(h),
                     outcome: AnalysisOutcome::Completed {
                         yara: vec![YaraMatch {
                             rule: "r".into(),

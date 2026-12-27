@@ -1,5 +1,5 @@
 {"tripwarden_events":1}
 {"at":1700000000000,"kind":{"type":"process_started","process":{"pid":1900,"started":1700000000000},"image":{"text":"C:\\Users\\user\\apps\\packed.exe"},"command_line":"packed.exe"}}
 {"at":1700000000200,"kind":{"type":"file_facts","facts":{"path":{"text":"C:\\Users\\user\\apps\\packed.exe"},"sha256":"9999999999999999999999999999999999999999999999999999999999999999","signature":"unsigned","from_internet":false,"hidden":false}}}
-{"at":1700000001000,"kind":{"type":"file_analysis","analysis":{"sha256":"9999999999999999999999999999999999999999999999999999999999999999","outcome":{"status":"completed","yara":[{"rule":"simulated_suspicious_loader","weight":"medium"}]}}}}
+{"at":1700000001000,"kind":{"type":"file_analysis","analysis":{"path":{"text":"C:\\Users\\user\\apps\\packed.exe"},"sha256":"9999999999999999999999999999999999999999999999999999999999999999","outcome":{"status":"completed","yara":[{"rule":"simulated_suspicious_loader","weight":"medium"}]}}}}
 {"at":1700000001500,"kind":{"type":"process_ended","process":{"pid":1900,"started":1700000000000}}}

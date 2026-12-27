@@ -23,6 +23,8 @@ pub enum Action {
 pub enum IgnoreScope {
     File { path: WinPath, sha256: Sha256 },
     Folder(WinPath),
+    Autostart(AutostartEntry),
+    Exclusion { kind: ExclusionKind, value: String },
 }
 
 /// User-approved suppression of one [`RuleId`] within an [`IgnoreScope`].
@@ -67,12 +69,32 @@ mod tests {
                 serde_json::from_str(&serde_json::to_string(&action).unwrap()).unwrap();
             assert_eq!(back, action);
         }
-        let ignore = IgnoreEntry {
-            rule: RuleId::UnsignedUnusualFolder,
-            scope: IgnoreScope::Folder(WinPath::new(r"C:\Users\user\projects")),
-        };
-        let back: IgnoreEntry =
-            serde_json::from_str(&serde_json::to_string(&ignore).unwrap()).unwrap();
-        assert_eq!(back, ignore);
+        let scopes = [
+            IgnoreScope::File {
+                path: WinPath::new(r"C:\Users\user\a.exe"),
+                sha256: Sha256([0x11; 32]),
+            },
+            IgnoreScope::Folder(WinPath::new(r"C:\Users\user\projects")),
+            IgnoreScope::Autostart(AutostartEntry {
+                kind: AutostartKind::ScheduledTask,
+                location: r"\Demo".into(),
+                name: "Demo".into(),
+                command: "demo.exe".into(),
+                target: None,
+            }),
+            IgnoreScope::Exclusion {
+                kind: ExclusionKind::Path,
+                value: r"C:\Users\user\projects".into(),
+            },
+        ];
+        for scope in scopes {
+            let ignore = IgnoreEntry {
+                rule: RuleId::UnsignedUnusualFolder,
+                scope,
+            };
+            let back: IgnoreEntry =
+                serde_json::from_str(&serde_json::to_string(&ignore).unwrap()).unwrap();
+            assert_eq!(back, ignore);
+        }
     }
 }

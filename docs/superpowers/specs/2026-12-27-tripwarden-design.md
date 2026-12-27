@@ -122,6 +122,7 @@ Un gruppo parte dal programma sconosciuto più in alto nella catena e non risale
 | Programma non firmato avviato da cartella temporanea, nascosta o dei download | Debole |
 | Stessa minaccia bloccata da Defender 3 volte in 30 giorni: qualcosa la rilancia | Forte |
 
+- Termini, condizioni esatte, formazione dei gruppi e azioni sono nelle [definizioni delle regole](../../rules.md).
 - Le regole stanno in una tabella separata dal motore; i pesi si tarano durante l'osservazione.
 - Strumenti di sviluppo e agenti AI producono di continuo programmi non firmati e comandi insoliti. Non ricevono un'esenzione generale, che un malware potrebbe sfruttare: gli indizi deboli restano deboli.
 - `Ignora` vale per quella regola e quel file con quella impronta, oppure per una cartella scelta dall'utente. Una cartella ignorata non copre mai le regole forti.

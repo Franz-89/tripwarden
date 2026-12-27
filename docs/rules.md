@@ -1,0 +1,92 @@
+# Definizioni delle regole
+
+Completa la sezione 7 del [progetto](superpowers/specs/2026-12-27-tripwarden-design.md). Gli elenchi sono il punto di partenza: si tarano durante le due settimane di osservazione. Stanno in tabelle, separate dal motore.
+
+I confronti ignorano maiuscole e minuscole. `Windows`, `Program Files`, `Users` e `ProgramData` indicano le cartelle reali del PC, ricevute da chi crea il motore; i valori predefiniti sono su `C:`.
+
+## Termini
+
+| Termine | Definizione |
+|---|---|
+| Non firmato | `Signature::Unsigned` o `Signature::Invalid`. `None` è sconosciuto e non basta |
+| Cartella insolita | Dentro `AppData\Local\Temp`, `Windows\Temp`, `Downloads`, `Users\Public`, `$Recycle.Bin`, oppure `hidden == Some(true)`. Il nome che inizia con un punto e la provenienza da Internet, da soli, non contano |
+| Scrivibile dall'utente | Tutto ciò che è fuori da `Windows`, `Program Files` e `Program Files (x86)`, più `Windows\Temp` |
+| Interprete | `cmd`, `powershell`, `pwsh`, `wscript`, `cscript`, `mshta`, `rundll32`, `regsvr32` |
+| Programma per documenti | `winword`, `excel`, `powerpnt`, `outlook`, `onenote`, `msaccess`, `mspub`, `visio`, `soffice.bin`, `acrord32`, `acrobat`, `foxitpdfreader`, `foxitreader`, `sumatrapdf` |
+| Strumento abusato | `AddInProcess`, `AddInProcess32`, `AddInUtil`, `RegAsm`, `RegSvcs`, `InstallUtil`, `aspnet_compiler`, `jsc`. Esclusi `MSBuild`, `csc`, `vbc` e `cvtres`, comuni nelle compilazioni |
+| Nome di Windows | `svchost`, `lsass`, `csrss`, `smss`, `wininit`, `winlogon`, `services`, `explorer`, `spoolsv`, `taskhostw`, `dwm`, `conhost`, `RuntimeBroker`, `sihost`, `ctfmon`, `dllhost`, `userinit`, `fontdrvhost`, e gli interpreti `cmd`, `powershell`, `rundll32`, `regsvr32`, `mshta`, `wscript`, `cscript` |
+| Comando nascosto | `-WindowStyle Hidden` o `-EncodedCommand`, anche abbreviati come accetta PowerShell (`-w hidden`, `-enc`, `-e`), con `-` o `/` |
+| Scarica ed esegue | Nello stesso testo, uno tra `DownloadString`, `DownloadFile`, `DownloadData`, `Invoke-WebRequest`, `iwr`, `Invoke-RestMethod`, `irm`, `Start-BitsTransfer`, `Net.WebClient` **e** uno tra `Invoke-Expression`, `iex`, `Start-Process`, `[scriptblock]::Create`, `Assembly]::Load`. Nomi brevi solo come parole intere; `` ` `` e `^` si ignorano |
+
+## Quando scatta ogni regola
+
+| Regola | Condizione |
+|---|---|
+| `defender-weakened` | Defender spento con `replaced_by_other == Some(false)`, oppure esclusione ampia aggiunta o presente |
+| `defender-narrow-exclusion` | Ogni altra esclusione aggiunta o presente |
+| `known-malware` | `FileAnalysis.known` presente. Il motore **non** interroga gli elenchi: lo fa il servizio, che poi invia `FileAnalysis`. Un `DefenderDetection` non basta: Defender l'ha già bloccato |
+| `system-name-imitation` | Nome di Windows fuori da `Windows`, quando arrivano i fatti sul file e la firma non è `Microsoft`, anche se è sconosciuta: qui l'indizio è la posizione |
+| `document-spawns-interpreter` | Il padre **diretto** di un interprete è un programma per documenti |
+| `autostart-hidden-interpreter` | Avvio automatico che lancia un interprete con comando nascosto, scarica ed esegue, o un indirizzo `http` passato a `mshta`, `wscript` o `cscript` |
+| `abused-windows-tool` | Il padre diretto di uno strumento abusato non è firmato |
+| `autostart-unsigned` | Il file di un avvio automatico non è firmato e sta in una cartella scrivibile dall'utente |
+| `suspicious-powershell` | `powershell` o `pwsh` con comando nascosto, oppure scarica ed esegue nella riga di comando o in `ScriptBlock`. Mai per il testo di un avvio automatico, che ha la sua regola |
+| `yara-match` | Una corrispondenza in `FileAnalysis`, con il peso indicato lì |
+| `unsigned-unusual-folder` | Si avvia un programma non firmato da una cartella insolita |
+| `recurring-detection` | Terzo `DefenderDetection` con la stessa `threat` in 30 giorni |
+
+**Esclusione ampia:**
+- *Percorso:* la radice di un disco; `Users`, `Windows`, `System32`, `ProgramData`, `Program Files`; la cartella di un utente e, al suo interno, `AppData`, `Local`, `Roaming`, `Temp`, `Downloads`, `Desktop`, `Documents`; oppure un percorso con un carattere jolly in una delle prime tre cartelle. Un `\*` finale si ignora. Le sottocartelle di queste sono limitate.
+- *Estensione:* `exe`, `dll`, `sys`, `scr`, `com`, `bat`, `cmd`, `ps1`, `vbs`, `vbe`, `js`, `jse`, `wsf`, `hta`, `msi`, `lnk`, `jar`, con o senza punto.
+- *Processo:* un interprete, uno strumento abusato o un nome di Windows.
+
+## Come si formano i gruppi
+
+1. Un indizio su un processo appartiene al gruppo del suo **capostipite**: si risale di padre in padre finché il padre è sconosciuto o è un separatore.
+2. **Separatori:** `explorer`, `services`, `svchost`, `taskhostw`, `wininit`, `winlogon`, `userinit`, `sihost`, `RuntimeBroker`, `WmiPrvSE`, `WindowsTerminal`, `OpenConsole`, `conhost`, `Code`, `devenv`, `idea64`, `phpstorm64`, `webstorm64`, `pycharm64`, `rustrover64`, `claude`, `codex`, `ChatGPT`, `agy`. Valgono solo con firma `Microsoft` o `Trusted`, o se stanno in `Windows`: un falso `explorer.exe` non separa nulla. Chi crea il motore può aggiungerne altri, per percorso completo.
+3. Una shell (`cmd`, `powershell`, `pwsh`, `bash`) è un separatore solo se il suo padre è un separatore o è sconosciuto: è il terminale dell'utente. Se l'ha avviata un altro programma, fa parte della catena.
+4. Un indizio entra nel gruppo se dista al massimo 10 minuti dall'ultimo indizio del gruppo. Altrimenti ne inizia uno nuovo.
+5. **File:** un avvio automatico si unisce, senza limite di tempo, al gruppo dei processi con lo stesso percorso. Non uniscono mai i file firmati Microsoft o in `Windows`, altrimenti tutto ciò che usa PowerShell finirebbe insieme.
+6. **Sospetti:** un solo processo in `suspects` unisce l'indizio al suo gruppo. Con più sospetti l'indizio resta da solo. In entrambi i casi compaiono in `programs` con `suspected: true`, salvo che siano citati anche da un altro indizio.
+7. Se un legame unisce due gruppi già segnalati, resta l'`id` più basso e l'altro va in `supersedes`.
+
+`Change::Present` fa scattare le regole, ma l'indizio si unisce ad altri solo tramite il file.
+
+## Memoria
+
+- Processi terminati e indizi: dimenticati dopo 10 minuti, se il gruppo non ha prodotto segnalazioni.
+- Fatti sui file: gli ultimi 20.000 percorsi. Il servizio li reinvia almeno ogni ora per i programmi che si avviano, e sempre per i file degli avvii automatici.
+- Avvii automatici: 10.000. Rilevamenti di Defender: 30 giorni; all'avvio il servizio reinvia lo storico.
+- Segnalazioni: aggiornabili per 24 ore dall'ultimo indizio.
+
+## Azioni proposte
+
+Solo per `Review` e `High`.
+
+| Indizio | Azioni |
+|---|---|
+| Defender spento | `EnableDefender` |
+| Esclusione ampia; esclusione limitata solo in un gruppo `High` | `RemoveExclusion` |
+| Avvio automatico | `RemoveAutostart` e, se il file non è firmato, `Quarantine` |
+| Programma non firmato citato da un indizio | `Quarantine` e, se ancora attivo, `TerminateProcess` |
+| `known-malware` | Come sopra, anche se la firma è `Trusted` |
+| Interprete o strumento abusato nel gruppo, ancora attivo | `TerminateProcess` |
+| `recurring-detection` | Nessuna |
+
+Mai proposte:
+- `Quarantine` con firma `Microsoft` o sconosciuta, impronta sconosciuta, percorso in `Windows` o `lossy`;
+- azioni su un programma con `suspected: true` o su un separatore;
+- `TerminateProcess` per `System`, `smss`, `csrss`, `wininit`, `services`, `lsass`, `winlogon` e `svchost` in `Windows`.
+
+## Elementi ignorati
+
+| Regola | Che cosa si può ignorare |
+|---|---|
+| `unsigned-unusual-folder`, `yara-match`, `system-name-imitation`, `known-malware` | Il file del programma |
+| `abused-windows-tool`, `suspicious-powershell` | Il file del programma che li ha avviati; se è sconosciuto, niente |
+| `document-spawns-interpreter` | Il file del programma per documenti |
+| `autostart-unsigned`, `autostart-hidden-interpreter` | Quell'avvio automatico, con lo stesso comando |
+| `defender-narrow-exclusion`, `defender-weakened` per un'esclusione | Quell'esclusione |
+| `defender-weakened` per Defender spento, `recurring-detection` | Niente |
+
+Una cartella ignorata vale solo per gli indizi deboli e medi.

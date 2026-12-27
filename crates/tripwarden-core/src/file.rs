@@ -137,10 +137,13 @@ pub enum AnalysisOutcome {
     },
 }
 
-/// Deeper analysis outcome for a file digest; `known` is `None` when not matched as known malware.
+/// Deeper analysis outcome for a file. `sha256` is `None` when the file could not be read whole;
+/// `known` is `None` when not matched as known malware.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct FileAnalysis {
-    pub sha256: Sha256,
+    pub path: WinPath,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<Sha256>,
     pub outcome: AnalysisOutcome,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub known: Option<KnownMalware>,

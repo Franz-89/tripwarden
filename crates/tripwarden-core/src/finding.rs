@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::action::Action;
-use crate::event::{AutostartEntry, Event, ExclusionKind, ProcessKey, Timestamp, WinPath};
+use crate::event::{AutostartEntry, Change, Event, ExclusionKind, ProcessKey, Timestamp, WinPath};
 use crate::file::FileFacts;
 
 /// Strength of a single detection clue (`Weak < Medium < Strong`).
@@ -63,6 +63,9 @@ pub struct Clue {
     pub subject: Subject,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// Set for exclusions and autostart entries; `None` for every other clue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<Change>,
 }
 
 /// A process named by a clue, so that a finding can be explained without the event log; every
@@ -78,6 +81,9 @@ pub struct Program {
     pub command_line: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub facts: Option<FileFacts>,
+    /// `true` when the program was only running at the time of a change nobody can attribute.
+    #[serde(default)]
+    pub suspected: bool,
 }
 
 /// Correlated clues and proposed remediation actions; updated findings reuse the same `id`.
@@ -90,7 +96,13 @@ pub struct Finding {
     pub clues: Vec<Clue>,
     #[serde(default)]
     pub programs: Vec<Program>,
+    /// Facts on files named by a clue that did not run, such as autostart targets.
+    #[serde(default)]
+    pub files: Vec<FileFacts>,
     pub actions: Vec<Action>,
+    /// Ids of earlier findings merged into this one; they get no further updates.
+    #[serde(default)]
+    pub supersedes: Vec<u64>,
 }
 
 /// Stateful rules and correlation engine; returns new or updated findings (same `id` on update).

@@ -112,10 +112,13 @@ mod tests {
                     at: Timestamp(1_700_000_000_000),
                     subject: Subject::Defender,
                     detail: None,
+                    change: None,
                 })
                 .collect(),
             programs: Vec::new(),
+            files: Vec::new(),
             actions: Vec::new(),
+            supersedes: Vec::new(),
         }
     }
 

@@ -8,9 +8,10 @@ Tripwarden è un programma **difensivo**. Non serve e non si usa mai malware ver
 
 1. Questo documento.
 2. [Documento di progetto](../superpowers/specs/2026-12-27-tripwarden-design.md): è approvato dall'utente ed è l'autorità. Per te contano le sezioni 1-3, 5, 7, 9, 11 e 12.
-3. `crates/tripwarden-core/src/`: i tipi condivisi e il formato degli eventi.
-4. `crates/tripwarden-replay/` e `scenarios/`: come si prova un motore senza Windows.
-5. [Misure](../bench.md): quanto costa oggi la raccolta. Il tuo codice non deve sprecare quel margine.
+3. [Definizioni delle regole](../rules.md): termini, condizioni, gruppi, azioni. Per la parte A è vincolante quanto il progetto.
+4. `crates/tripwarden-core/src/`: i tipi condivisi e il formato degli eventi.
+5. `crates/tripwarden-replay/` e `scenarios/`: come si prova un motore senza Windows. Usa la libreria come `dev-dependency`; il programma da terminale resta com'è. `check` confronta livello massimo e regole, non i gruppi: per quelli scrivi test tuoi.
+6. [Misure](../bench.md): quanto costa oggi la raccolta. Il tuo codice non deve sprecare quel margine.
 
 ## Cosa costruire
 
@@ -18,17 +19,17 @@ Un crate nuovo per parte. A e B sono indipendenti e vengono per prime, anche in 
 
 ### A. Regole: `crates/tripwarden-rules`
 
-Il motore della sezione 7: implementa `Engine` di `tripwarden-core`. Riceve eventi, restituisce segnalazioni nuove o aggiornate.
+Il motore della sezione 7: implementa `Engine` di `tripwarden-core`, con le [definizioni delle regole](../rules.md). Riceve eventi, restituisce segnalazioni nuove o aggiornate.
 
-- **Riceve anche:** l'elenco degli elementi ignorati e i nomi dei programmi che separano i gruppi (Esplora file, terminali, editor, agenti AI, servizi, attività pianificate).
+- **Riceve anche:** le cartelle di sistema, gli elementi ignorati e i separatori aggiunti dall'utente.
 - Regole e pesi in una tabella separata dal motore. Il motore non legge l'orologio: usa l'ora degli eventi.
 - **Livello di un gruppo**, contando ogni regola una volta sola:
   - almeno un indizio forte, oppure uno medio insieme a un'altra regola qualsiasi: `High`;
   - un solo indizio medio, oppure due o più regole deboli: `Review`;
   - una sola regola debole: `Info`.
-- **Ordine degli eventi:** quasi cronologico, non garantito. Un evento può arrivare fino a circa 2 s dopo altri più recenti, e un processo figlio prima del padre: in quel caso `parent` può essere `None`.
+- **Ordine degli eventi:** quasi cronologico, non garantito. Un evento può arrivare fino a circa 2 s dopo altri più recenti, e un processo figlio prima del padre: in quel caso `parent` può essere `None` e il figlio resta un gruppo a sé: è accettato. I test con eventi fuori ordine stanno nel tuo crate, perché gli scenari sono in ordine di tempo.
 - **Significato dei dati:** `Signature::Invalid` vale come programma non firmato; `signature: None` è sconosciuto e non fa scattare le regole sui programmi non firmati. `Change::Present` è un elemento trovato da `Controlla ora`: le regole valgono, ma l'ora non si usa per collegarlo ad altro. `Change::Removed` non è mai un indizio.
-- Ogni segnalazione riporta in `programs` tutti i processi citati dagli indizi, e in `detail` il nome dato dalla fonte: minaccia, famiglia o regola YARA.
+- Ogni segnalazione riporta in `programs` i processi citati dagli indizi, in `files` i file citati ma non avviati, e in `detail` il nome dato dalla fonte: minaccia, famiglia o regola YARA.
 - **Casi obbligatori:**
   - tutti gli scenari in `scenarios/` danno il risultato atteso;
   - indizi dello stesso programma o dei suoi discendenti si sommano entro 10 minuti, non oltre;
@@ -47,8 +48,8 @@ Il motore della sezione 7: implementa `Engine` di `tripwarden-core`. Riceve even
 Implementa `HashLookup`.
 
 - **Lettura:** esportazione di MalwareBazaar con le impronte SHA-256. Prima di scrivere codice, verifica sul sito ufficiale formato, condizioni d'uso e necessità della chiave, e riporta le fonti nel piano. Nessun elenco reale nel repository: i test ne creano di finti.
-- **Indice su disco:** compatto, ordinato, consultabile senza caricarlo tutto in memoria. Con 2 milioni di impronte: al massimo 80 MB su disco, 5 MB di memoria privata, 1 ms per ricerca.
-- **Aggiornamento:** scarica al massimo una volta al giorno, tramite un'interfaccia fornita da chi chiama, così i test non usano la rete. Il nuovo indice sostituisce il vecchio solo se è completo, con una sostituzione atomica.
+- **Indice su disco:** compatto, ordinato, consultabile senza caricarlo tutto in memoria. Con 2 milioni di impronte: al massimo 80 MB su disco, 5 MB di memoria privata, 1 ms per ricerca. Il nome della famiglia non si conserva: `KnownMalware.name` è `None`.
+- **Aggiornamento:** scarica al massimo una volta al giorno, tramite un'interfaccia fornita da chi chiama, così i test non usano la rete. Il nuovo indice si usa solo se è completo. Windows non permette di sostituire un file aperto: ogni indice ha un nome nuovo con la data, all'apertura si sceglie l'ultimo valido e i vecchi si eliminano quando possibile.
 - **Casi obbligatori:** elenco vuoto, troncato, con righe non valide, molto più piccolo del precedente (sospetto: si tiene il vecchio e si segnala); disco pieno; indice corrotto o di versione diversa, riconosciuto all'apertura; chiave mancante o rifiutata.
 - La chiave dell'utente non compare mai in log, errori o file del repository.
 
@@ -56,16 +57,17 @@ Implementa `HashLookup`.
 
 L'analizzatore della sezione 5, senza la parte che lo avvia con privilegi ridotti: quella è del primo agente.
 
-- **Riceve:** un file già aperto da chi chiama e le regole YARA compilate. **Restituisce:** `FileAnalysis`.
+- **Riceve:** il contenuto del file, mai il permesso di aprirlo, e le regole YARA compilate. **Restituisce:** `FileAnalysis`, con `known` sempre `None`. La struttura dell'eseguibile la esaminano le regole YARA: non serve un risultato separato.
 - Motore YARA-X. Compilazione delle regole separata dall'analisi, con risultato riutilizzabile. Una regola non valida viene scartata e segnalata, senza bloccare le altre.
-- Limiti della sezione 5: 64 MB, 10 s, 300 MB di memoria. Oltre i limiti l'esito è `NotAnalyzed`, mai "nessuna corrispondenza".
-- Un programma `tripwarden-scan` legge richieste da standard input e risponde su standard output, una riga JSON ciascuna. Termina dopo 30 s senza richieste.
-- **Casi obbligatori:** file vuoto, troncato, più grande del limite, che cambia durante la lettura; eseguibile con intestazioni incoerenti; regola lentissima; richiesta non valida. Nessun input deve causare un `panic`.
+- Peso di una corrispondenza dai metadati della regola: `score` da 75 in su è medio, tutto il resto è debole. Verifica che YARA Forge usi davvero questo campo.
+- Limiti della sezione 5: 64 MB e 10 s li applichi tu; i 300 MB di memoria li impone il primo agente al processo. Oltre i limiti l'esito è `NotAnalyzed`, mai "nessuna corrispondenza".
+- Programma `tripwarden-scan --rules <file compilato>`. Richiesta su standard input: una riga JSON `{"id":1,"path":"...","size":123}` seguita da `size` byte. Risposta su standard output, una riga: `{"id":1,"analysis":{...}}` oppure `{"id":1,"error":"..."}`. Il percorso è solo un'etichetta. Dopo una richiesta non interpretabile il programma termina con errore, perché non può sapere dove inizia la successiva. Termina anche dopo 30 s senza richieste.
+- **Casi obbligatori:** file vuoto, più corto di `size`, più grande del limite; eseguibile con intestazioni incoerenti; regola lentissima; richiesta non valida. Nessun input deve causare un `panic`.
 - Verifica formato, licenze e dimensioni delle regole di YARA Forge e riporta le fonti nel piano. Le regole si scaricano sul PC dell'utente: nel repository solo regole di prova scritte da te.
 
 ### D. Spiegazioni: `crates/tripwarden-explain`
 
-- **Riceve** solo una `Finding`, che contiene già programmi, comandi e firme, e **restituisce** titolo, frase semplice, sequenza degli eventi, dettagli tecnici e descrizione di ogni azione, in italiano e in inglese. I testi stanno in file separati dal codice. Esempio di tono nella sezione 10 del progetto.
+- **Riceve** solo una `Finding`, che contiene già programmi, comandi e firme, e un contesto dato da chi chiama: nome utente, nome del PC, ora attuale, fuso orario, lingua. **Restituisce** titolo, frase semplice, sequenza degli eventi, dettagli tecnici e descrizione di ogni azione, in italiano e in inglese. I testi stanno in file separati dal codice. Esempio di tono nella sezione 10 del progetto.
 - **Oscuramento:** nome utente, nome del PC, email, indirizzi IP privati, chiavi e password sulla riga di comando diventano segnaposto. In caso di dubbio si oscura.
 - **Ultimo passo, la richiesta all'AI** (sezione 9): prepara il testo già oscurato e interpreta la risposta come semplice parere. Le frasi provenienti da eventi sono delimitate e dichiarate non attendibili. Il crate non avvia programmi: descrive il comando, lo eseguirà l'interfaccia. Verifica nella documentazione ufficiale con quali opzioni Claude, Codex e Gemini da terminale funzionano senza strumenti e senza accesso ai file; chi non lo garantisce non viene offerto.
 - **Casi obbligatori:** testo ostile che imita istruzioni, testo lunghissimo, caratteri di controllo e di direzione del testo, dati mancanti detti come "sconosciuto".
