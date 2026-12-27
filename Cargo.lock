@@ -2189,6 +2189,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "tripwarden-service"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tempfile",
+ "tripwarden-actions",
+ "tripwarden-core",
+ "tripwarden-protocol",
+ "tripwarden-replay",
+ "tripwarden-rules",
+ "tripwarden-store",
+]
+
+[[package]]
 name = "tripwarden-store"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,22 @@
+[package]
+name = "tripwarden-service"
+description = "The core of the Tripwarden service: joins rules, store, actions and messages"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+tripwarden-actions = { path = "../tripwarden-actions" }
+tripwarden-core.workspace = true
+tripwarden-protocol = { path = "../tripwarden-protocol" }
+tripwarden-rules = { path = "../tripwarden-rules" }
+tripwarden-store = { path = "../tripwarden-store" }
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile = "3"
+tripwarden-replay = { path = "../tripwarden-replay" }
+
+[lints]
+workspace = true
