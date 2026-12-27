@@ -1237,6 +1237,92 @@ impl RulesEngine {
         }
     }
 
+    /// Hands clues about a file to the process that turns out to run it.
+    fn adopt_file_clues(&mut self, path: &WinPath, key: ProcessKey, at: i64) {
+        let Some(ids) = self.file_groups.get(path) else {
+            return;
+        };
+        for id in ids.clone() {
+            let Some(group) = self.groups.get_mut(&id) else {
+                continue;
+            };
+            let mut adopted = Vec::new();
+            for entry in &mut group.entries {
+                if entry.clue.subject == Subject::File(path.clone())
+                    && entry.from.saturating_sub(at) <= CLUE_WINDOW
+                    && at.saturating_sub(entry.to) <= CLUE_WINDOW
+                {
+                    entry.clue.subject = Subject::Process(key);
+                    adopted.push(entry.clue.rule);
+                }
+            }
+            if adopted.is_empty() {
+                continue;
+            }
+            let still_named = group
+                .entries
+                .iter()
+                .any(|entry| entry.clue.subject == Subject::File(path.clone()));
+            if !still_named {
+                group.files.retain(|file| file != path);
+                self.forget_file_group(path, id);
+            }
+            self.mention(key).raised.extend(adopted);
+            self.relink(id);
+        }
+    }
+
+    /// Has the parent of a process tell its child's clue when more is known about it.
+    fn watch_starter(&mut self, entry: &Entry) {
+        if let Subject::Process(key) = entry.clue.subject
+            && is_about_starter(entry.clue.rule)
+            && let Some(parent) = self.parent_of(key)
+        {
+            let watched = &mut self.mention(parent).watched;
+            if watched.len() < MAX_WATCHED && !watched.contains(&key) {
+                watched.push(key);
+            }
+        }
+    }
+
+    /// Applies the ignore list to clues about `subject` that could not be checked when raised.
+    fn reconsider(&mut self, ids: &[u64], subject: &Subject) {
+        for &id in ids {
+            let count = self.groups.get(&id).map_or(0, |group| group.entries.len());
+            for index in 0..count {
+                let Some(entry) = self
+                    .groups
+                    .get(&id)
+                    .and_then(|group| group.entries.get(index))
+                    .filter(|entry| entry.undecided && entry.clue.subject == *subject)
+                else {
+                    continue;
+                };
+                let ignored = self.is_ignored(entry);
+                let undecided = !ignored && self.may_be_ignored_later(entry);
+                if undecided {
+                    let entry = entry.clone();
+                    self.watch_starter(&entry);
+                }
+                if let Some(group) = self.groups.get_mut(&id) {
+                    group.entries[index].ignored = ignored;
+                    group.entries[index].undecided = undecided;
+                }
+                if ignored {
+                    self.dirty.insert(id);
+                }
+            }
+        }
+    }
+
+    fn reconsider_process(&mut self, key: ProcessKey) {
+        let Some(process) = self.processes.get(&key) else {
+            return;
+        };
+        let ids: Vec<u64> = process.groups.iter().copied().collect();
+        self.reconsider(&ids, &Subject::Process(key));
+    }
+
     // --- Groups ---------------------------------------------------------------------------------
 
     fn lineage(&self, key: ProcessKey) -> Lineage {
