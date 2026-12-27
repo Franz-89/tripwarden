@@ -1,0 +1,578 @@
+//! The named pipe between the service and its programs. Every test has its own name.
+
+#![cfg(windows)]
+
+mod pipe_support;
+
+use std::io::Write;
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use pipe_support::*;
+use tripwarden_protocol::{
+    Call, Caller, ErrorCode, MAX_REQUEST_BYTES, News, PageLimit, Request, Response, ServerMessage,
+    UndoResult, read_frame, read_hello, write_frame, write_hello,
+};
+use tripwarden_win::pipe::{Client, ClientError, Handler, Limits, NewsSender, Server};
+
+#[test]
+fn a_request_gets_its_answer() {
+    let name = unique("answer");
+    let (handler, seen) = Recorder::new();
+    let _server = Server::start(&name, handler, Limits::default()).unwrap();
+    let mut client = client(&name);
+    for _ in 0..3 {
+        assert_eq!(client.call(Request::Status, WAIT).unwrap(), Response::Done);
+    }
+    assert_eq!(
+        client.call(Request::StartCheck, WAIT).unwrap(),
+        Response::Done
+    );
+    assert_eq!(seen.try_iter().count(), 4);
+}
+
+#[test]
+fn a_name_already_taken_is_an_error() {
+    let name = unique("taken");
+    let _first = Server::start(&name, done, Limits::default()).unwrap();
+    let error = Server::start(&name, done, Limits::default()).err().unwrap();
+    assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+
+    let other = unique("squatted");
+    let _squatter = FakeServer::new(&other);
+    let error = Server::start(&other, done, Limits::default())
+        .err()
+        .unwrap();
+    assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+}
+
+#[test]
+fn a_user_cannot_make_an_administrator_request() {
+    let name = unique("refused");
+    let (handler, seen) = Recorder::new();
+    let _server = Server::start(&name, handler, Limits::default()).unwrap();
+    // Whatever these tests run as, this token has no enabled Administrators group.
+    as_token(&Token::without(&[ADMINISTRATORS]), || {
+        let mut client = client(&name);
+        for request in [Request::StopProtection, Request::RemoveIgnored { item: 1 }] {
+            assert_eq!(
+                client.call(request, WAIT).unwrap(),
+                Response::Error(ErrorCode::NotAuthorized)
+            );
+        }
+        assert_eq!(client.call(Request::Status, WAIT).unwrap(), Response::Done);
+    });
+    let seen: Vec<_> = seen.try_iter().collect();
+    assert_eq!(seen, [(Request::Status, Caller::User)]);
+}
+
+#[test]
+fn an_administrator_is_an_elevated_client_only() {
+    let name = unique("elevation");
+    let (handler, seen) = Recorder::new();
+    let _server = Server::start(&name, handler, Limits::default()).unwrap();
+    let answer = client(&name).call(Request::StopProtection, WAIT).unwrap();
+    if administrator() {
+        assert_eq!(answer, Response::Done);
+        assert_eq!(seen.try_recv().unwrap().1, Caller::Administrator);
+    } else {
+        assert_eq!(answer, Response::Error(ErrorCode::NotAuthorized));
+        assert!(seen.try_recv().is_err());
+    }
+}
+
+#[test]
+fn a_low_integrity_client_cannot_connect() {
+    let name = unique("low");
+    let _server = Server::start(&name, done, Limits::default()).unwrap();
+    as_token(&Token::low_integrity(), || {
+        let error = try_client(&name).err().unwrap();
+        assert!(denied(&error), "{error:?}");
+        // Not for reading only either, which would still take a place.
+        for access in [GENERIC_READ, READ_CONTROL, FILE_READ_ATTRIBUTES] {
+            let error = open(&name, access).err().unwrap();
+            assert_eq!(error.raw_os_error(), Some(5), "{access:#x}");
+        }
+    });
+    client(&name).call(Request::Status, WAIT).unwrap();
+}
+
+#[test]
+fn the_security_descriptor_is_the_one_asked_for() {
+    let name = unique("descriptor");
+    let _server = Server::start(&name, done, Limits::default()).unwrap();
+    let pipe = open(&name, CLIENT_ACCESS).unwrap();
+    let text = descriptor(&pipe);
+    for part in [
+        "D:P",
+        "(D;;FA;;;NU)",
+        "(D;;FA;;;AN)",
+        "(A;;FA;;;SY)",
+        "(A;;FA;;;BA)",
+        "(A;;0x12019b;;;IU)",
+        "(ML;;NWNRNX;;;ME)",
+    ] {
+        assert!(text.contains(part), "{part} missing from {text}");
+    }
+    // Besides those, only the account that runs this server, which is not the system here.
+    assert_eq!(text.matches("(A;").count(), 4, "{text}");
+}
+
+#[test]
+fn an_interactive_user_cannot_add_an_instance() {
+    if !interactive() {
+        eprintln!("not an interactive logon: nothing to check");
+        return;
+    }
+    let name = unique("instance");
+    let _server = Server::start(&name, done, Limits::default()).unwrap();
+    let user = user_sid();
+    as_token(&Token::without(&[ADMINISTRATORS, &user]), || {
+        let error = another_instance(&name).err().unwrap();
+        assert_eq!(error.raw_os_error(), Some(5));
+        // The same token may still read and write.
+        client(&name).call(Request::Status, WAIT).unwrap();
+    });
+}
+
+#[test]
+fn a_silent_client_is_closed_and_holds_no_one() {
+    let name = unique("silent");
+    let limits = Limits {
+        hello: Duration::from_millis(1500),
+        ..Limits::default()
+    };
+    let _server = Server::start(&name, done, limits).unwrap();
+    let begun = Instant::now();
+    let mut silent = open(&name, CLIENT_ACCESS).unwrap();
+    client(&name).call(Request::Status, WAIT).unwrap();
+    assert!(begun.elapsed() < Duration::from_millis(1400));
+    assert!(ended(&mut silent));
+    assert!(begun.elapsed() >= Duration::from_millis(1400));
+    assert!(begun.elapsed() < WAIT);
+}
+
+#[test]
+fn half_a_message_is_not_waited_for() {
+    let name = unique("half");
+    let limits = Limits {
+        message: Duration::from_millis(400),
+        ..Limits::default()
+    };
+    let _server = Server::start(&name, done, limits).unwrap();
+    for sent in [&[20, 0][..], &[20, 0, 0, 0, b'{'][..]] {
+        let mut pipe = greeted(&name);
+        let begun = Instant::now();
+        pipe.write_all(sent).unwrap();
+        assert!(ended(&mut pipe));
+        let waited = begun.elapsed();
+        assert!(
+            waited >= Duration::from_millis(350) && waited < WAIT,
+            "{waited:?}"
+        );
+    }
+}
+
+#[test]
+fn false_lengths_close_the_connection_at_once() {
+    let name = unique("lengths");
+    let (handler, seen) = Recorder::new();
+    let _server = Server::start(&name, handler, Limits::default()).unwrap();
+    let too_long = u32::try_from(MAX_REQUEST_BYTES + 1).unwrap();
+    let begun = Instant::now();
+    for length in [0, too_long, u32::MAX] {
+        let mut pipe = retry(|| try_greeted(&name));
+        pipe.write_all(&length.to_le_bytes()).unwrap();
+        assert!(ended(&mut pipe), "{length}");
+        // Before the greeting too.
+        let mut pipe = open(&name, CLIENT_ACCESS).unwrap();
+        pipe.write_all(&length.to_le_bytes()).unwrap();
+        assert!(ended(&mut pipe), "{length}");
+    }
+    // Well before any of the time limits.
+    assert!(begun.elapsed() < Duration::from_secs(4));
+    assert!(seen.try_recv().is_err());
+}
+
+#[test]
+fn a_disconnection_in_the_middle_frees_the_place() {
+    let name = unique("gone");
+    let limits = Limits {
+        per_user: 1,
+        ..Limits::default()
+    };
+    let _server = Server::start(&name, done, limits).unwrap();
+    for sent in [&[][..], &[9][..], &[20, 0, 0, 0, b'{'][..]] {
+        let mut pipe = retry(|| try_greeted(&name));
+        pipe.write_all(sent).unwrap();
+        drop(pipe);
+        retry(|| try_client(&name))
+            .call(Request::Status, WAIT)
+            .unwrap();
+    }
+}
+
+#[test]
+fn a_client_that_never_reads_is_closed() {
+    let name = unique("deaf");
+    let limits = Limits {
+        per_user: 1,
+        message: Duration::from_millis(1000),
+        ..Limits::default()
+    };
+    let big = |_: &Request, _: Caller| {
+        Response::Undone(vec![
+            UndoResult {
+                step: 1,
+                failed: None
+            };
+            50_000
+        ])
+    };
+    let _server = Server::start(&name, big, limits).unwrap();
+    let mut pipe = greeted(&name);
+    write_frame(&mut pipe, &status_call(), MAX_REQUEST_BYTES).unwrap();
+    assert!(try_client(&name).is_err(), "the only place is taken");
+    let mut next = retry(|| try_client(&name));
+    assert!(matches!(
+        next.call(Request::Status, WAIT).unwrap(),
+        Response::Undone(steps) if steps.len() == 50_000
+    ));
+}
+
+#[test]
+fn one_user_has_a_limited_number_of_places() {
+    let name = unique("per-user");
+    let _server = Server::start(&name, done, Limits::default()).unwrap();
+    let held: Vec<Client> = (0..4).map(|_| client(&name)).collect();
+    assert!(try_client(&name).is_err(), "a fifth connection");
+    drop(held);
+    retry(|| try_client(&name));
+}
+
+#[test]
+fn places_are_kept_for_administrators() {
+    let name = unique("reserved");
+    let limits = Limits {
+        connections: 3,
+        per_user: 3,
+        reserved: 1,
+        ..Limits::default()
+    };
+    let _server = Server::start(&name, done, limits).unwrap();
+    let _held = [client(&name), client(&name)];
+    // The third place is for an administrator.
+    assert_eq!(try_client(&name).is_ok(), administrator());
+}
+
+#[test]
+fn when_every_place_is_taken_a_client_waits_and_gives_up() {
+    let name = unique("full");
+    let limits = Limits {
+        connections: 2,
+        reserved: 0,
+        ..Limits::default()
+    };
+    let _server = Server::start(&name, done, limits).unwrap();
+    let mut held = vec![client(&name), client(&name)];
+    let begun = Instant::now();
+    assert!(matches!(try_client(&name), Err(ClientError::TimedOut)));
+    let waited = begun.elapsed();
+    assert!(
+        waited >= Duration::from_millis(2500) && waited < 2 * WAIT,
+        "{waited:?}"
+    );
+
+    let waiting = thread::spawn({
+        let name = name.clone();
+        move || try_client(&name).map(drop)
+    });
+    thread::sleep(Duration::from_millis(300));
+    held.pop();
+    waiting.join().unwrap().unwrap();
+}
+
+#[test]
+fn an_idle_connection_is_closed_unless_it_subscribed() {
+    let name = unique("idle");
+    let limits = Limits {
+        idle: Duration::from_millis(600),
+        ..Limits::default()
+    };
+    let (handler, _seen) = Recorder::new();
+    let senders = Arc::clone(&handler.senders);
+    let _server = Server::start(&name, handler, limits).unwrap();
+    let mut idle = client(&name);
+    let mut subscribed = client(&name);
+    subscribed.call(Request::Subscribe, WAIT).unwrap();
+    thread::sleep(Duration::from_millis(1500));
+    assert!(matches!(
+        idle.call(Request::Status, WAIT),
+        Err(ClientError::Closed)
+    ));
+    assert!(senders.lock().unwrap()[0].send(progress(1)));
+    assert_eq!(subscribed.news(WAIT).unwrap(), Some(progress(1)));
+}
+
+struct Slow {
+    begun: mpsc::Sender<()>,
+    release: Mutex<mpsc::Receiver<()>>,
+    senders: Arc<Mutex<Vec<NewsSender>>>,
+}
+
+impl Handler for Slow {
+    fn handle(&self, request: &Request, _: Caller) -> Response {
+        if *request == Request::StartCheck {
+            let _ = self.begun.send(());
+            let _ = self.release.lock().unwrap().recv_timeout(2 * WAIT);
+        }
+        Response::Done
+    }
+
+    fn subscribed(&self, news: NewsSender) {
+        self.senders.lock().unwrap().push(news);
+    }
+}
+
+#[test]
+fn a_slow_request_holds_no_one_else_and_no_news() {
+    let name = unique("slow");
+    let (begun, has_begun) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let senders: Arc<Mutex<Vec<NewsSender>>> = Arc::default();
+    let handler = Slow {
+        begun,
+        release: Mutex::new(released),
+        senders: Arc::clone(&senders),
+    };
+    let _server = Server::start(&name, handler, Limits::default()).unwrap();
+    let mut slow = client(&name);
+    slow.call(Request::Subscribe, WAIT).unwrap();
+    let asking = thread::spawn(move || {
+        // The answer comes late, after news sent while it was being prepared.
+        let answer = slow.call(Request::StartCheck, 2 * WAIT).unwrap();
+        (answer, slow.news(Duration::ZERO).unwrap())
+    });
+    has_begun.recv_timeout(WAIT).unwrap();
+    let begun = Instant::now();
+    client(&name).call(Request::Status, WAIT).unwrap();
+    assert!(begun.elapsed() < WAIT / 2);
+    senders.lock().unwrap()[0].send(progress(7));
+    thread::sleep(Duration::from_millis(500));
+    release.send(()).unwrap();
+    let (answer, news) = asking.join().unwrap();
+    assert_eq!(answer, Response::Done);
+    assert_eq!(news, Some(progress(7)));
+}
+
+#[test]
+fn news_arrives_in_order_and_too_much_of_it_closes() {
+    let name = unique("news");
+    let (handler, _seen) = Recorder::new();
+    let senders = Arc::clone(&handler.senders);
+    let _server = Server::start(&name, handler, Limits::default()).unwrap();
+    let mut client = client(&name);
+    assert_eq!(
+        client.call(Request::Subscribe, WAIT).unwrap(),
+        Response::Done
+    );
+    // A second time does not double the news.
+    assert_eq!(
+        client.call(Request::Subscribe, WAIT).unwrap(),
+        Response::Done
+    );
+    assert_eq!(senders.lock().unwrap().len(), 1);
+    let sender = senders.lock().unwrap()[0].clone();
+    for done in 0..50 {
+        assert!(sender.send(progress(done)));
+    }
+    for done in 0..50 {
+        assert_eq!(client.news(WAIT).unwrap(), Some(progress(done)));
+    }
+    assert_eq!(client.news(Duration::from_millis(50)).unwrap(), None);
+    // Still usable after a wait that found nothing.
+    client.call(Request::Status, WAIT).unwrap();
+
+    // Now the client stops reading. Sending never blocks, and at last gives up.
+    let begun = Instant::now();
+    let sent = (0..1_000_000)
+        .take_while(|&i| sender.send(progress(i)))
+        .count();
+    assert!((64..1_000_000).contains(&sent), "{sent}");
+    assert!(begun.elapsed() < WAIT);
+    assert!(!sender.send(progress(0)));
+    let error = loop {
+        match client.news(WAIT) {
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("the connection stayed open"),
+            Err(error) => break error,
+        }
+    };
+    assert!(matches!(error, ClientError::Closed), "{error:?}");
+    // It starts over.
+    retry(|| try_client(&name));
+}
+
+#[test]
+fn a_call_that_takes_too_long_gives_up_and_the_late_answer_is_dropped() {
+    let name = unique("late");
+    let slow = |request: &Request, _: Caller| {
+        if *request == Request::StartCheck {
+            thread::sleep(Duration::from_millis(700));
+            return Response::Error(ErrorCode::Busy);
+        }
+        Response::Done
+    };
+    let _server = Server::start(&name, slow, Limits::default()).unwrap();
+    let mut client = client(&name);
+    assert!(matches!(
+        client.call(Request::StartCheck, Duration::from_millis(100)),
+        Err(ClientError::TimedOut)
+    ));
+    assert_eq!(client.call(Request::Status, WAIT).unwrap(), Response::Done);
+}
+
+#[test]
+fn a_panic_or_an_oversized_answer_is_reported() {
+    let name = unique("panic");
+    let handler = |request: &Request, _: Caller| match request {
+        Request::Status => panic!("test panic in the handler"),
+        Request::StartCheck => Response::Undone(vec![
+            UndoResult {
+                step: 1,
+                failed: None
+            };
+            500_000
+        ]),
+        _ => Response::Done,
+    };
+    let _server = Server::start(&name, handler, Limits::default()).unwrap();
+    let mut client = client(&name);
+    for (request, error) in [
+        (Request::Status, ErrorCode::Internal),
+        (Request::StartCheck, ErrorCode::TooLarge),
+    ] {
+        assert_eq!(client.call(request, WAIT).unwrap(), Response::Error(error));
+    }
+    let limit = PageLimit::new(1).unwrap();
+    let request = Request::Findings {
+        cursor: None,
+        limit,
+    };
+    assert_eq!(client.call(request, WAIT).unwrap(), Response::Done);
+}
+
+#[test]
+fn another_version_is_told_ours() {
+    let name = unique("version");
+    let _server = Server::start(&name, done, Limits::default()).unwrap();
+    let mut pipe = open(&name, CLIENT_ACCESS).unwrap();
+    pipe.write_all(&[13, 0, 0, 0]).unwrap();
+    pipe.write_all(br#"{"version":9}"#).unwrap();
+    read_hello(&mut pipe).unwrap();
+    assert!(ended(&mut pipe));
+}
+
+#[test]
+fn stop_ends_everything_quickly() {
+    let name = unique("stop");
+    let big = |request: &Request, _: Caller| match request {
+        Request::StartCheck => {
+            thread::sleep(Duration::from_secs(8));
+            Response::Done
+        }
+        _ => Response::Undone(vec![
+            UndoResult {
+                step: 1,
+                failed: None
+            };
+            50_000
+        ]),
+    };
+    let mut server = Server::start(&name, big, Limits::default()).unwrap();
+    // Silent, halfway through a message, not reading, and waiting for a slow handler. These are
+    // four, the most one user may have.
+    let mut silent = open(&name, CLIENT_ACCESS).unwrap();
+    let mut half = greeted(&name);
+    half.write_all(&[20, 0, 0, 0, b'{']).unwrap();
+    let mut deaf = greeted(&name);
+    write_frame(&mut deaf, &status_call(), MAX_REQUEST_BYTES).unwrap();
+    let mut waiting = greeted(&name);
+    let slow = Call {
+        id: 1,
+        request: Request::StartCheck,
+    };
+    write_frame(&mut waiting, &slow, MAX_REQUEST_BYTES).unwrap();
+    thread::sleep(Duration::from_millis(300));
+
+    let begun = Instant::now();
+    server.stop();
+    assert!(
+        begun.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        begun.elapsed()
+    );
+    for pipe in [&mut silent, &mut half, &mut deaf, &mut waiting] {
+        assert!(ended(pipe));
+    }
+    server.stop();
+    drop((silent, half, deaf, waiting));
+    // Every instance is gone: the name is free.
+    let _again = Server::start(&name, done, Limits::default()).unwrap();
+}
+
+#[test]
+fn a_false_server_is_told_nothing() {
+    let name = unique("false");
+    let fake = FakeServer::new(&name);
+    let listening = thread::spawn(move || fake.received());
+    assert!(matches!(
+        Client::connect(&name),
+        Err(ClientError::NotTheService)
+    ));
+    assert_eq!(listening.join().unwrap(), Vec::<u8>::new());
+}
+
+#[test]
+fn only_a_local_pipe_name_is_accepted() {
+    for name in [r"\\server\pipe\Tripwarden", r"C:\file", r"\\.\pipe\"] {
+        assert!(
+            Server::start(name, done, Limits::default()).is_err(),
+            "{name}"
+        );
+        assert!(Client::connect(name).is_err(), "{name}");
+    }
+}
+
+#[test]
+fn replies_carry_the_number_of_their_request() {
+    let name = unique("numbers");
+    let _server = Server::start(&name, done, Limits::default()).unwrap();
+    let mut pipe = greeted(&name);
+    for id in [41, 7] {
+        let call = Call {
+            id,
+            request: Request::Status,
+        };
+        write_frame(&mut pipe, &call, MAX_REQUEST_BYTES).unwrap();
+    }
+    for expected in [41, 7] {
+        let reply: ServerMessage = read_frame(&mut pipe, 1024).unwrap().unwrap();
+        assert!(matches!(reply, ServerMessage::Reply { id, .. } if id == expected));
+    }
+    write_hello(&mut pipe).unwrap();
+    assert!(ended(&mut pipe), "a greeting is not a request");
+}
+
+fn status_call() -> Call {
+    Call {
+        id: 1,
+        request: Request::Status,
+    }
+}
+
+fn progress(done: u32) -> News {
+    News::CheckProgress { done, total: 100 }
+}
