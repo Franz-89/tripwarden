@@ -391,3 +391,14 @@ fn passwords_given_to_common_programs_are_not_sent() {
         assert!(!text.contains("demo") && !text.contains("1234"), "{text}");
     }
 }
+
+#[test]
+fn a_download_key_in_an_address_is_not_sent() {
+    let mut one = small();
+    one.programs[0].command_line =
+        Some("curl https://mb-api.abuse.ch/v2/files/exports/madeupkey/sha256_full.txt.zip".into());
+    for language in LANGUAGES {
+        let text = request_text(&explain(&one, &context(language)), language);
+        assert!(!text.contains("madeupkey"), "{text}");
+    }
+}

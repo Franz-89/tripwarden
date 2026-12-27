@@ -350,6 +350,8 @@ fn long_hostile_texts_do_not_take_quadratic_time() {
         "a@",
         "a:b@",
         "://",
+        "abuse.ch/",
+        "://abuse.ch/exports/",
         "fd00:",
         "10.0.0.",
         "-e ",
@@ -552,5 +554,41 @@ fn reads_the_password_options_of_common_programs() {
         r"sort -o C:\a C:\b",
     ] {
         assert_eq!(redactor().redact(input), input);
+    }
+}
+
+#[test]
+fn hides_the_keys_carried_in_a_web_address() {
+    // Made up: the service puts the user's key in the path.
+    let cases = [
+        (
+            "curl https://mb-api.abuse.ch/v2/files/exports/abc/sha256_full.txt.zip",
+            "curl https://mb-api.abuse.ch/v2/files/exports/[secret]/sha256_full.txt.zip",
+        ),
+        (
+            "MB-API.ABUSE.CH:443/V2/Files/Exports/OnlyLetters/x.zip",
+            "MB-API.ABUSE.CH:443/V2/Files/Exports/[secret]/x.zip",
+        ),
+        (
+            "iwr 'https://mb-api.abuse.ch/v2/files/exports/abc123/sha256_full.txt.zip' -o a",
+            "iwr 'https://mb-api.abuse.ch/v2/files/exports/[secret]/sha256_full.txt.zip' -o a",
+        ),
+    ];
+    for (input, expected) in cases {
+        assert_eq!(redactor().safe(input, 500), expected, "{input:?}");
+        assert_eq!(redactor().safe_path(input, 500), expected, "{input:?}");
+    }
+    // In a command the whole long run goes; in a name or a path only the part.
+    let random = "https://files.example.invalid/dl/0a1b2c3d4e5f6a7b8c9d0e1f/a.zip";
+    assert_eq!(
+        redactor().safe_path(random, 500),
+        "https://files.example.invalid/dl/[secret]/a.zip"
+    );
+    assert!(!redactor().safe(random, 500).contains("0a1b2c3d"));
+    for input in [
+        "https://example.invalid/downloads/setup-tool-windows-x64-2024/a.zip",
+        "https://bazaar.abuse.ch/export/",
+    ] {
+        assert_eq!(redactor().safe_path(input, 500), input);
     }
 }

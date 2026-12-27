@@ -637,6 +637,39 @@ impl Scan {
         }
     }
 
+    /// Keys carried in the path of a web address: the user's own key in the
+    /// MalwareBazaar download address, and long random looking parts.
+    fn address_keys(&mut self) {
+        let in_address = |c: char| !c.is_whitespace();
+        let in_part = |c: char| !c.is_whitespace() && !matches!(c, '/' | '\\' | '?' | '#');
+        // Each address is read once, which keeps this linear.
+        let mut taken = 0;
+        for i in 0..self.low.len() {
+            let ours = self.starts(i, "abuse.ch");
+            if i < taken || !(ours || self.starts(i, "://")) {
+                continue;
+            }
+            taken = self.run(i, in_address);
+            let mut from = self.run(i + 3, in_part);
+            let abuse = self.low[i..from]
+                .windows(8)
+                .any(|w| w.iter().copied().eq("abuse.ch".chars()));
+            let mut secret = false;
+            while from < taken && matches!(self.low[from], '/' | '\\') {
+                let start = from + 1;
+                from = self.run(start, in_part);
+                // Whatever follows `exports` is the key, however it looks.
+                let part = &self.low[start..from];
+                let random = !reads_as_words(part);
+                let key = secret || random;
+                secret = abuse && part.iter().copied().eq("exports".chars());
+                if key {
+                    self.add_low(start, from, Kind::Secret);
+                }
+            }
+        }
+    }
+
     /// Private and local addresses. A port stays.
     fn ipv4(&mut self) {
         let part = |c: char| c.is_ascii_digit() || c == '.';
@@ -1262,6 +1295,7 @@ impl Redactor {
         scan.names(&self.user_name, Kind::User);
         scan.names(&self.computer_name, Kind::Computer);
         scan.at_signs();
+        scan.address_keys();
         scan.ipv4();
         scan.ipv6();
         scan.sids();
