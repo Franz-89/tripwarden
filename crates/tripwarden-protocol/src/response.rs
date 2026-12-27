@@ -14,7 +14,7 @@ use crate::view::{
 pub enum ServerMessage {
     /// The answer to the request with this number.
     Reply { id: u64, response: Response },
-    /// Sent to subscribers between two answers.
+    /// Sent to subscribers between two answers. [`News::Closing`] goes to any connection.
     News(News),
 }
 
@@ -29,6 +29,20 @@ pub enum News {
         done: u32,
         total: u32,
     },
+    /// The service is about to close this connection, subscribed or not. Nothing follows; on a
+    /// refused connection it comes only after both greetings. It may never arrive: the connection
+    /// then just ends.
+    Closing(ClosingReason),
+}
+
+/// Why the service closes a connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClosingReason {
+    TooManyConnections,
+    /// More news was waiting to be read than the service keeps.
+    TooMuchNews,
+    ServiceStopping,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -39,7 +39,7 @@ pub use frame::{
     read_frame, read_hello, write_frame, write_hello,
 };
 pub use request::{Call, Caller, IgnoreTarget, PageLimit, Refused, Request, Setting, authorize};
-pub use response::{ErrorCode, News, Page, Response, ServerMessage};
+pub use response::{ClosingReason, ErrorCode, News, Page, Response, ServerMessage};
 pub use view::{
     Failure, FindingSummary, FindingView, IgnoredItem, Outcome, Part, QuarantinedItem, Run,
     Settings, State, Status, Step, UndoResult,

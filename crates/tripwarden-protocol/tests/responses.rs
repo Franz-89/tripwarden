@@ -5,9 +5,9 @@ use tripwarden_core::{
     Timestamp, WinPath,
 };
 use tripwarden_protocol::{
-    ErrorCode, Failure, FindingSummary, FindingView, FrameError, IgnoredItem, MAX_RESPONSE_BYTES,
-    News, Outcome, Page, PageLimit, Part, QuarantinedItem, Response, Run, ServerMessage, Settings,
-    State, Status, Step, UndoResult, read_frame, write_frame,
+    ClosingReason, ErrorCode, Failure, FindingSummary, FindingView, FrameError, IgnoredItem,
+    MAX_RESPONSE_BYTES, News, Outcome, Page, PageLimit, Part, QuarantinedItem, Response, Run,
+    ServerMessage, Settings, State, Status, Step, UndoResult, read_frame, write_frame,
 };
 
 fn send(message: &ServerMessage) -> Result<Vec<u8>, FrameError> {
@@ -116,6 +116,7 @@ fn every_message_of_the_service_is_read_back() {
         ServerMessage::News(News::Finding(summary.clone())),
         ServerMessage::News(News::Status(status.clone())),
         ServerMessage::News(News::CheckProgress { done: 1, total: 2 }),
+        ServerMessage::News(News::Closing(ClosingReason::TooMuchNews)),
         reply(Response::Status(status)),
         reply(Response::Findings(
             Page::fill([summary], limit, |s| s.id).unwrap(),
@@ -209,4 +210,24 @@ fn a_finding_that_does_not_fit_is_refused_whole_and_can_be_said_so() {
     let message = reply(Response::Finding(Box::new(view)));
     assert!(matches!(send(&message), Err(FrameError::TooLarge)));
     send(&reply(Response::Error(ErrorCode::TooLarge))).unwrap();
+}
+
+#[test]
+fn each_reason_of_a_closing_has_a_fixed_form() {
+    for (reason, name) in [
+        (ClosingReason::TooManyConnections, "too_many_connections"),
+        (ClosingReason::TooMuchNews, "too_much_news"),
+        (ClosingReason::ServiceStopping, "service_stopping"),
+    ] {
+        let message = ServerMessage::News(News::Closing(reason));
+        let sent = send(&message).unwrap();
+        let json = format!(r#"{{"news":{{"closing":"{name}"}}}}"#);
+        assert_eq!(&sent[4..], json.as_bytes());
+
+        let mut reader = sent.as_slice();
+        let back = read_frame(&mut reader, MAX_RESPONSE_BYTES).unwrap();
+        assert_eq!(back, Some(message));
+        let after: Option<ServerMessage> = read_frame(&mut reader, MAX_RESPONSE_BYTES).unwrap();
+        assert_eq!(after, None);
+    }
 }
