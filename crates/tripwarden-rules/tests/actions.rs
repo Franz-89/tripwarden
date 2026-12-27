@@ -1294,3 +1294,21 @@ fn the_file_of_a_configured_separator_is_not_quarantined() {
     b.autostart(Change::Added, &item);
     assert_eq!(b.actions(), [Action::RemoveAutostart(item)]);
 }
+
+#[test]
+fn listing_the_program_that_started_powershell_proposes_nothing_about_it() {
+    for (parent, signature) in [(ROOT, Unsigned), (ROOT, Invalid), (CMD, Microsoft)] {
+        let mut b = Bench::new();
+        let starter = b.run(None, parent, signature);
+        b.facts(PS, Microsoft);
+        let shell = b.start(Some(starter), PS, HIDDEN);
+        let finding = b.only();
+        let listed: Vec<_> = finding
+            .programs
+            .iter()
+            .map(|program| (program.process, program.suspected))
+            .collect();
+        assert_eq!(listed, [(starter, false), (shell, false)], "{parent}");
+        assert_eq!(finding.actions, [kill(shell)], "{parent}");
+    }
+}
