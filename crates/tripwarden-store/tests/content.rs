@@ -9,7 +9,7 @@ use tripwarden_core::{
 };
 use tripwarden_store::{
     ActionEntry, Error, Failure, Inventory, Limit, MAX_FINDINGS, MAX_IGNORED, MAX_STEPS,
-    MAX_UNDO_BYTES, Outcome, State, StepEvent, Store,
+    MAX_UNDO_BYTES, Outcome, Settings, State, StepEvent, Store,
 };
 
 const NOW: Timestamp = Timestamp(1_800_000_000_000);
@@ -405,6 +405,27 @@ fn the_last_inventory_is_kept() {
     drop(store);
     let store = open(dir.path(), later(1000));
     assert_eq!(store.inventory().unwrap(), Some(inventory));
+}
+
+#[test]
+fn the_last_settings_are_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = open(dir.path(), later(0));
+    // As in a store of before settings existed.
+    assert_eq!(store.settings(), None);
+    let mut settings = Settings {
+        observe_only: true,
+        full_script_logging: false,
+        hash_lists: false,
+        yara_rules: true,
+    };
+    store.save_settings(settings).unwrap();
+    settings.observe_only = false;
+    store.save_settings(settings).unwrap();
+    assert_eq!(store.settings(), Some(settings));
+    store.flush().unwrap();
+    drop(store);
+    assert_eq!(open(dir.path(), later(0)).settings(), Some(settings));
 }
 
 #[test]

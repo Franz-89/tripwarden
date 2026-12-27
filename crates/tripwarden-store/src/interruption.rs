@@ -10,7 +10,8 @@ use tripwarden_core::{
 
 use crate::file::{NO_DISK, SPACE, SYNCS};
 use crate::{
-    ActionEntry, Error, Inventory, MAX_FINDINGS, Outcome, Problem, State, StepEvent, Store,
+    ActionEntry, Error, Inventory, MAX_FINDINGS, Outcome, Problem, Settings, State, StepEvent,
+    Store,
 };
 
 const NOW: Timestamp = Timestamp(1_800_000_000_000);
@@ -56,6 +57,15 @@ fn inventory(extension: &str) -> Inventory {
     }
 }
 
+fn settings(observe_only: bool) -> Settings {
+    Settings {
+        observe_only,
+        full_script_logging: false,
+        hash_lists: true,
+        yara_rules: true,
+    }
+}
+
 /// One of everything.
 fn prepare(store: &mut Store) {
     for id in 1..=3 {
@@ -70,6 +80,7 @@ fn prepare(store: &mut Store) {
         .record_action(action(0, StepEvent::Finished(Outcome::Done)))
         .unwrap();
     store.save_inventory(inventory(".one")).unwrap();
+    store.save_settings(settings(true)).unwrap();
 }
 
 type Operation = fn(&mut Store) -> Result<(), Error>;
@@ -96,6 +107,7 @@ fn operations() -> Vec<(&'static str, Operation)> {
         ("run", |s| s.start_run().map(drop)),
         ("action", |s| s.record_action(action(1, started(None)))),
         ("inventory", |s| s.save_inventory(inventory(".two"))),
+        ("settings", |s| s.save_settings(settings(false))),
         ("last id", |s| s.raise_last_id(50)),
         ("rewrite", Store::rewrite),
     ]
@@ -114,9 +126,10 @@ fn view(store: &Store) -> String {
         .map(|step| (*step, store.step(step.run, step.step).unwrap()))
         .collect();
     format!(
-        "{findings:?}\n{:?}\n{steps:?}\n{:?}",
+        "{findings:?}\n{:?}\n{steps:?}\n{:?}\n{:?}",
         store.ignored(),
-        store.inventory().unwrap()
+        store.inventory().unwrap(),
+        store.settings()
     )
 }
 

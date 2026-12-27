@@ -45,6 +45,15 @@ pub struct Inventory {
     pub exclusions: Vec<(ExclusionKind, String)>,
 }
 
+/// How the user wants the service to behave.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Settings {
+    pub observe_only: bool,
+    pub full_script_logging: bool,
+    pub hash_lists: bool,
+    pub yara_rules: bool,
+}
+
 /// Something that happened to one step of a run of actions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionEntry {

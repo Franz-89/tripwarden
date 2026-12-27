@@ -11,7 +11,8 @@ use crate::index::{Index, Place};
 use crate::open;
 use crate::record::{Entry, Record};
 use crate::types::{
-    ActionEntry, FindingEntry, Ignored, Inventory, State, StepEntry, StepEvent, StoredFinding,
+    ActionEntry, FindingEntry, Ignored, Inventory, Settings, State, StepEntry, StepEvent,
+    StoredFinding,
 };
 use tripwarden_core::{Finding, IgnoreEntry};
 
@@ -311,6 +312,17 @@ impl Store {
             Record::Inventory(inventory) => Ok(Some(inventory)),
             _ => Err(Error::Damaged),
         }
+    }
+
+    /// Replaces the settings kept before.
+    pub fn save_settings(&mut self, settings: Settings) -> Result<(), Error> {
+        let revision = after(self.index.revision)?;
+        self.commit(revision, self.index.id, Record::Settings(settings), false)
+    }
+
+    /// `None` until some are saved.
+    pub fn settings(&self) -> Option<Settings> {
+        self.index.settings
     }
 
     /// What was found wrong since the opening, or since this was last asked.

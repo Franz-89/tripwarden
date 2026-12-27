@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use tripwarden_core::Timestamp;
 
 use crate::record::{Entry, Record};
-use crate::types::{Ignored, Outcome, State, StepEvent};
+use crate::types::{Ignored, Outcome, Settings, State, StepEvent};
 
 /// How long closed findings and finished actions are kept.
 const KEEP_MS: i64 = 90 * 86_400_000;
@@ -41,6 +41,7 @@ pub(crate) struct Index {
     pub ignored: Vec<Ignored>,
     pub steps: BTreeMap<(u64, u32), StepIndex>,
     pub inventory: Option<Place>,
+    pub settings: Option<Settings>,
     /// Where the operations appended after the snapshot begin.
     pub snapshot_end: u64,
 }
@@ -123,6 +124,7 @@ impl Index {
                 step.places.push(place);
             }
             Record::Inventory(_) => self.inventory = Some(place),
+            Record::Settings(settings) => self.settings = Some(settings),
         }
     }
 

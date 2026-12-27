@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use tripwarden_core::{Finding, Timestamp};
 
-use crate::types::{ActionEntry, Ignored, Inventory, State};
+use crate::types::{ActionEntry, Ignored, Inventory, Settings, State};
 
 pub(crate) const VERSION: u32 = 1;
 
@@ -48,4 +48,5 @@ pub(crate) enum Record {
     Unignored(u64),
     Action(ActionEntry),
     Inventory(Inventory),
+    Settings(Settings),
 }
