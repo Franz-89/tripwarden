@@ -402,3 +402,17 @@ fn a_download_key_in_an_address_is_not_sent() {
         assert!(!text.contains("madeupkey"), "{text}");
     }
 }
+
+#[test]
+fn a_rule_name_carrying_the_user_is_not_sent() {
+    let mut one = small();
+    one.clues[0].rule = RuleId::YaraMatch;
+    one.clues[0].detail = Some("Stealer_giulia_PC-CUCINA".into());
+    for language in LANGUAGES {
+        let text = request_text(&explain(&one, &context(language)), language).to_lowercase();
+        assert!(
+            !text.contains("giulia") && !text.contains("cucina"),
+            "{text}"
+        );
+    }
+}

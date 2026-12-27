@@ -8,7 +8,6 @@ use tripwarden_core::{
     ProcessKey, Program, RuleId, Signature, Subject, Timestamp, WinPath,
 };
 
-use crate::clean::clean;
 use crate::redact::{Placeholders, Redactor};
 use crate::texts::{Texts, fill, texts};
 
@@ -214,11 +213,6 @@ impl Writer<'_> {
         self.or_unknown(unquote(self.redactor.safe(text, COMMAND_CHARS)))
     }
 
-    /// A name given by Defender, a hash list or a YARA rule.
-    fn source_name(&self, text: &str) -> String {
-        unquote(clean(text, NAME_CHARS))
-    }
-
     fn exclusion_value(&self, kind: ExclusionKind, value: &str) -> String {
         match kind {
             ExclusionKind::Extension if !value.is_empty() => {
@@ -274,7 +268,7 @@ impl Writer<'_> {
         let t = &self.texts.clues;
         let present = !is_dated(clue);
         let pick = |added, found| if present { found } else { added };
-        let detail = clue.detail.as_deref().map(|d| self.source_name(d));
+        let detail = clue.detail.as_deref().map(|d| self.name(d));
         let detail = detail.filter(|d| !d.is_empty());
         let template = match clue.rule {
             RuleId::DefenderWeakened | RuleId::DefenderNarrowExclusion => match &clue.subject {
@@ -633,7 +627,7 @@ impl Writer<'_> {
             .iter()
             .filter(|clue| clue.rule == rule)
             .map(|clue| {
-                let name = clue.detail.as_deref().map(|d| self.source_name(d));
+                let name = clue.detail.as_deref().map(|d| self.name(d));
                 self.or_unknown(name.unwrap_or_default())
             })
             .filter(|name| seen.insert(name.clone()))

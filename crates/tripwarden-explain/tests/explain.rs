@@ -791,3 +791,45 @@ fn large_input_is_quick() {
     explain(&finding(clues, vec![big]), &context(Language::Italian));
     assert!(started.elapsed().as_secs() < 2);
 }
+
+#[test]
+fn names_given_by_a_source_lose_personal_data() {
+    for rule in [
+        RuleId::KnownMalware,
+        RuleId::YaraMatch,
+        RuleId::RecurringDetection,
+    ] {
+        for detail in [
+            "Stealer_giulia",
+            "Trojan:Win32/Agent.PC-CUCINA",
+            r"Tool C:\Users\Anna\x",
+            "Family anna@example.invalid 192.168.1.5",
+        ] {
+            let one = finding(vec![named(process(rule, 1), detail)], Vec::new());
+            for language in LANGUAGES {
+                let out = explain(&one, &context(language));
+                let shown = serde_json::to_string(&out).unwrap().to_lowercase();
+                for absent in ["giulia", "pc-cucina", "anna", "192.168"] {
+                    assert!(!shown.contains(absent), "{rule:?} {detail} {shown}");
+                }
+            }
+        }
+        // Real names of threats stay whole.
+        for detail in [
+            "Trojan:Win32/Wacatac.B!ml",
+            "HackTool:Win64/AutoKMS",
+            "PUA:Win32/uTorrent",
+            "MALWARE_Win_AgentTeslaV3",
+            "Windows_Trojan_CobaltStrike_663fc95d",
+        ] {
+            let one = finding(vec![named(process(rule, 1), detail)], Vec::new());
+            let out = explain(&one, &context(Language::English));
+            assert!(
+                out.details
+                    .iter()
+                    .any(|s| s.lines.iter().any(|l| l.value == detail)),
+                "{detail}"
+            );
+        }
+    }
+}
