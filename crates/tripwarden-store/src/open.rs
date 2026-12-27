@@ -35,6 +35,9 @@ struct Loaded {
     tail: u64,
     good: u64,
     damaged: Vec<u64>,
+    /// The numbers of the first readable line, and whether a later one has others.
+    numbers: Option<(u64, u64)>,
+    moved: bool,
 }
 
 impl Loaded {
@@ -46,6 +49,19 @@ impl Loaded {
     /// Whether the file holds text that nothing else may hold.
     fn unreadable(&self) -> bool {
         !self.damaged.is_empty() || (self.good == 0 && !self.barely_started())
+    }
+
+    /// Whether something was appended to the file after its snapshot. A snapshot being
+    /// written repeats the same two numbers on every line, and its history is a copy of what
+    /// the older file holds.
+    fn used_after(&self, older: &Index) -> bool {
+        self.moved
+            || self.state.steps.iter().any(|(key, step)| {
+                older
+                    .steps
+                    .get(key)
+                    .is_none_or(|known| known.places.len() < step.places.len())
+            })
     }
 }
 
@@ -71,10 +87,13 @@ pub(crate) fn open(dir: &Path) -> Result<Opened, Error> {
     });
 
     let mut problems = Vec::new();
+    // The chosen file has its whole snapshot and no damaged line: nothing is missing from it.
+    let mut whole = false;
     let (journal, generation, state, damaged) = match chosen {
         Some(index) => {
             let file = files.remove(index);
             let mut journal = Journal::open(&file::path(dir, file.generation))?;
+            whole = file.complete && file.damaged.is_empty();
             // Numbers that are not in any line of this file yet.
             let behind = counters.revision > file.state.revision || counters.id > file.state.id;
             let mut state = file.state;
@@ -113,13 +132,12 @@ pub(crate) fn open(dir: &Path) -> Result<Opened, Error> {
         }
     };
     for file in files {
+        // A rewrite that did not reach its end holds nothing that a whole older file lacks,
+        // however damaged. One that was in use lost that end later, and does.
+        let leftover = whole && file.generation > generation && !file.used_after(&state);
         // While the chosen file has holes, another one may be the only copy of what fell in them.
-        dispose(
-            dir,
-            file.generation,
-            damaged || file.unreadable(),
-            &mut problems,
-        );
+        let keep = damaged || (file.unreadable() && !leftover);
+        dispose(dir, file.generation, keep, &mut problems);
     }
     Ok(Opened {
         journal,
@@ -193,6 +211,8 @@ fn load(dir: &Path, generation: u64) -> Result<Loaded, Error> {
         tail: 0,
         good: 0,
         damaged: Vec::new(),
+        numbers: None,
+        moved: false,
     };
     loop {
         match line::read(&mut reader, &mut buffer)? {
@@ -210,6 +230,8 @@ fn load(dir: &Path, generation: u64) -> Result<Loaded, Error> {
                 match json.and_then(|json| serde_json::from_slice::<Entry>(json).ok()) {
                     Some(entry) => {
                         loaded.good += 1;
+                        let numbers = (entry.revision, entry.id);
+                        loaded.moved |= *loaded.numbers.get_or_insert(numbers) != numbers;
                         loaded.complete |= matches!(entry.record, Record::Complete);
                         let place = Place {
                             offset: loaded.end,

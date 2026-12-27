@@ -3,8 +3,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use tripwarden_core::Timestamp;
-use tripwarden_store::{Error, Problem, Store};
+use tripwarden_core::{Action, Timestamp};
+use tripwarden_store::{ActionEntry, Error, Problem, StepEvent, Store};
 
 const NOW: Timestamp = Timestamp(1_800_000_000_000);
 
@@ -183,21 +183,22 @@ fn a_generation_still_being_written_is_ignored_at_every_length() {
 #[test]
 fn an_unusable_generation_is_set_aside_and_never_overwrites_one_set_aside_before() {
     let (dir, lines) = three_lines();
-    fs::write(dir.path().join("store-2.damaged"), b"earlier").unwrap();
+    fs::write(dir.path().join("store-1.damaged"), b"earlier").unwrap();
     let junk = vec![b'?'; 500];
-    fs::write(log(dir.path(), 2), &junk).unwrap();
+    fs::write(log(dir.path(), 2), lines.concat()).unwrap();
+    fs::write(log(dir.path(), 1), &junk).unwrap();
     let (store, problems) = open(dir.path());
     // The unreadable file may have held higher ids.
     assert!(store.last_id() >= 30);
-    let file = "store-2.1.damaged".to_owned();
+    let file = "store-1.1.damaged".to_owned();
     assert_eq!(problems, [Problem::Preserved { file: file.clone() }]);
     assert_eq!(fs::read(dir.path().join(file)).unwrap(), junk);
     assert_eq!(
-        fs::read(dir.path().join("store-2.damaged")).unwrap(),
+        fs::read(dir.path().join("store-1.damaged")).unwrap(),
         b"earlier"
     );
     assert!(
-        fs::read(log(dir.path(), 1))
+        fs::read(log(dir.path(), 2))
             .unwrap()
             .starts_with(&lines.concat())
     );
@@ -247,4 +248,103 @@ fn a_copy_is_not_deleted_while_the_chosen_file_has_damaged_lines() {
     let file = "store-1.damaged".to_owned();
     assert!(problems.contains(&Problem::Preserved { file: file.clone() }));
     assert_eq!(fs::read(dir.path().join(file)).unwrap(), lines.concat());
+}
+
+#[test]
+fn an_unfinished_rewrite_is_deleted_even_when_damaged() {
+    let (dir, lines) = three_lines();
+    let action = action_line(dir.path());
+    let older = fs::read(log(dir.path(), 1)).unwrap();
+    let zeros = vec![0_u8; 500];
+    // What a power cut may leave of a snapshot: every good line repeats the same numbers, and
+    // its history is a copy of what the older file holds.
+    let newer = [
+        zeros.clone(),
+        [zeros.as_slice(), b"\n"].concat(),
+        [lines[0].as_slice(), &zeros, b"\n"].concat(),
+        [&zeros, b"\n".as_slice(), &lines[0], &lines[0]].concat(),
+        [action.as_slice(), &zeros, b"\n"].concat(),
+    ];
+    for (case, newer) in newer.iter().enumerate() {
+        fs::write(log(dir.path(), 1), &older).unwrap();
+        fs::write(log(dir.path(), 2), newer).unwrap();
+        let (mut store, problems) = open(dir.path());
+        assert_eq!(problems, [], "{case}");
+        assert!(!log(dir.path(), 2).exists(), "{case}");
+        assert!(!dir.path().join("store-2.damaged").exists(), "{case}");
+        // Numbers that the unreadable text may have held are still skipped, and stay so.
+        let last = store.last_id();
+        assert!(last > 30, "{case}");
+        let run = store.start_run().unwrap();
+        drop(store);
+        let (mut again, problems) = open(dir.path());
+        assert_eq!((again.last_id(), problems), (last, vec![]), "{case}");
+        assert!(again.start_run().unwrap() > run, "{case}");
+    }
+}
+
+#[test]
+fn a_later_file_that_was_in_use_is_set_aside() {
+    // Its end of snapshot was damaged afterwards, and the older file could not be deleted.
+    // What was appended shows in a number that moved, or in history the older file lacks.
+    let (dir, lines) = three_lines();
+    let action = action_line(dir.path());
+    let older = fs::read(log(dir.path(), 1)).unwrap();
+    let id_moved = lines.concat();
+    let revision_moved = [lines[..2].concat(), {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, _) = open(dir.path());
+        store.start_run().unwrap();
+        drop(store);
+        let bytes = fs::read(log(dir.path(), 1)).unwrap();
+        bytes[lines[..2].concat().len()..].to_vec()
+    }]
+    .concat();
+    // The action entry changes neither number.
+    let header = framed(r#"{"revision":0,"id":30,"record":{"header":{"version":1}}}"#);
+    let history_only = [header, lines[1].clone(), action].concat();
+    for (case, mut newer) in [id_moved, revision_moved, history_only]
+        .into_iter()
+        .enumerate()
+    {
+        let complete = newer.split_inclusive(|&b| b == b'\n').take(2);
+        let at = complete.map(<[u8]>::len).sum::<usize>() - 3;
+        newer[at] ^= 1;
+        // The third case does not know the action in the older file.
+        let older = if case == 2 {
+            lines.concat()
+        } else {
+            older.clone()
+        };
+        fs::write(log(dir.path(), 1), older).unwrap();
+        fs::write(log(dir.path(), 2), &newer).unwrap();
+        let (mut store, problems) = open(dir.path());
+        let kept = problems.iter().find_map(|problem| match problem {
+            Problem::Preserved { file } => Some(file.clone()),
+            _ => None,
+        });
+        let kept = kept.unwrap_or_else(|| panic!("{case}: {problems:?}"));
+        assert_eq!(fs::read(dir.path().join(kept)).unwrap(), newer, "{case}");
+        assert!(store.last_id() >= 30, "{case}");
+        assert!(store.start_run().unwrap() > 1, "{case}");
+    }
+}
+
+/// Records one action in the store of `three_lines`, which moves neither number, and returns
+/// its line.
+fn action_line(dir: &Path) -> Vec<u8> {
+    let before = fs::read(log(dir, 1)).unwrap().len();
+    let (mut store, _) = open(dir);
+    store
+        .record_action(ActionEntry {
+            run: 0,
+            step: 0,
+            finding: 1,
+            action: Action::EnableDefender,
+            at: NOW,
+            event: StepEvent::Started { undo: None },
+        })
+        .unwrap();
+    drop(store);
+    fs::read(log(dir, 1)).unwrap().split_off(before)
 }
