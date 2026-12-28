@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use tripwarden_core::{Event, FileAnalysis};
 use tripwarden_protocol::{Caller, News, Part, Request, Response, UserId};
+use tripwarden_service::JobResult;
 use tripwarden_win::CheckReport;
 
 /// Events that may wait for the core.
@@ -64,6 +65,12 @@ pub(crate) enum Message {
     Request(Asked),
     Subscribe(Box<dyn Subscriber>),
     Analyzed(FileAnalysis),
+    /// The thread of the actions is back from the job with this number; without a result when it
+    /// broke down.
+    Job {
+        number: u64,
+        result: Option<Box<JobResult>>,
+    },
     /// A part of the analysis stopped working, or works again.
     Part(Part, bool),
     /// The analyzer program keeps failing by itself, or works again.
@@ -207,8 +214,8 @@ impl Queue {
         true
     }
 
-    /// For what the analysis thread says: it has little to say and none of it may be lost, so
-    /// the limit of the requests does not count for it.
+    /// For what the service's own threads say: they have little to say and none of it may be
+    /// lost, so the limit of the requests does not count for it, and they never wait.
     pub fn push_result(&self, message: Message) {
         let mut state = self.lock();
         if !state.closed {

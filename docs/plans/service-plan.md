@@ -37,7 +37,8 @@ Dipende da: parte I del Mac ([terzo giro](../handoff/third-round.md)).
 - [x] Un registro di Windows che elimina i record vecchi non deve sembrare svuotato, e record persi una volta non devono far dichiarare guasta la raccolta.
 - [ ] Prova di molte ore: la memoria non deve crescere di continuo. Fatta per sei ore (`docs/bench.md`): entro il limite, ma cresce ancora piano. Da ripetere con le tabelle dimezzate.
 - [x] Un file che non si può esaminare (oltre 512 MiB, trattenuto, illeggibile) dà un indizio; quelli trattenuti si riprovano quattro volte in dieci minuti.
-- [ ] Il motore non deve aspettare la fine di un'azione: `tripwarden-service` consegna un passo alla volta e riceve l'esito più tardi. Restano in `tripwarden` l'esecuzione su un altro filo, i limiti di tempo e l'arresto.
+- [x] Il motore non aspetta la fine di un'azione: i passi vanno uno alla volta su un filo proprio, con un limite di tempo, e l'esito torna nella coda. Dopo che le azioni sono state spente, o all'arresto, non parte nessun passo nuovo.
+- [ ] Provare nella macchina virtuale un'azione lunga: quarantena e ripristino di un file grande, arresto del servizio nel mezzo.
 - [x] Eventi veri di questo PC attraverso il motore per 30 minuti, senza installare nulla: [osservazione](../observation.md).
 
 ## Compito 2: analisi dei file
@@ -81,7 +82,9 @@ Limiti noti: un file con più nomi (collegamenti fisici) non va in quarantena; c
 
 - [x] Inventario completo di avvii automatici, attività, servizi, WMI, esclusioni e processi attivi, con i file riletti da capo.
 - [x] Interrompibile, bassa priorità, avanzamento. Su questo PC: 25 s, un quarto di un core, 15 MB, 881 elementi esaminati su 1.007, nessun avviso ripetuto ([codice](../../crates/tripwarden-win/src/check.rs)).
-- [ ] Estensioni dei browser installate dall'esterno, proxy, file `hosts` e collegamenti dei browser: servono tipi nuovi in `tripwarden-core` e regole, dopo il quarto giro del Mac.
+- [x] Estensioni dei browser installate dall'esterno, proxy, file `hosts` e collegamenti dei browser: tipi, regole, testi, comandi e voci ignorate.
+- [ ] Le stesse quattro posizioni: lettura da Windows, all'avvio e a ogni cambiamento.
+- [ ] Capire perché la memoria del servizio sale su un PC che compila e non scende dopo.
 - [x] Protocollo: numero e autore del controllo, cinque minuti tra due controlli dello stesso utente, messaggio di fine con esito, elementi non letti e analisi in attesa.
 - [ ] Provare i messaggi del controllo sulla pipe vera, con e senza privilegi, e con due utenti.
 - [ ] Riconoscere il programma delle attività pianificate che avviano un oggetto COM (124 su questo PC).

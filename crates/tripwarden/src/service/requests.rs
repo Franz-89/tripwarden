@@ -9,13 +9,43 @@ use std::time::Duration;
 use tripwarden_protocol::{Caller, ErrorCode, News, Request, Response, Who};
 use tripwarden_win::pipe::{Handler, NewsSender};
 
+use super::actions::extra_time;
+use super::engine::Limits;
 use super::queue::{Asked, Message, Queue, Subscriber};
 
 /// Longest wait for room in the queue.
 const ROOM: Duration = Duration::from_secs(5);
-/// Longest wait for the core to take a request, and then for its answer. One action may take a
-/// minute.
+/// Longest wait for the core to take a request, and then for its answer, to which what an action
+/// may take is added.
 pub(crate) const ANSWER: Duration = Duration::from_secs(90);
+
+/// How long the jobs of a request may take, at the limits of the service; `None` for a request
+/// that changes nothing on the PC. Only one such request is carried out at a time, the others are
+/// refused at once, so no more than one thread of the pipe waits this long.
+fn time_to_act(request: &Request) -> Option<Duration> {
+    let job = Limits::default().action;
+    let count = |items: &[u32]| u32::try_from(items.len()).unwrap_or(u32::MAX);
+    let large = job + extra_time(u64::MAX);
+    let jobs = match request {
+        // Each action is prepared and run, and each of the two may be on a large file.
+        Request::RunActions { actions, .. } => {
+            large.saturating_mul(count(actions).saturating_mul(2))
+        }
+        Request::Undo { steps, .. } => large.saturating_mul(count(steps)),
+        Request::RestoreQuarantined { .. } => large,
+        Request::DeleteQuarantined { .. } => job,
+        _ => return None,
+    };
+    // Sizes may be being read first.
+    Some(jobs.saturating_add(job))
+}
+
+/// The longest the service takes to answer a request that changes something on the PC: who asks
+/// must wait this long. `None` for the others.
+pub(crate) fn longest_answer(request: &Request) -> Option<Duration> {
+    let acting = time_to_act(request)?;
+    Some(acting.saturating_add(ROOM + ANSWER * 2))
+}
 
 impl Subscriber for NewsSender {
     fn send(&self, news: News) -> bool {
@@ -53,9 +83,12 @@ impl Handler for Requests {
             // Not taken yet: it never will be, so "busy" is true.
             Err(RecvTimeoutError::Timeout) if !claimed.swap(true, Ordering::SeqCst) => BUSY,
             // Under way: its outcome is not known, and it is not called a success.
-            Err(RecvTimeoutError::Timeout) => answer
-                .recv_timeout(self.wait)
-                .unwrap_or(Response::Error(ErrorCode::Internal)),
+            Err(RecvTimeoutError::Timeout) => {
+                let acting = time_to_act(request).unwrap_or_default();
+                answer
+                    .recv_timeout(self.wait.saturating_add(acting))
+                    .unwrap_or(Response::Error(ErrorCode::Internal))
+            }
         }
     }
 
