@@ -4,7 +4,6 @@
 //! names of a folder are read one by one, and only so many folders wait to be entered.
 
 use std::collections::{BTreeMap, HashSet};
-use std::hash::{BuildHasher, RandomState};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -18,12 +17,15 @@ use crate::output;
 use crate::paths;
 use crate::run::{Around, Writer, unexpected};
 use crate::text::{NAME_CHARS, shown};
-use crate::tree::NodeKind;
+use crate::tree::{Entries, NodeKind, Tree};
 
 /// The most bytes of names of folders that wait to be entered.
 const WAITING: usize = 2 << 20;
 /// The most folders that are entered.
 const FOLDERS: usize = 100_000;
+/// The most folders one inside the other below a named one. Each is looked at again before what
+/// it holds is read, so the depth also bounds that work.
+const DEPTH: usize = 256;
 /// The most files and folders not examined that are named without `--json`.
 const NAMED: u64 = 20;
 /// The most reasons for not examining that are counted apart.
@@ -69,9 +71,8 @@ struct Scanner<'a, 'b, 'c, L> {
     around: &'a Around<'b>,
     out: &'a mut Writer<'c>,
     counts: Counts,
-    /// Folders already entered, by a hash of their path: two arguments can lead to the same one.
-    entered: HashSet<u64>,
-    hasher: RandomState,
+    /// The folders entered.
+    folders: usize,
 }
 
 pub(crate) fn scan<L: Link>(
@@ -97,8 +98,7 @@ pub(crate) fn scan<L: Link>(
         around,
         out,
         counts: Counts::default(),
-        entered: HashSet::new(),
-        hasher: RandomState::new(),
+        folders: 0,
     };
     let stop = scanner.all().err();
     scanner.end(stop)
@@ -107,6 +107,7 @@ pub(crate) fn scan<L: Link>(
 impl<L: Link> Scanner<'_, '_, '_, L> {
     fn all(&mut self) -> Result<(), Stop> {
         let current = self.around.tree.current_folder();
+        let mut named = HashSet::new();
         for given in &self.options.paths {
             self.look_for_ctrl_c()?;
             let path = match paths::full(given, current.as_ref()) {
@@ -116,6 +117,14 @@ impl<L: Link> Scanner<'_, '_, '_, L> {
                     continue;
                 }
             };
+            if !named.insert(path.clone()) {
+                continue;
+            }
+            if self.around.tree.on_network(&path) {
+                let (why, reason) = paths::NETWORK;
+                self.missed(WinPath::new(path), why, reason.to_owned());
+                continue;
+            }
             match self.around.tree.kind(&path) {
                 Ok(NodeKind::File) => self.file(WinPath::new(path))?,
                 Ok(NodeKind::Folder) => self.folder(path)?,
@@ -147,36 +156,27 @@ impl<L: Link> Scanner<'_, '_, '_, L> {
 
     /// The files of a folder and, with `--recursive`, of those under it.
     fn folder(&mut self, root: String) -> Result<(), Stop> {
-        let tree = self.around.tree;
-        let mut waiting = vec![root];
+        // With each, how many folders below the named one it is.
+        let mut waiting = vec![(root, 0)];
         let mut bytes = 0;
-        let mut is_root = true;
-        while let Some(folder) = waiting.pop() {
-            if !is_root {
+        while let Some((folder, below)) = waiting.pop() {
+            if below > 0 {
                 bytes -= folder.len();
             }
             self.look_for_ctrl_c()?;
-            if !self.entered.insert(self.hasher.hash_one(&folder)) {
-                is_root = false;
-                continue;
-            }
-            if self.entered.len() > FOLDERS {
+            self.folders += 1;
+            if self.folders > FOLDERS {
                 return Err(Stop::Limit);
             }
-            let entries = paths::sendable(&WinPath::new(folder.as_str())).and_then(|()| {
-                tree.list(&folder)
-                    .map_err(|_| ("cannot_list", "it cannot be listed"))
-            });
-            let entries = match entries {
+            let tree = self.around.tree;
+            let entries = match open(tree, &folder, below) {
                 Ok(entries) => entries,
                 Err(why) => {
-                    self.counts.missed_named |= is_root;
-                    is_root = false;
+                    self.counts.missed_named |= below == 0;
                     self.not_listed(WinPath::new(folder), why);
                     continue;
                 }
             };
-            is_root = false;
             for entry in entries {
                 self.look_for_ctrl_c()?;
                 let Ok(entry) = entry else {
@@ -190,7 +190,15 @@ impl<L: Link> Scanner<'_, '_, '_, L> {
                     lossy: entry.name.lossy,
                 };
                 match entry.kind {
-                    NodeKind::File => self.file(path)?,
+                    NodeKind::File => {
+                        // Files take time: a link may have been put on the way meanwhile.
+                        if let Err(why) = plain(tree, &folder, below) {
+                            self.counts.missed_named |= below == 0;
+                            self.not_listed(WinPath::new(folder.as_str()), why);
+                            break;
+                        }
+                        self.file(path)?;
+                    }
                     NodeKind::Link => self.counts.links_not_followed += 1,
                     NodeKind::Other => {
                         self.count_file()?;
@@ -200,12 +208,15 @@ impl<L: Link> Scanner<'_, '_, '_, L> {
                     NodeKind::Folder if self.options.recursive => {
                         if let Err(why) = paths::sendable(&path) {
                             self.not_listed(path, why);
+                        } else if below == DEPTH {
+                            let why = ("too_deep", "it is too many folders down");
+                            self.not_listed(path, why);
                         } else if bytes + path.text.len() > WAITING {
                             let why = ("too_many_folders", "too many folders wait to be listed");
                             self.not_listed(path, why);
                         } else {
                             bytes += path.text.len();
-                            waiting.push(path.text);
+                            waiting.push((path.text, below + 1));
                         }
                     }
                     NodeKind::Folder | NodeKind::Reparse => self.counts.folders_not_entered += 1,
@@ -523,6 +534,35 @@ impl<L: Link> Scanner<'_, '_, '_, L> {
     }
 }
 
+/// The names of a folder, only if it can be found plain both before and after it is opened:
+/// anyone may have put a link in its place since it was found. What can still happen is a change
+/// undone between the two looks, which only a handle held by the host would see.
+fn open<'a>(tree: &'a dyn Tree, folder: &str, below: usize) -> Result<Entries<'a>, paths::Refusal> {
+    paths::sendable(&WinPath::new(folder))?;
+    plain(tree, folder, below)?;
+    let entries = tree.list(folder).map_err(|_| CANNOT_LIST)?;
+    plain(tree, folder, below)?;
+    Ok(entries)
+}
+
+/// Whether a folder, and those that lead to it from the named one, are still folders of this
+/// computer: a link in the place of any of them would lead the walk elsewhere.
+fn plain(tree: &dyn Tree, folder: &str, below: usize) -> Result<(), paths::Refusal> {
+    if tree.on_network(folder) {
+        return Err(paths::NETWORK);
+    }
+    let mut path = folder;
+    for _ in 0..=below {
+        match tree.kind(path) {
+            Ok(NodeKind::Folder) => {}
+            Ok(_) => return Err(CHANGED),
+            Err(_) => return Err(CANNOT_LIST),
+        }
+        path = paths::parent(path);
+    }
+    Ok(())
+}
+
 /// Text from the PC as a line of `scan` writes it.
 fn named(text: &str) -> String {
     shown(text, NAME_CHARS)
@@ -531,6 +571,11 @@ fn named(text: &str) -> String {
 const REPARSE: paths::Refusal = (
     "reparse_point",
     "Windows marks it as leading elsewhere or as kept elsewhere",
+);
+const CANNOT_LIST: paths::Refusal = ("cannot_list", "it cannot be listed");
+const CHANGED: paths::Refusal = (
+    "changed",
+    "it is no longer the folder that was found: not entered",
 );
 const NOT_A_FILE: paths::Refusal = ("not_a_file", "it is not a file that can be read");
 

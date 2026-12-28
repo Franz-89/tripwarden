@@ -263,11 +263,11 @@ fn a_folder_that_keeps_failing_is_given_up() {
 }
 
 #[test]
-fn the_same_folder_is_not_entered_twice() {
+fn a_path_named_twice_is_walked_once() {
     let fake = some_tree();
-    ran(r"scan C:\d\sub C:\d C:\d\ --recursive", &fake);
+    ran(r"scan C:\d C:\d\ C:/d/. --recursive", &fake);
     let listed = fake.2.listed.borrow();
-    assert_eq!(*listed, [r"C:\d\sub", r"C:\d"]);
+    assert_eq!(*listed, [r"C:\d", r"C:\d\sub"]);
 }
 
 #[test]
@@ -292,6 +292,9 @@ fn only_so_many_folders_wait_and_are_entered() {
     let names: Vec<String> = (0..10_000).map(|n| format!("{name}{n}")).collect();
     let entries: Vec<(&str, NodeKind)> = names.iter().map(|name| (name.as_str(), Folder)).collect();
     fake.2.folder(r"C:\d", &entries);
+    for name in &names {
+        fake.2.node(&format!(r"C:\d\{name}"), Folder);
+    }
     let (out, _) = ran(r"scan C:\d --recursive --json", &fake);
     let kept = fake.2.listed.borrow().len();
     assert!(kept > 1_000 && kept < 9_000, "{kept}");
@@ -303,6 +306,9 @@ fn only_so_many_folders_wait_and_are_entered() {
     let names: Vec<String> = (0..100_001).map(|n| n.to_string()).collect();
     let entries: Vec<(&str, NodeKind)> = names.iter().map(|name| (name.as_str(), Folder)).collect();
     fake.2.folder(r"C:\d", &entries);
+    for name in &names {
+        fake.2.node(&format!(r"C:\d\{name}"), Folder);
+    }
     let (out, _) = ran(r"scan C:\d --recursive --json", &fake);
     assert_eq!(fake.2.listed.borrow().len(), 100_000);
     assert_eq!(ended(&out)["stopped_by"], "limit");
@@ -641,4 +647,84 @@ fn spaces_and_invisible_characters_cannot_fake_the_text() {
     let (out, _) = ran(&format!(r"scan C:\{}", "n".repeat(30_000)), &fake);
     assert!(out.contains("characters left out"), "{out}");
     assert!(out.len() < 5_000, "{}", out.len());
+}
+
+/// A folder holding `a`, which holds `b`, which holds a file.
+fn deep_tree() -> Fake {
+    let fake = Fake::default();
+    fake.2.folder(r"C:\d", &[("a", Folder)]);
+    fake.2.folder(r"C:\d\a", &[("b", Folder)]);
+    fake.2.folder(r"C:\d\a\b", &[("x.exe", File)]);
+    fake
+}
+
+#[test]
+fn a_folder_that_became_a_link_while_it_waited_is_not_entered() {
+    // Itself, or one that leads to it, before it is listed or while it is opened.
+    for (when, turned) in [
+        (r"C:\d", r"C:\d\a"),
+        (r"C:\d\a", r"C:\d\a"),
+        (r"C:\d\a\b", r"C:\d\a\b"),
+        (r"C:\d\a\b", r"C:\d\a"),
+        (r"C:\d\a\b", r"C:\d"),
+    ] {
+        for kind in [Link, Reparse] {
+            let fake = deep_tree();
+            fake.2.swap(when, turned, kind);
+            let (out, exit) = ran(r"scan C:\d --recursive --json --fail-on found", &fake);
+            assert!(sent(&fake).is_empty(), "{when} {turned}: {out}");
+            assert_eq!(
+                ended(&out)["folders_not_listed"],
+                1,
+                "{when} {turned}: {out}"
+            );
+            assert_eq!(lines(&out)[0]["data"]["why"], "changed", "{out}");
+            assert_eq!(exit, Exit::CheckIncomplete);
+        }
+    }
+}
+
+#[test]
+fn a_folder_that_changes_while_its_files_are_read_is_left() {
+    let fake = Fake::default();
+    fake.2.folder(r"C:\d", &[("a", Folder)]);
+    fake.2.folder(
+        r"C:\d\a",
+        &[("1.exe", File), ("2.exe", File), ("3.exe", File)],
+    );
+    fake.2.swap(r"C:\d\a\2.exe", r"C:\d", Link);
+    let (out, _) = ran(r"scan C:\d --recursive --json", &fake);
+    assert_eq!(sent(&fake), [r"C:\d\a\1.exe"], "{out}");
+    assert_eq!(ended(&out)["folders_not_listed"], 1, "{out}");
+}
+
+#[test]
+fn what_the_host_knows_to_be_on_the_network_is_not_walked() {
+    let fake = some_tree();
+    fake.2.remote.borrow_mut().push(r"C:\d".into());
+    let (out, _) = ran(r"scan C:\d C:\d\a.exe --json --recursive", &fake);
+    assert!(sent(&fake).is_empty(), "{out}");
+    assert!(fake.2.listed.borrow().is_empty(), "{out}");
+    assert_eq!(out.matches("network_path").count(), 2, "{out}");
+
+    // A folder inside, as one mounted from another computer.
+    let fake = some_tree();
+    fake.2.remote.borrow_mut().push(r"C:\d\sub".into());
+    let (out, _) = ran(r"scan C:\d --json --recursive", &fake);
+    assert_eq!(sent(&fake), [r"C:\d\a.exe", r"C:\d\b.txt"], "{out}");
+    assert_eq!(*fake.2.listed.borrow(), [r"C:\d"]);
+    assert!(out.contains("network_path"), "{out}");
+}
+
+#[test]
+fn a_folder_too_far_down_is_not_entered() {
+    let fake = Fake::default();
+    let mut folder = r"C:\d".to_owned();
+    for _ in 0..300 {
+        fake.2.folder(&folder, &[("n", Folder)]);
+        folder.push_str(r"\n");
+    }
+    let (out, _) = ran(r"scan C:\d --recursive --json", &fake);
+    assert_eq!(fake.2.listed.borrow().len(), 257, "{out}");
+    assert!(out.contains("too_deep"), "{out}");
 }

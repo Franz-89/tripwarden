@@ -36,7 +36,16 @@ pub trait Tree {
     fn current_folder(&self) -> Option<WinPath>;
     /// What is at this path, without following it.
     fn kind(&self, path: &str) -> io::Result<NodeKind>;
+    /// The names of a folder. `scan` has just found it a plain folder, and looks again once it
+    /// is open: in between, anyone who can write there may put a link in its place. A host that
+    /// can hold the folder open should fail here when what it opened is not a plain folder, and
+    /// keep the handle in [`Entries`] for as long as they are read.
     fn list(&self, folder: &str) -> io::Result<Entries<'_>>;
+    /// Whether what is at this path is on another computer, as a mapped drive or a folder
+    /// mounted from one: the text of the path does not tell, only who runs the command knows.
+    fn on_network(&self, _path: &str) -> bool {
+        false
+    }
 }
 
 fn node(link: bool, folder: bool, file: bool, reparse: bool) -> NodeKind {
