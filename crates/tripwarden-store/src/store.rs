@@ -325,6 +325,18 @@ impl Store {
         self.index.settings
     }
 
+    /// Counts findings that were set aside: the number outlives them.
+    pub fn count_set_aside(&mut self, more: u64) -> Result<(), Error> {
+        let revision = after(self.index.revision)?;
+        let total = self.index.set_aside.saturating_add(more);
+        self.commit(revision, self.index.id, Record::SetAside(total), false)
+    }
+
+    /// How many findings were set aside so far.
+    pub fn set_aside(&self) -> u64 {
+        self.index.set_aside
+    }
+
     /// What was found wrong since the opening, or since this was last asked.
     pub fn take_problems(&mut self) -> Vec<Problem> {
         mem::take(&mut self.problems)

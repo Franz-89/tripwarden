@@ -49,4 +49,6 @@ pub(crate) enum Record {
     Action(ActionEntry),
     Inventory(Inventory),
     Settings(Settings),
+    /// How many findings were set aside so far, those removed since included.
+    SetAside(u64),
 }

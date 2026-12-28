@@ -128,6 +128,13 @@ impl Store {
         if let Some(settings) = old.settings {
             add(journal, &mut new, old.entry(Record::Settings(settings)))?;
         }
+        if old.set_aside > 0 {
+            add(
+                journal,
+                &mut new,
+                old.entry(Record::SetAside(old.set_aside)),
+            )?;
+        }
         journal.sync()?;
         add(journal, &mut new, old.entry(Record::Complete))?;
         journal.sync()?;

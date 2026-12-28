@@ -174,7 +174,8 @@ impl Core {
         }
         let finding = stored.finding;
         let state = self.findings.state(id).unwrap_or(stored.entry.state);
-        let chosen = positions(chosen, finding.actions.len()).filter(|_| state == State::Open);
+        let pending = matches!(state, State::Open | State::SetAside);
+        let chosen = positions(chosen, finding.actions.len()).filter(|_| pending);
         let chosen = chosen.ok_or(ErrorCode::InvalidRequest)?;
         if chosen.is_empty() && !finding.actions.is_empty() {
             return Err(ErrorCode::InvalidRequest);

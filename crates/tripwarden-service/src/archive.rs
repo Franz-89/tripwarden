@@ -17,6 +17,8 @@ use crate::clock::Timer;
 const RETRY: i64 = 10_000;
 /// Findings kept in memory because they could not be saved.
 pub(crate) const MAX_UNSAVED: usize = 500;
+/// Findings remembered because the store holds an old version of them, while it cannot be told.
+const MAX_OUTDATED: usize = 10_000;
 /// Revisions of findings that are not in the store, which never counts this far.
 const UNSAVED_REVISIONS: u64 = 1 << 63;
 /// A store whose ids got here was tampered with: the next ones could run out.
@@ -35,6 +37,13 @@ pub(crate) struct Archive {
     first_id: u64,
     unsaved: BTreeMap<u64, Unsaved>,
     last_revision: u64,
+    /// Findings that memory had no room for: what the store holds of them, if anything, is not
+    /// their last version, and is shown as set aside until the store says so itself.
+    outdated: BTreeSet<u64>,
+    /// Those that memory had no room for since [`Archive::take_dropped`] was last called.
+    dropped: Vec<StoredFinding>,
+    /// Findings set aside that the store has not counted yet.
+    uncounted: u64,
     /// Findings written since the last successful flush.
     unflushed: BTreeSet<u64>,
     dirty: bool,
@@ -72,6 +81,9 @@ impl Archive {
             first_id: u64::try_from(now.0).unwrap_or(1).clamp(1, MAX_ID),
             unsaved: BTreeMap::new(),
             last_revision: UNSAVED_REVISIONS,
+            outdated: BTreeSet::new(),
+            dropped: Vec::new(),
+            uncounted: 0,
             unflushed: BTreeSet::new(),
             dirty: false,
             write_failed: false,
@@ -119,6 +131,8 @@ impl Archive {
         self.store.is_none()
             || self.broken
             || self.write_failed
+            || !self.outdated.is_empty()
+            || self.uncounted > 0
             || self.unsaved.values().any(|unsaved| !unsaved.too_large)
     }
 
@@ -166,6 +180,7 @@ impl Archive {
         // finding is open, which only makes the user look at it once more.
         let revision = self.write(|store| store.set_state(finding.id, state, now))?;
         self.unsaved.remove(&finding.id);
+        self.outdated.remove(&finding.id);
         self.unflushed.insert(finding.id);
         Ok(revision)
     }
@@ -179,6 +194,7 @@ impl Archive {
             state,
             changed: now,
         };
+        self.outdated.remove(&finding.id);
         self.unsaved.insert(
             finding.id,
             Unsaved {
@@ -189,16 +205,75 @@ impl Archive {
                 too_large: matches!(error, Error::TooLarge),
             },
         );
-        if self.unsaved.len() > MAX_UNSAVED
-            && let Some(least) = self
-                .unsaved
-                .iter()
-                .min_by_key(|(id, unsaved)| (unsaved.stored.finding.level, **id))
-                .map(|(id, _)| *id)
-        {
-            self.unsaved.remove(&least);
+        if self.unsaved.len() > MAX_UNSAVED {
+            self.drop_the_least(now);
         }
         self.last_revision
+    }
+
+    /// Closed findings go first, then those of the lowest level, then the oldest.
+    fn drop_the_least(&mut self, now: Timestamp) {
+        let rank = |id: &u64, unsaved: &Unsaved| {
+            let StoredFinding { entry, finding } = &unsaved.stored;
+            (entry.state == State::Open, finding.level, *id)
+        };
+        let ranks = self.unsaved.iter().map(|(id, unsaved)| rank(id, unsaved));
+        let Some((_, unsaved)) = ranks
+            .min()
+            .and_then(|(.., id)| self.unsaved.remove_entry(&id))
+        else {
+            return;
+        };
+        self.outdated.insert(unsaved.stored.entry.id);
+        if self.outdated.len() > MAX_OUTDATED {
+            self.outdated.pop_first();
+        }
+        if unsaved.stored.entry.state == State::Open {
+            self.uncounted = self.uncounted.saturating_add(1);
+        }
+        self.dropped.push(unsaved.stored);
+        self.set_outdated_aside(now);
+    }
+
+    /// The findings that memory had no room for since this was last asked, in the last version
+    /// that was known.
+    pub fn take_dropped(&mut self) -> Vec<StoredFinding> {
+        std::mem::take(&mut self.dropped)
+    }
+
+    /// Writes down what was set aside, as far as the store accepts it.
+    pub fn set_outdated_aside(&mut self, now: Timestamp) {
+        while let Some(&id) = self.outdated.first() {
+            match self.write(|store| store.set_state(id, State::SetAside, now)) {
+                Ok(_) => {
+                    self.unflushed.insert(id);
+                }
+                // It was never saved.
+                Err(Error::UnknownFinding(_)) => {}
+                Err(_) => return,
+            }
+            self.outdated.remove(&id);
+        }
+        self.save_count();
+    }
+
+    fn save_count(&mut self) {
+        let more = self.uncounted;
+        if more > 0 && self.write(|store| store.count_set_aside(more)).is_ok() {
+            self.uncounted = 0;
+        }
+    }
+
+    /// One more finding was set aside.
+    pub fn count_set_aside(&mut self) {
+        self.uncounted = self.uncounted.saturating_add(1);
+        self.save_count();
+    }
+
+    /// How many findings were set aside, in this run and before.
+    pub fn set_aside(&self) -> u64 {
+        let counted = self.store.as_ref().map_or(0, Store::set_aside);
+        counted.saturating_add(self.uncounted)
     }
 
     pub fn set_state(&mut self, id: u64, state: State, now: Timestamp) -> Result<u64, Error> {
@@ -210,6 +285,7 @@ impl Archive {
             return Ok(self.last_revision);
         }
         let revision = self.write(|store| store.set_state(id, state, now))?;
+        self.outdated.remove(&id);
         self.unflushed.insert(id);
         Ok(revision)
     }
@@ -219,9 +295,22 @@ impl Archive {
         if let Some(unsaved) = self.unsaved.get(&id) {
             return Ok(Some(unsaved.stored.clone()));
         }
-        self.store
-            .as_ref()
-            .map_or(Ok(None), |store| store.finding(id))
+        let mut saved = match &self.store {
+            Some(store) => store.finding(id)?,
+            None => None,
+        };
+        if let Some(stored) = &mut saved {
+            stored.entry = self.as_known(stored.entry);
+        }
+        Ok(saved)
+    }
+
+    /// What the store says of a finding, unless it is an old version.
+    fn as_known(&self, mut entry: FindingEntry) -> FindingEntry {
+        if self.outdated.contains(&entry.id) {
+            entry.state = State::SetAside;
+        }
+        entry
     }
 
     /// Every finding, saved or not, last changed first.
@@ -235,7 +324,9 @@ impl Archive {
         all.sort_unstable_by_key(|entry| Reverse(entry.revision));
         if let Some(store) = &self.store {
             let saved = store.findings(None, usize::MAX);
-            all.extend(saved.iter().filter(|entry| !self.is_unsaved(entry.id)));
+            let saved = saved.into_iter();
+            let saved = saved.filter(|entry| !self.is_unsaved(entry.id));
+            all.extend(saved.map(|entry| self.as_known(entry)));
         }
         all
     }
@@ -348,7 +439,7 @@ impl Archive {
             }
         }
         // Only one store at a time may be open on a folder.
-        self.store = None;
+        let counted = self.store.take().map(|store| store.set_aside());
         let Some(store) = self.open_store(now) else {
             return false;
         };
@@ -358,6 +449,9 @@ impl Archive {
             return false;
         }
         self.ids_agree = true;
+        // What was counted may not have reached the disk.
+        let lost = counted.unwrap_or(0).saturating_sub(store.set_aside());
+        self.uncounted = self.uncounted.saturating_add(lost);
         self.store = Some(store);
         self.broken = false;
         // Not trusted until it has written and synced something.

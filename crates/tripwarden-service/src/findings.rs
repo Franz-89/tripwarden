@@ -5,7 +5,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 
 use tripwarden_core::{Action, Clue, FileAnalysis, Finding, Level, RuleId, Timestamp};
 use tripwarden_protocol::{FindingSummary, News};
-use tripwarden_store::{Error, Limit, MAX_FINDINGS, State};
+use tripwarden_store::{Error, Limit, MAX_FINDINGS, State, StoredFinding};
 
 use crate::core::{Core, Output};
 use crate::facts::{self, Fact};
@@ -14,6 +14,10 @@ use crate::ignore;
 /// Findings that may be remembered beyond those the store can hold, before looking for the ones
 /// it has removed.
 const SPARE: usize = 200;
+
+/// Open findings to review at most: the other places of the store are for those of high risk.
+/// Beyond them the service closes the one that has not changed for longest.
+const MAX_OPEN_REVIEW: usize = 1_500;
 
 /// What is remembered of a finding; its content is read from the store.
 pub(crate) struct Known {
@@ -125,26 +129,37 @@ impl Findings {
             .collect()
     }
 
-    /// Open findings of earlier runs about nothing more than `facts`, which are sorted.
+    /// Findings of earlier runs that the user has not closed and that are about nothing more
+    /// than `facts`, which are sorted.
     fn said_by(&self, facts: &[Fact]) -> BTreeSet<u64> {
         self.sharing(facts)
             .into_iter()
             .filter(|(_, known)| {
                 let mut said = known.facts.iter();
-                known.state == State::Open && said.all(|fact| facts::mentions(facts, fact))
+                matches!(known.state, State::Open | State::SetAside)
+                    && said.all(|fact| facts::mentions(facts, fact))
             })
             .map(|(id, _)| id)
             .collect()
     }
 
-    /// The oldest finding that proposes nothing and that nobody can close.
-    fn oldest_information(&self, except: u64) -> Option<u64> {
-        self.known
-            .iter()
-            .find(|&(&id, known)| {
-                id != except && known.state == State::Open && known.level == Level::Info
+    /// The open findings of a level, but one, each with when it changed last.
+    fn open_at(&self, level: Level, except: u64) -> impl Iterator<Item = (Timestamp, u64)> {
+        let known = self.known.iter();
+        known
+            .filter(move |&(&id, known)| {
+                id != except && known.state == State::Open && known.level == level
             })
-            .map(|(&id, _)| id)
+            .map(|(&id, known)| (known.changed, id))
+    }
+
+    /// The open finding to review that has not changed for longest, when they are too many.
+    fn review_too_many(&self, except: u64) -> Option<u64> {
+        let reviews = || self.open_at(Level::Review, except);
+        if reviews().count() < MAX_OPEN_REVIEW {
+            return None;
+        }
+        reviews().min().map(|(_, id)| id)
     }
 }
 
@@ -238,6 +253,14 @@ impl Core {
         } else if raised {
             out.extend(self.notifier.add(id, finding.level, now));
         }
+        if state == State::Open && finding.level == Level::Review {
+            while let Some(oldest) = self.findings.review_too_many(id) {
+                if self.set_aside(oldest, now, out).is_err() {
+                    break;
+                }
+            }
+        }
+        self.let_go(out);
         self.forget_removed();
         self.analyses.want(&finding)
     }
@@ -335,12 +358,40 @@ impl Core {
                 Err(error @ Error::Full(Limit::Findings)) => error,
                 other => return other,
             };
-            // Findings that only inform stay open until something needs their place: nobody can
-            // close them, and they would fill the store in a few weeks.
-            let Some(id) = self.findings.oldest_information(finding.id) else {
-                return Err(error);
-            };
-            self.set_state(id, State::Resolved, now, out)?;
+            // Only what is in the store takes a place there. Findings that only inform stay
+            // open until something needs their place: nobody can close them, and they would
+            // fill the store in a few weeks.
+            let saved = |&(_, id): &(Timestamp, u64)| !self.archive.is_unsaved(id);
+            let open_at = |level| self.findings.open_at(level, finding.id);
+            let information = open_at(Level::Info).find(saved);
+            let review = open_at(Level::Review).filter(saved).min();
+            match (information, review) {
+                (Some((_, id)), _) => self.set_state(id, State::Resolved, now, out)?,
+                (None, Some((_, id))) if state == State::Open && finding.level > Level::Info => {
+                    self.set_aside(id, now, out)?;
+                }
+                _ => return Err(error),
+            }
+        }
+    }
+
+    /// Closes a finding for lack of room: the user has decided nothing about it.
+    fn set_aside(&mut self, id: u64, now: Timestamp, out: &mut Vec<Output>) -> Result<(), Error> {
+        self.set_state(id, State::SetAside, now, out)?;
+        self.archive.count_set_aside();
+        Ok(())
+    }
+
+    /// Forgets the findings that memory had no room for, and says so. What the store holds of
+    /// them is an old version: the next change is news, whatever it says.
+    pub(crate) fn let_go(&mut self, out: &mut Vec<Output>) {
+        for StoredFinding { entry, finding } in self.archive.take_dropped() {
+            self.findings.known.remove(&entry.id);
+            self.notifier.forget(entry.id);
+            if entry.state == State::Open {
+                let summary = summary(&finding, entry.revision, State::SetAside);
+                out.push(Output::News(News::Finding(summary)));
+            }
         }
     }
 
@@ -405,6 +456,7 @@ impl Core {
                 Err(_) => return,
             }
         }
+        self.archive.set_outdated_aside(now);
     }
 
     /// Forgets the closed findings that the store removed to make room.
@@ -438,7 +490,7 @@ impl Core {
 
 /// Where a finding known in this run stands with its new version.
 fn judge_again(finding: &Finding, facts: &[Fact], before: &Known, now: Timestamp) -> Verdict {
-    if !before.is_closed() {
+    if !before.is_closed() && before.state != State::SetAside {
         return Verdict::new(State::Open, before.told);
     }
     let mut clues = finding.clues.iter().zip(facts);
@@ -449,7 +501,7 @@ fn judge_again(finding: &Finding, facts: &[Fact], before: &Known, now: Timestamp
         return Verdict::new(before.state, before.told);
     }
     // What the user had closed is back, or something was added to it.
-    let silent = nothing_new && before.state == State::Ignored;
+    let silent = nothing_new && before.state != State::Resolved;
     Verdict::new(State::Open, if silent { before.told } else { Level::Info })
 }
 
@@ -474,6 +526,7 @@ pub(crate) fn shown(state: State) -> tripwarden_protocol::State {
         State::Resolved => tripwarden_protocol::State::Resolved,
         State::Ignored => tripwarden_protocol::State::Ignored,
         State::Superseded => tripwarden_protocol::State::Superseded,
+        State::SetAside => tripwarden_protocol::State::SetAside,
     }
 }
 

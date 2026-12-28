@@ -183,13 +183,13 @@ impl Core {
         let Some(store) = self.archive.store() else {
             return;
         };
-        for entry in store.findings(None, usize::MAX) {
+        for entry in self.archive.findings() {
             let earlier = entry.id < self.archive.first_id();
             if !earlier || entry.state == State::Superseded || self.findings.has(entry.id) {
                 continue;
             }
             // A damaged one stays in the store and is compared with nothing.
-            if let Ok(Some(stored)) = store.finding(entry.id) {
+            if let Ok(Some(stored)) = self.archive.finding(entry.id) {
                 self.findings
                     .add_earlier(&stored.finding, entry.state, entry.changed);
             }
@@ -339,7 +339,9 @@ impl Core {
     pub fn tick(&mut self, now: Timestamp) -> Vec<Output> {
         let mut out = self.notifier.tick(now);
         if self.archive.is_due(now) {
-            if self.archive.recover(now) {
+            let reopened = self.archive.recover(now);
+            self.let_go(&mut out);
+            if reopened {
                 let before = self.settings;
                 self.load();
                 self.inventory.save_again();

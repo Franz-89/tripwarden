@@ -59,4 +59,6 @@ mod news_tests;
 #[cfg(test)]
 mod request_tests;
 #[cfg(test)]
+mod room_tests;
+#[cfg(test)]
 mod tests;

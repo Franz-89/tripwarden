@@ -45,6 +45,7 @@ impl Core {
     ) -> Result<Response, ErrorCode> {
         match *request {
             Request::Status => return Ok(Response::Status(self.status())),
+            Request::SetAside => return Ok(Response::SetAside(self.archive.set_aside())),
             Request::Findings { cursor, limit } => return self.list_findings(cursor, limit),
             Request::Finding { id } => return self.show_finding(id),
             Request::IgnoredItems { cursor, limit } => return self.list_ignored(cursor, limit),
@@ -173,7 +174,8 @@ impl Core {
             .add_ignored(entry, now)
             .map_err(|error| code(&error))?;
         self.apply_ignored();
-        if self.findings.state(id) == Some(State::Open)
+        let state = self.findings.state(id);
+        if matches!(state, Some(State::Open | State::SetAside))
             && ignore::covers_all(self.archive.ignored(), &finding)
         {
             // When this fails the item stays, and asking again closes the finding.

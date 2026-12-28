@@ -81,6 +81,7 @@ fn prepare(store: &mut Store) {
         .unwrap();
     store.save_inventory(inventory(".one")).unwrap();
     store.save_settings(settings(true)).unwrap();
+    store.count_set_aside(3).unwrap();
 }
 
 type Operation = fn(&mut Store) -> Result<(), Error>;
@@ -108,6 +109,7 @@ fn operations() -> Vec<(&'static str, Operation)> {
         ("action", |s| s.record_action(action(1, started(None)))),
         ("inventory", |s| s.save_inventory(inventory(".two"))),
         ("settings", |s| s.save_settings(settings(false))),
+        ("set aside", |s| s.count_set_aside(2)),
         ("last id", |s| s.raise_last_id(50)),
         ("rewrite", Store::rewrite),
     ]
@@ -126,10 +128,11 @@ fn view(store: &Store) -> String {
         .map(|step| (*step, store.step(step.run, step.step).unwrap()))
         .collect();
     format!(
-        "{findings:?}\n{:?}\n{steps:?}\n{:?}\n{:?}",
+        "{findings:?}\n{:?}\n{steps:?}\n{:?}\n{:?}\n{}",
         store.ignored(),
         store.inventory().unwrap(),
-        store.settings()
+        store.settings(),
+        store.set_aside()
     )
 }
 
