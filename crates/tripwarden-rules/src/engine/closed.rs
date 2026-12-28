@@ -294,6 +294,12 @@ impl RulesEngine {
         if let Some(group) = self.joined(&known.slot).and_then(|id| self.groups.get(&id)) {
             closed.extend(&group.follows);
         }
+        // The last finding about the entry may be closed too, with the older ones behind it.
+        let older = closed.iter().filter_map(|id| self.closed.get(id));
+        let older: Vec<u64> = older
+            .flat_map(|closed| closed.follows.iter().copied())
+            .collect();
+        closed.extend(older);
         for id in closed {
             let known = self.closed.get_mut(&id);
             let Some(offers) = known.and_then(|closed| closed.offers.as_mut()) else {

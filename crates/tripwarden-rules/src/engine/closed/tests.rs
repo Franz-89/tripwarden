@@ -517,3 +517,31 @@ fn a_clue_is_about_the_file_behind_the_link_it_names() {
     let (short, long) = (quarantine(SECOND), quarantine(&long));
     assert_eq!(short.size() - long.size(), SECOND.len());
 }
+
+#[test]
+fn a_value_removed_after_its_last_finding_closed_is_not_waited_for_by_the_first() {
+    // A finding of two values; a second one, of the first value alone, which closes too; or a
+    // third after it.
+    for days in [1, 2] {
+        let mut bench = Bench::new();
+        let both = two_values(&mut bench, 0);
+        bench.end(WRITER);
+        for day in 0..days {
+            rest(&mut bench, DAY + MINUTE);
+            let part = runs(&mut bench, 10 + day, FIRST);
+            assert!(!part.supersedes.contains(&both.id));
+            bench.end(10 + day);
+        }
+        rest(&mut bench, DAY + MINUTE);
+        assert!(bench.engine.groups.is_empty());
+        // Its file is another by now, and then the value goes and is forgotten.
+        bench.send(content(FIRST, 3));
+        bench.send(removed(value("first", FIRST, 0, false)));
+        bench.at += 31_000;
+        bench.end(900);
+        assert_eq!(bench.engine.autostarts.len(), 1);
+        // The finding of the other value offers all that is left.
+        let last = runs(&mut bench, 30, SECOND);
+        assert_eq!(last.supersedes, [both.id], "{days}");
+    }
+}

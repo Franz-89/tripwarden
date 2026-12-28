@@ -322,6 +322,7 @@ fn what_is_awaited_leaves_only_when_the_rest_is_not_enough() {
             bytes,
             awaited: index >= others,
             worth: 0,
+            crowd: 0,
             seen: index as i64,
         });
         let holds = Limit {
@@ -351,6 +352,7 @@ fn what_cannot_leave_does_not_take_all_the_room() {
             bytes: 10,
             awaited: false,
             worth: 0,
+            crowd: 0,
             seen: index as i64,
         });
         let holds = Limit {
@@ -787,7 +789,7 @@ fn programs_that_wait_leave_before_the_running_ones() {
 fn a_line_is_cut_once() {
     let mut bench = Bench::with(limits());
     bench.start(1, None, TOOL, &"x".repeat(2_000));
-    bench.start(2, None, TOOL, &"è".repeat(200));
+    bench.start(2, None, TOOL, &"è".repeat(100));
     bench.start(3, None, TOOL, &"è".repeat(2_000));
     let mut cut = |pid| bench.engine.shorten_line(super::tests::key(pid));
     assert!(cut(1) && cut(3));
@@ -1306,10 +1308,13 @@ fn spaces_do_not_hide_what_a_command_does_in_its_excerpt() {
         format!("run.exe {0} -c iex {0} end", " \t".repeat(5_000)),
         format!("run.exe {} -c iex", "è".repeat(5_000)),
     ] {
-        let excerpt = excerpt(&hidden);
+        let excerpt = excerpt(&hidden, EXCERPT);
         assert!(excerpt.len() <= 256, "{}", excerpt.len());
         assert!(excerpt.starts_with("run.exe "));
         assert!(excerpt.contains("-c iex"), "{excerpt}");
+        // Whatever is in it, spaces are counted once: the quick way for ordinary lines agrees.
+        let words: Vec<&str> = hidden.split_whitespace().collect();
+        assert_eq!(super::excerpt(&words.join(" "), EXCERPT), excerpt);
     }
 }
 
@@ -1491,4 +1496,399 @@ fn only_waiting_commands_are_cut_and_only_over_the_limit() {
     let without = entries.filter(|known| known.dormant.is_empty());
     assert!(without.clone().count() > 50);
     assert!(without.clone().all(|known| known.cut.is_none()));
+}
+
+#[test]
+fn what_is_remembered_of_a_text_follows_it() {
+    // An excerpt that becomes whole again, and a file that turns out to be a program.
+    let mut bench = Bench::with(limits());
+    waiting_real(&mut bench, 7_000);
+    cut_waiting(&mut bench);
+    real_runs(&mut bench);
+    bench.counted_right();
+    bench.send(hidden_real(7_000, &[]));
+    bench.counted_right();
+    let imitation = r"C:\Users\u\AppData\Local\Temp\svchost.exe";
+    assert_eq!(bench.send(facts(imitation)).len(), 1);
+    bench.counted_right();
+    bench.start(800, None, imitation, "");
+    bench.counted_right();
+}
+
+#[test]
+fn a_finding_that_says_the_same_is_not_returned_again_and_one_that_changes_is() {
+    let mut bench = Bench::with(limits());
+    bench.send(facts(REAL));
+    let first = bench.send(hidden_real(7_000, &[])).remove(0);
+    // Touched, with nothing changed.
+    bench.engine.dirty.insert(first.id);
+    assert!(bench.send(EventKind::EventsLost { count: 1 }).is_empty());
+    // One character of a long text, and nothing else.
+    let group = bench.engine.groups.get_mut(&first.id).expect("open");
+    let Subject::Autostart(entry) = &mut group.entries[0].clue.subject else {
+        panic!("a value");
+    };
+    entry.command.replace_range(6_000..6_001, "s");
+    group.entries[0].said = super::super::Said::new(&group.entries[0].clue, &bench.engine.keys);
+    bench.engine.dirty.insert(first.id);
+    assert_eq!(bench.send(EventKind::EventsLost { count: 1 }).len(), 1);
+}
+
+/// A program with many above it, all with long paths, that runs a hidden PowerShell. Only the
+/// last two are in what its finding shows.
+fn deep_program(bench: &mut Bench, index: u32, depth: u32, chars: usize, line: &str) -> u32 {
+    let first = 10_000 + index * 100;
+    for level in 0..depth {
+        let image = format!(r"C:\Tools\{index}\{}\{level}.exe", "d".repeat(chars));
+        let parent = level.checked_sub(1).map(|above| first + above);
+        bench.start(first + level, parent, &image, line);
+    }
+    let last = first + depth;
+    bench.start(
+        last,
+        Some(last - 1),
+        POWERSHELL,
+        "powershell -w hidden -c x",
+    );
+    last
+}
+
+/// What the processes that findings keep really take.
+fn kept_by_findings(bench: &Bench) -> usize {
+    let processes = bench.engine.processes.values();
+    let kept = processes.filter(|process| !process.groups.is_empty());
+    kept.map(Process::size).sum()
+}
+
+#[test]
+fn the_programs_above_those_of_a_finding_are_counted_in_it() {
+    let mut bench = Bench::with(limits());
+    for index in 0..60 {
+        deep_program(&mut bench, index, 20, 1_000, "");
+        // Whatever the findings keep is within their limit, and not only what they show.
+        let kept = kept_by_findings(&bench);
+        assert!(kept <= limits().findings.bytes, "{kept} with {index}");
+    }
+    assert!(bench.engine.groups.len() > 5);
+    assert!(finding_with(&bench, 10_000 + 59 * 100 + 20).is_some());
+    assert!(bench.engine.memory.processes.bytes <= 2 * limits().processes.bytes);
+    bench.counted_right();
+}
+
+#[test]
+fn the_lines_of_the_programs_above_are_cut_before_a_clue_leaves() {
+    // One finding alone, longer than one may be: with the lines cut, it is not.
+    let mut bench = Bench::new();
+    let line = "é".repeat(1_000);
+    bench.start(1, None, TOOL, "");
+    let mut last = 0;
+    for family in 0..20 {
+        let first = 1_000 + family * 100;
+        for level in 0..60 {
+            let parent = if level == 0 { 1 } else { first + level - 1 };
+            let image = format!(r"C:\Tools\{}\{family}\{level}.exe", "d".repeat(1_000));
+            bench.start(first + level, Some(parent), &image, &line);
+        }
+        last = first + 60;
+        bench.start(
+            last,
+            Some(last - 1),
+            POWERSHELL,
+            &format!("powershell -w hidden -c {family}"),
+        );
+    }
+    let id = finding_with(&bench, last).expect("a finding");
+    assert_eq!(
+        bench.engine.groups[&id].entries.len(),
+        16,
+        "no more than a thousand programs"
+    );
+    assert!(kept_by_findings(&bench) < 4 * MB);
+    // Those that the finding shows are whole.
+    assert_eq!(bench.command(last - 1), Some(2_000));
+    let above = last - 10 * 100 - 2;
+    assert!(bench.command(above).is_some_and(|length| length <= 256));
+    bench.counted_right();
+}
+
+#[test]
+fn a_line_cut_for_one_finding_is_counted_in_all_that_have_it() {
+    // A shell with a long line, from which many programs are started: each has its own finding,
+    // and all remember the shell. The PowerShells show it too.
+    for shown in [false, true] {
+        let mut bench = Bench::with(limits());
+        let shell = r"C:\Windows\System32\cmd.exe";
+        bench.start(1, None, shell, &"s".repeat(2_048));
+        for index in 0..10 {
+            if shown {
+                let line = format!("powershell -w hidden -c {index}");
+                bench.start(100 + index, Some(1), POWERSHELL, &line);
+            } else {
+                let image = format!(r"C:\Users\u\AppData\Local\Temp\{index}\p.exe");
+                bench.send(facts(&image));
+                bench.start(100 + index, Some(1), &image, "");
+            }
+        }
+        assert_eq!(bench.engine.groups.len(), 10);
+        let held = bench.engine.memory.findings.bytes;
+        bench.engine.shorten_findings(held - 1);
+        assert!(bench.command(1).is_some_and(|length| length < 300));
+        bench.counted_right();
+    }
+}
+
+#[test]
+fn a_cut_line_shows_its_beginning_and_its_end() {
+    let line = |bench: &Bench, pid: u32| {
+        let process = &bench.engine.processes[&super::tests::key(pid)];
+        process.command_line.clone().expect("a line")
+    };
+    for hidden in [" ".repeat(5_000), " \t".repeat(200), "é".repeat(5_000)] {
+        let mut bench = Bench::with(limits());
+        bench.start(1, None, TOOL, &format!("t.exe {hidden} -c iex"));
+        // Longer than any line is kept.
+        let kept = line(&bench, 1);
+        assert!(
+            kept.starts_with("t.exe ") && kept.ends_with(" -c iex"),
+            "{kept}"
+        );
+        assert!(kept.len() <= 2_048);
+        // And when memory is short.
+        bench.engine.shorten_line(super::tests::key(1));
+        let short = line(&bench, 1);
+        assert!(
+            short.starts_with("t.exe ") && short.ends_with(" -c iex"),
+            "{short}"
+        );
+        assert!(short.len() <= 256);
+        assert!(!bench.engine.shorten_line(super::tests::key(1)));
+        assert_eq!(line(&bench, 1), short);
+        bench.counted_right();
+    }
+}
+
+/// A shortcut of a browser that takes its defences away: anyone can write one, without starting
+/// a program, and nobody knows which one wrote it.
+fn decoy_shortcut(index: usize) -> EventKind {
+    let path = format!(r"C:\Users\u\Desktop\{index}.lnk");
+    EventKind::Shortcut {
+        change: Change::Added,
+        shortcut: tripwarden_core::BrowserShortcut {
+            path: WinPath::new(path),
+            target: WinPath::new(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+            arguments: "--no-sandbox".into(),
+            scope: UserScope::Machine,
+        },
+        suspects: Vec::new(),
+    }
+}
+
+fn decoy_extension(index: usize) -> EventKind {
+    EventKind::BrowserExtension {
+        change: Change::Added,
+        extension: tripwarden_core::BrowserExtension {
+            browser: tripwarden_core::Browser::Chrome,
+            id: format!("{index:032}"),
+            source: tripwarden_core::ExtensionSource::Policy,
+            update_url: Some("https://example.invalid/x".into()),
+            scope: UserScope::Machine,
+        },
+        managed: Some(false),
+        suspects: Vec::new(),
+    }
+}
+
+#[test]
+fn findings_that_need_no_program_do_not_close_one_of_a_program() {
+    for (before, between) in [(200, 0), (0, 200), (100, 100)] {
+        let mut bench = Bench::with(limits());
+        let decoys = |bench: &mut Bench, count: usize, from: usize| {
+            for index in from..from + count {
+                let decoy = match index % 3 {
+                    0 => decoy_shortcut(index),
+                    1 => decoy_extension(index),
+                    // A value that one of two programs wrote.
+                    _ => {
+                        let mut value = hidden_value(index, 10);
+                        if let EventKind::Autostart { suspects, .. } = &mut value {
+                            suspects.extend([super::tests::key(1_000), super::tests::key(1_001)]);
+                        }
+                        value
+                    }
+                };
+                assert_eq!(bench.send(decoy).len(), 1);
+                bench.at += 100;
+            }
+        };
+        decoys(&mut bench, before, 0);
+        let found = first_stage(&mut bench);
+        decoys(&mut bench, between, 1_000);
+        let finding = second_stage(&mut bench);
+        let case = format!("{before} {between}");
+        assert_eq!((finding.id, finding.level), (found, Level::High), "{case}");
+        // Some programs among them do not do it either.
+        for index in 0..10 {
+            decoy_program(&mut bench, index, "");
+            decoys(&mut bench, 6, 2_000 + index as usize * 6);
+        }
+        assert!(bench.engine.groups.contains_key(&found), "{case}");
+        bench.counted_right();
+    }
+}
+
+#[test]
+fn a_finding_leaves_after_those_of_the_kind_that_crowds_the_table() {
+    let has = |bench: &Bench, id: u64| bench.engine.groups.contains_key(&id);
+    // A value of two possible writers, in a flood of shortcuts.
+    let mut bench = Bench::with(limits());
+    bench.start(1, None, TOOL, "");
+    bench.start(2, None, TOOL, "");
+    bench.send(facts(REAL));
+    let value = bench.send(hidden_real(10, &[1, 2])).remove(0).id;
+    let extension = bench.send(decoy_extension(0)).remove(0).id;
+    let first = bench.send(decoy_shortcut(0)).remove(0).id;
+    for index in 1..200 {
+        bench.send(decoy_shortcut(index));
+    }
+    assert!(has(&bench, value) && has(&bench, extension));
+    // Of the same kind the oldest leaves.
+    assert!(!has(&bench, first));
+    // Two kinds that grow alike shrink alike.
+    for index in 1..200 {
+        bench.send(decoy_extension(index));
+        bench.send(decoy_shortcut(1_000 + index));
+    }
+    assert!(has(&bench, value));
+    let of_shortcuts = |group: &&crate::engine::Group| {
+        matches!(group.entries[0].clue.subject, Subject::Shortcut(_))
+    };
+    let shortcuts = bench.engine.groups.values().filter(of_shortcuts).count();
+    assert!((15..=20).contains(&shortcuts), "{shortcuts}");
+    bench.counted_right();
+}
+
+#[test]
+fn programs_close_older_programs_when_they_are_the_most() {
+    let mut bench = Bench::with(limits());
+    let found = first_stage(&mut bench);
+    for index in 0..60 {
+        decoy_program(&mut bench, index, "");
+    }
+    assert!(!bench.engine.groups.contains_key(&found));
+}
+
+#[test]
+fn a_finding_gives_up_clues_with_too_much_above_them() {
+    // Long paths, which are not cut: one family is more than half of what a finding may take.
+    let mut bench = Bench::new();
+    bench.start(1, None, TOOL, "");
+    let mut last = 0;
+    for family in 0..6 {
+        let first = 1_000 + family * 100;
+        for level in 0..60 {
+            let parent = if level == 0 { 1 } else { first + level - 1 };
+            let image = format!(r"C:\Tools\{}\{family}\{level}.exe", "d".repeat(6_000));
+            bench.start(first + level, Some(parent), &image, "");
+        }
+        last = first + 60;
+        let line = format!("powershell -w hidden -c {family}");
+        bench.start(last, Some(last - 1), POWERSHELL, &line);
+    }
+    let id = finding_with(&bench, last).expect("a finding");
+    let clues = bench.engine.groups[&id].entries.len();
+    assert!((2..6).contains(&clues), "{clues}");
+    let kept = kept_by_findings(&bench);
+    assert!(kept < 4 * MB + MB / 2, "{kept}");
+    bench.counted_right();
+}
+
+#[test]
+fn whatever_a_finding_says_is_in_its_digest() {
+    let mut bench = Bench::with(limits());
+    let id = first_stage(&mut bench);
+    let engine = &mut bench.engine;
+    let finding = engine.finding(id).expect("open");
+    let digest = engine.written(id, &finding).digest;
+    let file = finding.programs[0].facts.clone().expect("read");
+    let changes: [fn(&mut Finding, FileFacts); 5] = [
+        |finding, _| finding.level = Level::High,
+        |finding, _| finding.programs[0].command_line = None,
+        |finding, file| finding.files.push(file),
+        |finding, _| {
+            finding
+                .actions
+                .push(tripwarden_core::Action::EnableDefender)
+        },
+        |finding, file| finding.proxy_programs.push(file.path),
+    ];
+    for change in changes {
+        let mut other = finding.clone();
+        change(&mut other, file.clone());
+        assert_ne!(engine.written(id, &other).digest, digest);
+    }
+    let changes: [fn(&mut crate::engine::Entry); 3] = [
+        |entry| entry.clue.weight = tripwarden_core::Weight::Strong,
+        |entry| entry.clue.at.0 -= 1,
+        |entry| entry.clue.change = Some(Change::Present),
+    ];
+    for change in changes {
+        let known = engine.groups[&id].entries[0].clone();
+        change(&mut engine.groups.get_mut(&id).expect("open").entries[0]);
+        assert_ne!(engine.written(id, &finding).digest, digest);
+        engine.groups.get_mut(&id).expect("open").entries[0] = known;
+    }
+    assert_eq!(engine.written(id, &finding).digest, digest);
+}
+
+#[test]
+fn programs_and_the_rest_are_weighed_without_what_costs_nothing() {
+    let mut bench = Bench::with(limits());
+    bench.engine.limits.findings.records = 100;
+    for index in 0..25 {
+        decoy_program(&mut bench, index, "");
+    }
+    for index in 0..20 {
+        bench.send(decoy_shortcut(index));
+    }
+    for index in 0..10 {
+        bench.send(hidden_value(index, 10));
+    }
+    bench.engine.limits.findings.records = 40;
+    bench.engine.shed_findings();
+    let of = |wanted: Kind| {
+        let groups = bench.engine.groups.values();
+        groups
+            .filter(|group| Kind::of(&group.entries) == wanted)
+            .count()
+    };
+    // The values first, then programs until they weigh as much as the shortcuts, which are a
+    // little shorter, then of both.
+    assert_eq!((of(Kind::Written(1)), bench.engine.groups.len()), (0, 35));
+    assert!(
+        (15..=17).contains(&of(Kind::Program)),
+        "{}",
+        of(Kind::Program)
+    );
+}
+
+#[test]
+fn a_finding_with_a_program_and_something_else_took_a_program() {
+    let mut bench = Bench::with(limits());
+    let id = first_stage(&mut bench);
+    let mut written = hidden_value(0, 10);
+    if let EventKind::Autostart { suspects, .. } = &mut written {
+        suspects.push(super::tests::key(1));
+    }
+    assert_eq!(bench.send(written)[0].id, id);
+    let kind = |bench: &Bench| Kind::of(&bench.engine.groups[&id].entries);
+    assert_eq!(kind(&bench), Kind::Program);
+    // In whichever order they are.
+    bench
+        .engine
+        .groups
+        .get_mut(&id)
+        .expect("open")
+        .entries
+        .reverse();
+    assert_eq!(kind(&bench), Kind::Program);
 }
