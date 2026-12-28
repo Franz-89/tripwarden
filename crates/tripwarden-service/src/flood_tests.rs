@@ -136,6 +136,42 @@ fn when_the_places_of_high_risk_are_over_the_user_knows() {
 }
 
 #[test]
+fn the_flood_is_the_one_named_when_findings_of_high_risk_wait() {
+    // Told by the tick, or by the next finding, also after a restart.
+    for (restarted, by_a_finding) in [(false, false), (false, true), (true, false), (true, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = open(dir.path(), at(0));
+        let last = count(MAX_FINDINGS) + 1;
+        let mut out = Vec::new();
+        for id in 1..=last {
+            out.extend(accept(&mut core, finding(id, Level::High), 1));
+        }
+        // The first was told of at once: the others wait, and so does the flood.
+        assert_eq!(notified(&out), [(1, Level::High)]);
+        assert_eq!(core.findings.state(FLOOD), Some(State::Open));
+        // The one beyond the places of the store is lost with the run.
+        let mut waiting = last - 1 + 1;
+        if restarted {
+            assert!(!core.close(at(2)));
+            core = open(dir.path(), at(3));
+            waiting -= 1;
+        }
+        let out = if by_a_finding {
+            waiting += 1;
+            accept(&mut core, finding(last + 1, Level::High), 62)
+        } else {
+            core.tick(at(62))
+        };
+        assert_eq!(
+            notified(&out),
+            [(FLOOD, Level::High)],
+            "{restarted} {by_a_finding}"
+        );
+        assert_eq!(told(&out), waiting, "{restarted} {by_a_finding}");
+    }
+}
+
+#[test]
 fn slow_use_over_months_is_not_a_flood() {
     let dir = tempfile::tempdir().unwrap();
     let mut core = open(dir.path(), at(0));
