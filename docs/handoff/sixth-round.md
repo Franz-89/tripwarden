@@ -48,6 +48,20 @@ Restano valide le regole dei giri precedenti. In più:
 
 Misurato su un PC che compila: una copia che contava i propri byte ne aveva 9 MB in uso su 21 occupati; nella misura lunga, arrivata a 51 MB in due ore e mai scesa, lo spazio è tutto nello heap del processo, con un blocco unico da 9 MB. È compatibile con tabelle cresciute e mai ristrette, ma quale tabella sia non è stato misurato. Il limite in byte serve, ma **le tabelle devono anche restituire lo spazio** quando si svuotano (per esempio quando ne usano meno di un quarto, al massimo una volta al minuto). Misurare con migliaia di processi in pochi minuti, poi dieci minuti di calma: la memoria deve tornare vicina a prima.
 
+## E. Correzioni alla richiesta 43, prima di unirla
+
+Su Windows passa tutto (977 test, velocità e carico in regola). Non è unita per la scelta di che cosa dimenticare. Continua sullo stesso ramo.
+
+1. **Critica. `engine/memory.rs:246-257`: le segnalazioni aperte sopra 16 KB si chiudono per prime**, senza guardare livello ed età. Un attacco in più fasi produce proprio la segnalazione lunga. Circa 1.100 valori `Run` da 7 KB, che ogni utente può scrivere, la fanno chiudere: le fasi dopo aprono segnalazioni separate e non arrivano mai al livello alto. Prima il livello più basso; mai quelle toccate dentro `CLUE_WINDOW`; la lunghezza solo a parità di livello, oppure accorciare invece di chiudere.
+2. **Alta. `memory.rs:197-216`, `258-270`: "prima le lunghe" vale più dell'età.** Con circa 9.000 voci corte, una voce di avvio nuova e lunga esce nello stesso evento in cui entra, prima che arrivino i dati del suo file, e `autostart-unsigned` non scatta. Non togliere ciò che è entrato da poco o aspetta ancora i dati del file. La soglia di 1.024 byte è superata anche da voci normali: contare il testo, con una soglia più alta. Prova: molte voci corte, poi una vera e lunga.
+3. **Alta. `engine.rs:2325-2332`: `is_needed` non guarda `member_files`.** Il file di un programma in una segnalazione perde il risultato dell'analisi. Tenerlo, e togliere per ultimi i file con un risultato positivo.
+4. La sezione D: le tabelle restituiscono lo spazio. Punto adatto: la fine di `sweep`, al massimo una volta al minuto, per le tabelle con più di 1.024 posti usate per meno di un quarto.
+5. `memory.rs:346-369`: lo stesso difetto per i processi appena finiti con un percorso lungo, i cui dati arrivano dopo. Tenerli per `FACTS_DELAY`.
+6. `memory.rs:317`: una riga già accorciata è lunga 259 byte e viene ripresa a ogni giro. `engine.rs:2387-2389`: `clear()` tiene lo spazio delle liste nelle voci dormienti.
+7. `tests/memory.rs` dura un minuto in debug: ridurlo, per esempio con limiti più piccoli passati dal test.
+
+Regola generale per ogni limite: **chi riempie una tabella non deve poter scegliere che cosa esce.** Per ognuno serve una prova con un'inondazione di voci finte e una vera, arrivata prima, durante e dopo.
+
 ## Consegna
 
 Come i giri precedenti: contesto, prove eseguite sul Mac, che cosa verificare su Windows, che cosa resta aperto.
