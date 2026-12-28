@@ -439,6 +439,9 @@ impl<A: Actor> Engine<A> {
     }
 
     fn sources(&mut self, status: Vec<(&'static str, Option<String>)>) -> Vec<Output> {
+        /// What these tell is past, how much was missed: the sources go on working.
+        const MISSED: [&str; 2] = ["suspects", "log_records"];
+        let mut outputs = Vec::new();
         for (name, error) in status {
             let before = self.failing.get(name);
             if before == error.as_ref() {
@@ -448,6 +451,11 @@ impl<A: Actor> Engine<A> {
                 Some(error) => {
                     self.log.line(&format!("source {name}: {error}"));
                     self.failing.insert(name, error);
+                    // How many records a log dropped is not known: each time counts as one.
+                    if name == "log_records" {
+                        self.lost = self.lost.saturating_add(1);
+                        outputs.extend(self.core.lost(1));
+                    }
                 }
                 None => {
                     self.log.line(&format!("source {name}: works again"));
@@ -455,9 +463,9 @@ impl<A: Actor> Engine<A> {
                 }
             }
         }
-        // Not a source: it counts the process events that could not explain a change.
-        let failed = self.failing.keys().any(|&name| name != "suspects");
-        self.core.part_failed(Part::Collector, failed)
+        let failed = self.failing.keys().any(|name| !MISSED.contains(name));
+        outputs.extend(self.core.part_failed(Part::Collector, failed));
+        outputs
     }
 
     fn answer(&mut self, asked: Asked) {

@@ -34,7 +34,8 @@ Dipende da: parte I del Mac ([terzo giro](../handoff/third-round.md)).
 - [x] Correggere i punti rimasti della revisione del servizio: protezione attiva anche senza pipe, stato che dice sempre il vero, cartella dei dati sotto una cartella altrui, richieste degli utenti che rallentano gli eventi, azioni iniziate durante l'arresto.
 - [x] Misurare il servizio completo a riposo per 30 minuti (versione ottimizzata): obiettivo 1% di CPU e 60 MB. Risultato: 0,42% e 18,6 MB ([misure](../bench.md)).
 - [x] Correggere i difetti della seconda revisione: fatti conservati di un file cambiato, file enormi, azioni che superano il limite, collegamenti trattenuti, pause dell'analizzatore.
-- [ ] Prova di molte ore: la memoria non deve crescere di continuo.
+- [x] Un registro di Windows che elimina i record vecchi non deve sembrare svuotato, e record persi una volta non devono far dichiarare guasta la raccolta.
+- [ ] Prova di molte ore: la memoria non deve crescere di continuo. Fatta per sei ore (`docs/bench.md`): entro il limite, ma cresce ancora piano. Da ripetere con le tabelle dimezzate.
 - [ ] Un file troppo grande per essere esaminato (oltre 512 MiB) deve dare un indizio: oggi basta gonfiare un programma per sfuggire alle regole sui programmi non firmati. Serve una regola nuova in `tripwarden-core`, `tripwarden-rules` e protocollo: dopo il quarto giro del Mac.
 - [ ] Il motore non deve aspettare la fine di un'azione: una quarantena di un file grande lo ferma fino a 11 minuti. Serve un risultato in ritardo in `tripwarden-service`: dopo il quarto giro del Mac.
 - [x] Eventi veri di questo PC attraverso il motore per 30 minuti, senza installare nulla: [osservazione](../observation.md).
@@ -60,7 +61,8 @@ Dipende da: parte F del Mac.
 - [x] Named pipe: solo locale, ruolo letto dal token di chi si collega, numero di connessioni limitato, un'altra applicazione che ha già il nome viene riconosciuta.
 - [ ] Segnalare all'utente se il nome della pipe è già occupato: il servizio non può partire. Provare la pipe con il servizio come sistema.
 - [x] Comandi `tripwarden status` e `check`.
-- [ ] Richieste che cambiano qualcosa: piccolo processo con conferma di amministratore.
+- [x] Comandi per decidere su una segnalazione: `show`, `act`, `dismiss`, `undo`, `history`, `quarantine`, `restore`, `delete`, `ignore`, `ignored`, `unignore`, `set`. Quelli che cambiano qualcosa chiedono un terminale di amministratore.
+- [ ] Per l'interfaccia: piccolo processo con conferma di amministratore.
 
 ## Compito 4: azioni e quarantena
 

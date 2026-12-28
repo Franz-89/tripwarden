@@ -298,6 +298,41 @@ enum Gap {
     Rotated,
 }
 
+/// What Windows says of a log, one number at a time.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Measured {
+    Oldest,
+    Count,
+}
+
+/// Times a log is measured again when it changes meanwhile.
+#[cfg(any(windows, test))]
+const MEASURES: usize = 20;
+/// `ERROR_RETRY`.
+#[cfg(any(windows, test))]
+const KEEPS_CHANGING: u32 = 1237;
+
+/// The oldest and newest record of a log, `None` when it is empty.
+///
+/// A full log drops its oldest records, thousands of them at times, while it is measured. A count
+/// from before with an oldest record from after would give a newest one that does not exist yet,
+/// and the log would later seem cleared: both are asked for until neither has changed.
+#[cfg(any(windows, test))]
+fn measure(mut ask: impl FnMut(Measured) -> Result<u64, u32>) -> Result<Option<(u64, u64)>, u32> {
+    for _ in 0..MEASURES {
+        let count = ask(Measured::Count)?;
+        if count == 0 {
+            return Ok(None);
+        }
+        let oldest = ask(Measured::Oldest)?;
+        if ask(Measured::Count)? == count && ask(Measured::Oldest)? == oldest {
+            return Ok(Some((oldest, oldest.saturating_add(count - 1))));
+        }
+    }
+    Err(KEEPS_CHANGING)
+}
+
 #[cfg(any(windows, test))]
 impl Cursor {
     /// A cursor after record `position`, started at time `at`.
@@ -386,7 +421,8 @@ mod live {
     };
 
     use super::{
-        Cursor, Gap, LogReadError, LogRecord, LogStatus, MAX_XML_BYTES, Take, parse_record,
+        Cursor, Gap, LogReadError, LogRecord, LogStatus, MAX_XML_BYTES, Measured, Take, measure,
+        parse_record,
     };
     use crate::autostart::registry::wide;
     use crate::collector::now_timestamp;
@@ -476,7 +512,11 @@ mod live {
     fn range(channel: &[u16]) -> Result<Option<(u64, u64)>, u32> {
         // SAFETY: `channel` is NUL-terminated; a null session is this computer.
         let log = Evt::take(unsafe { EvtOpenLog(0, channel.as_ptr(), EvtOpenChannelPath) })?;
-        let number = |property| {
+        measure(|what| {
+            let property = match what {
+                Measured::Oldest => EvtLogOldestRecordNumber,
+                Measured::Count => EvtLogNumberOfLogRecords,
+            };
             let mut value = EVT_VARIANT::default();
             let mut used = 0;
             // SAFETY: `value` has the size passed; both properties are plain numbers.
@@ -487,13 +527,7 @@ mod live {
                 }
                 Ok(value.Anonymous.UInt64Val)
             }
-        };
-        let count = number(EvtLogNumberOfLogRecords)?;
-        if count == 0 {
-            return Ok(None);
-        }
-        let oldest = number(EvtLogOldestRecordNumber)?;
-        Ok(Some((oldest, oldest.saturating_add(count - 1))))
+        })
     }
 
     /// A pull subscription: `signal` is set when there is something to read.
@@ -884,6 +918,33 @@ mod tests {
         cursor.restart(None);
         assert_eq!(cursor.take(1, Timestamp(100)), Take::Restarted);
         assert_eq!(cursor.take(2, Timestamp(101)), Take::New);
+    }
+
+    #[test]
+    fn a_log_that_drops_records_while_it_is_measured_is_measured_again() {
+        // 100 records from 1, of which 40 are dropped after `at` questions.
+        for at in 0..8 {
+            let mut asked = 0;
+            let range = measure(|what| {
+                asked += 1;
+                let (oldest, count) = if asked > at { (41, 60) } else { (1, 100) };
+                Ok(match what {
+                    Measured::Oldest => oldest,
+                    Measured::Count => count,
+                })
+            });
+            let (oldest, newest) = range.unwrap().unwrap();
+            assert_eq!(newest, 100, "dropped after {at}");
+            assert!([1, 41].contains(&oldest));
+        }
+        assert_eq!(measure(|_| Ok(0)), Ok(None));
+        assert_eq!(measure(|_| Err(5)), Err(5));
+        let mut number = 0;
+        let changing = measure(|_| {
+            number += 1;
+            Ok(number)
+        });
+        assert_eq!(changing, Err(KEEPS_CHANGING));
     }
 
     #[test]

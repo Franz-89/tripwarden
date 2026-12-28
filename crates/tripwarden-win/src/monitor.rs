@@ -967,13 +967,22 @@ impl State {
             let error = self.errors.get(name).and_then(summary);
             status.push(SourceStatus { name, error });
         }
+        let mut gaps = Vec::new();
         for (name, subscription) in &self.logs {
             let error = match subscription {
-                Ok(subscription) => log_error(subscription.status()),
+                Ok(subscription) => {
+                    let log = subscription.status();
+                    gaps.extend(log_gaps(&log).map(|gap| format!("{name}: {gap}")));
+                    log.error.map(|error| error.to_string())
+                }
                 Err(error) => error.clone(),
             };
             status.push(SourceStatus { name, error });
         }
+        status.push(SourceStatus {
+            name: "log_records",
+            error: (!gaps.is_empty()).then(|| gaps.join("; ")),
+        });
         let unwatched: usize = [&self.machine_watcher, &self.user_watcher]
             .into_iter()
             .flatten()
@@ -1033,10 +1042,8 @@ fn summary(errors: &BTreeMap<String, String>) -> Option<String> {
     Some(format!("{} not read: {first}", errors.len()))
 }
 
-fn log_error(status: LogStatus) -> Option<String> {
-    if let Some(error) = status.error {
-        return Some(error.to_string());
-    }
+/// What a log that is being read did not give. It is past: the reading went on after it.
+fn log_gaps(status: &LogStatus) -> Option<String> {
     let LogStatus {
         cleared,
         rotated,
@@ -1051,6 +1058,20 @@ fn log_error(status: LogStatus) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_records_that_were_missed_are_a_gap() {
+        assert_eq!(log_gaps(&LogStatus::default()), None);
+        let status = LogStatus {
+            cleared: 1,
+            unreadable: 2,
+            ..LogStatus::default()
+        };
+        assert_eq!(
+            log_gaps(&status).as_deref(),
+            Some("records missed: cleared 1, overwritten 0, unreadable 2")
+        );
+    }
 
     fn state(previous: Option<Baseline>) -> State {
         let (events, _received) = mpsc::sync_channel(8);

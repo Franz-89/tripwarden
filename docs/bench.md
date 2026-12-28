@@ -62,7 +62,17 @@ Nelle prove da un minuto la CPU era tra il 2% e il 3%: quasi tutta serve a calco
 | Primo esame | 22 s la prima volta (250 file letti), 1 s dopo un riavvio (2 file letti) | |
 | Arresto | 0,3-0,4 s | |
 
-La memoria sale nei primi 12 minuti, poi quasi non cambia. Una prova di molte ore deve escludere una crescita continua.
+La memoria sale nei primi 12 minuti, poi quasi non cambia.
+
+Prova di sei ore del 2026-12-28, a PC in uso, con compilazioni e test nell'ultima parte:
+
+| Minuto | 1 | 10 | 30 | 60 | 120 | 180 | 240 | 292 | 293 | 360 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Memoria privata, MB | 13,5 | 16,5 | 19,3 | 20,8 | 24,8 | 26,9 | 28,2 | 29,1 | 33,6 | 34,9 |
+
+- CPU media 0,73% di un core, minuto peggiore 12,29%. Il limite di 60 MB è rispettato.
+- La crescita rallenta ma non si ferma, con uno scatto al minuto 293: che sia limitata non è dimostrato. Dopo questa versione le tabelle dei processi terminati sono state dimezzate: la prova va ripetuta.
+- Al minuto 329 il servizio ha dichiarato di non proteggere più, per un registro di PowerShell creduto svuotato. Era pieno, e Windows ne elimina i record più vecchi a blocchi: letti in due momenti, il primo record e il numero dei record non corrispondevano. Corretto; i record persi una volta contano ora come eventi persi, non come raccolta guasta.
 
 ## Defender su richiesta
 
