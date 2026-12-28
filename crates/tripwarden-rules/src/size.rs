@@ -12,25 +12,33 @@ const ITEM: usize = 300;
 const ID: usize = 21;
 
 pub(crate) fn finding(finding: &Finding) -> usize {
+    without_clues_and_actions(finding)
+        + finding.clues.iter().map(clue).sum::<usize>()
+        + finding.actions.iter().map(action).sum::<usize>()
+}
+
+pub(crate) fn ids(count: usize) -> usize {
+    count * ID
+}
+
+pub(crate) fn without_clues_and_actions(finding: &Finding) -> usize {
     let Finding {
         id: _,
         level: _,
-        clues,
+        clues: _,
         programs,
         files,
-        actions,
+        actions: _,
         proxy_programs,
         supersedes,
     } = finding;
-    ITEM + clues.iter().map(clue).sum::<usize>()
-        + programs.iter().map(program).sum::<usize>()
+    ITEM + programs.iter().map(program).sum::<usize>()
         + files.iter().map(file).sum::<usize>()
-        + actions.iter().map(action).sum::<usize>()
         + proxy_programs
             .iter()
             .map(|file| ITEM + text(&file.text))
             .sum::<usize>()
-        + supersedes.len() * ID
+        + ids(supersedes.len())
 }
 
 pub(crate) fn clue(clue: &Clue) -> usize {

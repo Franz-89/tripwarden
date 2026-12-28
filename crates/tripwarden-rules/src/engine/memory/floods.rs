@@ -1492,3 +1492,39 @@ fn only_waiting_commands_are_cut_and_only_over_the_limit() {
     assert!(without.clone().count() > 50);
     assert!(without.clone().all(|known| known.cut.is_none()));
 }
+
+#[test]
+fn what_is_remembered_of_a_text_follows_it() {
+    // An excerpt that becomes whole again, and a file that turns out to be a program.
+    let mut bench = Bench::with(limits());
+    waiting_real(&mut bench, 7_000);
+    cut_waiting(&mut bench);
+    real_runs(&mut bench);
+    bench.counted_right();
+    bench.send(hidden_real(7_000, &[]));
+    bench.counted_right();
+    let imitation = r"C:\Users\u\AppData\Local\Temp\svchost.exe";
+    assert_eq!(bench.send(facts(imitation)).len(), 1);
+    bench.counted_right();
+    bench.start(800, None, imitation, "");
+    bench.counted_right();
+}
+
+#[test]
+fn a_finding_that_says_the_same_is_not_returned_again_and_one_that_changes_is() {
+    let mut bench = Bench::with(limits());
+    bench.send(facts(REAL));
+    let first = bench.send(hidden_real(7_000, &[])).remove(0);
+    // Touched, with nothing changed.
+    bench.engine.dirty.insert(first.id);
+    assert!(bench.send(EventKind::EventsLost { count: 1 }).is_empty());
+    // One character of a long text, and nothing else.
+    let group = bench.engine.groups.get_mut(&first.id).expect("open");
+    let Subject::Autostart(entry) = &mut group.entries[0].clue.subject else {
+        panic!("a value");
+    };
+    entry.command.replace_range(6_000..6_001, "s");
+    group.entries[0].said = super::super::Said::new(&group.entries[0].clue, &bench.engine.keys);
+    bench.engine.dirty.insert(first.id);
+    assert_eq!(bench.send(EventKind::EventsLost { count: 1 }).len(), 1);
+}
