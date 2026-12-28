@@ -36,6 +36,7 @@ pub(crate) fn clue(clue: &Clue) -> usize {
         Subject::Extension(extension) => {
             text(&extension.id) + extension.update_url.as_deref().map_or(0, text)
         }
+        Subject::Proxy(proxy) => text(&proxy.value) + path(proxy.local_program.as_ref()),
     };
     ITEM + subject + clue.detail.as_deref().map_or(0, text)
 }

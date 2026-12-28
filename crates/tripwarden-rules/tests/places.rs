@@ -1,9 +1,10 @@
 //! The other places where a program can settle.
 
-use tripwarden_core::Level::{Info, Review};
+use tripwarden_core::Level::{High, Info, Review};
 use tripwarden_core::{
-    Browser, BrowserExtension, Change, Engine, Event, EventKind, ExtensionSource, Finding,
-    IgnoreEntry, IgnoreScope, Level, RuleId, Subject, Timestamp, Weight,
+    AutostartEntry, AutostartKind, Browser, BrowserExtension, Change, Engine, Event, EventKind,
+    ExtensionSource, FileFacts, Finding, IgnoreEntry, IgnoreScope, Level, ProcessKey, ProxyKind,
+    ProxySetting, RuleId, Sha256, Signature, Subject, Timestamp, Unexamined, Weight, WinPath,
 };
 use tripwarden_rules::{Config, RulesEngine};
 
@@ -214,4 +215,225 @@ fn a_long_text_of_an_extension_is_shortened_after_it_is_judged() {
     };
     assert!(kept.id.chars().count() <= 129);
     assert!(kept.update_url.as_ref().unwrap().chars().count() <= 2_049);
+}
+
+// --- Proxy --------------------------------------------------------------------------------------
+
+const TOOL: &str = r"C:\Users\u\AppData\Roaming\net\proxy.exe";
+
+fn proxy(kind: ProxyKind, value: &str, program: Option<&str>) -> ProxySetting {
+    ProxySetting {
+        kind,
+        value: value.into(),
+        local_program: program.map(WinPath::new),
+    }
+}
+
+fn set(proxy: ProxySetting, change: Change) -> EventKind {
+    EventKind::Proxy {
+        change,
+        proxy,
+        suspects: Vec::new(),
+    }
+}
+
+fn facts(path: &str, signature: Option<Signature>, unexamined: Option<Unexamined>) -> EventKind {
+    EventKind::FileFacts {
+        facts: FileFacts {
+            path: WinPath::new(path),
+            sha256: unexamined.is_none().then_some(Sha256([7; 32])),
+            signature,
+            from_internet: None,
+            hidden: None,
+            unexamined,
+        },
+    }
+}
+
+fn signed(path: &str) -> EventKind {
+    let signer = "Example".into();
+    facts(path, Some(Signature::Trusted { signer }), None)
+}
+
+fn unsigned(path: &str) -> EventKind {
+    facts(path, Some(Signature::Unsigned), None)
+}
+
+fn local() -> ProxySetting {
+    proxy(ProxyKind::Server, "127.0.0.1:8080", Some(TOOL))
+}
+
+fn medium_proxy() -> Option<(Level, Vec<(RuleId, Weight)>)> {
+    Some((Review, vec![(RuleId::UnsignedProxy, Weight::Medium)]))
+}
+
+/// The findings as they stand after all the events.
+fn play(events: Vec<EventKind>) -> Vec<Finding> {
+    let mut bench = Bench::new();
+    let mut live = std::collections::BTreeMap::new();
+    for event in events {
+        for finding in bench.send(event) {
+            for old in &finding.supersedes {
+                live.remove(old);
+            }
+            live.insert(finding.id, finding);
+        }
+    }
+    live.into_values().collect()
+}
+
+#[test]
+fn a_proxy_on_this_pc_run_by_an_unsigned_program() {
+    for kind in [ProxyKind::Server, ProxyKind::Script] {
+        let local = proxy(kind, "127.0.0.1:8080", Some(TOOL));
+        for change in [Change::Added, Change::Present] {
+            let found = play(vec![unsigned(TOOL), set(local.clone(), change)]);
+            assert_eq!(judged(&found), medium_proxy());
+            assert_eq!(found[0].clues[0].change, Some(change));
+            assert_eq!(found[0].files[0].path, WinPath::new(TOOL));
+            // What is known about the program may come later.
+            let later = play(vec![set(local.clone(), change), unsigned(TOOL)]);
+            assert_eq!(judged(&later), medium_proxy());
+        }
+        // Signed, not yet looked at, or elsewhere: a proxy by itself is nothing.
+        assert_eq!(
+            play(vec![signed(TOOL), set(local.clone(), Change::Added)]),
+            []
+        );
+        assert_eq!(play(vec![set(local.clone(), Change::Added)]), []);
+        let elsewhere = proxy(kind, "proxy.example.invalid:8080", None);
+        assert_eq!(
+            play(vec![unsigned(TOOL), set(elsewhere, Change::Added)]),
+            []
+        );
+        // Removed before anything was known.
+        let events = vec![
+            set(local.clone(), Change::Added),
+            set(local.clone(), Change::Removed),
+            unsigned(TOOL),
+        ];
+        assert_eq!(play(events), []);
+    }
+}
+
+#[test]
+fn a_proxy_program_that_cannot_be_examined_until_it_is() {
+    let held = facts(TOOL, None, Some(Unexamined::TooLarge));
+    let found = play(vec![held.clone(), set(local(), Change::Added)]);
+    assert_eq!(judged(&found), medium_proxy());
+    // Its signature, read later, disproves what was presumed.
+    let cleared = play(vec![held, set(local(), Change::Added), signed(TOOL)]);
+    assert_eq!(cleared[0].level, Info);
+}
+
+#[test]
+fn a_proxy_joins_the_other_clues_about_its_program() {
+    let autostart = EventKind::Autostart {
+        change: Change::Added,
+        entry: AutostartEntry {
+            kind: AutostartKind::RunKey,
+            location: r"HKCU\Run".into(),
+            name: "Net".into(),
+            command: TOOL.into(),
+            target: Some(WinPath::new(TOOL)),
+        },
+        suspects: Vec::new(),
+    };
+    let start = EventKind::ProcessStarted {
+        process: ProcessKey {
+            pid: 7,
+            started: Timestamp(T0),
+        },
+        parent: None,
+        image: Some(WinPath::new(r"C:\Users\u\AppData\Local\Temp\x\proxy.exe")),
+        command_line: None,
+    };
+    let temp = r"C:\Users\u\AppData\Local\Temp\x\proxy.exe";
+    let there = proxy(ProxyKind::Server, "localhost:8080", Some(temp));
+    let entry = set(local(), Change::Added);
+    for (events, rule) in [
+        (
+            vec![unsigned(TOOL), autostart.clone(), entry.clone()],
+            RuleId::AutostartUnsigned,
+        ),
+        (
+            vec![unsigned(TOOL), entry, autostart],
+            RuleId::AutostartUnsigned,
+        ),
+        (
+            vec![
+                unsigned(temp),
+                start.clone(),
+                set(there.clone(), Change::Added),
+            ],
+            RuleId::UnsignedUnusualFolder,
+        ),
+        (
+            vec![unsigned(temp), set(there, Change::Added), start],
+            RuleId::UnsignedUnusualFolder,
+        ),
+    ] {
+        let found = play(events);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].level, High);
+        let mut rules: Vec<RuleId> = found[0].clues.iter().map(|clue| clue.rule).collect();
+        rules.sort();
+        let mut expected = vec![rule, RuleId::UnsignedProxy];
+        expected.sort();
+        assert_eq!(rules, expected);
+    }
+}
+
+#[test]
+fn a_proxy_is_followed_and_ignored_as_one_item() {
+    let other = r"C:\Users\u\AppData\Roaming\net\other.exe";
+    let moved = proxy(ProxyKind::Server, "127.0.0.1:8080", Some(other));
+    let mut bench = Bench::new();
+    bench.send(unsigned(TOOL));
+    bench.send(unsigned(other));
+    let first = bench.send(set(local(), Change::Present));
+    assert_eq!(first[0].clues[0].subject, Subject::Proxy(local()));
+    assert!(bench.send(set(local(), Change::Present)).is_empty());
+    // Another program behind the same address takes its place.
+    let changed = bench.send(set(moved.clone(), Change::Added));
+    assert_eq!(changed[0].id, first[0].id);
+    assert_eq!(changed[0].clues.len(), 1);
+    assert_eq!(changed[0].clues[0].subject, Subject::Proxy(moved.clone()));
+
+    let config = Config {
+        ignored: vec![IgnoreEntry {
+            rule: RuleId::UnsignedProxy,
+            scope: IgnoreScope::Proxy(local()),
+        }],
+        ..Config::default()
+    };
+    let mut bench = Bench::with(config);
+    bench.send(unsigned(TOOL));
+    bench.send(unsigned(other));
+    assert!(bench.send(set(local(), Change::Added)).is_empty());
+    assert_eq!(bench.send(set(moved, Change::Added)).len(), 1);
+}
+
+#[test]
+fn only_the_latest_proxies_wait_for_facts_and_long_values_are_shortened() {
+    let mut bench = Bench::new();
+    let program = |n: usize| format!(r"C:\Users\u\AppData\Roaming\net\{n}.exe");
+    for n in 0..100 {
+        let entry = proxy(
+            ProxyKind::Server,
+            &format!("127.0.0.1:{n}"),
+            Some(&program(n)),
+        );
+        bench.send(set(entry, Change::Added));
+    }
+    assert!(bench.send(unsigned(&program(0))).is_empty());
+    assert_eq!(bench.send(unsigned(&program(99))).len(), 1);
+
+    let long = "127.0.0.1:1;".repeat(10_000);
+    let entry = proxy(ProxyKind::Server, &long, Some(TOOL));
+    let found = play(vec![unsigned(TOOL), set(entry, Change::Added)]);
+    let Subject::Proxy(kept) = &found[0].clues[0].subject else {
+        panic!("{found:?}");
+    };
+    assert!(kept.value.chars().count() <= 2_049);
 }

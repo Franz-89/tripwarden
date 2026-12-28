@@ -1,0 +1,3 @@
+{"tripwarden_events":1}
+{"at":1700000000000,"kind":{"type":"file_facts","facts":{"path":{"text":"C:\\Program Files\\DevTool\\devtool.exe"},"sha256":"d500000000000000000000000000000000000000000000000000000000000001","signature":{"trusted":{"signer":"Example Tools"}},"from_internet":false,"hidden":false}}}
+{"at":1700000000100,"kind":{"type":"proxy","change":"present","proxy":{"kind":"server","value":"127.0.0.1:8888","local_program":{"text":"C:\\Program Files\\DevTool\\devtool.exe"}}}}

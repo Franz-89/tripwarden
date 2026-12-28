@@ -5,8 +5,8 @@ use std::collections::{HashMap, HashSet};
 use serde::Serialize;
 use tripwarden_core::{
     Action, AutostartEntry, AutostartKind, Browser, BrowserExtension, Change, Clue, ExclusionKind,
-    ExtensionSource, FileFacts, Finding, Level, ProcessKey, Program, RuleId, Signature, Subject,
-    Timestamp, Weight, WinPath,
+    ExtensionSource, FileFacts, Finding, Level, ProcessKey, Program, ProxyKind, ProxySetting,
+    RuleId, Signature, Subject, Timestamp, Weight, WinPath,
 };
 
 use crate::redact::{INPUT_CHARS, Placeholders, Redactor, hands_address_to_script_host};
@@ -273,6 +273,7 @@ impl Writer<'_> {
             Subject::File(path) => self.file_name(path),
             Subject::Autostart(entry) => self.file_name(entry.target.as_ref()?),
             Subject::Exclusion { .. } | Subject::Defender | Subject::Extension(_) => None,
+            Subject::Proxy(proxy) => self.file_name(proxy.local_program.as_ref()?),
         }
     }
 
@@ -330,6 +331,12 @@ impl Writer<'_> {
                     pick(&t.extension_policy_added, &t.extension_policy_present)
                 }
                 _ => pick(&t.extension_outside_added, &t.extension_outside_present),
+            },
+            RuleId::UnsignedProxy => match &clue.subject {
+                Subject::Proxy(proxy) if proxy.kind == ProxyKind::Script => {
+                    pick(&t.proxy_script_added, &t.proxy_script_present)
+                }
+                _ => pick(&t.proxy_server_added, &t.proxy_server_present),
             },
             RuleId::UnexaminedProgram => match clue.subject {
                 Subject::Autostart(_) => pick(
@@ -450,6 +457,7 @@ impl Writer<'_> {
                         | Subject::Autostart(_)
                         | Subject::Defender
                         | Subject::Extension(_)
+                        | Subject::Proxy(_)
                 )
             });
         if unattributed {
@@ -684,6 +692,26 @@ impl Writer<'_> {
         }
     }
 
+    fn proxy_section(&self, proxy: &ProxySetting) -> Section {
+        let d = &self.texts.details;
+        let kind = match proxy.kind {
+            ProxyKind::Server => &d.proxy_server,
+            ProxyKind::Script => &d.proxy_script,
+        };
+        let program = proxy.local_program.as_ref();
+        Section {
+            title: d.proxy.clone(),
+            lines: vec![
+                Self::line(&d.proxy_kind, kind.as_str()),
+                Self::line(&d.proxy_value, self.command(&proxy.value)),
+                Self::line(
+                    &d.served_by,
+                    program.map_or_else(|| d.unknown.clone(), |p| self.path(p)),
+                ),
+            ],
+        }
+    }
+
     /// The names the sources gave to what the clues of `rule` found.
     fn source_section(&self, rule: RuleId, title: &str) -> Option<Section> {
         let mut seen = HashSet::new();
@@ -740,6 +768,7 @@ impl Writer<'_> {
                     sections.push(self.exclusion_section(*kind, value));
                 }
                 Subject::Extension(extension) => sections.push(self.extension_section(extension)),
+                Subject::Proxy(proxy) => sections.push(self.proxy_section(proxy)),
                 Subject::Process(_) | Subject::Defender => {}
             }
         }

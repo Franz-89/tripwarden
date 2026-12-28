@@ -61,7 +61,11 @@
     "extension_policy_added": "una regola di quelle usate dalle aziende ha imposto a {browser} l'estensione “{value}”, su un PC che nessuna organizzazione gestisce: può leggere e cambiare le pagine che visiti",
     "extension_policy_present": "una regola di quelle usate dalle aziende impone a {browser} l'estensione “{value}”, su un PC che nessuna organizzazione gestisce: può leggere e cambiare le pagine che visiti",
     "extension_outside_added": "a {browser} è stata aggiunta dall'esterno l'estensione “{value}”, che si aggiorna da un indirizzo diverso dal negozio del browser: può leggere e cambiare le pagine che visiti",
-    "extension_outside_present": "{browser} ha l'estensione “{value}”, aggiunta dall'esterno, che si aggiorna da un indirizzo diverso dal negozio del browser: può leggere e cambiare le pagine che visiti"
+    "extension_outside_present": "{browser} ha l'estensione “{value}”, aggiunta dall'esterno, che si aggiorna da un indirizzo diverso dal negozio del browser: può leggere e cambiare le pagine che visiti",
+    "proxy_server_added": "il tuo browser è stato impostato per passare da un programma su questo PC, “{program}”, che non risulta firmato: quel programma può vedere e cambiare quello che fai in rete",
+    "proxy_server_present": "il tuo browser passa da un programma su questo PC, “{program}”, che non risulta firmato: quel programma può vedere e cambiare quello che fai in rete",
+    "proxy_script_added": "il tuo browser è stato impostato per farsi dire dove passare da uno script di un programma su questo PC, “{program}”, che non risulta firmato: quel programma può mandare altrove quello che fai in rete",
+    "proxy_script_present": "il tuo browser si fa dire dove passare da uno script di un programma su questo PC, “{program}”, che non risulta firmato: quel programma può mandare altrove quello che fai in rete"
   },
   "actions": {
     "terminate": "Chiude “{program}” (processo {pid}). Non si può annullare: eventuale lavoro non salvato in quel programma va perso.",
@@ -111,6 +115,12 @@
     "source_registry": "registro di Windows",
     "source_file": "file",
     "update_address": "Si aggiorna da",
+    "proxy": "Proxy",
+    "proxy_kind": "Tipo",
+    "proxy_server": "server proxy",
+    "proxy_script": "script di configurazione automatica",
+    "proxy_value": "Impostazione",
+    "served_by": "Servito da",
     "omitted": { "one": "1 altro elemento non mostrato", "many": "altri {count} elementi non mostrati" }
   },
   "request": {

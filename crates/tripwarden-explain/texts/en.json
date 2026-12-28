@@ -61,7 +61,11 @@
     "extension_policy_added": "a rule of the kind companies use forced the extension “{value}” into {browser}, on a PC that no organisation manages: it can read and change the pages you visit",
     "extension_policy_present": "a rule of the kind companies use is forcing the extension “{value}” into {browser}, on a PC that no organisation manages: it can read and change the pages you visit",
     "extension_outside_added": "the extension “{value}” was added to {browser} from outside, and updates itself from an address that is not the browser's store: it can read and change the pages you visit",
-    "extension_outside_present": "{browser} has the extension “{value}”, added from outside, which updates itself from an address that is not the browser's store: it can read and change the pages you visit"
+    "extension_outside_present": "{browser} has the extension “{value}”, added from outside, which updates itself from an address that is not the browser's store: it can read and change the pages you visit",
+    "proxy_server_added": "your browser was set to go through a program on this PC, “{program}”, for which no valid signature was found: that program can see and change what you do online",
+    "proxy_server_present": "your browser goes through a program on this PC, “{program}”, for which no valid signature was found: that program can see and change what you do online",
+    "proxy_script_added": "your browser was set to take directions from a script of a program on this PC, “{program}”, for which no valid signature was found: that program can reroute what you do online",
+    "proxy_script_present": "your browser takes directions from a script of a program on this PC, “{program}”, for which no valid signature was found: that program can reroute what you do online"
   },
   "actions": {
     "terminate": "Closes “{program}” (process {pid}). This cannot be undone: any unsaved work in that program is lost.",
@@ -111,6 +115,12 @@
     "source_registry": "Windows registry",
     "source_file": "file",
     "update_address": "Updates from",
+    "proxy": "Proxy",
+    "proxy_kind": "Kind",
+    "proxy_server": "proxy server",
+    "proxy_script": "automatic configuration script",
+    "proxy_value": "Setting",
+    "served_by": "Served by",
     "omitted": { "one": "1 more item not shown", "many": "{count} more items not shown" }
   },
   "request": {

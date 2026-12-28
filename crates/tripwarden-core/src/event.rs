@@ -5,7 +5,7 @@ use std::hash::{Hash, Hasher};
 use serde::{Deserialize, Serialize};
 
 use crate::file::{FileAnalysis, FileFacts};
-use crate::places::BrowserExtension;
+use crate::places::{BrowserExtension, ProxySetting};
 
 /// Milliseconds since the Unix epoch (1970-01-01T00:00:00Z, UTC).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -244,6 +244,12 @@ pub enum EventKind {
         #[serde(default)]
         suspects: Vec<ProcessKey>,
     },
+    Proxy {
+        change: Change,
+        proxy: ProxySetting,
+        #[serde(default)]
+        suspects: Vec<ProcessKey>,
+    },
     FileFacts {
         facts: FileFacts,
     },
@@ -349,6 +355,15 @@ mod tests {
                     update_url: Some("https://ext.invalid/update".into()),
                 },
                 managed: Some(false),
+                suspects: vec![p],
+            },
+            EventKind::Proxy {
+                change: Change::Present,
+                proxy: crate::ProxySetting {
+                    kind: crate::ProxyKind::Script,
+                    value: "http://127.0.0.1:9/a.pac".into(),
+                    local_program: Some(WinPath::new(r"C:\Users\user\app.exe")),
+                },
                 suspects: vec![p],
             },
         ];

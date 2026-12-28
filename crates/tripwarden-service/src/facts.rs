@@ -81,7 +81,10 @@ pub(crate) fn is_known(
         // Defender off is read again at every start, and so are files.
         Subject::Defender => !closed,
         Subject::File(_) => !closed && compared,
-        Subject::Autostart(_) | Subject::Exclusion { .. } | Subject::Extension(_) => false,
+        Subject::Autostart(_)
+        | Subject::Exclusion { .. }
+        | Subject::Extension(_)
+        | Subject::Proxy(_) => false,
     }
 }
 

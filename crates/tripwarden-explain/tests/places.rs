@@ -1,8 +1,8 @@
 //! What the other places where a program can settle do to the reader.
 
 use tripwarden_core::{
-    Browser, BrowserExtension, Change, Clue, ExtensionSource, FileFacts, Finding, Level, RuleId,
-    Subject, Timestamp, Weight,
+    Browser, BrowserExtension, Change, Clue, ExtensionSource, FileFacts, Finding, Level, ProxyKind,
+    ProxySetting, RuleId, Subject, Timestamp, Weight, WinPath,
 };
 use tripwarden_explain::{Context, Explanation, Language, explain};
 
@@ -122,4 +122,66 @@ fn an_extension_installed_from_outside() {
         ])
     );
     assert_eq!(section(&it, "Estensione del browser").len(), 4);
+}
+
+const PROXY_PROGRAM: &str = r"C:\Users\giulia\AppData\Roaming\net\proxy.exe";
+
+#[test]
+fn a_proxy_on_this_pc() {
+    let proxy = |kind| {
+        Subject::Proxy(ProxySetting {
+            kind,
+            value: "localhost:8080".into(),
+            local_program: Some(WinPath::new(PROXY_PROGRAM)),
+        })
+    };
+    let cases = [
+        (
+            ProxyKind::Server,
+            Change::Added,
+            "Il tuo browser è stato impostato per passare da un programma su questo PC, “proxy.exe”, che non risulta firmato: quel programma può vedere e cambiare quello che fai in rete.",
+            "Your browser was set to go through a program on this PC, “proxy.exe”, for which no valid signature was found: that program can see and change what you do online.",
+        ),
+        (
+            ProxyKind::Server,
+            Change::Present,
+            "Il tuo browser passa da un programma su questo PC, “proxy.exe”, che non risulta firmato: quel programma può vedere e cambiare quello che fai in rete.",
+            "Your browser goes through a program on this PC, “proxy.exe”, for which no valid signature was found: that program can see and change what you do online.",
+        ),
+        (
+            ProxyKind::Script,
+            Change::Added,
+            "Il tuo browser è stato impostato per farsi dire dove passare da uno script di un programma su questo PC, “proxy.exe”, che non risulta firmato: quel programma può mandare altrove quello che fai in rete.",
+            "Your browser was set to take directions from a script of a program on this PC, “proxy.exe”, for which no valid signature was found: that program can reroute what you do online.",
+        ),
+        (
+            ProxyKind::Script,
+            Change::Present,
+            "Il tuo browser si fa dire dove passare da uno script di un programma su questo PC, “proxy.exe”, che non risulta firmato: quel programma può mandare altrove quello che fai in rete.",
+            "Your browser takes directions from a script of a program on this PC, “proxy.exe”, for which no valid signature was found: that program can reroute what you do online.",
+        ),
+    ];
+    for (kind, change, italian, english) in cases {
+        let [it, en] = say(proxy(kind), RuleId::UnsignedProxy, None, change);
+        assert_eq!(it.summary, italian);
+        assert_eq!(en.summary, english);
+    }
+
+    let [_, en] = say(
+        proxy(ProxyKind::Script),
+        RuleId::UnsignedProxy,
+        None,
+        Change::Added,
+    );
+    assert_eq!(
+        section(&en, "Proxy"),
+        owned(&[
+            ("Kind", "automatic configuration script"),
+            ("Setting", "localhost:8080"),
+            (
+                "Served by",
+                r"C:\Users\[user]\AppData\Roaming\net\proxy.exe"
+            ),
+        ])
+    );
 }

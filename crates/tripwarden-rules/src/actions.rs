@@ -52,7 +52,7 @@ impl RulesEngine {
         for clue in clues {
             match &clue.subject {
                 // Nothing here can be undone yet.
-                Subject::Process(_) | Subject::Extension(_) => {}
+                Subject::Process(_) | Subject::Extension(_) | Subject::Proxy(_) => {}
                 Subject::File(path) => {
                     let facts = self.facts_of(path);
                     if is_unsigned(facts) || is_known_malware(clues, &clue.subject) {
@@ -130,6 +130,10 @@ impl RulesEngine {
                 ) => Setting::exclusion(*kind, value) == Setting::exclusion(*clue_kind, clue_value),
                 (IgnoreScope::Extension(ignored), Subject::Extension(extension)) => {
                     same_extension(ignored, extension)
+                }
+                (IgnoreScope::Proxy(ignored), Subject::Proxy(proxy)) => {
+                    Setting::proxy(ignored) == Setting::proxy(proxy)
+                        && ignored.local_program == proxy.local_program
                 }
                 (IgnoreScope::File { path, sha256 }, _) => {
                     self.responsible_file(clue).is_some_and(|(image, facts)| {

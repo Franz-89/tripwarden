@@ -27,6 +27,7 @@ impl Engine for SummaryEngine {
             EventKind::DefenderExclusion { .. } => "defender_exclusion",
             EventKind::Autostart { .. } => "autostart",
             EventKind::BrowserExtension { .. } => "browser_extension",
+            EventKind::Proxy { .. } => "proxy",
             EventKind::FileFacts { .. } => "file_facts",
             EventKind::FileAnalysis { .. } => "file_analysis",
             EventKind::EventsLost { .. } => "events_lost",

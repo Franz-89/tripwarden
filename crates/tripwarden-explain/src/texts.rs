@@ -90,6 +90,10 @@ texts! {
         extension_policy_present: String,
         extension_outside_added: String,
         extension_outside_present: String,
+        proxy_server_added: String,
+        proxy_server_present: String,
+        proxy_script_added: String,
+        proxy_script_present: String,
     }
     Actions {
         terminate: String,
@@ -139,6 +143,12 @@ texts! {
         source_registry: String,
         source_file: String,
         update_address: String,
+        proxy: String,
+        proxy_kind: String,
+        proxy_server: String,
+        proxy_script: String,
+        proxy_value: String,
+        served_by: String,
         omitted: Counted,
     }
 }
