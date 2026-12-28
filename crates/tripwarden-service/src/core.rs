@@ -217,6 +217,21 @@ impl Core {
         self.apply_ignored();
     }
 
+    /// Makes a store just opened again say what everyone was told: a line that was refused, and
+    /// could not be taken back, may be there.
+    fn write_known_states(&mut self, now: Timestamp) {
+        for entry in self.archive.findings() {
+            if let Some(state) = self.findings.state(entry.id)
+                && state != entry.state
+                && state != State::Superseded
+                && !self.archive.is_unsaved(entry.id)
+                && self.archive.set_state(entry.id, state, now).is_err()
+            {
+                return;
+            }
+        }
+    }
+
     /// Goes on with what an earlier run left half said: notifications not sent, and a flood.
     fn resume(&mut self) {
         for (id, level) in self.archive.untold() {
@@ -457,6 +472,7 @@ impl Core {
             if reopened {
                 let before = self.settings;
                 self.load();
+                self.write_known_states(now);
                 self.inventory.save_again();
                 if self.settings != before {
                     out.push(Output::SettingsChanged(self.settings));

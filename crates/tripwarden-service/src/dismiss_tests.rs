@@ -527,6 +527,40 @@ fn one_of_two_still_open_keeps_open_what_they_become() {
 }
 
 #[test]
+fn a_dismissal_refused_because_of_the_disk_is_not_found_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    accept(&mut core, about_a_file(1, 1, Some(1)), 1);
+    core.archive.flush();
+    core.archive.fault.sync = true;
+    let (response, _) = dismiss(&mut core, 2, 1);
+    assert_eq!(response, Response::Error(ErrorCode::Internal));
+    drop(core);
+    assert_eq!(ids_in(dir.path(), State::Open), [1]);
+}
+
+#[test]
+fn what_the_disk_kept_of_a_refused_dismissal_does_not_outlive_the_next_opening() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    accept(&mut core, about_a_file(1, 1, Some(1)), 1);
+    assert!(core.archive.flush());
+    // The line could be neither confirmed nor taken back.
+    let (mut other, _) = tripwarden_store::Store::open(dir.path(), at(2)).unwrap();
+    other.set_state(1, State::Dismissed, at(2)).unwrap();
+    drop(other);
+    core.archive.fault.sync = true;
+    let (response, _) = dismiss(&mut core, 2, 1);
+    assert_eq!(response, Response::Error(ErrorCode::Internal));
+    core.archive.fault.sync = false;
+    core.tick(at(60));
+    assert_eq!(state_of(&core, 1), State::Open);
+    assert!(core.archive.flush());
+    drop(core);
+    assert_eq!(ids_in(dir.path(), State::Open), [1]);
+}
+
+#[test]
 fn a_file_quarantined_before_dismissing_is_news_when_it_is_back() {
     // Not named like a part of Windows, which no action may touch.
     const DEMO: &str = r"C:\Users\user\Downloads\demo.exe";

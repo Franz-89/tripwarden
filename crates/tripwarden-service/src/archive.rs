@@ -175,6 +175,23 @@ impl Archive {
         result
     }
 
+    /// The same, for what the user is told is done: it is on the disk when this succeeds, and is
+    /// not found there later when this fails.
+    fn write_synced<T>(
+        &mut self,
+        operation: impl FnOnce(&mut Store) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        #[cfg(test)]
+        if self.fault.sync {
+            self.broken = true;
+            return Err(Error::Broken);
+        }
+        let result = self.write(|store| store.synced(operation))?;
+        self.dirty = false;
+        self.unflushed.clear();
+        Ok(result)
+    }
+
     /// Saves a finding in a state, and returns its revision. `untold` when the user has still to
     /// be told of it.
     pub fn save(
@@ -315,6 +332,14 @@ impl Archive {
         Ok(revision)
     }
 
+    /// Closes a finding of the store as the user has decided, which is on the disk when this
+    /// succeeds.
+    pub fn close(&mut self, id: u64, state: State, now: Timestamp) -> Result<(), Error> {
+        self.write_synced(|store| store.set_state(id, state, now))?;
+        self.outdated.remove(&id);
+        Ok(())
+    }
+
     /// The latest version of a finding, saved or not.
     pub fn finding(&self, id: u64) -> Result<Option<StoredFinding>, Error> {
         if let Some(unsaved) = self.unsaved.get(&id) {
@@ -407,20 +432,19 @@ impl Archive {
 
     /// The item is on the disk when this succeeds.
     pub fn add_ignored(&mut self, entry: IgnoreEntry, now: Timestamp) -> Result<(), Error> {
-        self.write(|store| store.add_ignored(entry, now))?;
-        self.sync()
+        self.write_synced(|store| store.add_ignored(entry, now))
+            .map(drop)
     }
 
     /// The item is gone from the disk when this succeeds.
     pub fn remove_ignored(&mut self, number: u64) -> Result<(), Error> {
-        self.write(|store| store.remove_ignored(number))?;
-        self.sync()
+        self.write_synced(|store| store.remove_ignored(number))
+            .map(drop)
     }
 
     /// The settings are on the disk when this succeeds.
     pub fn save_settings(&mut self, settings: Settings) -> Result<(), Error> {
-        self.write(|store| store.save_settings(settings))?;
-        self.sync()
+        self.write_synced(|store| store.save_settings(settings))
     }
 
     /// A number for a new run of actions.

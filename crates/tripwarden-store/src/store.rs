@@ -36,6 +36,8 @@ pub struct Store {
     pub(crate) damaged: bool,
     /// The file is still in the format of an older version.
     pub(crate) old_format: bool,
+    /// Every operation waits for the disk, as in [`Store::synced`].
+    pub(crate) durable: bool,
     /// The latest time the caller has given.
     pub(crate) now: Timestamp,
     pub(crate) retry_at: u64,
@@ -54,6 +56,7 @@ impl Store {
             generation: opened.generation,
             damaged: opened.damaged,
             old_format: opened.old_format,
+            durable: false,
             now,
             retry_at: 0,
             problems: opened.problems,
@@ -407,6 +410,20 @@ impl Store {
         mem::take(&mut self.problems)
     }
 
+    /// Runs operations each of which is on the disk when it returns. One that fails, also because
+    /// the disk does not confirm it, is taken back: it is not found by the next opening either.
+    pub fn synced<T>(
+        &mut self,
+        operations: impl FnOnce(&mut Self) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        // What was already so may be waiting for the disk.
+        self.flush()?;
+        self.durable = true;
+        let result = operations(self);
+        self.durable = false;
+        result
+    }
+
     /// Returns once everything written so far is on the disk.
     pub fn flush(&mut self) -> Result<(), Error> {
         self.journal.sync()
@@ -430,7 +447,7 @@ impl Store {
             offset: self.journal.len,
             len: line.len(),
         };
-        self.journal.append(&line, durable)?;
+        self.journal.append(&line, durable || self.durable)?;
         self.index.apply(entry, place);
         self.rewrite_if_due();
         Ok(())
@@ -462,6 +479,24 @@ mod tests {
         let (mut store, _) = Store::open(dir.path(), NOW).unwrap();
         store.raise_last_id(2).unwrap();
         store.flush().unwrap();
+    }
+
+    #[test]
+    fn what_cannot_be_synced_is_not_found_by_the_next_opening() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, _) = Store::open(dir.path(), NOW).unwrap();
+        store.raise_last_id(1).unwrap();
+        store.synced(|store| store.raise_last_id(2)).unwrap();
+        // The second sync is that of the operation itself.
+        for syncs in [0, 1] {
+            SYNCS.set(syncs);
+            let result = store.synced(|store| store.raise_last_id(3));
+            assert!(matches!(result, Err(Error::Io(_))));
+            assert_eq!(store.last_id(), 2);
+            drop(store);
+            store = Store::open(dir.path(), NOW).unwrap().0;
+            assert_eq!(store.last_id(), 2);
+        }
     }
 
     #[test]

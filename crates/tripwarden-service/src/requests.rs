@@ -227,8 +227,7 @@ impl Core {
         out: &mut Vec<Output>,
     ) -> Result<(), ErrorCode> {
         self.archive
-            .set_state(id, state, now)
-            .and_then(|_| self.archive.sync())
+            .close(id, state, now)
             .map_err(|error| code(&error))?;
         self.note_state(id, state, now, out);
         Ok(())
