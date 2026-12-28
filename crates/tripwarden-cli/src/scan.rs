@@ -63,8 +63,8 @@ struct Counts {
     cut: bool,
     /// The service met an error with a file.
     service_errors: u64,
-    /// For the lists of known malware and for the YARA rules: whether they were on for some
-    /// file, and for every file. `None` before the first answer.
+    /// For the lists of known malware and for the YARA rules: whether they were used for some
+    /// examined file, and for every one. `None` before the first such file.
     sources: Option<[(bool, bool); 2]>,
 }
 
@@ -301,11 +301,17 @@ impl<L: Link> Scanner<'_, '_, '_, L> {
     }
 
     fn report(&mut self, path: WinPath, report: ScanReport) {
-        let on = [report.hash_lists, report.yara_rules];
-        let before = self.counts.sources.unwrap_or([(false, true); 2]);
-        self.counts.sources = Some(
-            [0, 1].map(|source| (before[source].0 | on[source], before[source].1 & on[source])),
-        );
+        // A file that was not examined used no source: it says nothing of them.
+        if report.not_examined.is_none() {
+            let used = [report.hash_lists, report.yara_rules];
+            let before = self.counts.sources.unwrap_or([(false, true); 2]);
+            self.counts.sources = Some([0, 1].map(|source| {
+                (
+                    before[source].0 | used[source],
+                    before[source].1 & used[source],
+                )
+            }));
+        }
         let found = report.known.is_some() || !report.yara.is_empty();
         let report = output::scanned(path, report);
         self.counts.found += u64::from(found);
@@ -525,14 +531,18 @@ impl<L: Link> Scanner<'_, '_, '_, L> {
             None => {}
         }
         let Some(sources) = counts.sources else {
-            if counts.examined == 0 && counts.not_examined == 0 {
-                self.line("Nothing was examined.");
+            if counts.examined == 0 {
+                self.line(if counts.not_examined == 0 {
+                    "Nothing was examined."
+                } else {
+                    "No file was examined in full."
+                });
             }
             return;
         };
         if sources.iter().all(|&(some, _)| !some) {
             self.line(
-                "Nothing was compared: the lists of known malware and the YARA rules were not on.",
+                "Nothing was compared: the lists of known malware and the YARA rules were not used.",
             );
             return;
         }

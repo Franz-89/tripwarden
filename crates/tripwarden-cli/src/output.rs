@@ -859,7 +859,7 @@ pub(crate) struct Scanned {
     pub finding: Option<u64>,
 }
 
-/// What the service said of a file. Which sources were on is told once, at the end.
+/// What the service said of a file. Which sources were used is told once, at the end.
 pub(crate) fn scanned(file: core::WinPath, report: protocol::ScanReport) -> Scanned {
     use protocol::NotExamined as From;
     let protocol::ScanReport {

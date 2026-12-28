@@ -55,8 +55,9 @@ tripwarden scan C:\Users\me\Downloads --recursive --fail-on found
   it from the one you named are looked at again: one replaced by a link meanwhile is left out.
 - For each file with something in it: what, by whom, and `tripwarden show <n>` when there is a
   finding about it. At the end, what was examined, what was not and why, and which sources were
-  on. **"Nothing found" does not mean that the files are safe**: only that none of them matched
-  the sources that were on, and Microsoft Defender named no threat.
+  used for the files that were examined. **"Nothing found" does not mean that the files are
+  safe**: only that none of them matched the sources that were used, and Microsoft Defender named
+  no threat.
 - `--all` writes also the files in which nothing was found.
 - `--limit <n>` stops after `n` files (10000 when not given), and says so. A scan also stops
   after entering 100000 folders, and does not enter a folder more than 256 below the one named.
@@ -70,7 +71,7 @@ tripwarden scan C:\Users\me\Downloads --recursive --fail-on found
 
 `--fail-on found` asks for a verdict. The exit code is then 6 when something was found in a file,
 also if the scan failed afterwards; otherwise 7 when something could not be examined or listed, a
-limit was reached, no list and no rule was on, or no file at all was examined; otherwise 0. While
+limit was reached, no list and no rule was used, or no file at all was examined; otherwise 0. While
 the YARA rules are off the service counts every file as not examined in full, so the verdict is
 7. An interrupted scan ends with 1 (6 if something had been found).
 
@@ -84,8 +85,8 @@ Without `--fail-on`:
 How long it takes is an estimate, not measured from end to end: for 1,000 small files on a PC
 with nothing else to do, about 1 to 5 minutes. The service asks Defender about each file (some
 65 ms) and compares it with the YARA rules (6 ms for half of the files, over 200 ms for one in a
-hundred, about 40 MB a second for large ones). One file that the analyzer never answers for takes
-5 minutes.
+hundred, about 40 MB a second for large ones). A file can wait up to 30 minutes for its turn and
+then 5 minutes while it is read.
 
 ## JSON
 
@@ -126,7 +127,7 @@ not know. A field that changes meaning or disappears changes `format`.
 |---|---|
 | `file` | a file with something found or not examined (all of them with `--all`): `path`, `sha256`, `signature`, `known` (`name`, `source`: `defender` or `hash_list`), `yara` (`rule`, `weight`, `author`), `not_examined` (`why`, `reason`), `finding` |
 | `folder` | a folder that was not listed: `path`, `why` |
-| `ended` | the counts: `examined` (in full), `found`, `not_examined`, `reasons`, `folders_not_listed`, `folders_not_entered` (without `--recursive`), `links_not_followed`, `limit`, `stopped_by` (`limit`, `interrupted`, `error` or `null`), `sources` (whether `hash_lists` and `yara_rules` were on for every file; `null` when no file was read) |
+| `ended` | the counts: `examined` (in full), `found`, `not_examined`, `reasons`, `folders_not_listed`, `folders_not_entered` (without `--recursive`), `links_not_followed`, `limit`, `stopped_by` (`limit`, `interrupted`, `error` or `null`), `sources` (whether `hash_lists` and `yara_rules` were used for every examined file; `null` when no file was examined) |
 
 A file can be in `found` and in `not_examined`. When the scan fails part way, the `ended` line is
 followed by an `error` line.

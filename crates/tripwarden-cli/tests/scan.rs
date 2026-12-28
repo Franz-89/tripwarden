@@ -398,7 +398,7 @@ fn a_crowd_of_failures_takes_little_room() {
 }
 
 #[test]
-fn the_sources_that_were_on_are_told_and_nothing_is_called_clean() {
+fn the_sources_that_were_used_are_told_and_nothing_is_called_clean() {
     let off = |hash_lists, yara_rules| {
         report(ScanReport {
             hash_lists,
@@ -856,4 +856,35 @@ fn what_was_found_is_told_by_the_code_even_when_it_cannot_be_written() {
     };
     let exit = run(&invocation, || fake.connect(), &around, &mut Full);
     assert_eq!(exit, Some(Ok(Exit::Found)));
+}
+
+#[test]
+fn which_sources_were_used_is_said_by_the_files_that_were_examined() {
+    // One that was not examined used none.
+    let unexamined = || {
+        report(ScanReport {
+            sha256: None,
+            not_examined: Some(NotExamined::Failed {
+                reason: "in use".into(),
+            }),
+            hash_lists: false,
+            yara_rules: false,
+            ..nothing_found()
+        })
+    };
+    let fake = some_tree();
+    says(&fake, r"C:\d\a.exe", unexamined());
+    let (out, _) = ran(r"scan C:\d", &fake);
+    assert!(
+        out.contains("Compared with: the lists of known malware, the YARA rules.\n"),
+        "{out}"
+    );
+
+    let fake = some_tree();
+    says(&fake, r"C:\d\a.exe", unexamined());
+    says(&fake, r"C:\d\b.txt", unexamined());
+    let (out, exit) = ran(r"scan C:\d --fail-on found", &fake);
+    assert!(out.contains("No file was examined in full."), "{out}");
+    assert!(!out.contains("Nothing was compared"), "{out}");
+    assert_eq!(exit, Exit::CheckIncomplete);
 }
