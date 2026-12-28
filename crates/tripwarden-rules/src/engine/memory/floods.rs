@@ -2165,11 +2165,11 @@ fn a_program_given_up_comes_back_when_a_clue_is_about_it() {
     hidden_shell(&mut bench, 1, last);
     let id = finding_with(&bench, 1).expect("a finding");
     let top = super::tests::key(1_001);
-    assert!(bench.engine.groups[&id].given_up.contains(&top));
+    assert!(bench.engine.groups[&id].given_up.contains_key(&top));
     let image = bench.engine.processes[&top].image.clone().expect("known");
     bench.send(super::tests::known_malware(&image.text));
     let group = &bench.engine.groups[&id];
-    assert!(group.members.contains_key(&top) && !group.given_up.contains(&top));
+    assert!(group.members.contains_key(&top) && !group.given_up.contains_key(&top));
     let finding = bench.engine.finding(id).expect("open");
     assert!(
         finding
@@ -2224,7 +2224,11 @@ fn what_no_clue_leads_to_any_more_is_not_remembered_as_given_up() {
     let id = finding_with(&bench, 1_000 + 299 * 100 + 60).expect("a finding");
     let group = &bench.engine.groups[&id];
     assert_eq!(group.entries.len(), 100);
-    assert!(group.given_up.len() <= 120 * 60, "{}", group.given_up.len());
+    let leads = |key: &ProcessKey| group.entries.iter().any(|entry| entry.chain.contains(key));
+    assert!(group.given_up.len() > 3_000);
+    assert!(group.given_up.keys().all(leads));
+    // And they count in what the finding takes.
+    assert!(group.bytes > group.given_up.len() * 400);
     bench.counted_right();
 }
 
@@ -2262,11 +2266,11 @@ fn a_program_given_up_comes_back_when_a_clue_turns_out_to_name_it() {
     });
     bench.engine.merge(id, script[0].id);
     let top = super::tests::key(1_001);
-    assert!(bench.engine.groups[&id].given_up.contains(&top));
+    assert!(bench.engine.groups[&id].given_up.contains_key(&top));
     // The finding shows which program started it.
     bench.start(3, Some(1_001), POWERSHELL, "powershell");
     let group = &bench.engine.groups[&id];
-    assert!(group.members.contains_key(&top) && !group.given_up.contains(&top));
+    assert!(group.members.contains_key(&top) && !group.given_up.contains_key(&top));
     bench.counted_right();
 }
 
@@ -2420,4 +2424,100 @@ fn when_they_are_too_many_the_oldest_leaves_however_small() {
     let open = |id: &u64| bench.engine.groups.contains_key(id);
     assert!(!open(&first) && !open(&second));
     assert!(bench.engine.memory.findings.bytes <= limits().findings.bytes);
+}
+
+/// A value that starts the program at the top of a long chain of unsigned ones, which its
+/// finding has given up.
+fn value_of_the_top(forgotten: bool) -> (Bench, u64, Option<u64>) {
+    let mut bench = Bench::new();
+    let image = |level: u32| format!(r"C:\Tools\{}\{level}.exe", "d".repeat(24_000));
+    for level in 0..62 {
+        bench.send(facts(&image(level)));
+        let parent = level.checked_sub(1).map(|above| 1_000 + above);
+        bench.start(1_000 + level, parent, &image(level), "");
+    }
+    hidden_shell(&mut bench, 1, 1_061);
+    let id = finding_with(&bench, 1).expect("a finding");
+    let top = super::tests::key(1_001);
+    assert!(!bench.engine.groups[&id].members.contains_key(&top));
+    if forgotten {
+        bench.engine.forget_processes(&[top]);
+    } else {
+        assert!(bench.engine.processes[&top].alive);
+    }
+    let value = bench.send(value("top", 10, &image(1)));
+    let joined = value.first().map(|finding| finding.id);
+    bench.counted_right();
+    (bench, id, joined)
+}
+
+#[test]
+fn a_program_given_up_still_leads_to_the_finding_by_its_file() {
+    for forgotten in [false, true] {
+        let (mut bench, id, joined) = value_of_the_top(forgotten);
+        assert_eq!(joined, Some(id), "{forgotten}");
+        bench.engine.close_group(id);
+        bench.counted_right();
+    }
+}
+
+#[test]
+fn the_shell_from_which_a_family_starts_does_not_lead_to_it_by_its_file() {
+    let mut bench = Bench::new();
+    let shell = r"C:\Tools\bash.exe";
+    bench.send(facts(shell));
+    bench.start(50, None, shell, "");
+    bench.start(51, Some(50), TOOL, "");
+    hidden_shell(&mut bench, 1, 51);
+    let id = finding_with(&bench, 1).expect("a finding");
+    let boundary = super::tests::key(50);
+    assert!(bench.engine.groups[&id].members.contains_key(&boundary));
+    bench.engine.give_up_chain(id, 0, 0);
+    assert!(bench.engine.groups[&id].given_up.contains_key(&boundary));
+    // What starts a shell says nothing of what somebody did from one.
+    let value = bench.send(value("shell", 10, shell)).remove(0).id;
+    assert_ne!(value, id);
+}
+
+#[test]
+fn what_was_given_up_is_listed_once_whatever_happens_to_its_clues() {
+    let mut bench = Bench::new();
+    bench.send(facts(REAL));
+    for level in 0..20 {
+        bench.start(
+            100 + level,
+            level.checked_sub(1).map(|above| 100 + above),
+            TOOL,
+            "",
+        );
+    }
+    // A value that the last one wrote.
+    let mut written = value("real", 10, REAL);
+    if let EventKind::Autostart { suspects, .. } = &mut written {
+        suspects.push(super::tests::key(119));
+    }
+    let id = bench.send(written).remove(0).id;
+    bench.engine.give_up_chain(id, 0, 0);
+    assert!(bench.engine.groups[&id].given_up.len() > 10);
+    // One of them kept again, as after joining a finding that kept it.
+    hidden_shell(&mut bench, 1, 119);
+    let id = finding_with(&bench, 1).expect("a finding");
+    bench.engine.give_up_chain(id, 0, 0);
+    let key = super::tests::key(105);
+    bench.engine.join(id, key);
+    let entries = &mut bench.engine.groups.get_mut(&id).expect("open").entries;
+    entries[0].members.push(key);
+    bench.engine.give_up_chain(id, 0, 0);
+    let engine = &bench.engine;
+    let group = &engine.groups[&id];
+    let files: u32 = engine
+        .given_up_files
+        .values()
+        .flat_map(BTreeMap::values)
+        .sum();
+    assert_eq!(files as usize, group.given_up.values().flatten().count());
+    // Its clues are dropped to be raised again: nothing leads to the family then.
+    bench.engine.drop_clues(Some(id), |_| true);
+    assert!(bench.engine.groups[&id].given_up.is_empty());
+    assert!(bench.engine.given_up.is_empty() && bench.engine.given_up_files.is_empty());
 }

@@ -224,9 +224,12 @@ impl RulesEngine {
         }
     }
 
-    /// Where a file is, as far as is known.
+    /// Where a file is, as far as is known: where it was when it was last read, if it is malware
+    /// that hides since then.
     fn on_disk<'a>(&'a self, path: &'a WinPath) -> &'a WinPath {
-        self.facts_of(path).map_or(path, |facts| facts.on_disk())
+        let facts = self.facts_of(path);
+        let facts = facts.map(|facts| self.before_it_was_hidden(facts).unwrap_or(facts));
+        facts.map_or(path, |facts| facts.on_disk())
     }
 
     /// The files served by the proxies in use that the actions of a finding would stop, each as

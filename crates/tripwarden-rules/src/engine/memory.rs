@@ -198,6 +198,9 @@ impl FileRecord {
             + path.text.len()
             + self.facts.as_deref().map_or(0, facts_bytes)
             + self.analysis.as_deref().map_or(0, analysis_bytes)
+            + self.bad.as_deref().map_or(0, |bad| {
+                size_of_val(bad) + bad.read.as_deref().map_or(0, facts_bytes)
+            })
     }
 }
 
@@ -518,6 +521,7 @@ impl RulesEngine {
         give_back(&mut self.settings);
         give_back(&mut self.threats);
         give_back(&mut self.given_up);
+        give_back(&mut self.given_up_files);
         give_back(&mut self.member_files);
         give_back(&mut self.file_groups);
         give_back(&mut self.closed);
@@ -603,7 +607,8 @@ impl RulesEngine {
         for id in shorter {
             if let Some(finding) = self.finding(id) {
                 let written = self.written(id, &finding);
-                self.count_finding(id, written.bytes + self.chain_bytes(id, &finding));
+                let kept = self.chain_bytes(id, &finding) + self.given_up_bytes(id);
+                self.count_finding(id, written.bytes + kept);
             }
         }
     }

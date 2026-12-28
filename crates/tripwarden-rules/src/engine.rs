@@ -2,7 +2,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{BuildHasher, Hash, Hasher, RandomState};
-use std::num::NonZeroU64;
 use std::sync::Arc;
 
 mod chains;
@@ -16,8 +15,8 @@ use sha2::Digest;
 use tripwarden_core::{
     Action, AnalysisOutcome, AutostartEntry, AutostartKind, Browser, Change, Clue, Engine, Event,
     EventKind, ExclusionKind, ExtensionSource, FileAnalysis, FileFacts, Finding, IgnoreEntry,
-    Level, ProcessKey, Program, ProxyKind, ProxySetting, RuleId, Signature, Subject, Timestamp,
-    Unexamined, UserScope, Weight, WinPath,
+    Level, ProcessKey, Program, ProxyKind, ProxySetting, RuleId, Sha256, Signature, Subject,
+    Timestamp, Unexamined, UserScope, Weight, WinPath,
 };
 
 use crate::actions::is_about_starter;
@@ -133,6 +132,9 @@ pub struct RulesEngine {
     withdrawn: BTreeSet<u64>,
     /// For each process that findings gave up, which ones.
     given_up: HashMap<ProcessKey, BTreeSet<u64>>,
+    /// The same by the digest of their files, with how many of each finding: an autostart entry
+    /// leads to them also when nothing else is remembered of them.
+    given_up_files: HashMap<u64, BTreeMap<u64, u32>>,
     /// For each program file, the findings with processes running it and how many.
     member_files: HashMap<WinPath, BTreeMap<u64, u32>>,
     /// Findings whose clues concern a file that no known process runs.
@@ -248,10 +250,17 @@ struct FileRecord {
     read_at: i64,
     /// In a box, because few files have one, and a table has places for tens of thousands.
     analysis: Option<Box<FileAnalysis>>,
-    /// The content that something bad was last found in, as a digest. It outlives the analysis:
-    /// a file that cannot be read any more is not a better one.
-    bad: Option<NonZeroU64>,
+    /// The last bad thing found in it. It outlives the analysis: a file that cannot be read any
+    /// more is not a better one. In a box, as the analysis.
+    bad: Option<Box<Bad>>,
     used: i64,
+}
+
+/// A content that something bad was found in.
+struct Bad {
+    content: Sha256,
+    /// What was last read of the file, whichever content it had then.
+    read: Option<Arc<FileFacts>>,
 }
 
 /// Where an autostart entry is configured, whatever it starts. A digest, because a name can have
@@ -491,8 +500,9 @@ struct Group {
     follows: BTreeSet<u64>,
     /// Processes of the clues, with the number of clues that name each.
     members: BTreeMap<ProcessKey, u32>,
-    /// Processes above those of the clues that it does not keep any more.
-    given_up: BTreeSet<ProcessKey>,
+    /// Processes above those of the clues that it does not keep any more, with a digest of the
+    /// file of each that is in the chain of a clue.
+    given_up: BTreeMap<ProcessKey, Option<u64>>,
     files: Vec<WinPath>,
     /// Engine time of the last clue.
     touched: i64,
@@ -655,6 +665,7 @@ impl RulesEngine {
             closed_bytes: 0,
             withdrawn: BTreeSet::new(),
             given_up: HashMap::new(),
+            given_up_files: HashMap::new(),
             member_files: HashMap::new(),
             file_groups: HashMap::new(),
             dirty: BTreeSet::new(),
@@ -1005,6 +1016,11 @@ impl RulesEngine {
         }
         let facts = &Arc::new(facts.clone());
         record.facts = Some(Arc::clone(facts));
+        if let Some(bad) = &mut record.bad
+            && facts.sha256.is_some()
+        {
+            bad.read = Some(Arc::clone(facts));
+        }
         let after = record.counted(path);
         self.memory.files.change(before, after);
 
@@ -1055,13 +1071,16 @@ impl RulesEngine {
 
     fn file_analysis(&mut self, at: i64, analysis: &FileAnalysis) {
         let path = &analysis.path;
-        let found = analysis.sha256.and_then(|content| self.content(&content));
         let record = self.files.entry(path.clone()).or_default();
         let before = record.counted(path);
         record.used = self.stamp;
         record.analysis = Some(Box::new(analysis.clone()));
-        if !analysis_clues(analysis).is_empty() {
-            record.bad = found.or(record.bad);
+        if let Some(content) = analysis.sha256
+            && !analysis_clues(analysis).is_empty()
+            && record.bad.as_ref().is_none_or(|bad| bad.content != content)
+        {
+            let read = record.facts.clone();
+            record.bad = Some(Box::new(Bad { content, read }));
         }
         let after = record.counted(path);
         self.memory.files.change(before, after);
@@ -1524,6 +1543,7 @@ impl RulesEngine {
             .into_iter()
             .partition::<Vec<_>, _>(|entry| replaced(&entry.clue));
         group.entries = kept;
+        self.forget_given_up(id, &gone);
         for member in gone.into_iter().flat_map(|entry| entry.members) {
             self.leave(id, member);
         }
@@ -1850,6 +1870,7 @@ impl RulesEngine {
             self.forget_file_group(&path, id);
         }
         self.let_go(id, &gone);
+        self.forget_given_up(id, &gone);
     }
 
     /// Hands clues about a file to the process that turns out to run it.
@@ -2098,7 +2119,7 @@ impl RulesEngine {
                     self.no_more_given_up(id, key);
                 }
                 if let Some(group) = self.groups.get(&id) {
-                    members.retain(|key| !group.given_up.contains(key));
+                    members.retain(|key| !group.given_up.contains_key(key));
                 }
             }
             let Some(entry) = self
@@ -2218,6 +2239,9 @@ impl RulesEngine {
                     running(file).filter(|&id| has(id, &|other| other.chain.iter().any(runs_it))),
                 );
                 found.extend(about_file(file));
+                // The top of a family that a finding does not keep any more.
+                let gave_up = self.given_up_files.get(&self.keys.hash_one(file));
+                found.extend(gave_up.into_iter().flatten().map(|(&id, _)| id));
             }
         }
     }
@@ -2240,16 +2264,15 @@ impl RulesEngine {
         for &member in old.members.keys() {
             self.release(gone, member);
         }
-        for &key in &old.given_up {
-            self.unlist_given_up(gone, key);
-            self.given_up.entry(key).or_default().insert(keep);
+        for (key, file) in old.given_up {
+            self.unlist_given_up(gone, key, file);
+            self.now_given_up(keep, key, file);
         }
         if let Some(group) = self.groups.get_mut(&keep) {
             group.touched = group.touched.max(old.touched);
             group.level = group.level.max(old.level);
             group.supersedes.extend(old.supersedes);
             group.follows.extend(old.follows);
-            group.given_up.extend(old.given_up);
             if old.reported.is_some() {
                 group.supersedes.insert(gone);
             }
@@ -2319,7 +2342,7 @@ impl RulesEngine {
             written.bytes += size::ids(superseded.len());
             finding.supersedes.extend(superseded);
             finding.supersedes.sort_unstable();
-            self.count_finding(id, written.bytes + chain);
+            self.count_finding(id, written.bytes + chain + self.given_up_bytes(id));
             let digest = self.keys.hash_one((written.digest, &finding.supersedes));
             if let Some(group) = self.groups.get_mut(&id) {
                 group.graded = Some(finding.level);
@@ -2421,6 +2444,14 @@ impl RulesEngine {
             let now = level(&clues);
             group.level.unwrap_or(now).max(now)
         };
+        // What the actions go by is what the user is shown, and what they are checked against
+        // before they are done.
+        for facts in programs
+            .iter_mut()
+            .filter_map(|program| program.facts.as_mut())
+        {
+            self.show_last_read(facts, &clues);
+        }
         let actions = if silent {
             Vec::new()
         } else {
@@ -2428,7 +2459,10 @@ impl RulesEngine {
         };
         // Only now: these are named for the reader, and no action is about them.
         self.add_powershell_starters(&entries, &mut programs);
-        let files = self.idle_files(&entries, &programs);
+        let mut files = self.idle_files(&entries, &programs);
+        for facts in &mut files {
+            self.show_last_read(facts, &clues);
+        }
         let mut finding = Finding {
             id,
             level,
@@ -2553,13 +2587,20 @@ impl RulesEngine {
 
     /// Whether the last bad result about this path was about this content.
     pub(crate) fn was_found_bad(&self, facts: &FileFacts) -> bool {
-        let content = facts.sha256.and_then(|content| self.content(&content));
-        let found = self.files.get(&facts.path).and_then(|record| record.bad);
-        content.is_some() && content == found
+        let bad = self
+            .files
+            .get(&facts.path)
+            .and_then(|record| record.bad.as_ref());
+        bad.is_some_and(|bad| facts.sha256 == Some(bad.content))
     }
 
-    fn content(&self, sha256: &tripwarden_core::Sha256) -> Option<NonZeroU64> {
-        NonZeroU64::new(self.keys.hash_one(sha256))
+    /// What was last read of a file that is there and cannot be read any more, when something bad
+    /// was found in it once. What is done to the file checks the content anyway.
+    pub(crate) fn before_it_was_hidden(&self, facts: &FileFacts) -> Option<&FileFacts> {
+        if facts.sha256.is_some() || facts.unexamined.is_none() {
+            return None;
+        }
+        self.files.get(&facts.path)?.bad.as_ref()?.read.as_deref()
     }
 
     pub(crate) fn parent_of(&self, key: ProcessKey) -> Option<ProcessKey> {
@@ -2791,8 +2832,8 @@ impl RulesEngine {
         for &member in group.members.keys() {
             self.release(id, member);
         }
-        for &key in &group.given_up {
-            self.unlist_given_up(id, key);
+        for (&key, &file) in &group.given_up {
+            self.unlist_given_up(id, key, file);
         }
         for entry in group.entries {
             if let Subject::Autostart(target) = &entry.clue.subject {
