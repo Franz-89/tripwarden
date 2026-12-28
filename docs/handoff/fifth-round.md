@@ -1,6 +1,6 @@
 # Quinto giro di lavoro per il secondo agente
 
-Per l'agente Claude sul Mac. Del quarto giro, L è unita e provata su Windows; K è stata rivista e i punti qui sotto sono ciò che resta. Finisci prima M ([quarto giro](fourth-round.md)), se è ancora aperta.
+Per l'agente Claude sul Mac. Il quarto giro (K, L, M e la correzione sulla chiusura) è unito e provato su Windows. Ottimo lavoro. Una revisione indipendente ha trovato i punti della sezione N: sono ciò che resta.
 
 **Limite:** qui si scrive e si prova solo sul Mac. Valgono confini, modo di lavorare e consegna di [second-agent.md](second-agent.md).
 
@@ -15,7 +15,7 @@ Per l'agente Claude sul Mac. Del quarto giro, L è unita e provata su Windows; K
 
 Dopo un download senza alcun dato si riprova dopo un'ora, come per gli elenchi di impronte: all'avvio la rete può non essere ancora pronta.
 
-## N. Ciò che resta delle correzioni K
+## N. Ciò che resta di K e M
 
 Chi attacca può creare a costo zero migliaia di programmi, file e avvii automatici. Oggi può ancora usarli per nascondere quello vero.
 
@@ -28,7 +28,12 @@ Chi attacca può creare a costo zero migliaia di programmi, file e avvii automat
 4. **Medio, da misurare:** 1.000 contenuti in attesa con 100 percorsi lunghi ciascuno possono occupare decine di MB. Atteso: un limite complessivo, non solo per contenuto.
 5. **Basso:** una segnalazione già `Resolved` o `Ignored` che la memoria non può tenere viene scritta come `SetAside` (`archive.rs`, `set_outdated_aside`): si perde la decisione dell'utente.
 6. **Basso, da confermare:** Defender riattivato e poi disattivato di nuovo mentre la prima segnalazione è ancora aperta: dopo un riavvio non c'è notifica.
-7. **Basso:** il formato dell'archivio è cambiato (`Record::SetAside`, `State::SetAside`) e la versione è rimasta 1. Atteso: 2, continuando a leggere la 1, così un servizio più vecchio rifiuta l'archivio invece di mostrare aperte le segnalazioni messe da parte.
+7. **Basso:** il formato dell'archivio è cambiato (`Record::SetAside`, `State::SetAside`, `State::Dismissed`) e la versione è rimasta 1. Atteso: 2, continuando a leggere la 1, così un servizio più vecchio rifiuta l'archivio invece di mostrare aperte le segnalazioni messe da parte.
+8. **Medio: un file rimosso da un'altra segnalazione torna in silenzio.** Una segnalazione su `a.exe` è chiusa con `Dismiss`; un'altra, più tardi, mette `a.exe` in quarantena. Se il file torna uguale, la prima lo considera ancora "lasciato lì dall'utente". Atteso: ogni file messo in quarantena dopo la chiusura smette di essere conosciuto da tutte le segnalazioni `Dismissed`, subito e dopo un riavvio; vale anche per una quarantena interrotta di cui non si sa l'esito.
+9. **Basso:** un soggetto chiuso con `Dismiss` che torna con un'azione nuova non viene notificato, se un'altra segnalazione aperta condivide un indizio (`findings.rs`, `judge_new`: un'azione nuova non azzera `told`).
+10. **Basso:** due segnalazioni chiuse separatamente si riaprono se dopo un riavvio i loro indizi finiscono nella stessa (`judge_again` guarda solo la propria storia).
+11. **Basso:** se la scrittura riesce ma `sync` fallisce, la risposta è un errore ma sul disco può restare `Dismissed`.
+12. **Basso:** `moved_away` legge fino a 10.000 passi, dati di annullamento compresi, sul thread del motore a ogni chiusura. Atteso: leggere solo quelli della segnalazione, e nulla se non ce ne sono di chiuse.
 
 ## O. File che non si possono esaminare
 

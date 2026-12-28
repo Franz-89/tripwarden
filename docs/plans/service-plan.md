@@ -43,7 +43,7 @@ Dipende da: parte I del Mac ([terzo giro](../handoff/third-round.md)).
 
 - [x] Avviare `tripwarden-scan` con privilegi minimi, senza rete, 300 MB di memoria e chiusura insieme al servizio.
 - [x] Il servizio apre il file e invia solo il contenuto. I file solo online non si scaricano.
-- [x] Analisi solo con almeno un indizio medio o da `Controlla ora`, da un solo thread insieme a Defender. Gli avvii di programmi aspettano l'uno l'altro, cosÃ¬ nessuno eredita i canali dell'analizzatore.
+- [x] Analisi solo con almeno un indizio medio o da `Controlla ora`, da un solo thread insieme a Defender. Gli avvii di programmi aspettano l'uno l'altro, così nessuno eredita i canali dell'analizzatore.
 - [x] Aggiornamento delle regole YARA una volta al giorno: scaricate solo dagli indirizzi ammessi, compilate nel processo isolato, usate senza riavvio. Prova con il pacchetto vero: 5.091 regole in 3,1 s, 169 MB nel compilatore.
 - [ ] Primo aggiornamento scaricato dal programma stesso, dal vero GitHub: con il consenso dell'utente.
 - [x] Defender su richiesta per lo stesso file, leggendo codice di uscita e testo.
