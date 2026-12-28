@@ -1059,7 +1059,7 @@ fn a_new_value_of_a_proxy_takes_the_place_of_the_old_one() {
     // The old value, set again, is news.
     let mut bench = Bench::new();
     bench.send(unsigned(TOOL));
-    let first = bench.send(set(local(), Change::Present));
+    let first = bench.send(set(local(), Change::Added));
     bench.send(set(elsewhere, Change::Added));
     let back = bench.send(set(local(), Change::Added));
     assert_eq!(back.len(), 1, "{back:?}");
@@ -1163,6 +1163,15 @@ fn a_moment_or_a_jump_of_the_clock_is_not_long() {
     for seconds in [1_000_000, 5, 1_000_010] {
         assert!(read_at(&mut bench, seconds, held).is_empty(), "{seconds}");
     }
+    // After the clock went back, the next minute starts from there.
+    let mut bench = Bench::new();
+    for n in 0..4 {
+        read_at(&mut bench, 1_000 + 60 * n, held);
+    }
+    for seconds in [10, 40] {
+        assert!(read_at(&mut bench, seconds, held).is_empty(), "{seconds}");
+    }
+    assert_eq!(read_at(&mut bench, 70, held)[0].level, Review);
     // Read once, what was counted starts again.
     let mut bench = Bench::new();
     for n in 0..4 {
@@ -1313,4 +1322,45 @@ fn a_proxy_that_gave_a_finding_of_its_own_still_warns_in_an_older_one() {
     bench.send(start(7, TOOL));
     let found = bench.send(known_malware(TOOL));
     assert_eq!(broken(&found), [("terminate", true), ("quarantine", true)]);
+}
+
+#[test]
+fn a_proxy_set_later_updates_findings_about_a_file_that_does_not_run() {
+    let ignoring = || Config {
+        ignored: vec![IgnoreEntry {
+            rule: RuleId::UnsignedProxy,
+            scope: IgnoreScope::Proxy(local()),
+        }],
+        ..Config::default()
+    };
+    for (event, expected) in [
+        (
+            run_key(TOOL),
+            vec![("quarantine", true), ("autostart", true)],
+        ),
+        (known_malware(TOOL), vec![("quarantine", true)]),
+    ] {
+        let mut bench = Bench::with(ignoring());
+        bench.send(unsigned(TOOL));
+        assert!(!bench.send(event).is_empty());
+        let found = bench.send(set(local(), Change::Added));
+        assert_eq!(broken(&found), expected);
+    }
+}
+
+#[test]
+fn a_proxy_pushed_out_of_the_table_no_longer_warns() {
+    let mut bench = Bench::new();
+    bench.send(signed(TOOL));
+    bench.send(set(local(), Change::Present));
+    bench.send(start(7, TOOL));
+    let found = bench.send(known_malware(TOOL));
+    assert_eq!(broken(&found), ALL_BROKEN);
+    let mut last = Vec::new();
+    for user in 0..64 {
+        let mut other = proxy(ProxyKind::Server, "127.0.0.1:1", Some(r"C:\x\p.exe"));
+        other.scope = UserScope::User(format!("S-1-5-21-{user}"));
+        last.extend(bench.send(set(other, Change::Present)));
+    }
+    assert!(broken(&last).iter().all(|(_, breaks)| !breaks));
 }

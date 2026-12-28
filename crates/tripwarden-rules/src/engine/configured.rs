@@ -3,8 +3,8 @@
 
 use sha2::Digest;
 use tripwarden_core::{
-    BrowserExtension, BrowserShortcut, Change, ExtensionSource, Finding, HostsEntry, ProcessKey,
-    ProxySetting, RuleId, Sha256, Subject, Unexamined, UserScope, Weight, WinPath,
+    Action, BrowserExtension, BrowserShortcut, Change, ExtensionSource, Finding, HostsEntry,
+    ProcessKey, ProxySetting, RuleId, Sha256, Subject, Unexamined, UserScope, Weight, WinPath,
 };
 
 use super::{
@@ -183,14 +183,22 @@ impl RulesEngine {
 
     /// The files served by the proxies in use that the actions of a finding would stop.
     pub(super) fn proxies_broken_by(&self, finding: &Finding) -> Vec<WinPath> {
+        let mut files: Vec<WinPath> = Vec::new();
+        if self.proxies.is_empty() {
+            return files;
+        }
         let serves = |file: &&WinPath| {
             self.proxies
                 .iter()
                 .any(|known| known.setting.local_program.as_ref() == Some(*file))
         };
-        let mut files: Vec<WinPath> = Vec::new();
         for action in &finding.actions {
-            if let Some(file) = finding.program_of(action).filter(serves)
+            // Looked up by its key: a finding can have a thousand processes to end.
+            let file = match action {
+                Action::TerminateProcess(key) => self.program_file(*key).map(|(image, _)| image),
+                _ => finding.program_of(action),
+            };
+            if let Some(file) = file.filter(serves)
                 && !files.contains(file)
             {
                 files.push(file.clone());
