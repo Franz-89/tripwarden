@@ -1,16 +1,17 @@
-//! `status`, `findings` and `check`: asks the running service and writes text for people.
+//! The connection to the service, and the text of `status`, `findings` and `check`.
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use tripwarden_cli::{Exit, FailOn, Failure, Link, LinkError, check_exit};
 use tripwarden_protocol::{
-    CheckOutcome, CheckResult, FindingSummary, News, PageLimit, Request, Response, State, Status,
-    StoppedBy,
+    CheckOutcome, CheckResult, ErrorCode, FindingSummary, FrameError, News, PageLimit, Request,
+    Response, State, Status, StoppedBy,
 };
 use tripwarden_win::pipe::{Client, ClientError};
 
-use crate::commands::sentence;
+use crate::commands::{PAGES, sentence, service_error, unexpected, written};
 use crate::service::{date, longest_answer, one_line};
 
 const WAIT: Duration = Duration::from_secs(120);
@@ -21,38 +22,65 @@ const LOOK_EVERY: Duration = Duration::from_millis(500);
 /// How long `check` still listens after the end, for the news sent before it.
 const AFTER_END: Duration = Duration::from_millis(500);
 
-/// What the commands need of a connection to the service.
-pub(crate) trait Link {
-    fn ask(&mut self, request: Request) -> Result<Response, String>;
-    /// The next news sent to a subscriber, waiting at most `limit`.
-    fn news(&mut self, limit: Duration) -> Result<Option<News>, String>;
-}
+/// The connection to the service, as the commands use it.
+pub(crate) struct Connection(Client);
 
-#[cfg(test)]
-impl<L: Link> Link for &mut L {
-    fn ask(&mut self, request: Request) -> Result<Response, String> {
-        (**self).ask(request)
+impl Link for Connection {
+    fn ask(&mut self, request: Request) -> Result<Response, LinkError> {
+        let wait = wait_for(&request);
+        self.0.call(request, wait).map_err(link_error)
     }
 
-    fn news(&mut self, limit: Duration) -> Result<Option<News>, String> {
-        (**self).news(limit)
+    fn news(&mut self, limit: Duration) -> Result<Option<News>, LinkError> {
+        self.0.news(limit).map_err(link_error)
     }
 }
 
-impl Link for Client {
-    fn ask(&mut self, request: Request) -> Result<Response, String> {
-        ask(self, request)
-    }
+/// Connects, once the owner of the pipe shows that it is the service.
+pub(crate) fn connect(pipe: &str) -> Result<Connection, LinkError> {
+    Client::connect(pipe).map(Connection).map_err(connect_error)
+}
 
-    fn news(&mut self, limit: Duration) -> Result<Option<News>, String> {
-        Client::news(self, limit).map_err(|error| one_line(&error.to_string()))
+/// [`connect`] for the commands that write text: they also say that the pipe is someone else's.
+pub(crate) fn connect_for_text(pipe: &str) -> Result<Connection, Failure> {
+    Client::connect(pipe).map(Connection).map_err(text_failure)
+}
+
+pub(crate) fn text_failure(error: ClientError) -> Failure {
+    match error {
+        ClientError::NotTheService => Failure {
+            message: error.to_string(),
+            ..LinkError::Denied.into()
+        },
+        error => connect_error(error).into(),
     }
 }
 
-pub(crate) fn status(pipe: &str, out: &mut impl Write) -> Result<(), String> {
-    let mut client = connect(pipe)?;
-    match ask(&mut client, Request::Status)? {
-        Response::Status(status) => write_status(&status, out).map_err(|error| error.to_string()),
+fn connect_error(error: ClientError) -> LinkError {
+    match error {
+        ClientError::Io(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            LinkError::NotRunning
+        }
+        error => link_error(error),
+    }
+}
+
+fn link_error(error: ClientError) -> LinkError {
+    match error {
+        ClientError::NotTheService => LinkError::Denied,
+        ClientError::Io(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            LinkError::Denied
+        }
+        ClientError::Frame(FrameError::Version { ours, theirs }) => {
+            LinkError::VersionMismatch { ours, theirs }
+        }
+        error => LinkError::Lost(one_line(&error.to_string())),
+    }
+}
+
+pub(crate) fn status(client: &mut impl Link, out: &mut impl Write) -> Result<(), Failure> {
+    match client.ask(Request::Status)? {
+        Response::Status(status) => write_status(&status, out).map_err(written),
         other => Err(refused(&other)),
     }
 }
@@ -61,20 +89,11 @@ pub(crate) fn status(pipe: &str, out: &mut impl Write) -> Result<(), String> {
 /// `interrupted` is set it asks the service to stop the check, unless another command started
 /// it: that one is only left.
 pub(crate) fn check(
-    pipe: &str,
-    interrupted: &AtomicBool,
-    out: &mut impl Write,
-) -> Result<(), String> {
-    follow(&mut connect(pipe)?, interrupted, out)
-}
-
-/// [`check`], over `client`.
-fn follow(
     client: &mut impl Link,
     interrupted: &AtomicBool,
+    fail_on: Option<FailOn>,
     out: &mut impl Write,
-) -> Result<(), String> {
-    let written = |error: std::io::Error| error.to_string();
+) -> Result<Exit, Failure> {
     accepted(client.ask(Request::Subscribe)?)?;
     // Only the command that started a check stops it on Ctrl+C.
     let (own, number) = match client.ask(Request::StartCheck)? {
@@ -85,9 +104,13 @@ fn follow(
             (false, number)
         }
         Response::CheckTooSoon { seconds } => {
-            return Err(format!(
-                "a check was asked for too recently: try again in {seconds} seconds"
-            ));
+            return Err(Failure {
+                code: "check_too_soon",
+                exit: Exit::Refused,
+                message: format!(
+                    "a check was asked for too recently: try again in {seconds} seconds"
+                ),
+            });
         }
         other => return Err(refused(&other)),
     };
@@ -125,15 +148,21 @@ fn follow(
                 if total > 0 {
                     writeln!(out).map_err(written)?;
                 }
-                return writeln!(
+                writeln!(
                     out,
                     "another command started this check: it goes on; \
                      `tripwarden check --stop` ends it"
                 )
-                .map_err(written);
+                .map_err(written)?;
+                return Ok(Exit::Failed);
             }
             asked_to_stop = true;
-            accepted(client.ask(Request::StopCheck)?)?;
+            // By number, so as not to stop one that began since.
+            match client.ask(Request::StopCheckNumber { number })? {
+                // It had just ended: how is told below.
+                Response::Error(ErrorCode::NotFound) => {}
+                answer => accepted(answer)?,
+            }
         }
         match ended {
             // Findings that keep changing would never leave it quiet.
@@ -160,34 +189,46 @@ fn follow(
     }
     write_outcome(told, out).map_err(written)?;
     if told.is_some_and(|check| check.outcome == CheckOutcome::ServiceStopping) {
-        return Err("the findings cannot be listed: the service is stopping".to_owned());
+        return Err(Failure {
+            code: "service_stopping",
+            exit: Exit::Failed,
+            message: "the findings cannot be listed: the service is stopping".to_owned(),
+        });
     }
     // A Ctrl+C from here on cuts the list short.
     let before = interrupted.load(Ordering::SeqCst);
     let left = || !before && interrupted.load(Ordering::SeqCst);
-    list(client, out, Some(State::Open), left)
+    let listed = list(client, out, true, fail_on, left)?;
+    Ok(if interrupted.load(Ordering::SeqCst) {
+        Exit::Failed
+    } else {
+        match check_exit(fail_on, told.as_ref(), listed.found, listed.cut) {
+            // What was not listed could be anything, asked about or not.
+            Exit::Done if listed.cut => Exit::CheckIncomplete,
+            exit => exit,
+        }
+    })
 }
 
 /// Asks the service to stop the check that is running.
-pub(crate) fn stop_check(pipe: &str, out: &mut impl Write) -> Result<(), String> {
-    let mut client = connect(pipe)?;
-    let said = if running(&mut client)? {
+pub(crate) fn stop_check(client: &mut impl Link, out: &mut impl Write) -> Result<(), Failure> {
+    let said = if running(client)? {
         accepted(client.ask(Request::StopCheck)?)?;
         "the check was asked to stop"
     } else {
         "no check is running"
     };
-    writeln!(out, "{said}").map_err(|error| error.to_string())
+    writeln!(out, "{said}").map_err(written)
 }
 
-fn running(client: &mut impl Link) -> Result<bool, String> {
+fn running(client: &mut impl Link) -> Result<bool, Failure> {
     match client.ask(Request::Status)? {
         Response::Status(status) => Ok(status.check_running),
         other => Err(refused(&other)),
     }
 }
 
-fn accepted(response: Response) -> Result<(), String> {
+fn accepted(response: Response) -> Result<(), Failure> {
     match response {
         Response::Done => Ok(()),
         other => Err(refused(&other)),
@@ -223,63 +264,99 @@ fn write_outcome(check: Option<CheckResult>, out: &mut impl Write) -> std::io::R
     }
     writeln!(
         out,
-        "files still to be analyzed: {}; a finding can still appear or rise",
+        "files still to be analyzed: at least {}; a finding can still appear or rise",
         check.analyses_waiting
     )
 }
 
-pub(crate) fn findings(pipe: &str, out: &mut impl Write) -> Result<(), String> {
-    list(&mut connect(pipe)?, out, None, || false)
+pub(crate) fn findings(
+    client: &mut impl Link,
+    fail_on: Option<FailOn>,
+    out: &mut impl Write,
+) -> Result<Exit, Failure> {
+    let listed = list(client, out, false, fail_on, || false)?;
+    Ok(if listed.found {
+        Exit::Found
+    } else if listed.cut {
+        // What was not listed could be what was looked for.
+        Exit::CheckIncomplete
+    } else {
+        Exit::Done
+    })
 }
 
-/// Writes the findings, or those in the state `only`, and how many they are. It ends early,
-/// without saying how many, once `left` says so.
+struct Listed {
+    /// Something open at the level of `--fail-on`.
+    found: bool,
+    /// The service did not give the list to its end.
+    cut: bool,
+}
+
+/// Writes the findings, or only the open ones and those set aside for lack of room, which nobody
+/// has decided about either, and how many they are. It ends early, without saying how many, once
+/// `left` says so.
 fn list(
     client: &mut impl Link,
     out: &mut impl Write,
-    only: Option<State>,
+    open_only: bool,
+    fail_on: Option<FailOn>,
     left: impl Fn() -> bool,
-) -> Result<(), String> {
-    let limit = PageLimit::new(PageLimit::MAX).ok_or("no page limit")?;
+) -> Result<Listed, Failure> {
+    let limit = PageLimit::new(PageLimit::MAX).ok_or_else(|| Failure {
+        code: "internal",
+        exit: Exit::Failed,
+        message: "no page limit".to_owned(),
+    })?;
+    let mut listed = Listed {
+        found: false,
+        cut: true,
+    };
     let mut cursor = None;
-    let mut count = 0;
-    loop {
+    let (mut count, mut aside) = (0, 0);
+    for _ in 0..PAGES {
         if left() {
-            return Ok(());
+            return Ok(listed);
         }
         let page = match client.ask(Request::Findings { cursor, limit })? {
             Response::Findings(page) => page,
             other => return Err(refused(&other)),
         };
+        listed.found |=
+            fail_on.is_some_and(|fail_on| page.items.iter().any(|finding| fail_on.counts(finding)));
         // One merged into a later finding is told by that one.
         let wanted = |finding: &&FindingSummary| {
-            finding.state != State::Superseded && only.is_none_or(|only| finding.state == only)
+            finding.state != State::Superseded
+                && (!open_only || matches!(finding.state, State::Open | State::SetAside))
         };
         for finding in page.items.iter().filter(wanted) {
-            write_finding(finding, out).map_err(|error| error.to_string())?;
+            write_finding(finding, out).map_err(written)?;
             count += 1;
+            aside += u32::from(finding.state == State::SetAside);
         }
-        // A cursor that does not go down would list for ever.
         match page.next {
+            None => {
+                listed.cut = false;
+                break;
+            }
             Some(next) if cursor.is_none_or(|cursor| next < cursor) => cursor = Some(next),
-            _ => break,
+            // A cursor that does not go down would list for ever.
+            Some(_) => break,
         }
     }
-    let what = if only == Some(State::Open) {
+    let what = if open_only {
         "open findings"
     } else {
         "findings"
     };
-    writeln!(out, "{what}: {count}").map_err(|error| error.to_string())
-}
-
-pub(crate) fn connect(pipe: &str) -> Result<Client, String> {
-    Client::connect(pipe).map_err(|error| match error {
-        ClientError::Io(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            "the service is not running".to_owned()
-        }
-        error => one_line(&error.to_string()),
-    })
+    write!(out, "{what}: {count}").map_err(written)?;
+    if open_only && aside > 0 {
+        write!(out, ", of which set aside for lack of room: {aside}").map_err(written)?;
+    }
+    writeln!(out).map_err(written)?;
+    if listed.cut {
+        writeln!(out, "the list is cut: there is more").map_err(written)?;
+    }
+    Ok(listed)
 }
 
 /// How long to wait for the answer: an action goes on for as long as the service lets it.
@@ -287,17 +364,13 @@ fn wait_for(request: &Request) -> Duration {
     longest_answer(request).map_or(WAIT, |longest| longest.max(WAIT))
 }
 
-fn ask(client: &mut Client, request: Request) -> Result<Response, String> {
-    let wait = wait_for(&request);
-    client
-        .call(request, wait)
-        .map_err(|error| one_line(&error.to_string()))
-}
-
-fn refused(response: &Response) -> String {
+fn refused(response: &Response) -> Failure {
     match response {
-        Response::Error(code) => format!("the service refused: {}", sentence(*code)),
-        _ => "the service gave an unexpected answer".to_owned(),
+        Response::Error(code) => Failure {
+            message: format!("the service refused: {}", sentence(*code)),
+            ..service_error(*code)
+        },
+        other => unexpected(other),
     }
 }
 
@@ -346,6 +419,7 @@ pub(crate) mod tests {
     use std::collections::VecDeque;
     use std::sync::Arc;
 
+    use tripwarden_core::{Level, Timestamp};
     use tripwarden_protocol::{Page, Settings, Starter};
 
     use super::*;
@@ -371,7 +445,7 @@ pub(crate) mod tests {
     fn what_was_not_examined_is_said_and_nothing_is_called_clean() {
         let complete = said(Some(ended(CheckOutcome::Complete, 7, 3)));
         assert!(complete.starts_with("check ended: 7 of 10 items examined, 3 could not"));
-        assert!(complete.contains("analyzed: 2"), "{complete}");
+        assert!(complete.contains("analyzed: at least 2"), "{complete}");
         assert!(!complete.contains("clean"));
         let stopped = CheckOutcome::Stopped(StoppedBy::Administrator);
         let stopped = said(Some(ended(stopped, 7, 3)));
@@ -385,7 +459,7 @@ pub(crate) mod tests {
     #[derive(Default)]
     pub(crate) struct Fake {
         /// Answers given first, in order, whatever is asked.
-        pub(crate) script: VecDeque<Result<Response, String>>,
+        pub(crate) script: VecDeque<Result<Response, LinkError>>,
         /// Another command has started a check.
         pub(crate) busy: bool,
         /// How many times it says that the check runs, before it says it does not.
@@ -399,7 +473,7 @@ pub(crate) mod tests {
     }
 
     impl Link for Fake {
-        fn ask(&mut self, request: Request) -> Result<Response, String> {
+        fn ask(&mut self, request: Request) -> Result<Response, LinkError> {
             if let Some(scripted) = self.script.pop_front() {
                 self.asked.push(request);
                 return scripted;
@@ -446,7 +520,7 @@ pub(crate) mod tests {
             Ok(response)
         }
 
-        fn news(&mut self, _: Duration) -> Result<Option<News>, String> {
+        fn news(&mut self, _: Duration) -> Result<Option<News>, LinkError> {
             std::thread::sleep(Duration::from_millis(5));
             self.news += 1;
             if let Some(news) = self.first.pop_front() {
@@ -461,7 +535,7 @@ pub(crate) mod tests {
     fn followed(fake: &mut Fake, interrupted: &AtomicBool) -> (String, Duration) {
         let mut out = Vec::new();
         let started = Instant::now();
-        follow(fake, interrupted, &mut out).unwrap();
+        check(fake, interrupted, None, &mut out).unwrap();
         (String::from_utf8(out).unwrap(), started.elapsed())
     }
 
@@ -508,10 +582,11 @@ pub(crate) mod tests {
             ..Fake::default()
         };
         let mut out = Vec::new();
-        let error = follow(&mut fake, &AtomicBool::new(false), &mut out).unwrap_err();
+        let error = check(&mut fake, &AtomicBool::new(false), None, &mut out).unwrap_err();
         let out = String::from_utf8(out).unwrap();
         assert!(out.contains("because the service stopped: 3 of 7"), "{out}");
-        assert!(error.contains("stopping"), "{error}");
+        assert!(error.message.contains("stopping"), "{error:?}");
+        assert_eq!(error.exit, Exit::Failed);
         // A service that stops answers nothing more.
         assert!(!fake.asked.contains(&Request::LastCheck));
     }
@@ -535,7 +610,9 @@ pub(crate) mod tests {
             ..Fake::default()
         };
         followed(&mut fake, &AtomicBool::new(true));
-        assert!(fake.asked.contains(&Request::StopCheck));
+        // By number: a late Ctrl+C never stops a newer check.
+        assert!(fake.asked.contains(&Request::StopCheckNumber { number: 1 }));
+        assert!(!fake.asked.contains(&Request::StopCheck));
     }
 
     #[test]
@@ -549,5 +626,203 @@ pub(crate) mod tests {
         assert!(!fake.asked.contains(&Request::StopCheck));
         assert!(out.contains("it goes on"), "{out}");
         assert!(took < Duration::from_millis(300), "{took:?}");
+    }
+
+    fn ended_with(
+        fake: &mut Fake,
+        interrupted: bool,
+        fail_on: Option<FailOn>,
+    ) -> Result<Exit, Failure> {
+        let interrupted = AtomicBool::new(interrupted);
+        check(fake, &interrupted, fail_on, &mut Vec::new())
+    }
+
+    fn open(id: u64, state: State, level: Level) -> FindingSummary {
+        FindingSummary {
+            id,
+            revision: 1,
+            state,
+            level,
+            first_at: Timestamp(0),
+            last_at: Timestamp(0),
+            rules: Vec::new(),
+        }
+    }
+
+    fn page(items: Vec<FindingSummary>, next: Option<u64>) -> Result<Response, LinkError> {
+        Ok(Response::Findings(Page { items, next }))
+    }
+
+    #[test]
+    fn findings_ends_with_what_was_asked_about() {
+        let aside = || open(2, State::SetAside, Level::High);
+        // A cursor that does not go down cuts the list.
+        for (script, fail_on, expected) in [
+            (vec![page(vec![aside()], None)], None, Exit::Done),
+            (
+                vec![page(vec![aside()], None)],
+                Some(FailOn::High),
+                Exit::Found,
+            ),
+            (
+                vec![page(Vec::new(), Some(5)), page(Vec::new(), Some(5))],
+                None,
+                Exit::CheckIncomplete,
+            ),
+        ] {
+            let mut fake = Fake {
+                script: script.into(),
+                ..Fake::default()
+            };
+            let exit = findings(&mut fake, fail_on, &mut Vec::new()).unwrap();
+            assert_eq!(exit, expected, "{fail_on:?}");
+        }
+    }
+
+    #[test]
+    fn check_ends_with_the_code_of_what_it_found_and_of_what_it_left() {
+        assert_eq!(
+            ended_with(&mut Fake::default(), false, None),
+            Ok(Exit::Done)
+        );
+        // The fake check leaves two files to be analyzed.
+        assert_eq!(
+            ended_with(&mut Fake::default(), false, Some(FailOn::High)),
+            Ok(Exit::CheckIncomplete)
+        );
+        // Set aside: not listed among the open ones, counted all the same.
+        let script = [Ok(Response::Done), Ok(Response::CheckStarted { number: 1 })];
+        let stopped = CheckOutcome::Stopped(StoppedBy::Administrator);
+        let mut fake = Fake {
+            script: script.into(),
+            first: [News::CheckEnded(ended(stopped, 1, 0))].into(),
+            ..Fake::default()
+        };
+        assert_eq!(
+            ended_with(&mut fake, false, None),
+            Ok(Exit::CheckIncomplete)
+        );
+        let mut fake = Fake {
+            script: [
+                Ok(Response::Done),
+                Ok(Response::CheckStarted { number: 1 }),
+                page(vec![open(2, State::SetAside, Level::High)], None),
+            ]
+            .into(),
+            first: [News::CheckEnded(ended(CheckOutcome::Complete, 1, 0))].into(),
+            ..Fake::default()
+        };
+        assert_eq!(
+            ended_with(&mut fake, false, Some(FailOn::Review)),
+            Ok(Exit::Found)
+        );
+        assert_eq!(
+            ended_with(&mut Fake::default(), true, None),
+            Ok(Exit::Failed)
+        );
+    }
+
+    #[test]
+    fn a_check_asked_too_soon_or_of_a_service_that_is_gone_says_which() {
+        for (answer, expected) in [
+            (Ok(Response::CheckTooSoon { seconds: 9 }), Exit::Refused),
+            (Err(LinkError::Lost("gone".into())), Exit::Unreachable),
+        ] {
+            let mut fake = Fake {
+                script: [Ok(Response::Done), answer].into(),
+                ..Fake::default()
+            };
+            let error = ended_with(&mut fake, false, None).unwrap_err();
+            assert_eq!(error.exit, expected, "{error:?}");
+        }
+    }
+
+    #[test]
+    fn a_check_whose_list_is_cut_is_never_all_clear() {
+        let mut fake = Fake {
+            script: [
+                Ok(Response::Done),
+                Ok(Response::CheckStarted { number: 1 }),
+                page(Vec::new(), Some(5)),
+                page(Vec::new(), Some(5)),
+            ]
+            .into(),
+            first: [News::CheckEnded(ended(CheckOutcome::Complete, 1, 0))].into(),
+            ..Fake::default()
+        };
+        assert_eq!(
+            ended_with(&mut fake, false, None),
+            Ok(Exit::CheckIncomplete)
+        );
+    }
+
+    #[test]
+    fn check_lists_also_the_findings_set_aside() {
+        let mut fake = Fake {
+            script: [
+                Ok(Response::Done),
+                Ok(Response::CheckStarted { number: 1 }),
+                page(
+                    vec![
+                        open(3, State::Open, Level::Review),
+                        open(2, State::SetAside, Level::High),
+                        open(1, State::Dismissed, Level::High),
+                    ],
+                    None,
+                ),
+            ]
+            .into(),
+            first: [News::CheckEnded(ended(CheckOutcome::Complete, 1, 0))].into(),
+            ..Fake::default()
+        };
+        let mut out = Vec::new();
+        check(&mut fake, &AtomicBool::new(false), None, &mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("2\tHigh\tSetAside"), "{out}");
+        assert!(!out.contains("Dismissed"), "{out}");
+        assert!(
+            out.contains("open findings: 2, of which set aside for lack of room: 1"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_list_of_findings_has_as_many_pages_as_the_other_lists() {
+        let endless = (0..1_000u64).map(|sent| page(Vec::new(), Some(10_000 - sent)));
+        let mut fake = Fake {
+            script: endless.collect(),
+            ..Fake::default()
+        };
+        let mut out = Vec::new();
+        assert_eq!(
+            findings(&mut fake, None, &mut out),
+            Ok(Exit::CheckIncomplete)
+        );
+        assert_eq!(fake.asked.len(), PAGES);
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("the list is cut"), "{out}");
+    }
+
+    #[test]
+    fn errors_of_the_connection_are_told_apart() {
+        let io = |kind| ClientError::Io(std::io::Error::from(kind));
+        let missing = || io(std::io::ErrorKind::NotFound);
+        assert_eq!(connect_error(missing()), LinkError::NotRunning);
+        // Only when connecting: later it is a connection that was lost.
+        assert!(matches!(link_error(missing()), LinkError::Lost(_)));
+        for denied in [
+            ClientError::NotTheService,
+            io(std::io::ErrorKind::PermissionDenied),
+        ] {
+            assert_eq!(connect_error(denied), LinkError::Denied);
+        }
+        let version = FrameError::Version { ours: 2, theirs: 3 };
+        assert_eq!(
+            connect_error(ClientError::Frame(version)),
+            LinkError::VersionMismatch { ours: 2, theirs: 3 }
+        );
+        for lost in [ClientError::Closed, ClientError::TimedOut] {
+            assert!(matches!(connect_error(lost), LinkError::Lost(_)));
+        }
     }
 }

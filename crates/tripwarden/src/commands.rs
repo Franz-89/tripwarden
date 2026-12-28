@@ -1,9 +1,10 @@
 //! The commands that show and change what the service knows. What comes from the PC is hostile:
 //! it is written on one line, escaped and bounded, and nothing is changed that was not shown.
 
-use std::ffi::OsString;
 use std::io::{BufRead, Write};
+use std::sync::atomic::AtomicBool;
 
+use tripwarden_cli::{Approval, Choice, Exit, Failure, Link, Task};
 use tripwarden_core::{
     Action, AutostartEntry, AutostartKind, BrowserExtension, BrowserShortcut, Change, Clue,
     ExclusionKind, FileFacts, Finding, HostsEntry, IgnoreScope, Level, ProcessKey, Program,
@@ -12,29 +13,12 @@ use tripwarden_core::{
 };
 use tripwarden_explain::{Context, Language, explain};
 use tripwarden_protocol::{
-    ErrorCode, Failure, FindingView, IgnoreTarget, IgnoredItem, Outcome, Page, PageLimit,
-    QuarantinedItem, Request, Response, Run, Setting, State, Step, UndoResult,
+    ErrorCode, Failure as StepFailure, FindingView, IgnoreTarget, IgnoredItem, Outcome, Page,
+    PageLimit, QuarantinedItem, Request, Response, Run, Setting, State, Step, UndoResult,
 };
-use tripwarden_win::pipe::PIPE_NAME;
 
-use crate::client::Link;
+use crate::client;
 use crate::service::date;
-
-/// The names of the commands of this module.
-pub(crate) const NAMES: [&str; 12] = [
-    "show",
-    "dismiss",
-    "act",
-    "undo",
-    "history",
-    "quarantine",
-    "restore",
-    "delete",
-    "ignore",
-    "ignored",
-    "unignore",
-    "set",
-];
 
 /// The most pages a list is followed for.
 pub(crate) const PAGES: usize = 100;
@@ -44,273 +28,114 @@ const COMMAND_CHARS: usize = 2_000;
 /// Longer runs of spaces are counted instead of written: they could fake new lines.
 const SPACES: usize = 8;
 
-#[derive(Debug)]
-pub(crate) enum Parsed {
-    Help,
-    Task { pipe: String, task: Task },
-}
-
-/// What the command line says about the question before a change.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct Approval {
-    pub yes: bool,
-    /// The revision of the finding that was seen.
-    pub revision: Option<u64>,
-}
-
-/// Actions or steps, by the numbers shown, from 1.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Choice {
-    Numbers(Vec<u32>),
-    All,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Task {
-    Show {
-        finding: u64,
-    },
-    Dismiss {
-        finding: u64,
-        approval: Approval,
-    },
-    Act {
-        finding: u64,
-        which: Choice,
-        approval: Approval,
-    },
-    Undo {
-        run: u64,
-        which: Choice,
-        approval: Approval,
-    },
-    History,
-    Quarantine,
-    Restore {
-        item: u64,
-        approval: Approval,
-    },
-    Delete {
-        item: u64,
-        approval: Approval,
-    },
-    Ignore {
-        finding: u64,
-        clue: u32,
-        folder: bool,
-        approval: Approval,
-    },
-    Ignored,
-    Unignore {
-        item: u64,
-    },
-    Set(Setting),
-}
-
-impl Task {
-    fn changes(&self) -> bool {
-        !matches!(
-            self,
-            Self::Show { .. } | Self::History | Self::Quarantine | Self::Ignored
-        )
-    }
-}
-
 /// Where a command is run from.
 pub(crate) struct Session<'a> {
     pub input: &'a mut dyn BufRead,
     /// Whether `input` is a console, where a person can answer.
     pub console: bool,
     pub elevated: bool,
+    /// Set by Ctrl+C while `check` follows a check.
+    pub interrupted: &'a AtomicBool,
 }
 
 /// Writes one line, or gives the error as the commands tell them.
 macro_rules! say {
     ($out:expr, $($text:tt)*) => {
-        writeln!($out, $($text)*).map_err(|error| error.to_string())?
+        writeln!($out, $($text)*).map_err(written)?
     };
 }
 
-/// Reads the arguments of a command, the first being its name, one of [`NAMES`].
-pub(crate) fn parse(args: &[OsString]) -> Result<Parsed, String> {
-    let text = |arg: &OsString| {
-        arg.to_str()
-            .map(str::to_owned)
-            .ok_or_else(|| format!("unknown argument '{}'", arg.display()))
-    };
-    let mut args = args.iter();
-    let name = text(args.next().ok_or("missing subcommand")?)?;
-    let asks = matches!(
-        name.as_str(),
-        "dismiss" | "act" | "undo" | "restore" | "delete" | "ignore"
-    );
-    let on_finding = matches!(name.as_str(), "dismiss" | "act" | "ignore");
-    let mut pipe = PIPE_NAME.to_owned();
-    let mut approval = Approval::default();
-    let (mut all, mut folder) = (false, false);
-    let mut given = Vec::new();
-    while let Some(arg) = args.next() {
-        let arg = text(arg)?;
-        match arg.as_str() {
-            "-h" | "--help" => return Ok(Parsed::Help),
-            "--pipe" => {
-                pipe = args
-                    .next()
-                    .and_then(|value| value.to_str())
-                    .ok_or("missing or invalid value for --pipe")?
-                    .to_owned();
-            }
-            "--yes" if asks => approval.yes = true,
-            "--revision" if on_finding => {
-                let value = args.next().and_then(|value| value.to_str());
-                let value = value.ok_or("missing value for --revision")?;
-                approval.revision = Some(number(value)?);
-            }
-            "--all" if name == "act" || name == "undo" => all = true,
-            "--folder" if name == "ignore" => folder = true,
-            _ if arg.starts_with('-') => return Err(format!("unknown argument '{arg}'")),
-            _ => given.push(arg),
-        }
-    }
-    if on_finding && approval.yes && approval.revision.is_none() {
-        return Err("--yes needs --revision <n>, as printed by `show`".to_owned());
-    }
-
-    let given: Vec<&str> = given.iter().map(String::as_str).collect();
-    let task = match (name.as_str(), given.as_slice()) {
-        ("show", [finding]) => Task::Show {
-            finding: number(finding)?,
-        },
-        ("dismiss", [finding]) => Task::Dismiss {
-            finding: number(finding)?,
-            approval,
-        },
-        ("act", [finding, rest @ ..]) => Task::Act {
-            finding: number(finding)?,
-            which: choice(rest, all)?,
-            approval,
-        },
-        ("undo", [run, rest @ ..]) => Task::Undo {
-            run: number(run)?,
-            which: choice(rest, all)?,
-            approval,
-        },
-        ("history", []) => Task::History,
-        ("quarantine", []) => Task::Quarantine,
-        ("restore", [item]) => Task::Restore {
-            item: number(item)?,
-            approval,
-        },
-        ("delete", [item]) => Task::Delete {
-            item: number(item)?,
-            approval,
-        },
-        ("ignore", [finding, clue]) => Task::Ignore {
-            finding: number(finding)?,
-            clue: position(clue)?,
-            folder,
-            approval,
-        },
-        ("ignored", []) => Task::Ignored,
-        ("unignore", [item]) => Task::Unignore {
-            item: number(item)?,
-        },
-        ("set", [setting, value]) => {
-            let on = match *value {
-                "on" => true,
-                "off" => false,
-                _ => return Err(format!("'{value}' is neither on nor off")),
-            };
-            Task::Set(match *setting {
-                "observe-only" => Setting::ObserveOnly(on),
-                "full-script-logging" => Setting::FullScriptLogging(on),
-                "hash-lists" => Setting::HashLists(on),
-                "yara-rules" => Setting::YaraRules(on),
-                _ => return Err(format!("unknown setting '{setting}'")),
-            })
-        }
-        _ => return Err(format!("wrong number of arguments for '{name}'")),
-    };
-    Ok(Parsed::Task { pipe, task })
-}
-
-fn number(text: &str) -> Result<u64, String> {
-    text.parse()
-        .map_err(|_| format!("'{text}' is not a number"))
-}
-
-/// A number in a list that is shown from 1.
-fn position(text: &str) -> Result<u32, String> {
-    text.parse()
-        .ok()
-        .filter(|&number| number > 0)
-        .ok_or_else(|| format!("'{text}' is not a number from 1"))
-}
-
-fn choice(numbers: &[&str], all: bool) -> Result<Choice, String> {
-    match (numbers, all) {
-        ([], true) => Ok(Choice::All),
-        ([], false) => Err("say which numbers, or --all".to_owned()),
-        (_, true) => Err("give either numbers or --all".to_owned()),
-        (numbers, false) => numbers
-            .iter()
-            .map(|text| position(text))
-            .collect::<Result<_, _>>()
-            .map(Choice::Numbers),
+/// A failure that the service had no part in.
+fn failed(code: &'static str, exit: Exit, message: impl Into<String>) -> Failure {
+    Failure {
+        code,
+        exit,
+        message: message.into(),
     }
 }
 
-/// Carries out a command over the connection that `connect` gives.
+/// Nothing is done with things as they stand.
+fn refusal(code: &'static str, message: impl Into<String>) -> Failure {
+    failed(code, Exit::Refused, message)
+}
+
+pub(crate) fn written(error: std::io::Error) -> Failure {
+    failed("output", Exit::Failed, error.to_string())
+}
+
+/// An error of the service, in the words of these commands.
+pub(crate) fn service_error(code: ErrorCode) -> Failure {
+    Failure {
+        message: sentence(code).to_owned(),
+        ..code.into()
+    }
+}
+
+/// Carries out a command over the connection that `connect` gives, writing text. `watch` and
+/// `scan` are not for here: the library writes their text too.
 pub(crate) fn perform<L: Link>(
-    connect: impl FnOnce() -> Result<L, String>,
+    connect: impl FnOnce() -> Result<L, Failure>,
     task: &Task,
     session: &mut Session,
     out: &mut impl Write,
-) -> Result<(), String> {
+) -> Result<Exit, Failure> {
     // The service refuses it anyway: this says why before anything else.
-    if task.changes() && !session.elevated {
-        return Err(
+    if task.needs_administrator() && !session.elevated {
+        return Err(failed(
+            "needs_administrator",
+            Exit::NeedsAdministrator,
             "this changes something: run it in a terminal started as administrator; \
-             nothing was asked of the service"
-                .to_owned(),
-        );
+             nothing was asked of the service",
+        ));
     }
-    let mut client = connect()?;
-    let client = &mut client;
+    let mut link = connect()?;
+    let link = &mut link;
     match *task {
-        Task::Show { finding } => show(client, finding, out),
-        Task::Dismiss { finding, approval } => dismiss(client, finding, approval, session, out),
+        // These two end with a code that tells what they found.
+        Task::Findings { fail_on } => return client::findings(link, fail_on, out),
+        Task::Check {
+            stop: false,
+            fail_on,
+        } => return client::check(link, session.interrupted, fail_on, out),
+        Task::Status => client::status(link, out),
+        Task::Check { stop: true, .. } => client::stop_check(link, out),
+        Task::Show { finding } => show(link, finding, out),
+        Task::Dismiss { finding, approval } => dismiss(link, finding, approval, session, out),
         Task::Act {
             finding,
             ref which,
             approval,
-        } => act(client, finding, which, approval, session, out),
+        } => act(link, finding, which, approval, session, out),
         Task::Undo {
             run,
             ref which,
             approval,
-        } => undo(client, run, which, approval, session, out),
-        Task::History => history(client, out),
-        Task::Quarantine => quarantine(client, out),
-        Task::Restore { item, approval } => restore(client, item, approval, session, out),
-        Task::Delete { item, approval } => delete(client, item, approval, session, out),
+        } => undo(link, run, which, approval, session, out),
+        Task::History => history(link, out),
+        Task::Quarantine => quarantine(link, out),
+        Task::Restore { item, approval } => restore(link, item, approval, session, out),
+        Task::Delete { item, approval } => delete(link, item, approval, session, out),
         Task::Ignore {
             finding,
             clue,
             folder,
             approval,
-        } => ignore(client, finding, clue, folder, approval, session, out),
-        Task::Ignored => ignored(client, out),
-        Task::Unignore { item } => {
-            done(change(client, Request::RemoveIgnored { item })?)?;
-            say!(
-                out,
-                "no longer ignored; the findings it had closed are open again"
-            );
-            Ok(())
-        }
-        Task::Set(setting) => set(client, setting, out),
-    }
+        } => ignore(link, finding, clue, folder, approval, session, out),
+        Task::Ignored => ignored(link, out),
+        Task::Unignore { item } => unignore(link, item, out),
+        Task::Set(setting) => set(link, setting, out),
+        Task::Watch(_) | Task::Scan(_) => unreachable!("the library writes these itself"),
+    }?;
+    Ok(Exit::Done)
+}
+
+fn unignore(client: &mut impl Link, item: u64, out: &mut impl Write) -> Result<(), Failure> {
+    done(change(client, Request::RemoveIgnored { item })?)?;
+    say!(
+        out,
+        "no longer ignored; the findings it had closed are open again"
+    );
+    Ok(())
 }
 
 /// What an error of the service means.
@@ -341,28 +166,41 @@ pub(crate) fn sentence(code: ErrorCode) -> &'static str {
     }
 }
 
-fn unexpected(response: &Response) -> String {
+pub(crate) fn unexpected(response: &Response) -> Failure {
     match response {
-        Response::Error(code) => sentence(*code).to_owned(),
-        _ => "the service gave an unexpected answer".to_owned(),
+        Response::Error(code) => service_error(*code),
+        _ => failed(
+            "unexpected_answer",
+            Exit::Failed,
+            "the service gave an unexpected answer",
+        ),
     }
 }
 
 /// Asks for a change. When no answer comes, it may have happened all the same.
-fn change(client: &mut impl Link, request: Request) -> Result<Response, String> {
-    const UNKNOWN: &str = "what was done is not known: look with `tripwarden history` \
-                           and `tripwarden show`";
+fn change(client: &mut impl Link, request: Request) -> Result<Response, Failure> {
+    let unknown = |why: Failure| {
+        failed(
+            "outcome_unknown",
+            Exit::Failed,
+            format!(
+                "{}; what was done is not known: look with `tripwarden history` \
+                 and `tripwarden show`",
+                why.message
+            ),
+        )
+    };
     match client.ask(request) {
-        Err(error) => Err(format!("{error}; {UNKNOWN}")),
+        Err(error) => Err(unknown(error.into())),
         Ok(Response::Error(ErrorCode::Internal)) => {
-            Err(format!("{}; {UNKNOWN}", sentence(ErrorCode::Internal)))
+            Err(unknown(service_error(ErrorCode::Internal)))
         }
-        Ok(Response::Error(code)) => Err(sentence(code).to_owned()),
+        Ok(Response::Error(code)) => Err(service_error(code)),
         Ok(response) => Ok(response),
     }
 }
 
-fn done(response: Response) -> Result<(), String> {
+fn done(response: Response) -> Result<(), Failure> {
     match response {
         Response::Done => Ok(()),
         other => Err(unexpected(&other)),
@@ -370,33 +208,43 @@ fn done(response: Response) -> Result<(), String> {
 }
 
 /// Goes on only with `--yes`, or once the person at the console types `yes`.
-fn confirm(session: &mut Session, approval: Approval, out: &mut impl Write) -> Result<(), String> {
+fn confirm(session: &mut Session, approval: Approval, out: &mut impl Write) -> Result<(), Failure> {
     if approval.yes {
         return Ok(());
     }
     if !session.console {
-        return Err("standard input is not a console, so nobody can be asked: \
-             nothing was done (see --yes)"
-            .to_owned());
+        return Err(failed(
+            "usage",
+            Exit::WrongUse,
+            "standard input is not a console, so nobody can be asked: \
+             nothing was done (see --yes)",
+        ));
     }
     write!(out, "Type yes to go ahead: ")
         .and_then(|()| out.flush())
-        .map_err(|error| error.to_string())?;
+        .map_err(written)?;
     let mut answer = String::new();
     let read = session.input.read_line(&mut answer);
     if read.is_ok() && answer.trim() == "yes" {
         Ok(())
     } else {
-        Err("not confirmed: nothing was done".to_owned())
+        Err(failed(
+            "not_confirmed",
+            Exit::Failed,
+            "not confirmed: nothing was done",
+        ))
     }
 }
 
 // Findings.
 
-fn fetch(client: &mut impl Link, finding: u64) -> Result<FindingView, String> {
+fn fetch(client: &mut impl Link, finding: u64) -> Result<FindingView, Failure> {
     match client.ask(Request::Finding { id: finding })? {
         Response::Finding(view) => Ok(*view),
-        Response::Error(ErrorCode::NotFound) => Err(format!("there is no finding {finding}")),
+        Response::Error(ErrorCode::NotFound) => Err(refusal(
+            "not_found",
+            format!("there is no finding {finding}"),
+        )),
         other => Err(unexpected(&other)),
     }
 }
@@ -406,26 +254,40 @@ fn fetch_seen(
     client: &mut impl Link,
     finding: u64,
     approval: Approval,
-) -> Result<FindingView, String> {
+) -> Result<FindingView, Failure> {
+    // The arguments already ask for it: a change is never approved for whatever is there now.
+    if approval.yes && approval.revision.is_none() {
+        return Err(failed(
+            "usage",
+            Exit::WrongUse,
+            "--yes needs --revision <n>, as printed by `show`; nothing was done",
+        ));
+    }
     let view = fetch(client, finding)?;
     match approval.revision {
-        Some(seen) if seen != view.revision => Err(format!(
-            "finding {finding} has changed: it is at revision {}, not {seen}; nothing was done; \
-             look again with `tripwarden show {finding}`",
-            view.revision
+        Some(seen) if seen != view.revision => Err(refusal(
+            "changed",
+            format!(
+                "finding {finding} has changed: it is at revision {}, not {seen}; \
+                 nothing was done; look again with `tripwarden show {finding}`",
+                view.revision
+            ),
         )),
         _ => Ok(view),
     }
 }
 
-fn pending(view: &FindingView) -> Result<(), String> {
+fn pending(view: &FindingView) -> Result<(), Failure> {
     if matches!(view.state, State::Open | State::SetAside) {
         return Ok(());
     }
-    Err(format!(
-        "finding {} is {}: nothing was done",
-        view.finding.id,
-        state_words(view.state)
+    Err(refusal(
+        "not_open",
+        format!(
+            "finding {} is {}: nothing was done",
+            view.finding.id,
+            state_words(view.state)
+        ),
     ))
 }
 
@@ -460,7 +322,7 @@ fn summary(finding: &Finding) -> String {
     shown(&explain(finding, &context).summary, COMMAND_CHARS)
 }
 
-fn write_heading(view: &FindingView, out: &mut impl Write) -> Result<(), String> {
+fn write_heading(view: &FindingView, out: &mut impl Write) -> Result<(), Failure> {
     let finding = &view.finding;
     say!(out, "finding {}", finding.id);
     say!(out, "level: {}", level_words(finding.level));
@@ -470,7 +332,7 @@ fn write_heading(view: &FindingView, out: &mut impl Write) -> Result<(), String>
     Ok(())
 }
 
-fn show(client: &mut impl Link, finding: u64, out: &mut impl Write) -> Result<(), String> {
+fn show(client: &mut impl Link, finding: u64, out: &mut impl Write) -> Result<(), Failure> {
     let view = fetch(client, finding)?;
     let finding = &view.finding;
     write_heading(&view, out)?;
@@ -516,7 +378,7 @@ fn write_clue(
     clue: &Clue,
     finding: &Finding,
     out: &mut impl Write,
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     let weight = match clue.weight {
         Weight::Weak => "weak",
         Weight::Medium => "medium",
@@ -558,7 +420,7 @@ fn write_clue(
     Ok(())
 }
 
-fn write_program(program: &Program, out: &mut impl Write) -> Result<(), String> {
+fn write_program(program: &Program, out: &mut impl Write) -> Result<(), Failure> {
     let suspected = if program.suspected {
         " (only suspected: it was running at the time)"
     } else {
@@ -770,34 +632,24 @@ fn action_lines(action: &Action, finding: Option<&Finding>) -> Vec<String> {
             Vec::new(),
         ),
     };
-    let program = match action {
-        Action::TerminateProcess(key) => finding
-            .and_then(|finding| program(finding, *key))
-            .and_then(|program| program.image.as_ref()),
-        Action::Quarantine { path, .. } => Some(path),
-        _ => None,
-    };
-    let serves_proxy = program.is_some_and(|program| {
-        finding.is_some_and(|finding| {
-            finding.clues.iter().any(|clue| {
-                matches!(&clue.subject, Subject::Proxy(proxy)
-                    if proxy.local_program.as_ref() == Some(program))
-            })
-        })
-    });
     let mut lines = vec![what];
     lines.append(&mut target);
-    if serves_proxy {
-        lines.push(
-            "the browser will not reach the internet until you remove the proxy setting by hand: \
-             Settings > Network & internet > Proxy"
-                .to_owned(),
-        );
+    if finding.is_some_and(|finding| finding.breaks_proxy(action)) {
+        // Without its autostart the program goes on until Windows starts again.
+        let when = match action {
+            Action::RemoveAutostart(_) => {
+                "from the next start of Windows the browser will not reach the internet, until"
+            }
+            _ => "the browser will not reach the internet until",
+        };
+        lines.push(format!(
+            "{when} you remove the proxy setting by hand: Settings > Network & internet > Proxy"
+        ));
     }
     lines
 }
 
-fn write_lines(lines: &[String], out: &mut impl Write) -> Result<(), String> {
+fn write_lines(lines: &[String], out: &mut impl Write) -> Result<(), Failure> {
     for line in lines {
         say!(out, "       {line}");
     }
@@ -810,7 +662,7 @@ fn write_numbered(
     lines: &[String],
     ended: &str,
     out: &mut impl Write,
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     let Some((what, target)) = lines.split_first() else {
         return Ok(());
     };
@@ -824,7 +676,7 @@ fn dismiss(
     approval: Approval,
     session: &mut Session,
     out: &mut impl Write,
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     let view = fetch_seen(client, finding, approval)?;
     pending(&view)?;
     write_heading(&view, out)?;
@@ -844,7 +696,7 @@ fn dismiss(
 }
 
 /// The chosen numbers among those from 1 to `count`, each once.
-fn chosen(numbers: &[u32], count: usize, what: &str) -> Result<Vec<u32>, String> {
+fn chosen(numbers: &[u32], count: usize, what: &str) -> Result<Vec<u32>, Failure> {
     let mut chosen = numbers.to_vec();
     chosen.sort_unstable();
     chosen.dedup();
@@ -852,8 +704,9 @@ fn chosen(numbers: &[u32], count: usize, what: &str) -> Result<Vec<u32>, String>
         .iter()
         .find(|&&number| usize::try_from(number).is_ok_and(|number| number > count))
     {
-        Some(number) => Err(format!(
-            "there is no {what} {number}: there are {count}; nothing was done"
+        Some(number) => Err(refusal(
+            "not_found",
+            format!("there is no {what} {number}: there are {count}; nothing was done"),
         )),
         None => Ok(chosen),
     }
@@ -873,13 +726,16 @@ fn act(
     approval: Approval,
     session: &mut Session,
     out: &mut impl Write,
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     let view = fetch_seen(client, finding, approval)?;
     pending(&view)?;
     let actions = &view.finding.actions;
     if actions.is_empty() {
-        return Err(format!(
-            "finding {finding} proposes no action; `tripwarden dismiss {finding}` closes it"
+        return Err(refusal(
+            "no_action",
+            format!(
+                "finding {finding} proposes no action; `tripwarden dismiss {finding}` closes it"
+            ),
         ));
     }
     let numbers = match which {
@@ -888,7 +744,7 @@ fn act(
     };
     match client.ask(Request::Status)? {
         Response::Status(status) if status.settings.observe_only => {
-            return Err(sentence(ErrorCode::ObserveOnly).to_owned());
+            return Err(service_error(ErrorCode::ObserveOnly));
         }
         Response::Status(_) => {}
         other => return Err(unexpected(&other)),
@@ -912,14 +768,14 @@ fn act(
     }
 }
 
-fn failure_words(failure: Failure) -> String {
+fn failure_words(failure: StepFailure) -> String {
     match failure {
-        Failure::AlreadyGone => "it was already gone".to_owned(),
-        Failure::Changed => "what it was about has changed since it was seen".to_owned(),
-        Failure::Refused => "refused as not safe to do".to_owned(),
-        Failure::Managed => "it is managed by the organisation of this PC".to_owned(),
-        Failure::NotAllowed => "Windows did not allow it".to_owned(),
-        Failure::Other(code) => format!("Windows error {code}"),
+        StepFailure::AlreadyGone => "it was already gone".to_owned(),
+        StepFailure::Changed => "what it was about has changed since it was seen".to_owned(),
+        StepFailure::Refused => "refused as not safe to do".to_owned(),
+        StepFailure::Managed => "it is managed by the organisation of this PC".to_owned(),
+        StepFailure::NotAllowed => "Windows did not allow it".to_owned(),
+        StepFailure::Other(code) => format!("Windows error {code}"),
     }
 }
 
@@ -928,8 +784,8 @@ fn outcome_words(outcome: Option<Outcome>) -> String {
         None => "outcome not known".to_owned(),
         Some(Outcome::Done) => "done".to_owned(),
         Some(Outcome::AlreadyGone) => "already gone, nothing to do".to_owned(),
-        Some(Outcome::Failed(Failure::Refused)) => {
-            format!("skipped, {}", failure_words(Failure::Refused))
+        Some(Outcome::Failed(StepFailure::Refused)) => {
+            format!("skipped, {}", failure_words(StepFailure::Refused))
         }
         Some(Outcome::Failed(failure)) => format!("failed, {}", failure_words(failure)),
     }
@@ -940,7 +796,7 @@ fn write_outcomes(
     asked: usize,
     finding: &Finding,
     out: &mut impl Write,
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     say!(out, "run {}:", run.run);
     for (number, step) in (1..).zip(&run.steps) {
         let ended = format!(": {}", outcome_words(step.outcome));
@@ -965,7 +821,11 @@ fn write_outcomes(
     if all_done && missing == 0 {
         Ok(())
     } else {
-        Err("not every action was done".to_owned())
+        Err(failed(
+            "not_all_done",
+            Exit::Failed,
+            "not every action was done",
+        ))
     }
 }
 
@@ -976,9 +836,10 @@ fn pages<T>(
     client: &mut impl Link,
     request: impl Fn(Option<u64>, PageLimit) -> Request,
     page: impl Fn(Response) -> Result<Page<T>, Response>,
-    mut each: impl FnMut(T) -> Result<bool, String>,
-) -> Result<(), String> {
-    let limit = PageLimit::new(PageLimit::MAX).ok_or("no page limit")?;
+    mut each: impl FnMut(T) -> Result<bool, Failure>,
+) -> Result<(), Failure> {
+    let limit = PageLimit::new(PageLimit::MAX)
+        .ok_or_else(|| failed("internal", Exit::Failed, "no page limit"))?;
     let mut cursor = None;
     for _ in 0..PAGES {
         let found =
@@ -992,18 +853,24 @@ fn pages<T>(
             None => return Ok(()),
             // A cursor that does not go down would list for ever.
             Some(next) if cursor.is_none_or(|cursor| next < cursor) => cursor = Some(next),
-            Some(_) => return Err("the list is cut: the service does not move on".to_owned()),
+            Some(_) => return Err(cut_list("the service does not move on")),
         }
     }
-    Err(format!(
-        "the list is cut after {PAGES} pages: there is more"
-    ))
+    Err(cut_list(&format!("{PAGES} pages were read, there is more")))
+}
+
+fn cut_list(why: &str) -> Failure {
+    failed(
+        "list_cut",
+        Exit::CheckIncomplete,
+        format!("the list is cut: {why}"),
+    )
 }
 
 fn runs(
     client: &mut impl Link,
-    each: impl FnMut(Run) -> Result<bool, String>,
-) -> Result<(), String> {
+    each: impl FnMut(Run) -> Result<bool, Failure>,
+) -> Result<(), Failure> {
     pages(
         client,
         |cursor, limit| Request::History { cursor, limit },
@@ -1017,8 +884,8 @@ fn runs(
 
 fn held(
     client: &mut impl Link,
-    each: impl FnMut(QuarantinedItem) -> Result<bool, String>,
-) -> Result<(), String> {
+    each: impl FnMut(QuarantinedItem) -> Result<bool, Failure>,
+) -> Result<(), Failure> {
     pages(
         client,
         |cursor, limit| Request::QuarantineList { cursor, limit },
@@ -1030,7 +897,7 @@ fn held(
     )
 }
 
-fn history(client: &mut impl Link, out: &mut impl Write) -> Result<(), String> {
+fn history(client: &mut impl Link, out: &mut impl Write) -> Result<(), Failure> {
     let mut count = 0;
     let listed = runs(client, |run| {
         count += 1;
@@ -1058,7 +925,7 @@ fn history(client: &mut impl Link, out: &mut impl Write) -> Result<(), String> {
     listed
 }
 
-fn quarantine(client: &mut impl Link, out: &mut impl Write) -> Result<(), String> {
+fn quarantine(client: &mut impl Link, out: &mut impl Write) -> Result<(), Failure> {
     let mut count = 0;
     let listed = held(client, |item| {
         count += 1;
@@ -1069,7 +936,7 @@ fn quarantine(client: &mut impl Link, out: &mut impl Write) -> Result<(), String
     listed
 }
 
-fn write_held(item: &QuarantinedItem, out: &mut impl Write) -> Result<(), String> {
+fn write_held(item: &QuarantinedItem, out: &mut impl Write) -> Result<(), Failure> {
     say!(
         out,
         "item {}  finding {}  {}  {} bytes",
@@ -1092,7 +959,7 @@ fn undo(
     approval: Approval,
     session: &mut Session,
     out: &mut impl Write,
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     let mut found = None;
     runs(client, |one| {
         // They come latest first.
@@ -1102,7 +969,7 @@ fn undo(
         }
         Ok(past)
     })?;
-    let found = found.ok_or_else(|| format!("there is no run {run}"))?;
+    let found = found.ok_or_else(|| refusal("not_found", format!("there is no run {run}")))?;
     let steps: &[Step] = &found.steps;
     let numbers = match which {
         Choice::Numbers(numbers) => chosen(numbers, steps.len(), "step")?,
@@ -1113,7 +980,10 @@ fn undo(
             .collect(),
     };
     if numbers.is_empty() {
-        return Err(format!("nothing in run {run} can be undone"));
+        return Err(refusal(
+            "nothing_to_undo",
+            format!("nothing in run {run} can be undone"),
+        ));
     }
     say!(
         out,
@@ -1145,11 +1015,15 @@ fn undo(
     if all {
         Ok(())
     } else {
-        Err("not every step was undone".to_owned())
+        Err(failed(
+            "not_all_done",
+            Exit::Failed,
+            "not every step was undone",
+        ))
     }
 }
 
-fn undone(response: Response) -> Result<Vec<UndoResult>, String> {
+fn undone(response: Response) -> Result<Vec<UndoResult>, Failure> {
     match response {
         Response::Undone(results) => Ok(results),
         other => Err(unexpected(&other)),
@@ -1164,7 +1038,7 @@ fn undo_words(result: Option<&UndoResult>) -> String {
     }
 }
 
-fn find_held(client: &mut impl Link, item: u64) -> Result<QuarantinedItem, String> {
+fn find_held(client: &mut impl Link, item: u64) -> Result<QuarantinedItem, Failure> {
     let mut found = None;
     held(client, |one| {
         let past = one.item <= item;
@@ -1173,7 +1047,12 @@ fn find_held(client: &mut impl Link, item: u64) -> Result<QuarantinedItem, Strin
         }
         Ok(past)
     })?;
-    found.ok_or_else(|| format!("there is no item {item} in quarantine"))
+    found.ok_or_else(|| {
+        refusal(
+            "not_found",
+            format!("there is no item {item} in quarantine"),
+        )
+    })
 }
 
 fn restore(
@@ -1182,7 +1061,7 @@ fn restore(
     approval: Approval,
     session: &mut Session,
     out: &mut impl Write,
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     let found = find_held(client, item)?;
     say!(
         out,
@@ -1196,9 +1075,13 @@ fn restore(
             say!(out, "item {item} restored");
             Ok(())
         }
-        results => Err(format!(
-            "item {item} was not restored: {}",
-            undo_words(results.first())
+        results => Err(failed(
+            "not_restored",
+            Exit::Failed,
+            format!(
+                "item {item} was not restored: {}",
+                undo_words(results.first())
+            ),
         )),
     }
 }
@@ -1209,7 +1092,7 @@ fn delete(
     approval: Approval,
     session: &mut Session,
     out: &mut impl Write,
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     let found = find_held(client, item)?;
     say!(
         out,
@@ -1335,13 +1218,16 @@ fn ignore(
     approval: Approval,
     session: &mut Session,
     out: &mut impl Write,
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     let view = fetch_seen(client, finding, approval)?;
     let clues = &view.finding.clues;
     let clue = at(clues, number).ok_or_else(|| {
-        format!(
-            "there is no clue {number}: there are {}; nothing was done",
-            clues.len()
+        refusal(
+            "not_found",
+            format!(
+                "there is no clue {number}: there are {}; nothing was done",
+                clues.len()
+            ),
         )
     })?;
     let scope = scope(&view.finding, clue, folder).ok_or_else(|| {
@@ -1350,7 +1236,7 @@ fn ignore(
         } else {
             "there is nothing that can be ignored for this clue"
         };
-        format!("{why}; nothing was done")
+        refusal("cannot_ignore", format!("{why}; nothing was done"))
     })?;
     write_heading(&view, out)?;
     say!(out, "The rule {:?} will no longer report:", clue.rule);
@@ -1374,7 +1260,7 @@ fn ignore(
     Ok(())
 }
 
-fn ignored(client: &mut impl Link, out: &mut impl Write) -> Result<(), String> {
+fn ignored(client: &mut impl Link, out: &mut impl Write) -> Result<(), Failure> {
     let mut count = 0;
     let listed = pages(
         client,
@@ -1400,7 +1286,7 @@ fn ignored(client: &mut impl Link, out: &mut impl Write) -> Result<(), String> {
     listed
 }
 
-fn set(client: &mut impl Link, setting: Setting, out: &mut impl Write) -> Result<(), String> {
+fn set(client: &mut impl Link, setting: Setting, out: &mut impl Write) -> Result<(), Failure> {
     let (name, on) = match setting {
         Setting::ObserveOnly(on) => ("observe-only", on),
         Setting::FullScriptLogging(on) => ("full-script-logging", on),
@@ -1484,6 +1370,10 @@ mod tests {
     use tripwarden_core::{AutostartEntry, AutostartKind, Clue, FileFacts, Level, Program, Weight};
     use tripwarden_protocol::{Page, Settings, Status};
 
+    use std::ffi::OsString;
+
+    use tripwarden_cli::{LinkError, Parsed, parse};
+
     use super::*;
     use crate::client::tests::Fake;
     use tripwarden_core::ProxyKind;
@@ -1494,13 +1384,9 @@ mod tests {
         list.iter().map(OsString::from).collect()
     }
 
-    fn parsed(list: &[&str]) -> Result<Parsed, String> {
-        parse(&args(list))
-    }
-
     fn task(list: &[&str]) -> Task {
-        match parsed(list) {
-            Ok(Parsed::Task { task, .. }) => task,
+        match parse(&args(list)) {
+            Ok(Parsed::Run(invocation)) => invocation.task,
             other => panic!("{list:?}: {other:?}"),
         }
     }
@@ -1617,13 +1503,14 @@ mod tests {
         command: &[&str],
         typed: &str,
         console: bool,
-    ) -> (Result<(), String>, String) {
+    ) -> (Result<Exit, Failure>, String) {
         let mut out = Vec::new();
         let mut input = typed.as_bytes();
         let mut session = Session {
             input: &mut input,
             console,
             elevated: true,
+            interrupted: &AtomicBool::new(false),
         };
         let result = perform(|| Ok(fake), &task(command), &mut session, &mut out);
         (result, String::from_utf8(out).unwrap())
@@ -1645,105 +1532,6 @@ mod tests {
     }
 
     #[test]
-    fn parses_the_commands() {
-        let unseen = Approval::default();
-        let seen = Approval {
-            yes: true,
-            revision: Some(7),
-        };
-        assert_eq!(task(&["show", "3"]), Task::Show { finding: 3 });
-        assert_eq!(
-            task(&["dismiss", "3", "--yes", "--revision", "7"]),
-            Task::Dismiss {
-                finding: 3,
-                approval: seen
-            }
-        );
-        assert_eq!(
-            task(&["act", "3", "2", "1"]),
-            Task::Act {
-                finding: 3,
-                which: Choice::Numbers(vec![2, 1]),
-                approval: unseen
-            }
-        );
-        assert_eq!(
-            task(&["undo", "5", "--all", "--yes"]),
-            Task::Undo {
-                run: 5,
-                which: Choice::All,
-                approval: Approval {
-                    yes: true,
-                    revision: None
-                }
-            }
-        );
-        assert_eq!(task(&["history"]), Task::History);
-        assert_eq!(task(&["quarantine"]), Task::Quarantine);
-        assert_eq!(
-            task(&["restore", "9"]),
-            Task::Restore {
-                item: 9,
-                approval: unseen
-            }
-        );
-        assert_eq!(
-            task(&["delete", "9"]),
-            Task::Delete {
-                item: 9,
-                approval: unseen
-            }
-        );
-        assert_eq!(
-            task(&["ignore", "3", "1", "--folder"]),
-            Task::Ignore {
-                finding: 3,
-                clue: 1,
-                folder: true,
-                approval: unseen
-            }
-        );
-        assert_eq!(task(&["ignored"]), Task::Ignored);
-        assert_eq!(task(&["unignore", "4"]), Task::Unignore { item: 4 });
-        assert_eq!(
-            task(&["set", "observe-only", "off"]),
-            Task::Set(Setting::ObserveOnly(false))
-        );
-        assert_eq!(
-            task(&["set", "yara-rules", "on"]),
-            Task::Set(Setting::YaraRules(true))
-        );
-        assert!(matches!(
-            parsed(&["show", "--pipe", "x", "1"]),
-            Ok(Parsed::Task { pipe, .. }) if pipe == "x"
-        ));
-        assert!(matches!(parsed(&["show", "-h"]), Ok(Parsed::Help)));
-        for invalid in [
-            &["show"][..],
-            &["show", "x"],
-            &["show", "1", "2"],
-            &["show", "1", "--yes"],
-            &["dismiss", "3", "--yes"],
-            &["act", "3", "1", "--yes"],
-            &["ignore", "3", "1", "--yes"],
-            &["act", "3"],
-            &["act", "3", "0"],
-            &["act", "3", "1", "--all"],
-            &["undo", "5"],
-            &["undo", "5", "--all", "--revision", "1"],
-            &["ignore", "3"],
-            &["ignore", "3", "0"],
-            &["history", "1"],
-            &["set", "observe-only"],
-            &["set", "observe-only", "maybe"],
-            &["set", "other", "on"],
-            &["dismiss", "3", "--folder"],
-        ] {
-            assert!(parsed(invalid).is_err(), "{invalid:?}");
-        }
-    }
-
-    #[test]
     fn without_elevation_nothing_is_asked_for_a_change() {
         for command in [
             &["dismiss", "3"][..],
@@ -1760,14 +1548,17 @@ mod tests {
                 input: &mut input,
                 console: true,
                 elevated: false,
+                interrupted: &AtomicBool::new(false),
             };
             let result = perform(
-                || -> Result<Fake, String> { panic!("the service was reached") },
+                || -> Result<Fake, Failure> { panic!("the service was reached") },
                 &task(command),
                 &mut session,
                 &mut Vec::new(),
             );
-            assert!(result.unwrap_err().contains("administrator"), "{command:?}");
+            let error = result.unwrap_err();
+            assert_eq!(error.exit, Exit::NeedsAdministrator);
+            assert!(error.message.contains("administrator"), "{command:?}");
         }
     }
 
@@ -1779,7 +1570,7 @@ mod tests {
             ran(&[Some(Outcome::Done), Some(Outcome::AlreadyGone)]),
         ]);
         let (result, out) = ran_with(&mut service, &["act", "3", "--all"], "yes\r\n", true);
-        assert_eq!(result, Ok(()), "{out}");
+        assert_eq!(result, Ok(Exit::Done), "{out}");
         assert_eq!(changes(&service), [&run_of_two()]);
         let question = out.find("Type yes").unwrap();
         assert!(out.find("move the file to quarantine").unwrap() < question);
@@ -1793,8 +1584,10 @@ mod tests {
         for typed in ["no\n", "y\n", "", "\n", "yes please\n"] {
             let mut service = fake([view(7, two_actions()), status(false)]);
             let (result, out) = ran_with(&mut service, &["act", "3", "1"], typed, true);
+            let error = result.unwrap_err();
+            assert_eq!(error.exit, Exit::Failed);
             assert!(
-                result.unwrap_err().contains("nothing was done"),
+                error.message.contains("nothing was done"),
                 "{typed:?} {out}"
             );
             assert!(changes(&service).is_empty(), "{typed:?}");
@@ -1805,7 +1598,9 @@ mod tests {
     fn with_no_console_nothing_is_asked_or_done() {
         let mut service = fake([view(7, Vec::new())]);
         let (result, _) = ran_with(&mut service, &["dismiss", "3"], "yes\n", false);
-        assert!(result.unwrap_err().contains("--yes"));
+        let error = result.unwrap_err();
+        assert_eq!(error.exit, Exit::WrongUse);
+        assert!(error.message.contains("--yes"));
         assert!(changes(&service).is_empty());
     }
 
@@ -1814,7 +1609,7 @@ mod tests {
         let mut service = fake([view(7, two_actions()), Response::Done]);
         let command = ["dismiss", "3", "--yes", "--revision", "7"];
         let (result, out) = ran_with(&mut service, &command, "", false);
-        assert_eq!(result, Ok(()), "{out}");
+        assert_eq!(result, Ok(Exit::Done), "{out}");
         assert_eq!(
             changes(&service),
             [&Request::Dismiss {
@@ -1831,11 +1626,60 @@ mod tests {
         let command = ["act", "3", "--all", "--yes", "--revision", "7"];
         let (result, _) = ran_with(&mut service, &command, "", false);
         let error = result.unwrap_err();
+        assert_eq!(error.exit, Exit::Refused);
         assert!(
-            error.contains("changed") && error.contains("nothing was done"),
-            "{error}"
+            error.message.contains("changed") && error.message.contains("nothing was done"),
+            "{error:?}"
         );
         assert!(changes(&service).is_empty());
+    }
+
+    #[test]
+    fn a_change_whose_answer_is_lost_is_not_known() {
+        let mut service = fake([view(7, Vec::new())]);
+        service
+            .script
+            .push_back(Err(LinkError::Lost("gone".into())));
+        let (result, _) = ran_with(&mut service, &["dismiss", "3"], "yes\n", true);
+        let error = result.unwrap_err();
+        assert_eq!(error.exit, Exit::Failed);
+        assert!(error.message.contains("not known"), "{error:?}");
+    }
+
+    #[test]
+    fn yes_without_a_revision_accepts_none() {
+        let approval = Approval {
+            yes: true,
+            revision: None,
+        };
+        for task in [
+            Task::Dismiss {
+                finding: 3,
+                approval,
+            },
+            Task::Act {
+                finding: 3,
+                which: Choice::All,
+                approval,
+            },
+            Task::Ignore {
+                finding: 3,
+                clue: 1,
+                folder: false,
+                approval,
+            },
+        ] {
+            let mut service = fake([view(7, two_actions()), status(false), Response::Done]);
+            let mut session = Session {
+                input: &mut "".as_bytes(),
+                console: false,
+                elevated: true,
+                interrupted: &AtomicBool::new(false),
+            };
+            let result = perform(|| Ok(&mut service), &task, &mut session, &mut Vec::new());
+            assert_eq!(result.unwrap_err().exit, Exit::WrongUse, "{task:?}");
+            assert!(changes(&service).is_empty(), "{task:?}");
+        }
     }
 
     #[test]
@@ -1843,9 +1687,10 @@ mod tests {
         let mut service = fake([view(7, Vec::new()), Response::Error(ErrorCode::Changed)]);
         let (result, _) = ran_with(&mut service, &["dismiss", "3"], "yes\n", true);
         let error = result.unwrap_err();
+        assert_eq!(error.exit, Exit::Refused);
         assert!(
-            error.contains("changed") && error.contains("nothing was done"),
-            "{error}"
+            error.message.contains("changed") && error.message.contains("nothing was done"),
+            "{error:?}"
         );
     }
 
@@ -1854,9 +1699,11 @@ mod tests {
         let mut service = fake([view(7, two_actions()), status(true)]);
         let (result, out) = ran_with(&mut service, &["act", "3", "--all"], "yes\n", true);
         let error = result.unwrap_err();
+        assert_eq!(error.exit, Exit::Refused);
         assert!(
-            error.contains("only observes") && error.contains("set observe-only off"),
-            "{error}"
+            error.message.contains("only observes")
+                && error.message.contains("set observe-only off"),
+            "{error:?}"
         );
         assert!(!out.contains("Type yes"));
         assert!(changes(&service).is_empty());
@@ -1866,15 +1713,17 @@ mod tests {
     fn an_action_that_is_not_there_is_refused() {
         let mut service = fake([view(7, two_actions())]);
         let (result, _) = ran_with(&mut service, &["act", "3", "3"], "yes\n", true);
-        assert!(result.unwrap_err().contains("no action 3"));
+        let error = result.unwrap_err();
+        assert_eq!(error.exit, Exit::Refused);
+        assert!(error.message.contains("no action 3"));
         assert!(changes(&service).is_empty());
     }
 
     #[test]
     fn a_step_that_failed_or_was_not_run_fails_the_command() {
         for second in [
-            Some(Outcome::Failed(Failure::Refused)),
-            Some(Outcome::Failed(Failure::Other(5))),
+            Some(Outcome::Failed(StepFailure::Refused)),
+            Some(Outcome::Failed(StepFailure::Other(5))),
             None,
         ] {
             let mut service = fake([
@@ -1883,7 +1732,7 @@ mod tests {
                 ran(&[Some(Outcome::Done), second]),
             ]);
             let (result, out) = ran_with(&mut service, &["act", "3", "--all"], "yes\n", true);
-            assert!(result.is_err(), "{second:?}");
+            assert_eq!(result.unwrap_err().exit, Exit::Failed, "{second:?}");
             assert!(out.contains(": done"), "{out}");
             assert!(out.contains(outcome_words(second).as_str()), "{out}");
         }
@@ -1916,7 +1765,7 @@ mod tests {
     fn lists_follow_every_page() {
         let mut service = fake([history_page(&[9, 8], Some(8)), history_page(&[2], None)]);
         let (result, out) = ran_with(&mut service, &["history"], "", false);
-        assert_eq!(result, Ok(()));
+        assert_eq!(result, Ok(Exit::Done));
         for run in ["run 9", "run 8", "run 2", "runs: 3"] {
             assert!(out.contains(run), "{run}: {out}");
         }
@@ -1939,7 +1788,7 @@ mod tests {
         });
         let mut service = fake(endless);
         let (result, out) = ran_with(&mut service, &["history"], "", false);
-        assert!(result.is_err());
+        assert_eq!(result.unwrap_err().exit, Exit::CheckIncomplete);
         assert_eq!(service.asked.len(), PAGES);
         assert!(out.contains("run 1000000"), "{out}");
         // Nor one whose cursor does not go down.
@@ -1961,7 +1810,7 @@ mod tests {
                 },
                 UndoResult {
                     step: 1,
-                    failed: Some(Failure::Changed),
+                    failed: Some(StepFailure::Changed),
                 },
             ]),
         ]);
@@ -1980,7 +1829,9 @@ mod tests {
         );
         let mut service = fake([history_page(&[9], None)]);
         let (result, _) = ran_with(&mut service, &["undo", "5", "--all"], "yes\n", true);
-        assert!(result.unwrap_err().contains("no run 5"));
+        let error = result.unwrap_err();
+        assert_eq!(error.exit, Exit::Refused);
+        assert!(error.message.contains("no run 5"));
     }
 
     fn held() -> Response {
@@ -2001,7 +1852,7 @@ mod tests {
     fn deleting_says_that_it_is_for_good() {
         let mut service = fake([held(), Response::Done]);
         let (result, out) = ran_with(&mut service, &["delete", "9"], "yes\n", true);
-        assert_eq!(result, Ok(()), "{out}");
+        assert_eq!(result, Ok(Exit::Done), "{out}");
         assert!(out.find("permanently").unwrap() < out.find("Type yes").unwrap());
         assert_eq!(changes(&service), [&Request::DeleteQuarantined { item: 9 }]);
     }
@@ -2010,7 +1861,7 @@ mod tests {
     fn restoring_names_the_file_and_tells_a_failure() {
         let failed = UndoResult {
             step: 0,
-            failed: Some(Failure::Refused),
+            failed: Some(StepFailure::Refused),
         };
         let mut service = fake([held(), Response::Undone(vec![failed])]);
         let (result, out) = ran_with(&mut service, &["restore", "9", "--yes"], "", false);
@@ -2026,7 +1877,7 @@ mod tests {
     fn ignoring_says_what_will_not_be_told_again() {
         let mut service = fake([view(7, Vec::new()), Response::Done]);
         let (result, out) = ran_with(&mut service, &["ignore", "3", "1"], "yes\n", true);
-        assert_eq!(result, Ok(()), "{out}");
+        assert_eq!(result, Ok(Exit::Done), "{out}");
         assert!(
             out.contains("UnsignedUnusualFolder") && out.contains("the file"),
             "{out}"
@@ -2047,11 +1898,13 @@ mod tests {
             "yes\n",
             true,
         );
-        assert_eq!(result, Ok(()));
+        assert_eq!(result, Ok(Exit::Done));
         assert!(out.contains("everything in the folder"), "{out}");
         let mut service = fake([view(7, Vec::new())]);
         let (result, _) = ran_with(&mut service, &["ignore", "3", "2"], "yes\n", true);
-        assert!(result.unwrap_err().contains("no clue 2"));
+        let error = result.unwrap_err();
+        assert_eq!(error.exit, Exit::Refused);
+        assert!(error.message.contains("no clue 2"));
     }
 
     #[test]
@@ -2130,7 +1983,7 @@ mod tests {
         let mut service = fake([Response::Done]);
         let command = ["set", "observe-only", "off"];
         let (result, out) = ran_with(&mut service, &command, "", false);
-        assert_eq!(result, Ok(()));
+        assert_eq!(result, Ok(Exit::Done));
         assert!(out.contains("allows actions"), "{out}");
         assert_eq!(
             changes(&service),
@@ -2142,7 +1995,7 @@ mod tests {
     fn text_from_the_pc_cannot_add_lines_or_repaint() {
         let mut service = fake([view(7, two_actions())]);
         let (result, out) = ran_with(&mut service, &["show", "3"], "", false);
-        assert_eq!(result, Ok(()));
+        assert_eq!(result, Ok(Exit::Done));
         assert!(
             !out.contains('\u{202e}') && !out.contains('\u{1b}'),
             "{out}"
@@ -2286,19 +2139,30 @@ mod tests {
             programs: vec![Program {
                 process: key,
                 parent: None,
-                image: Some(program),
+                image: Some(program.clone()),
                 command_line: None,
                 facts: None,
                 suspected: false,
             }],
             files: Vec::new(),
             actions: actions.clone(),
-            proxy_programs: Vec::new(),
+            proxy_programs: vec![program.clone()],
             supersedes: Vec::new(),
         };
         for action in &actions {
             let lines = action_lines(action, Some(&finding)).join("\n");
             assert!(lines.contains("Network & internet > Proxy"), "{lines}");
+            assert!(!lines.contains("next start"), "{lines}");
         }
+        // The program goes on serving it until Windows starts again.
+        let autostart = Action::RemoveAutostart(AutostartEntry {
+            kind: AutostartKind::RunKey,
+            location: r"HKCU\Run".into(),
+            name: "Demo".into(),
+            command: program.text.clone(),
+            target: Some(program),
+        });
+        let lines = action_lines(&autostart, Some(&finding)).join("\n");
+        assert!(lines.contains("from the next start of Windows"), "{lines}");
     }
 }

@@ -18,7 +18,7 @@ use crate::tests::{
     DAY, answer, at, autostart, config, exclusion, hidden_powershell, ids_in, news, notified, open,
     process, see, statuses, unsigned,
 };
-use crate::{CheckProgress, Core, Output};
+use crate::{CheckProgress, Core, Output, Reply};
 
 fn ask(core: &mut Core, now: Timestamp, request: Request) -> (Response, Vec<Output>) {
     answer(core, now, &request, Caller::Administrator)
@@ -105,6 +105,9 @@ fn every_request() -> Vec<Request> {
         Request::RemoveIgnored { item: 1 },
         Request::ChangeSetting(Setting::ObserveOnly(false)),
         Request::StopProtection,
+        Request::ScanFile {
+            path: r"C:\Demo\a.exe".into(),
+        },
     ]
 }
 
@@ -117,7 +120,12 @@ fn a_user_gets_no_answer_and_no_effect_from_what_needs_an_administrator() {
             see(&mut core, at(1), autostart(Change::Added, "Demo"));
             core.tick(at(2));
             let before = core.status();
-            let (response, outputs) = answer(&mut core, at(3), &request, caller);
+            let (reply, outputs) = core.handle(&request, caller, at(3));
+            // Nothing here has anything to do on the PC: only a file asked for waits.
+            let response = match reply {
+                Reply::Now(response) => response,
+                Reply::Later(_) => Response::Done,
+            };
             let refused = response == Response::Error(ErrorCode::NotAuthorized);
             let expected = caller == Caller::User && request.needs_administrator();
             assert_eq!(refused, expected, "{request:?} {caller:?}");

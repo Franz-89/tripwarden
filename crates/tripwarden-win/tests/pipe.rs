@@ -469,8 +469,10 @@ fn another_version_is_told_ours() {
     let name = unique("version");
     let _server = Server::start(&name, done, Limits::default()).unwrap();
     let mut pipe = open(&name, CLIENT_ACCESS).unwrap();
-    pipe.write_all(&[13, 0, 0, 0]).unwrap();
-    pipe.write_all(br#"{"version":10}"#).unwrap();
+    let theirs = br#"{"version":1}"#;
+    pipe.write_all(&(theirs.len() as u32).to_le_bytes())
+        .unwrap();
+    pipe.write_all(theirs).unwrap();
     read_hello(&mut pipe).unwrap();
     assert!(ended(&mut pipe));
 }

@@ -76,6 +76,7 @@ mod jobs;
 mod notify;
 mod places;
 mod requests;
+mod scan;
 
 pub use core::{CheckProgress, Core, CoreConfig, OpenError, Output};
 pub use jobs::{Job, JobResult, Reply};
@@ -97,5 +98,7 @@ mod places_tests;
 mod request_tests;
 #[cfg(test)]
 mod room_tests;
+#[cfg(test)]
+mod scan_tests;
 #[cfg(test)]
 mod tests;

@@ -1,0 +1,496 @@
+//! One file read because somebody asked.
+
+use tripwarden_core::{
+    Action, AnalysisOutcome, EventKind, FileAnalysis, FileFacts, KnownMalware, Level,
+    MalwareSource, Sha256, Signature, Weight, WinPath, YaraMatch,
+};
+use tripwarden_protocol::{Caller, ErrorCode, NotExamined, Part, Request, Response, ScanReport};
+
+use crate::room_tests::{accept, finding};
+use crate::tests::{answer, asked, at, news, notified, open, see, unsigned};
+use crate::{Core, Output, Reply};
+
+fn scan(core: &mut Core, seconds: i64, path: &str) -> (Reply, Vec<Output>) {
+    let request = Request::ScanFile { path: path.into() };
+    core.handle(&request, Caller::Administrator, at(seconds))
+}
+
+/// Asks for a file that must be taken: the number its answer will carry.
+fn later(core: &mut Core, seconds: i64, path: &str) -> (u64, Vec<Output>) {
+    match scan(core, seconds, path) {
+        (Reply::Later(request), outputs) => (request, outputs),
+        (Reply::Now(response), _) => panic!("{path}: {response:?}"),
+    }
+}
+
+fn now(core: &mut Core, seconds: i64, path: &str) -> Response {
+    match scan(core, seconds, path) {
+        (Reply::Now(response), outputs) => {
+            assert!(asked(&outputs).is_empty(), "{path}");
+            response
+        }
+        (Reply::Later(_), _) => panic!("{path} is read"),
+    }
+}
+
+fn reports(outputs: &[Output]) -> Vec<(u64, &ScanReport)> {
+    outputs
+        .iter()
+        .filter_map(|output| match output {
+            Output::Answer {
+                request,
+                response: Response::Scanned(report),
+            } => Some((*request, &**report)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn read(path: &str) -> FileAnalysis {
+    FileAnalysis {
+        path: WinPath::new(path),
+        sha256: Some(Sha256([9; 32])),
+        outcome: AnalysisOutcome::Completed { yara: Vec::new() },
+        known: None,
+    }
+}
+
+fn malware(path: &str) -> FileAnalysis {
+    FileAnalysis {
+        known: Some(KnownMalware {
+            name: Some("Demo".into()),
+            source: MalwareSource::Defender,
+        }),
+        ..read(path)
+    }
+}
+
+/// A finding whose files the service wants read, each with a content of its own.
+fn wanting(core: &mut Core, id: u64, names: &[&str]) -> Vec<Output> {
+    let mut one = finding(id, Level::Review);
+    one.clues[0].weight = Weight::Medium;
+    let file = one.files.remove(0);
+    for (at, name) in names.iter().enumerate() {
+        let mut file = file.clone();
+        file.path = WinPath::new(*name);
+        file.sha256 = Some(Sha256([100 + u8::try_from(at).unwrap(); 32]));
+        one.files.push(file);
+    }
+    accept(core, one, 1)
+}
+
+#[test]
+fn a_requested_file_is_read_and_the_answer_comes_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    let (request, outputs) = later(&mut core, 1, r"C:\Demo\a.exe");
+    assert_eq!(asked(&outputs), [r"C:\Demo\a.exe"]);
+    assert!(reports(&outputs).is_empty());
+
+    let outputs = core.analyzed(read(r"C:\Demo\a.exe"), at(2));
+    let expected = ScanReport {
+        sha256: Some(Sha256([9; 32])),
+        signature: None,
+        known: None,
+        yara: Vec::new(),
+        not_examined: None,
+        hash_lists: false,
+        yara_rules: true,
+        finding: None,
+    };
+    assert_eq!(reports(&outputs), [(request, &expected)]);
+    assert!(news(&outputs).is_empty());
+}
+
+#[test]
+fn a_path_that_is_not_a_plain_file_on_a_disk_is_refused_unopened() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    let long = format!(r"C:\{}", "a".repeat(32_765));
+    let refused = [
+        "",
+        "a.exe",
+        r"\a.exe",
+        r"1:\a.exe",
+        r"ab\a.exe",
+        "C:a.exe",
+        r"C:\",
+        r"C:\Demo\",
+        "C:/Demo/a.exe",
+        r"C:\Demo/a.exe",
+        r"\\server\share\a.exe",
+        "//server/share/a.exe",
+        r"\\?\UNC\server\share\a.exe",
+        r"\\.\PhysicalDrive0",
+        r"\\?\C:\Demo\a.exe",
+        r"\??\C:\Demo\a.exe",
+        r"C:\Demo\a.exe:stream",
+        r"C:\Demo\a.exe::$DATA",
+        r"C:\Demo\..\a.exe",
+        r"C:\Demo\.\a.exe",
+        r"C:\Demo\.. \a.exe",
+        r"C:\Demo\\a.exe",
+        r"C:\Demo\*.exe",
+        r"C:\Demo\a?.exe",
+        r#"C:\Demo\a".exe"#,
+        r"C:\Demo\a<b.exe",
+        "C:\\Demo\\a\n.exe",
+        "C:\\Demo\\a\0.exe",
+        "C:\\Demo\\a\u{fffd}.exe",
+        r"C:\Demo\NUL",
+        r"C:\Demo\con ",
+        r"C:\Demo\Com1\a.exe",
+        &long,
+    ];
+    for path in refused {
+        let response = now(&mut core, 1, path);
+        assert_eq!(
+            response,
+            Response::Error(ErrorCode::InvalidRequest),
+            "{path:?}"
+        );
+    }
+    let longest = &long[..32_767];
+    for path in [
+        longest,
+        r"d:\Demo dir\a.b.exe",
+        r"C:\Demo\nul.txt",
+        r"C:\Demo\console",
+        r"C:\Demo\a.exe.",
+        r"C:\Windows\System32\notepad.exe",
+    ] {
+        later(&mut core, 1, path);
+        core.analyzed(read(path), at(1));
+    }
+}
+
+#[test]
+fn a_requested_file_goes_before_those_waiting_and_stops_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    wanting(&mut core, 1, &[r"C:\F\1", r"C:\F\2", r"C:\F\3"]);
+    let outputs = core.tick(at(1));
+    assert_eq!(asked(&outputs), [r"C:\F\1"]);
+
+    let (_, outputs) = later(&mut core, 2, r"C:\S\a");
+    assert!(asked(&outputs).is_empty(), "one file at a time");
+    let outputs = core.analyzed(read(r"C:\F\1"), at(3));
+    assert_eq!(asked(&outputs), [r"C:\S\a"]);
+}
+
+#[test]
+fn requested_files_and_those_of_findings_take_turns() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    wanting(&mut core, 1, &[r"C:\F\1", r"C:\F\2", r"C:\F\3"]);
+    let outputs = core.tick(at(1));
+    let mut current = asked(&outputs)[0].to_owned();
+    let mut order = vec![current.clone()];
+    let mut next = 0;
+    let mut ask = |core: &mut Core| {
+        next += 1;
+        let (_, outputs) = later(core, 2, &format!(r"C:\S\{next}"));
+        assert!(asked(&outputs).is_empty());
+    };
+    for _ in 0..4 {
+        ask(&mut core);
+    }
+    for _ in 0..6 {
+        // Somebody asks again as soon as there is room: the flood never ends.
+        ask(&mut core);
+        let outputs = core.analyzed(read(&current), at(3));
+        current = asked(&outputs)[0].to_owned();
+        order.push(current.clone());
+    }
+    assert_eq!(
+        order,
+        [
+            r"C:\F\1", r"C:\S\1", r"C:\F\2", r"C:\S\2", r"C:\F\3", r"C:\S\3", r"C:\S\4"
+        ]
+    );
+}
+
+#[test]
+fn only_a_few_requested_files_wait_at_a_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    for number in 0..8 {
+        later(&mut core, 1, &format!(r"C:\S\{number}"));
+    }
+    let busy = Response::Error(ErrorCode::Busy);
+    assert_eq!(now(&mut core, 1, r"C:\S\8"), busy);
+    // Also for a file that is waiting already: each caller takes a place.
+    assert_eq!(now(&mut core, 1, r"C:\S\3"), busy);
+    core.analyzed(read(r"C:\S\0"), at(2));
+    later(&mut core, 2, r"C:\S\8");
+    assert_eq!(now(&mut core, 2, r"C:\S\9"), busy);
+}
+
+#[test]
+fn a_reading_answers_only_those_who_asked_before_it_began() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    let (first, _) = later(&mut core, 1, r"C:\S\a");
+    // The reading of the first has begun: the file may have changed since.
+    let (second, _) = later(&mut core, 1, r"C:\S\a");
+    let (third, _) = later(&mut core, 1, r"C:\s\A");
+
+    let outputs = core.analyzed(read(r"C:\S\a"), at(2));
+    assert_eq!(reports(&outputs).len(), 1);
+    assert_eq!(reports(&outputs)[0].0, first);
+    assert_eq!(asked(&outputs), [r"C:\S\a"]);
+    let outputs = core.analyzed(read(r"C:\S\a"), at(3));
+    let answered: Vec<u64> = reports(&outputs).iter().map(|(id, _)| *id).collect();
+    assert_eq!(answered, [second, third]);
+    assert!(asked(&outputs).is_empty());
+}
+
+#[test]
+fn a_file_of_a_finding_being_read_does_not_answer_a_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    wanting(&mut core, 1, &[r"C:\F\1"]);
+    core.tick(at(1));
+    let (request, _) = later(&mut core, 2, r"C:\F\1");
+    let outputs = core.analyzed(read(r"C:\F\1"), at(3));
+    assert!(reports(&outputs).is_empty());
+    assert_eq!(asked(&outputs), [r"C:\F\1"]);
+    let outputs = core.analyzed(read(r"C:\F\1"), at(4));
+    assert_eq!(reports(&outputs)[0].0, request);
+}
+
+#[test]
+fn known_malware_becomes_a_finding_and_the_answer_names_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    let path = r"C:\Demo\bad.exe";
+    let (_, _) = later(&mut core, 1, path);
+    let outputs = core.analyzed(malware(path), at(2));
+    let told = notified(&outputs);
+    assert_eq!(told.len(), 1);
+    let (id, level) = told[0];
+    assert_eq!(level, Level::High);
+    let report = reports(&outputs)[0].1;
+    assert_eq!(report.finding, Some(id));
+    assert_eq!(report.known, malware(path).known);
+    assert!(
+        matches!(outputs.first(), Some(Output::Answer { .. })),
+        "who asked comes before who only listens"
+    );
+    // The rules have nothing new to say the second time: the answer still names it.
+    later(&mut core, 3, path);
+    let outputs = core.analyzed(malware(path), at(4));
+    assert!(notified(&outputs).is_empty());
+    assert_eq!(reports(&outputs)[0].1.finding, Some(id));
+}
+
+#[test]
+fn with_the_facts_of_the_file_the_finding_proposes_the_quarantine() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    let path = r"C:\Demo\bad.exe";
+    let (_, _) = later(&mut core, 1, path);
+    let facts = FileFacts {
+        path: WinPath::new(path),
+        sha256: read(path).sha256,
+        signature: Some(Signature::Unsigned),
+        from_internet: None,
+        hidden: None,
+        unexamined: None,
+    };
+    // Read by the caller of the core and given to it before the result.
+    let outputs = see(&mut core, at(2), EventKind::FileFacts { facts });
+    assert!(asked(&outputs).is_empty() && news(&outputs).is_empty());
+    let outputs = core.analyzed(malware(path), at(2));
+    let report = reports(&outputs)[0].1;
+    assert_eq!(report.signature, Some(Signature::Unsigned));
+    let id = report.finding.unwrap();
+    let request = Request::Finding { id };
+    match answer(&mut core, at(2), &request, Caller::User).0 {
+        Response::Finding(view) => assert_eq!(
+            view.finding.actions,
+            [Action::Quarantine {
+                path: WinPath::new(path),
+                sha256: Sha256([9; 32]),
+            }]
+        ),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_rule_match_is_told_with_its_weight_and_author() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    let path = r"C:\Demo\odd.ps1";
+    let found = YaraMatch {
+        rule: "demo_rule".into(),
+        weight: Weight::Medium,
+        author: Some("someone".into()),
+    };
+    later(&mut core, 1, path);
+    let analysis = FileAnalysis {
+        outcome: AnalysisOutcome::Completed {
+            yara: vec![found.clone()],
+        },
+        ..read(path)
+    };
+    let outputs = core.analyzed(analysis, at(2));
+    let report = reports(&outputs)[0].1;
+    assert_eq!(report.yara, [found]);
+    let summaries = news(&outputs);
+    assert_eq!(report.finding, Some(summaries[0].id));
+    assert_eq!(summaries[0].level, Level::Review);
+}
+
+#[test]
+fn a_match_in_a_program_that_was_started_names_its_finding() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    for kind in unsigned(1, "seen.exe", 9) {
+        see(&mut core, at(1), kind);
+    }
+    let path = r"C:\Users\user\AppData\Local\Temp\seen.exe";
+    // The finding about the program has it read; that reading is none of the request's.
+    core.analyzed(read(path), at(2));
+    later(&mut core, 3, path);
+    let outputs = core.analyzed(malware(path), at(4));
+    let report = reports(&outputs)[0].1;
+    assert!(report.finding.is_some());
+    assert_eq!(report.signature, Some(Signature::Unsigned));
+}
+
+#[test]
+fn a_file_in_which_nothing_was_found_is_not_remembered() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    let content = read(r"C:\F\1").sha256;
+    for number in 0..200 {
+        let path = format!(r"C:\S\{number}");
+        later(&mut core, 1, &path);
+        core.analyzed(read(&path), at(1));
+    }
+    assert_eq!(core.analyses.remembered(), 0);
+    // So a finding about the same content has it read.
+    let mut one = finding(1, Level::Review);
+    one.clues[0].weight = Weight::Medium;
+    one.files[0].sha256 = content;
+    accept(&mut core, one, 2);
+    assert_eq!(asked(&core.tick(at(2))).len(), 1);
+}
+
+#[test]
+fn a_file_that_could_not_be_read_says_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    later(&mut core, 1, r"C:\S\gone");
+    let analysis = FileAnalysis {
+        sha256: None,
+        outcome: AnalysisOutcome::NotAnalyzed {
+            reason: "é".repeat(5_000),
+        },
+        ..read(r"C:\S\gone")
+    };
+    let outputs = core.analyzed(analysis, at(2));
+    let report = reports(&outputs)[0].1;
+    let reason = "é".repeat(500);
+    assert_eq!(report.not_examined, Some(NotExamined::Failed { reason }));
+    assert_eq!(report.sha256, None);
+    assert_eq!(report.finding, None);
+}
+
+#[test]
+fn a_stopped_analyzer_answers_everyone_and_takes_no_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    later(&mut core, 1, r"C:\S\a");
+    later(&mut core, 1, r"C:\S\b");
+    let outputs = core.part_failed(Part::Analyzer, true);
+    let why: Vec<_> = reports(&outputs)
+        .iter()
+        .map(|(_, report)| report.not_examined.clone())
+        .collect();
+    assert_eq!(why, vec![Some(NotExamined::AnalyzerStopped); 2]);
+    match now(&mut core, 2, r"C:\S\c") {
+        Response::Scanned(report) => {
+            assert_eq!(report.not_examined, Some(NotExamined::AnalyzerStopped));
+        }
+        other => panic!("{other:?}"),
+    }
+    core.part_failed(Part::Analyzer, false);
+    // The reading that was under way has not come back: the next one waits for it.
+    let (request, outputs) = later(&mut core, 3, r"C:\S\c");
+    assert!(asked(&outputs).is_empty());
+    let outputs = core.analyzed(read(r"C:\S\a"), at(4));
+    assert!(reports(&outputs).is_empty());
+    assert_eq!(asked(&outputs), [r"C:\S\c"]);
+    let outputs = core.analyzed(read(r"C:\S\c"), at(5));
+    assert_eq!(reports(&outputs)[0].0, request);
+}
+
+#[test]
+fn a_service_that_stops_answers_everyone() {
+    for by_request in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = open(dir.path(), at(0));
+        later(&mut core, 1, r"C:\S\a");
+        later(&mut core, 1, r"C:\S\b");
+        let outputs = if by_request {
+            core.handle(&Request::StopProtection, Caller::Administrator, at(2))
+                .1
+        } else {
+            core.stop(at(2))
+        };
+        let why: Vec<_> = reports(&outputs)
+            .iter()
+            .map(|(_, report)| report.not_examined.clone())
+            .collect();
+        assert_eq!(why, vec![Some(NotExamined::ServiceStopping); 2]);
+        assert_eq!(
+            now(&mut core, 3, r"C:\S\c"),
+            Response::Error(ErrorCode::Busy)
+        );
+    }
+}
+
+#[test]
+fn a_request_without_a_result_is_given_up_and_frees_its_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    wanting(&mut core, 1, &[r"C:\F\1"]);
+    let outputs = core.tick(at(1));
+    assert_eq!(asked(&outputs), [r"C:\F\1"]);
+    core.analyzed(read(r"C:\F\1"), at(1));
+    for number in 0..8 {
+        later(&mut core, 2, &format!(r"C:\S\{number}"));
+    }
+    assert!(reports(&core.tick(at(301))).is_empty());
+    let outputs = core.tick(at(302));
+    let why: Vec<_> = reports(&outputs)
+        .iter()
+        .map(|(_, report)| report.not_examined.clone())
+        .collect();
+    assert_eq!(why, vec![Some(NotExamined::GaveUp); 8]);
+    // Nothing is waiting for the next file, and what comes late still counts.
+    assert!(asked(&outputs).is_empty());
+    let (request, outputs) = later(&mut core, 303, r"C:\S\next");
+    assert_eq!(asked(&outputs), [r"C:\S\next"]);
+    let outputs = core.analyzed(read(r"C:\S\next"), at(304));
+    assert_eq!(reports(&outputs)[0].0, request);
+}
+
+#[test]
+fn a_late_result_of_a_request_given_up_still_raises_its_finding() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    wanting(&mut core, 1, &[r"C:\F\1"]);
+    core.tick(at(1));
+    // Waits behind the file of the finding, then is read with little of its time left.
+    later(&mut core, 2, r"C:\S\bad");
+    core.analyzed(read(r"C:\F\1"), at(290));
+    let outputs = core.tick(at(302));
+    assert_eq!(reports(&outputs).len(), 1);
+    let outputs = core.analyzed(malware(r"C:\S\bad"), at(303));
+    assert!(reports(&outputs).is_empty());
+    assert_eq!(notified(&outputs).len(), 1);
+}

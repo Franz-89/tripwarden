@@ -17,8 +17,9 @@ pub struct Call {
 
 /// Everything the service can be asked to do.
 ///
-/// A request never names a file, a command or a process: it points at something the service
-/// already knows, by its number, so that no caller can aim the service at a target of its choice.
+/// A request never names a command or a process, and nothing that changes the PC names a file: it
+/// points at something the service already knows, by its number, so that no caller can aim the
+/// service at a target of its choice. Only [`Request::ScanFile`] names a file, to have it read.
 /// In lists, `cursor` is the [`Page::next`](crate::Page::next) of the page before.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -96,10 +97,22 @@ pub enum Request {
     },
     ChangeSetting(Setting),
     StopProtection,
+    /// Reads one file now and says what is known of it: [`Response::Scanned`], after a while.
+    /// The path is an absolute one on a disk of this PC, with `\` between its parts; anything
+    /// else is an [`ErrorCode::InvalidRequest`] and nothing is opened. Never a folder or a
+    /// pattern: who has a folder to look at lists it with their own rights. It changes nothing,
+    /// but the service reads what the caller may not be allowed to.
+    ///
+    /// [`Response::Scanned`]: crate::Response::Scanned
+    /// [`ErrorCode::InvalidRequest`]: crate::ErrorCode::InvalidRequest
+    ScanFile {
+        path: String,
+    },
 }
 
 impl Request {
-    /// Whether it changes something on the PC or in what gets reported.
+    /// Whether it changes something on the PC or in what gets reported, or tells about files
+    /// that the caller may not be allowed to read.
     pub fn needs_administrator(&self) -> bool {
         // No catch-all arm: a new request does not compile until this is decided for it.
         match self {
@@ -123,7 +136,8 @@ impl Request {
             | Self::AddIgnored { .. }
             | Self::RemoveIgnored { .. }
             | Self::ChangeSetting(_)
-            | Self::StopProtection => true,
+            | Self::StopProtection
+            | Self::ScanFile { .. } => true,
         }
     }
 }

@@ -31,6 +31,8 @@ Run every command from a console started as administrator. `install`, `uninstall
 
 `act`, `dismiss`, `ignore`, `undo`, `restore` and `delete` show what they will do and wait for `yes`. In a script, pass `--yes`; on a finding also `--revision <n>`, as printed by `show`, so that nothing unseen is approved. All accept `--pipe <name>`.
 
+For scripts (JSON, exit codes) see [command-line.md](command-line.md).
+
 ## What is installed where
 
 - `%ProgramFiles%\Tripwarden`: the two programs. Users may read and run them; only the system and administrators may change them.

@@ -4,8 +4,8 @@ use std::io::ErrorKind;
 
 use tripwarden_core::Timestamp;
 use tripwarden_protocol::{
-    ErrorCode, FindingView, FrameError, IgnoreTarget, IgnoredItem, Page, PageLimit, Request,
-    Response, Setting, Who, authorize,
+    ErrorCode, FindingView, FrameError, IgnoreTarget, IgnoredItem, NotExamined, Page, PageLimit,
+    Request, Response, Setting, Who, authorize,
 };
 use tripwarden_store::{Error, State};
 
@@ -16,8 +16,8 @@ use crate::jobs::Reply;
 
 impl Core {
     /// Answers a request, at once unless something must be done on the PC first: then the answer
-    /// comes when the last [`Output::Job`] has ended. `caller` must come from the system, never
-    /// from who asks.
+    /// comes when the last [`Output::Job`] has ended, or, for a file asked for, with the result
+    /// of an [`Output::Analyze`]. `caller` must come from the system, never from who asks.
     pub fn handle(
         &mut self,
         request: &Request,
@@ -125,8 +125,10 @@ impl Core {
             Request::StopProtection => {
                 self.stopping = true;
                 out.push(Output::StopProtection);
+                self.give_up_all(NotExamined::ServiceStopping, out);
                 Response::Done
             }
+            Request::ScanFile { ref path } => return self.scan_file(path, now, out),
         };
         Ok(Reply::Now(response))
     }

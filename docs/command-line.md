@@ -1,0 +1,166 @@
+# Using Tripwarden from a terminal or a script
+
+> `tripwarden scan` is **not available yet**: it says so and ends with 1. The rest of this page
+> works.
+
+`tripwarden help` lists the commands; `tripwarden help <command>` (or `<command> --help`) says
+what one does, its options, examples and how it can end.
+
+## Exit codes
+
+The same with and without `--json`.
+
+| Code | Meaning |
+|---|---|
+| 0 | done |
+| 1 | failed, or not everything asked for was done |
+| 2 | needs a terminal started as administrator |
+| 3 | the command line makes no sense |
+| 4 | the service is not running, or cannot be reached |
+| 5 | refused as things stand: changed meanwhile, busy, only observing, nothing with that number |
+| 6 | something was found; only with `--fail-on` or `--until-finding` |
+| 7 | a check or a scan did not examine everything, or a list could not be read to its end: not all clear |
+
+- `findings --fail-on review|high` and `check --fail-on review|high` end with 6 when an open
+  finding (also one set aside for lack of room) is at that level or above.
+- `check` ends with 7 when the check did not complete. With `--fail-on` it ends with 7 also when
+  items could not be examined or files still wait to be analyzed: nothing found is not yet all
+  clear. On a real PC some items are often left unread.
+- A `check` interrupted with Ctrl+C ends with 1.
+- A list that the service does not give to its end ends with 7 without `--json`. With `--json`
+  it says `"truncated":true`, and the code is 7 only with `--fail-on`.
+- `findings` tells what the service has recorded. Whether it is still watching the PC is told by
+  `status` (`protecting`).
+
+## Scanning files and folders
+
+**Not available yet.** What follows is how `scan` will work: today `tripwarden scan` only says
+that it cannot, on standard error also with `--json`, and ends with 1.
+
+`tripwarden scan <path>...` has the service read files now. It needs a terminal started as
+administrator, because the service can read what you cannot.
+
+```powershell
+tripwarden scan setup.exe
+tripwarden scan C:\Users\me\Downloads --recursive --fail-on found
+```
+
+- A folder without `--recursive` gives only the files in it.
+- For each file with something in it: what, by whom, and `tripwarden show <n>` when there is a
+  finding about it. At the end, what was examined, what was not and why, and which sources were
+  on. **"Nothing found" does not mean that the files are safe**: only that none of them matched
+  the sources that were on, and Microsoft Defender named no threat.
+- `--all` writes also the files in which nothing was found.
+- `--limit <n>` stops after `n` files (10000 when not given), and says so. A scan also stops
+  after entering 100000 folders.
+- Symbolic links and junctions are not followed; they are counted. Other folders that Windows
+  marks as reparse points, as those of cloud drives (OneDrive), are **not listed** either, and
+  count as not examined.
+- Files on the network and names that cannot be represented are not sent; they are counted as
+  not examined. Hidden streams of a file (`file:stream`) are not looked at.
+- Without `--json`, at most 20 files and folders that were not examined are named.
+- Ctrl+C ends after the file under way, with the counts so far.
+
+`--fail-on found` asks for a verdict. The exit code is then 6 when something was found in a file,
+otherwise 7 when something could not be examined or listed, a limit was reached or no list and no
+rule was on, otherwise 0. While the YARA rules are off the service counts every file as not
+examined in full, so the verdict is 7. An interrupted scan ends with 1 (6 if something had been
+found). Without `--fail-on`, a path you named that could not be looked at at all gives 1; what is
+missed inside a folder does not change the code.
+
+How long it takes is an estimate, not measured from end to end: for 1,000 small files on a PC
+with nothing else to do, about 1 to 5 minutes. The service asks Defender about each file (some
+65 ms) and compares it with the YARA rules (6 ms for half of the files, over 200 ms for one in a
+hundred, about 40 MB a second for large ones). One file that the analyzer never answers for takes
+5 minutes.
+
+## JSON
+
+`--json` works with every command that asks the service something. Format version: 1.
+
+```json
+{"format":1,"command":"status","data":{"protecting":true,"check_running":false,"open_review":0,"open_high":1,"set_aside":0,"lost_events":0,"failed_parts":[],"settings":{"observe_only":true,"full_script_logging":false,"hash_lists":true,"yara_rules":true}}}
+{"format":1,"command":"show","error":{"code":"not_found","message":"the service knows nothing with that number"}}
+```
+
+- One document on one line for each command. `check`, `watch` and `scan` write one on each line.
+- Either `data` or `error`. `error.code` is a stable word; `error.message` is for people and may
+  change. Errors go to standard output too, and nothing goes to standard error.
+- Only ASCII is written; anything else is escaped as `\uXXXX`.
+- Times are `{"utc":"2026-01-31T12:00:00.000Z","ms":1769860800000}`, UTC; `utc` is `null` for a
+  time that has no date.
+- Paths are `{"text":...,"lossy":false}`; `lossy` means the name holds characters that could not
+  be represented.
+- Lists are `{"items":[...],"truncated":false}`. Nothing is cut without saying so.
+- `null` means unknown, never "no".
+- Numbers of clues, actions and steps start at 1, as `ignore`, `act` and `undo` take them.
+- Nothing is ever asked: `dismiss`, `act`, `ignore` need `--yes --revision <n>` (the `revision`
+  of `show --json`); `undo`, `restore`, `delete` need `--yes`.
+- An action of `show` or a step of `act` with `"breaks_proxy":true` ends, moves away or stops
+  from starting the program that serves a proxy: the browser will not reach the internet (for
+  `remove_autostart`, from the next start of Windows) until that proxy setting is removed by hand (Settings > Network & internet > Proxy).
+- `act` and `undo` can run only in part: `all_done` is `false` and the exit code 1. When the
+  answer to a change is lost, `error.code` is `outcome_unknown`: look with `history` and `show`.
+
+New fields, events and error codes can be added without changing `format`: ignore what you do
+not know. A field that changes meaning or disappears changes `format`.
+
+### Lines of `scan --json`
+
+| `event` | |
+|---|---|
+| `file` | a file with something found or not examined (all of them with `--all`): `path`, `sha256`, `signature`, `known` (`name`, `source`: `defender` or `hash_list`), `yara` (`rule`, `weight`, `author`), `not_examined` (`why`, `reason`), `finding` |
+| `folder` | a folder that was not listed: `path`, `why` |
+| `ended` | the counts: `examined` (in full), `found`, `not_examined`, `reasons`, `folders_not_listed`, `folders_not_entered` (without `--recursive`), `links_not_followed`, `limit`, `stopped_by` (`limit`, `interrupted`, `error` or `null`), `sources` (whether `hash_lists` and `yara_rules` were on for every file; `null` when no file was read) |
+
+A file can be in `found` and in `not_examined`. When the scan fails part way, the `ended` line is
+followed by an `error` line.
+
+### Lines of `check --json`
+
+`data.event` is `started` (`number`, `yours`), `progress` (`done`, `total`), then `ended`
+(`check`, the open `findings`, `truncated`), or `left_running` when Ctrl+C leaves the check of
+someone else under way.
+
+### Lines of `watch --json`
+
+| `event` | |
+|---|---|
+| `status` | at the start, and when protection, settings or working parts change |
+| `finding` | an open finding, then every change of one already told |
+| `listed` | the end of a list: the first, or the one after a reconnection |
+| `check_ended` | a check ended |
+| `connection_lost`, `reconnected` | the service went away; the wait grows from 1 to 30 seconds |
+| `left_out` | how many updates of each level were not written because too many came at once |
+
+`watch` needs the service when it starts (else 4). Ending while the connection is lost also gives
+4: what happened meanwhile is not known. Without `--json` it writes the same lines as `findings`.
+When standard output is closed it ends at the next line it tries to write.
+
+## Personal data
+
+The output holds paths, command lines and names from your PC. The technical part of a finding
+(`show`: the `user.id` of a clue) holds the identifier Windows gives to a user; registry
+locations may hold it too. Look before you share any of it.
+
+## PowerShell
+
+```powershell
+tripwarden findings --json --fail-on high | Out-Null
+if ($LASTEXITCODE -eq 6) { "something serious is open" }
+elseif ($LASTEXITCODE -ne 0) { "could not tell: exit $LASTEXITCODE" }
+
+$status = (tripwarden status --json | ConvertFrom-Json).data
+$status.protecting
+
+$finding = (tripwarden show 12 --json | ConvertFrom-Json).data
+$finding.actions | Format-Table number, type
+
+# In a terminal started as administrator, after reading what will be done.
+tripwarden act 12 --all --yes --revision $finding.revision --json
+
+tripwarden watch --json --level review | ForEach-Object {
+    $line = $_ | ConvertFrom-Json
+    if ($line.data.event -eq "finding") { "finding $($line.data.finding.id)" }
+}
+```

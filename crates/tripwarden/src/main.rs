@@ -44,13 +44,18 @@ mod win_cli {
     use std::thread;
     use std::time::{Duration, Instant};
 
+    use tripwarden_cli::{
+        Around, Exit, Failure, Invocation, Link, LinkError, Parsed, StdTree, SystemClock, Task,
+        UsageError, handles, write_help, write_usage_error,
+    };
     use tripwarden_core::{AutostartKind, Event, EventKind, write_event, write_header};
     use tripwarden_win::autostart::{Inventory, inventory};
     use tripwarden_win::install::{self, Remove};
     use tripwarden_win::pipe::PIPE_NAME;
     use tripwarden_win::{Collector, CollectorOptions};
 
-    use crate::commands::{self, Parsed, Session, Task};
+    use crate::client;
+    use crate::commands::{self, Session};
     use crate::service::{self, Stopper, one_line};
     use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
     use windows_sys::Win32::Security::{
@@ -66,36 +71,12 @@ mod win_cli {
 
     const WRITER_CHANNEL_CAPACITY: usize = 4096;
     const SESSION_NAME: &str = "TripwardenRecord";
-    const USAGE: &str = "usage: tripwarden record --out <file> [--seconds <n>] \
-        [--until-stdin-closes] [--facts]\n--seconds is required without --until-stdin-closes\n       \
-        tripwarden autostarts [--count]\n       \
-        tripwarden evaluate <recording> [--details]\n       \
-        tripwarden run --data <folder> [--pipe <name>] [--unsafe-data-folder] \
-        [--update-rules]\n           \
-        (only with --update-rules are the YARA rules downloaded)\n       \
-        tripwarden status [--pipe <name>]\n       \
-        tripwarden findings [--pipe <name>] \
-        \n       \
-        tripwarden check [--pipe <name>] [--stop]\n       \
-        tripwarden show <finding>\n       \
-        tripwarden dismiss <finding> [--yes --revision <n>]\n       \
-        tripwarden act <finding> (<action>...|--all) [--yes --revision <n>]\n       \
-        tripwarden ignore <finding> <clue> [--folder] [--yes --revision <n>]\n       \
-        tripwarden undo <run> (<step>...|--all) [--yes]\n       \
-        tripwarden restore|delete <item> [--yes]\n       \
-        tripwarden history|quarantine|ignored\n       \
-        tripwarden unignore <item>\n       \
-        tripwarden set <observe-only|full-script-logging|hash-lists|yara-rules> <on|off>\n       \
-        (all of these accept --pipe <name>)\n       \
-        tripwarden install [--start]\n       \
-        tripwarden uninstall [--delete-data [--delete-quarantine-too]]\n       \
-        tripwarden start\n       \
-        tripwarden stop\n       \
-        tripwarden service (run by the service control manager)";
+    const SCAN_UNAVAILABLE: &str =
+        "`scan` is not available yet: this version cannot scan files on request.";
 
     #[derive(Debug, PartialEq, Eq)]
     enum Command {
-        Help,
+        Help(Option<&'static str>),
         Record(RecordArgs),
         Autostarts {
             count_only: bool,
@@ -110,21 +91,10 @@ mod win_cli {
             unsafe_data_folder: bool,
             update_rules: bool,
         },
-        Status {
-            pipe: String,
-        },
-        Findings {
-            pipe: String,
-        },
-        Check {
-            pipe: String,
-            stop: bool,
-        },
-        /// One of the commands of `commands`.
-        Ask {
-            pipe: String,
-            task: Task,
-        },
+        /// One that asks the service, read by the library.
+        Ask(Invocation),
+        /// The service cannot answer it yet.
+        Scan,
         Service,
         Install {
             start: bool,
@@ -159,8 +129,9 @@ mod win_cli {
     pub(crate) fn run() -> ExitCode {
         let args: Vec<OsString> = std::env::args_os().skip(1).collect();
         match parse_args(&args) {
-            Ok(Command::Help) => {
-                println!("{USAGE}");
+            Ok(Command::Help(topic)) => {
+                // A reader that goes away has what it wanted.
+                let _ = print_help(topic, &mut io::stdout().lock());
                 ExitCode::SUCCESS
             }
             Ok(Command::Record(record_args)) => run_record(&record_args),
@@ -183,28 +154,55 @@ mod win_cli {
                 unsafe_data_folder,
                 update_rules,
             }) => run_service(&data, pipe, unsafe_data_folder, update_rules),
-            Ok(Command::Status { pipe }) => ask_service(&pipe, crate::client::status),
-            Ok(Command::Findings { pipe }) => ask_service(&pipe, crate::client::findings),
-            Ok(Command::Check { pipe, stop: true }) => {
-                ask_service(&pipe, crate::client::stop_check)
-            }
-            Ok(Command::Check { pipe, stop: false }) => run_check(&pipe),
-            Ok(Command::Ask { pipe, task }) => run_task(&pipe, &task),
-            Ok(Command::Service) => said(crate::installed::run().map(|()| Vec::new())),
-            Ok(Command::Install { start }) => said(
-                std::env::current_exe()
-                    .map_err(|error| format!("this program cannot be found: {error}"))
-                    .and_then(|program| install::install(&program, is_elevated(), start)),
-            ),
-            Ok(Command::Uninstall(remove)) => said(install::uninstall(is_elevated(), remove)),
-            Ok(Command::Start) => said(install::start(is_elevated())),
-            Ok(Command::Stop) => said(install::stop(is_elevated())),
-            Err(msg) => {
-                eprintln!("error: {msg}");
-                eprintln!("{USAGE}");
+            Ok(Command::Ask(invocation)) => run_command(&invocation),
+            Ok(Command::Scan) => {
+                eprintln!("{SCAN_UNAVAILABLE}");
                 ExitCode::from(1)
             }
+            Ok(Command::Service) => {
+                ExitCode::from(said(crate::installed::run().map(|()| Vec::new()), true))
+            }
+            Ok(Command::Install { start }) => {
+                let elevated = is_elevated();
+                ExitCode::from(said(
+                    std::env::current_exe()
+                        .map_err(|error| format!("this program cannot be found: {error}"))
+                        .and_then(|program| install::install(&program, elevated, start)),
+                    elevated,
+                ))
+            }
+            Ok(Command::Uninstall(remove)) => {
+                let elevated = is_elevated();
+                ExitCode::from(said(install::uninstall(elevated, remove), elevated))
+            }
+            Ok(Command::Start) => {
+                let elevated = is_elevated();
+                ExitCode::from(said(install::start(elevated), elevated))
+            }
+            Ok(Command::Stop) => {
+                let elevated = is_elevated();
+                ExitCode::from(said(install::stop(elevated), elevated))
+            }
+            Err(error) => wrong_use(&error),
         }
+    }
+
+    fn print_help(topic: Option<&str>, out: &mut impl Write) -> io::Result<()> {
+        write_help(topic, out)?;
+        // The library knows `scan`; the service does not answer it yet.
+        if matches!(topic, None | Some("scan")) {
+            writeln!(out, "\n{SCAN_UNAVAILABLE}")?;
+        }
+        Ok(())
+    }
+
+    fn wrong_use(error: &UsageError) -> ExitCode {
+        let exit = write_usage_error(error, &mut io::stdout().lock());
+        if !error.json {
+            eprintln!("error: {}", one_line(&error.message));
+            eprintln!("see `tripwarden help`");
+        }
+        ExitCode::from(exit.code())
     }
 
     /// Returns the value of an `--option=value` argument, without requiring valid Unicode.
@@ -215,21 +213,34 @@ mod win_cli {
             .map(OsString::from_wide)
     }
 
-    fn parse_args(args: &[OsString]) -> Result<Command, String> {
+    fn parse_args(args: &[OsString]) -> Result<Command, UsageError> {
+        let first = args.first().and_then(|arg| arg.to_str());
+        if first == Some("scan") {
+            let help = args.iter().any(|arg| arg == "-h" || arg == "--help");
+            return Ok(if help {
+                Command::Help(Some("scan"))
+            } else {
+                Command::Scan
+            });
+        }
+        if matches!(first, Some("help" | "-h" | "--help")) || first.is_some_and(handles) {
+            return Ok(match tripwarden_cli::parse(args)? {
+                Parsed::Help(topic) => Command::Help(topic),
+                Parsed::Run(invocation) => Command::Ask(invocation),
+            });
+        }
+        parse_own(args).map_err(|message| UsageError {
+            command: None,
+            json: false,
+            message,
+        })
+    }
+
+    /// The commands that are of this program only.
+    fn parse_own(args: &[OsString]) -> Result<Command, String> {
         let Some(subcommand) = args.first() else {
             return Err("missing subcommand".to_owned());
         };
-
-        if subcommand == "-h" || subcommand == "--help" {
-            return Ok(Command::Help);
-        }
-
-        if commands::NAMES.iter().any(|name| subcommand == name) {
-            return Ok(match commands::parse(args)? {
-                Parsed::Help => Command::Help,
-                Parsed::Task { pipe, task } => Command::Ask { pipe, task },
-            });
-        }
 
         if subcommand == "autostarts" {
             return parse_autostarts(&args[1..]);
@@ -239,11 +250,8 @@ mod win_cli {
             return parse_evaluate(&args[1..]);
         }
 
-        if ["run", "status", "findings", "check"]
-            .iter()
-            .any(|name| subcommand == name)
-        {
-            return parse_service(subcommand, &args[1..]);
+        if subcommand == "run" {
+            return parse_run(&args[1..]);
         }
 
         if ["service", "install", "uninstall", "start", "stop"]
@@ -265,7 +273,7 @@ mod win_cli {
         let mut rest = args[1..].iter();
         while let Some(arg) = rest.next() {
             if arg == "-h" || arg == "--help" {
-                return Ok(Command::Help);
+                return Ok(Command::Help(Some("record")));
             } else if arg == "--facts" {
                 facts = true;
             } else if arg == "--until-stdin-closes" {
@@ -306,7 +314,7 @@ mod win_cli {
         let mut count_only = false;
         for arg in args {
             if arg == "-h" || arg == "--help" {
-                return Ok(Command::Help);
+                return Ok(Command::Help(Some("autostarts")));
             } else if arg == "--count" {
                 count_only = true;
             } else {
@@ -316,29 +324,26 @@ mod win_cli {
         Ok(Command::Autostarts { count_only })
     }
 
-    fn parse_service(subcommand: &OsStr, args: &[OsString]) -> Result<Command, String> {
+    fn parse_run(args: &[OsString]) -> Result<Command, String> {
         let mut data = None;
         let mut pipe = PIPE_NAME.to_owned();
         let mut unsafe_data_folder = false;
         let mut update_rules = false;
-        let mut stop = false;
         let mut rest = args.iter();
         while let Some(arg) = rest.next() {
             if arg == "-h" || arg == "--help" {
-                return Ok(Command::Help);
+                return Ok(Command::Help(Some("run")));
             } else if arg == "--pipe" {
                 pipe = rest
                     .next()
                     .and_then(|value| value.to_str())
                     .ok_or_else(|| "missing or invalid value for --pipe".to_owned())?
                     .to_owned();
-            } else if arg == "--stop" && subcommand == "check" {
-                stop = true;
-            } else if arg == "--unsafe-data-folder" && subcommand == "run" {
+            } else if arg == "--unsafe-data-folder" {
                 unsafe_data_folder = true;
-            } else if arg == "--update-rules" && subcommand == "run" {
+            } else if arg == "--update-rules" {
                 update_rules = true;
-            } else if arg == "--data" && subcommand == "run" {
+            } else if arg == "--data" {
                 let value = rest
                     .next()
                     .filter(|value| !value.is_empty())
@@ -347,15 +352,6 @@ mod win_cli {
             } else {
                 return Err(format!("unknown argument '{}'", arg.display()));
             }
-        }
-        if subcommand == "status" {
-            return Ok(Command::Status { pipe });
-        }
-        if subcommand == "findings" {
-            return Ok(Command::Findings { pipe });
-        }
-        if subcommand == "check" {
-            return Ok(Command::Check { pipe, stop });
         }
         let data = data.ok_or_else(|| "missing required option --data".to_owned())?;
         Ok(Command::Run {
@@ -370,7 +366,10 @@ mod win_cli {
         let (mut start, mut remove) = (false, Remove::default());
         for arg in args {
             if arg == "-h" || arg == "--help" {
-                return Ok(Command::Help);
+                let name = ["service", "install", "uninstall", "start", "stop"]
+                    .into_iter()
+                    .find(|name| subcommand == *name);
+                return Ok(Command::Help(name));
             } else if arg == "--start" && subcommand == "install" {
                 start = true;
             } else if arg == "--delete-data" && subcommand == "uninstall" {
@@ -393,72 +392,87 @@ mod win_cli {
         })
     }
 
-    /// Prints what a command of the installation did, or why it did not.
-    fn said(result: Result<Vec<String>, String>) -> ExitCode {
+    /// Prints what a command of the installation did, or why it did not, and returns the code
+    /// to end with.
+    fn said(result: Result<Vec<String>, String>, elevated: bool) -> u8 {
         match result {
             Ok(lines) => {
                 for line in lines {
                     println!("{}", one_line(&line));
                 }
-                ExitCode::SUCCESS
+                0
             }
             Err(message) => {
                 for line in message.lines() {
                     eprintln!("{}", one_line(line));
                 }
-                ExitCode::from(1)
+                if elevated { 1 } else { 2 }
             }
         }
     }
 
-    fn ask_service(
-        pipe: &str,
-        ask: impl FnOnce(&str, &mut io::StdoutLock<'static>) -> Result<(), String>,
-    ) -> ExitCode {
-        match ask(pipe, &mut io::stdout().lock()) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(message) => {
-                eprintln!("{message}");
-                ExitCode::from(1)
-            }
-        }
+    /// Set by Ctrl+C while `check` or `watch` follows the service.
+    static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+    /// The first time the command ends in order, `check` stopping its check; the second time the
+    /// signal is left to Windows.
+    unsafe extern "system" fn on_interrupt(_: u32) -> i32 {
+        i32::from(!INTERRUPTED.swap(true, Ordering::SeqCst))
     }
 
-    fn run_task(pipe: &str, task: &Task) -> ExitCode {
-        let elevated = is_elevated();
-        let console = io::stdin().is_terminal();
-        ask_service(pipe, |pipe, out| {
-            let mut session = Session {
-                input: &mut io::stdin().lock(),
-                console,
-                elevated,
-            };
-            commands::perform(|| crate::client::connect(pipe), task, &mut session, out)
-        })
-    }
-
-    /// Set by Ctrl+C while `check` follows a check.
-    static CHECK_INTERRUPTED: AtomicBool = AtomicBool::new(false);
-
-    /// The first time `check` is told to stop its check; the second time the signal is left to
-    /// Windows.
-    unsafe extern "system" fn on_check_signal(_: u32) -> i32 {
-        i32::from(!CHECK_INTERRUPTED.swap(true, Ordering::SeqCst))
-    }
-
-    fn run_check(pipe: &str) -> ExitCode {
-        // SAFETY: the handler is a function of this program and stays valid for its whole life.
-        if unsafe { SetConsoleCtrlHandler(Some(on_check_signal), 1) } == 0 {
+    fn run_command(invocation: &Invocation) -> ExitCode {
+        let checks = matches!(invocation.task, Task::Check { stop: false, .. });
+        if (checks || matches!(invocation.task, Task::Watch(_)))
+            // SAFETY: the handler is a function of this program and stays valid for its whole
+            // life.
+            && unsafe { SetConsoleCtrlHandler(Some(on_interrupt), 1) } == 0
+            && checks
+        {
             eprintln!("Ctrl+C will leave the check running.");
         }
-        let code = ask_service(pipe, |pipe, out| {
-            crate::client::check(pipe, &CHECK_INTERRUPTED, out)
-        });
-        if CHECK_INTERRUPTED.load(Ordering::SeqCst) {
-            ExitCode::from(1)
-        } else {
-            code
+        let pipe = invocation.pipe.as_deref().unwrap_or(PIPE_NAME);
+        let console = io::stdin().is_terminal();
+        let mut session = Session {
+            input: &mut io::stdin().lock(),
+            console,
+            elevated: is_elevated(),
+            interrupted: &INTERRUPTED,
+        };
+        let ended = dispatch(
+            invocation,
+            || client::connect(pipe),
+            || client::connect_for_text(pipe),
+            &mut session,
+            &mut io::stdout().lock(),
+        );
+        match ended {
+            Ok(exit) => ExitCode::from(exit.code()),
+            Err(failure) => {
+                eprintln!("{}", failure.message);
+                ExitCode::from(failure.exit.code())
+            }
         }
+    }
+
+    /// Carries out a command over one of the two connections: `scripted` for what the library
+    /// writes, `text` for the commands whose text is of this program.
+    fn dispatch<S: Link, T: Link>(
+        invocation: &Invocation,
+        scripted: impl FnMut() -> Result<S, LinkError>,
+        text: impl FnOnce() -> Result<T, Failure>,
+        session: &mut Session,
+        out: &mut impl Write,
+    ) -> Result<Exit, Failure> {
+        let interrupted = session.interrupted;
+        let around = Around {
+            elevated: session.elevated,
+            clock: &SystemClock,
+            interrupted: &|| interrupted.load(Ordering::SeqCst),
+            tree: &StdTree,
+        };
+        // Without an answer, what it writes is the text of this program.
+        tripwarden_cli::run(invocation, scripted, &around, out)
+            .unwrap_or_else(|| commands::perform(text, &invocation.task, session, out))
     }
 
     /// What Ctrl+C stops.
@@ -598,7 +612,7 @@ mod win_cli {
         let mut details = false;
         for arg in args {
             if arg == "-h" || arg == "--help" {
-                return Ok(Command::Help);
+                return Ok(Command::Help(Some("evaluate")));
             } else if arg == "--details" {
                 details = true;
             } else if recording.is_none()
@@ -957,7 +971,10 @@ mod win_cli {
 
     #[cfg(test)]
     mod tests {
+        use tripwarden_win::pipe::ClientError;
+
         use super::*;
+        use crate::client::tests::Fake;
 
         fn s(items: &[&str]) -> Vec<OsString> {
             items.iter().map(OsString::from).collect()
@@ -1030,17 +1047,22 @@ mod win_cli {
             }
         }
 
+        fn invocation(args: &[&str]) -> Invocation {
+            match parse_args(&s(args)) {
+                Ok(Command::Ask(invocation)) => invocation,
+                other => panic!("{args:?}: {other:?}"),
+            }
+        }
+
         #[test]
         fn parses_the_service_commands() {
             let pipe = PIPE_NAME.to_owned();
-            assert_eq!(
-                parse_args(&s(&["status"])),
-                Ok(Command::Status { pipe: pipe.clone() })
-            );
-            assert_eq!(
-                parse_args(&s(&["findings", "--pipe", "x"])),
-                Ok(Command::Findings { pipe: "x".into() })
-            );
+            let status = invocation(&["status"]);
+            assert_eq!((status.task, status.pipe), (Task::Status, None));
+            let findings = invocation(&["findings", "--pipe", "x", "--json"]);
+            assert_eq!(findings.pipe.as_deref(), Some("x"));
+            assert!(findings.json);
+            assert_eq!(invocation(&["watch"]).task.name(), "watch");
             assert_eq!(
                 parse_args(&s(&["run", "--data", "d"])),
                 Ok(Command::Run {
@@ -1070,6 +1092,107 @@ mod win_cli {
             assert!(parse_args(&s(&["status", "--unsafe-data-folder"])).is_err());
         }
 
+        /// Runs a command of the service as typed, with `scripted` and `text` for the two
+        /// connections it can ask for: returns the code it ends with and what it wrote.
+        fn ran<'a>(
+            args: &[&str],
+            elevated: bool,
+            scripted: impl FnMut() -> Result<&'a mut Fake, LinkError>,
+            text: impl FnOnce() -> Result<&'a mut Fake, Failure>,
+        ) -> (u8, String) {
+            let mut out = Vec::new();
+            let invocation = match parse_args(&s(args)) {
+                Ok(Command::Ask(invocation)) => invocation,
+                Ok(other) => panic!("{args:?}: {other:?}"),
+                Err(error) => {
+                    let exit = write_usage_error(&error, &mut out);
+                    return (exit.code(), String::from_utf8(out).unwrap());
+                }
+            };
+            let mut session = Session {
+                input: &mut "".as_bytes(),
+                console: false,
+                elevated,
+                interrupted: &AtomicBool::new(false),
+            };
+            let ended = dispatch(&invocation, scripted, text, &mut session, &mut out);
+            let exit = ended.unwrap_or_else(|failure| failure.exit);
+            (exit.code(), String::from_utf8(out).unwrap())
+        }
+
+        fn unreached<T>() -> T {
+            panic!("the service was reached")
+        }
+
+        #[test]
+        fn wrong_use_ends_with_3_before_the_service_is_reached() {
+            for args in [
+                &["act", "3", "1", "--yes"][..],
+                &["ignore", "3", "1", "--yes"],
+                &["act", "3", "1", "--all"],
+                &["undo", "5"],
+                &["undo", "5", "--all", "--revision", "1"],
+                &["dismiss", "3", "--folder"],
+                &["ignore", "3"],
+                &["ignore", "3", "0"],
+                &["set", "observe-only"],
+                &["set", "observe-only", "maybe"],
+                &["set", "other", "on"],
+                &["history", "1"],
+                &["show"],
+                &["show", "1", "2"],
+                &["check", "--data", "x"],
+                &["status", "--stop"],
+            ] {
+                let (code, _) = ran(args, true, unreached, unreached);
+                assert_eq!(code, 3, "{args:?}");
+            }
+        }
+
+        #[test]
+        fn a_change_without_administrator_ends_with_2() {
+            for args in [
+                &["dismiss", "3"][..],
+                &["set", "yara-rules", "on"],
+                &["dismiss", "3", "--yes", "--revision", "7", "--json"],
+            ] {
+                let (code, _) = ran(args, false, unreached, unreached);
+                assert_eq!(code, 2, "{args:?}");
+            }
+            // The commands of the installation: without touching this PC.
+            assert_eq!(said(Err("no".to_owned()), false), 2);
+            assert_eq!(said(Err("no".to_owned()), true), 1);
+            assert_eq!(said(Ok(Vec::new()), true), 0);
+        }
+
+        #[test]
+        fn json_and_watch_go_to_the_library_and_text_stays_here() {
+            let mut fake = Fake::default();
+            let (code, out) = ran(&["findings"], false, unreached, || Ok(&mut fake));
+            assert_eq!((code, out.as_str()), (0, "findings: 0\n"));
+
+            let mut fake = Fake::default();
+            let mut fake = Some(&mut fake);
+            let scripted = || fake.take().ok_or(LinkError::NotRunning);
+            let (code, out) = ran(&["findings", "--json"], false, scripted, unreached);
+            assert_eq!(code, 0, "{out}");
+            assert!(out.contains(r#""command":"findings""#), "{out}");
+
+            let gone = || Err(LinkError::NotRunning);
+            let (code, _) = ran(&["watch"], false, gone, unreached);
+            assert_eq!(code, 4);
+            let text = || Err(LinkError::NotRunning.into());
+            let (code, _) = ran(&["status"], false, unreached, text);
+            assert_eq!(code, 4);
+        }
+
+        #[test]
+        fn a_pipe_that_is_not_of_the_service_is_said_to_be_so() {
+            let failure = client::text_failure(ClientError::NotTheService);
+            assert_eq!(failure.exit.code(), 4);
+            assert_eq!(failure.message, "the pipe does not belong to the service");
+        }
+
         #[test]
         fn autostart_lines_stay_on_one_line() {
             assert_eq!(
@@ -1079,21 +1202,57 @@ mod win_cli {
         }
 
         #[test]
-        fn parses_the_check_command() {
-            let parse = |args: &[&str]| {
-                let args: Vec<OsString> = args.iter().map(OsString::from).collect();
-                parse_args(&args)
-            };
-            let check = |pipe: &str, stop| {
-                Ok(Command::Check {
-                    pipe: pipe.into(),
-                    stop,
-                })
-            };
-            assert_eq!(parse(&["check"]), check(PIPE_NAME, false));
-            assert_eq!(parse(&["check", "--pipe", "x", "--stop"]), check("x", true));
-            assert!(parse(&["status", "--stop"]).is_err());
-            assert!(parse(&["check", "--data", "x"]).is_err());
+        fn help_is_asked_of_every_command() {
+            for (args, topic) in [
+                (&["help"][..], None),
+                (&["-h"], None),
+                (&["--help"], None),
+                (&["help", "record"], Some("record")),
+                (&["check", "-h"], Some("check")),
+                (&["record", "--help"], Some("record")),
+                (&["autostarts", "-h"], Some("autostarts")),
+                (&["evaluate", "-h"], Some("evaluate")),
+                (&["run", "--help"], Some("run")),
+                (&["service", "--help"], Some("service")),
+                (&["uninstall", "-h"], Some("uninstall")),
+                (&["scan", "x", "--help"], Some("scan")),
+            ] {
+                assert_eq!(parse_args(&s(args)), Ok(Command::Help(topic)), "{args:?}");
+            }
+        }
+
+        #[test]
+        fn scan_is_never_run_and_help_does_not_promise_it() {
+            for args in [
+                &["scan"][..],
+                &["scan", "a.exe", "--json"],
+                &["scan", "--x"],
+            ] {
+                assert_eq!(parse_args(&s(args)), Ok(Command::Scan), "{args:?}");
+            }
+            for (topic, said) in [(None, true), (Some("scan"), true), (Some("check"), false)] {
+                let mut out = Vec::new();
+                print_help(topic, &mut out).unwrap();
+                let out = String::from_utf8(out).unwrap();
+                assert_eq!(
+                    out.ends_with(&format!("{SCAN_UNAVAILABLE}\n")),
+                    said,
+                    "{out}"
+                );
+            }
+        }
+
+        #[test]
+        fn wrong_use_is_told_as_json_only_when_asked() {
+            for (args, json) in [
+                (&["frobnicate"][..], false),
+                (&["record", "--json"], false),
+                (&["status", "--stop"], false),
+                (&["show", "--json"], true),
+            ] {
+                let error = parse_args(&s(args)).unwrap_err();
+                assert_eq!(error.json, json, "{args:?}");
+            }
         }
 
         #[test]
