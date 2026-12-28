@@ -693,6 +693,7 @@ mod tests {
             programs: Vec::new(),
             files,
             actions: Vec::new(),
+            proxy_programs: Vec::new(),
             supersedes: Vec::new(),
         }
     }

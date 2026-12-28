@@ -104,6 +104,7 @@ pub(crate) fn about_a_file(id: u64, seconds: i64, content: Option<u8>) -> Findin
             unexamined: None,
         }],
         actions: Vec::new(),
+        proxy_programs: Vec::new(),
         supersedes: Vec::new(),
     }
 }

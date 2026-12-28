@@ -602,6 +602,7 @@ fn made_up(actions: Vec<Action>) -> Finding {
         programs: Vec::new(),
         files: vec![facts(FILE), facts(r"C:\Windows\System32\demo.exe")],
         actions,
+        proxy_programs: Vec::new(),
         supersedes: Vec::new(),
     }
 }

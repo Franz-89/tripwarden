@@ -61,6 +61,7 @@ fn finding(clues: Vec<Clue>, programs: Vec<Program>) -> Finding {
         programs,
         files: Vec::new(),
         actions: Vec::new(),
+        proxy_programs: Vec::new(),
         supersedes: Vec::new(),
     }
 }

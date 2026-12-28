@@ -1543,6 +1543,7 @@ mod tests {
             }],
             files: Vec::new(),
             actions,
+            proxy_programs: Vec::new(),
             supersedes: Vec::new(),
         };
         Response::Finding(Box::new(FindingView {
@@ -2116,6 +2117,7 @@ mod tests {
                 programs: Vec::new(),
                 files: Vec::new(),
                 actions: Vec::new(),
+                proxy_programs: Vec::new(),
                 supersedes: Vec::new(),
             };
             assert_eq!(scope(&finding, &clue, false), Some(expected));
@@ -2230,6 +2232,7 @@ mod tests {
             programs: Vec::new(),
             files: Vec::new(),
             actions: Vec::new(),
+            proxy_programs: Vec::new(),
             supersedes: Vec::new(),
         };
         let response = Response::Finding(Box::new(FindingView {
@@ -2290,6 +2293,7 @@ mod tests {
             }],
             files: Vec::new(),
             actions: actions.clone(),
+            proxy_programs: Vec::new(),
             supersedes: Vec::new(),
         };
         for action in &actions {

@@ -101,6 +101,7 @@ fn every_message_of_the_service_is_read_back() {
             programs: Vec::new(),
             files: Vec::new(),
             actions: vec![Action::EnableDefender],
+            proxy_programs: Vec::new(),
             supersedes: vec![7],
         },
     };
@@ -231,6 +232,7 @@ fn a_finding_that_does_not_fit_is_refused_whole_and_can_be_said_so() {
             }],
             files: Vec::new(),
             actions: Vec::new(),
+            proxy_programs: Vec::new(),
             supersedes: Vec::new(),
         },
     };

@@ -33,6 +33,7 @@ fn finding(id: u64) -> Finding {
         programs: Vec::new(),
         files: Vec::new(),
         actions: vec![Action::EnableDefender],
+        proxy_programs: Vec::new(),
         supersedes: Vec::new(),
     }
 }

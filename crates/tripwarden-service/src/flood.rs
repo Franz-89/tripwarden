@@ -162,6 +162,7 @@ impl Flood {
             programs: most.map(|counted| counted.program.clone()).collect(),
             files: Vec::new(),
             actions: Vec::new(),
+            proxy_programs: Vec::new(),
             supersedes: Vec::new(),
         })
     }

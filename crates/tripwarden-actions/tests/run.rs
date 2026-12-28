@@ -238,6 +238,7 @@ fn full_plan() -> Plan {
         }],
         files: Vec::new(),
         actions: actions().to_vec(),
+        proxy_programs: Vec::new(),
         supersedes: Vec::new(),
     };
     let plan = plan(&finding, &[0, 1, 2, 3, 4], r"C:\Windows").unwrap();
@@ -311,6 +312,7 @@ fn an_empty_plan_does_nothing_and_succeeds() {
         programs: Vec::new(),
         files: Vec::new(),
         actions: Vec::new(),
+        proxy_programs: Vec::new(),
         supersedes: Vec::new(),
     };
     let mut world = World::default();
@@ -331,6 +333,7 @@ fn a_refused_action_means_not_everything_succeeded() {
         programs: Vec::new(),
         files: Vec::new(),
         actions: vec![actions()[0].clone(), Action::EnableDefender],
+        proxy_programs: Vec::new(),
         supersedes: Vec::new(),
     };
     finding.programs.clear();
@@ -808,6 +811,7 @@ fn interrupted_removal(system: &mut Autostarts) -> Vec<Record> {
         programs: Vec::new(),
         files: Vec::new(),
         actions: vec![actions()[2].clone()],
+        proxy_programs: Vec::new(),
         supersedes: Vec::new(),
     };
     let mut history = Vec::new();

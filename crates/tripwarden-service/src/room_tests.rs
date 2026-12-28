@@ -48,6 +48,7 @@ pub(crate) fn finding(id: u64, level: Level) -> Finding {
             unexamined: None,
         }],
         actions,
+        proxy_programs: Vec::new(),
         supersedes: Vec::new(),
     }
 }
