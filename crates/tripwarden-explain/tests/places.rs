@@ -382,6 +382,7 @@ fn closing_or_moving_away_a_proxy_program_warns_that_the_browser_stops() {
         started: Timestamp(1_700_000_000_000),
     };
     let running = |pid, image: &WinPath| Program {
+        command_omitted: 0,
         process: process(pid),
         parent: None,
         image: Some(image.clone()),

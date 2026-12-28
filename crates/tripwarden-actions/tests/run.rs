@@ -228,6 +228,7 @@ fn full_plan() -> Plan {
         level: Level::High,
         clues: Vec::new(),
         programs: vec![Program {
+            command_omitted: 0,
             process: ProcessKey {
                 pid: 100,
                 started: Timestamp(1),

@@ -25,11 +25,12 @@ impl Core {
             let known = saved.finding.programs.iter();
             let whole = known
                 .filter(|known| known.process == program.process)
-                .find_map(|known| known.command_line.as_ref());
-            if let (Some(line), Some(whole)) = (&mut program.command_line, whole)
+                .find_map(|known| Some((known.command_line.as_ref()?, known.command_omitted)));
+            if let (Some(line), Some((whole, omitted))) = (&mut program.command_line, whole)
                 && is_excerpt(line, whole)
             {
                 line.clone_from(whole);
+                program.command_omitted = omitted;
             }
         }
     }
@@ -64,6 +65,7 @@ mod tests {
             programs: lines
                 .iter()
                 .map(|&(pid, line)| Program {
+                    command_omitted: 0,
                     process: process(pid),
                     parent: None,
                     image: None,
@@ -85,16 +87,23 @@ mod tests {
         let mut core = open(dir.path(), at(0));
         let whole = format!("powershell {} -c iex", "a".repeat(1_000));
         let short = format!("powershell {} … {} -c iex", "a".repeat(149), "a".repeat(57));
+        // The whole one was itself too long to keep all of it.
+        let numbered = |mut finding: Finding, omitted: &[u32]| {
+            for (program, &omitted) in finding.programs.iter_mut().zip(omitted) {
+                program.command_omitted = omitted;
+            }
+            finding
+        };
         assert!(tripwarden_rules::is_excerpt(&short, &whole));
         core.accept(
-            finding(&[(10, &whole), (11, "x")], 1),
+            numbered(finding(&[(10, &whole), (11, "x")], 1), &[70, 0]),
             at(1),
             &mut Vec::new(),
         );
         // Another program with the same excerpt was never seen whole, and one line is another.
         let other = "run … now";
         let new = finding(&[(10, &short), (11, other), (12, &short)], 2);
-        core.accept(new, at(2), &mut Vec::new());
+        core.accept(numbered(new, &[864, 5, 794]), at(2), &mut Vec::new());
         let saved = core.archive.finding(1).unwrap().unwrap().finding;
         let lines: Vec<_> = saved
             .programs
@@ -102,6 +111,8 @@ mod tests {
             .map(|program| program.command_line.as_deref().unwrap())
             .collect();
         assert_eq!(lines, [whole.as_str(), other, short.as_str()]);
+        let omitted: Vec<_> = saved.programs.iter().map(|p| p.command_omitted).collect();
+        assert_eq!(omitted, [70, 5, 794]);
         assert_eq!(saved.clues.len(), 2);
     }
 }

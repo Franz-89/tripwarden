@@ -429,17 +429,36 @@ fn what_closed_findings_offered_has_a_limit_of_bytes() {
     );
 }
 
+/// Known malware, found in this content.
+fn bad(path: &str, digest: u8) -> EventKind {
+    let mut known = known_malware(path);
+    if let EventKind::FileAnalysis { analysis } = &mut known {
+        analysis.sha256 = Some(Sha256([digest; 32]));
+    }
+    known
+}
+
 /// The two values, of files behind a link, in a finding that is closed.
 fn closed_behind_a_link(bench: &mut Bench) -> (Finding, Finding) {
     bench.start(WRITER, None, TOOL, "");
     bench.send(behind(FIRST, 1, r"D:\Store\first.exe"));
     bench.send(behind(SECOND, 2, r"D:\Store\second.exe"));
     bench.send(value("first", FIRST, 0, true));
-    let both = bench.send(value("second", SECOND, 0, true)).remove(0);
-    assert_eq!((both.clues.len(), both.actions.len()), (2, 4));
+    bench.send(value("second", SECOND, 0, true));
+    // Behind a link only what is in a file has it put in quarantine.
+    bench.send(bad(FIRST, 1));
+    let both = bench.send(bad(SECOND, 2)).remove(0);
+    assert_eq!((both.clues.len(), both.actions.len()), (4, 4));
     bench.end(WRITER);
     rest(bench, DAY + MINUTE);
-    let part = runs(bench, 10, FIRST);
+    // What its file is, is known since then.
+    let started = EventKind::ProcessStarted {
+        process: key(10),
+        parent: None,
+        image: Some(WinPath::new(FIRST)),
+        command_line: None,
+    };
+    let part = bench.send(started).pop().expect("a finding");
     assert!(part.supersedes.is_empty());
     let EventKind::Autostart { entry, .. } = value("second", SECOND, 0, false) else {
         unreachable!()

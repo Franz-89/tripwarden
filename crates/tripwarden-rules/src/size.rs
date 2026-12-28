@@ -177,6 +177,7 @@ mod tests {
                     change: Some(Change::Present),
                 });
                 let program = Program {
+                    command_omitted: u32::MAX,
                     process,
                     parent: Some(process),
                     image: Some(path.clone()),

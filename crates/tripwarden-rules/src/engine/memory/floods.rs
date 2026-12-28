@@ -1636,6 +1636,47 @@ fn a_line_cut_for_one_finding_is_counted_in_all_that_have_it() {
 }
 
 #[test]
+fn a_cut_line_says_how_many_characters_are_missing() {
+    let pair = " … ";
+    // As it starts, and once memory is short: characters, not bytes, and none of the sign.
+    for (line, at_once, later) in [
+        ("x".repeat(5_000), 5_000 - 1_280 - 512, 5_000 - 160 - 64),
+        ("é".repeat(3_000), 3_000 - 640 - 256, 3_000 - 80 - 32),
+        // Not cut until memory is short.
+        ("x".repeat(2_000), 0, 2_000 - 160 - 64),
+        (format!(" a{}b ", " ".repeat(1_000)), 0, 1_004 - 3),
+        ("t.exe -a".into(), 0, 0),
+        // Spaces are missing too, also when nothing else is.
+        (format!(" a{}b ", " \t".repeat(1_500)), 3_004 - 3, 3_004 - 3),
+        // Whoever starts the program can write the sign: it is a part of the line.
+        (
+            format!("x{pair}{}", "z".repeat(5_000)),
+            5_004 - 1_278 - 512,
+            5_004 - 158 - 64,
+        ),
+        (format!("x{pair}y"), 0, 0),
+        // At the place where the engine would have put it.
+        (
+            format!("{}{pair}{}", "x".repeat(1_280), "z".repeat(512)),
+            0,
+            1_795 - 160 - 64,
+        ),
+    ] {
+        let mut bench = Bench::with(limits());
+        bench.start(1, None, TOOL, &line);
+        let key = super::tests::key(1);
+        let said = |bench: &Bench| bench.engine.program(key, false).command_omitted;
+        let case = &line[..line.floor_char_boundary(20)];
+        assert_eq!(said(&bench), at_once, "{case}");
+        bench.engine.shorten_line(key);
+        assert_eq!(said(&bench), later, "{case}");
+        bench.engine.shorten_line(key);
+        assert_eq!(said(&bench), later, "{case}");
+        bench.counted_right();
+    }
+}
+
+#[test]
 fn a_cut_line_shows_its_beginning_and_its_end() {
     let line = |bench: &Bench, pid: u32| {
         let process = &bench.engine.processes[&super::tests::key(pid)];

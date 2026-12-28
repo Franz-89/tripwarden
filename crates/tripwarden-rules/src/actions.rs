@@ -42,7 +42,7 @@ impl RulesEngine {
                 && signature(facts) != Some(&Signature::Microsoft);
             let unwanted = known || is_unsigned(facts);
             if unwanted {
-                quarantine.extend(self.quarantine(facts));
+                quarantine.extend(self.quarantine(facts, clues));
             }
             let name = program_name(image);
             let critical = |path: &WinPath| {
@@ -72,7 +72,7 @@ impl RulesEngine {
                 Subject::File(path) => {
                     let facts = self.facts_of(path);
                     if is_unsigned(facts) || is_known_malware(clues, &clue.subject) {
-                        quarantine.extend(self.quarantine(facts));
+                        quarantine.extend(self.quarantine(facts, clues));
                     }
                 }
                 Subject::Autostart(entry) => {
@@ -81,7 +81,7 @@ impl RulesEngine {
                     }
                     let facts = entry.target.as_ref().and_then(|path| self.facts_of(path));
                     if is_unsigned(facts) {
-                        quarantine.extend(self.quarantine(facts));
+                        quarantine.extend(self.quarantine(facts, clues));
                     }
                 }
                 Subject::Exclusion { kind, value } => {
@@ -113,8 +113,15 @@ impl RulesEngine {
 
     /// Quarantine of a file, only when its content is known and it cannot be part of Windows,
     /// neither by the path it was seen by nor where it is. It is taken from where it is.
-    fn quarantine(&self, facts: Option<&FileFacts>) -> Option<Action> {
+    ///
+    /// Behind a link, only for what is in the file. Anybody can link a folder of theirs to one of
+    /// somebody else: the place of the link, and the lack of a signature, would have the user
+    /// take away a file that whoever made the link could not touch.
+    fn quarantine(&self, facts: Option<&FileFacts>, clues: &[Clue]) -> Option<Action> {
         let facts = facts?;
+        if facts.real_path.is_some() && !self.is_bad_inside(facts, clues) {
+            return None;
+        }
         let signature = facts.signature.as_ref()?;
         let free = |path: &WinPath| {
             !path.lossy
@@ -130,6 +137,22 @@ impl RulesEngine {
             path: facts.on_disk().clone(),
             sha256: facts.sha256?,
         })
+    }
+
+    /// Whether a clue of the finding is about what is in this file, and something was found in
+    /// this very content: the link may have led to another file then.
+    fn is_bad_inside(&self, facts: &FileFacts, clues: &[Clue]) -> bool {
+        self.was_found_bad(facts)
+            && clues.iter().any(|clue| {
+                matches!(clue.rule, RuleId::KnownMalware | RuleId::YaraMatch)
+                    && match &clue.subject {
+                        Subject::File(path) => *path == facts.path,
+                        Subject::Process(key) => self
+                            .program_file(*key)
+                            .is_some_and(|(image, _)| *image == facts.path),
+                        _ => false,
+                    }
+            })
     }
 
     /// Whether the user asked not to be told about this clue.

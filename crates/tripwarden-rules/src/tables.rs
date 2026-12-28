@@ -143,6 +143,11 @@ pub fn weight(rule: RuleId) -> Weight {
         .map_or(Weight::Weak, |(_, weight)| *weight)
 }
 
+/// The names that Defender gives to the EICAR file, which does no harm: it is there to try whether
+/// an antivirus works. In small letters, and compared whole: a threat could have one inside its
+/// name.
+pub(crate) const TEST_THREATS: &[&str] = &["eicar_test_file", "virus:dos/eicar_test_file"];
+
 pub(crate) const INTERPRETERS: &[&str] = &[
     "cmd",
     "powershell",

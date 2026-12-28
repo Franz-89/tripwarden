@@ -29,6 +29,8 @@ const LONG_NAMES: usize = 700;
 const CLOSED: usize = 256;
 /// Longest command kept when memory is short: of an entry whose clues wait, and of a process.
 const EXCERPT: usize = 256;
+/// What an excerpt has in the place of the middle of a text.
+const CUT: &str = " … ";
 /// A table with fewer places than this is left as it is: it takes some hundred KB at most.
 const SMALL_TABLE: usize = 1_024;
 /// What a record takes beside itself and its texts: the slots of the tables that lead to it.
@@ -149,6 +151,20 @@ fn analysis_bytes(analysis: &FileAnalysis) -> usize {
 }
 
 impl Process {
+    /// Keeps an excerpt of `line`, which is its whole command line or what was left of it, and
+    /// counts what is missing.
+    pub(super) fn cut_line(&mut self, line: &str, most: usize) {
+        let chars =
+            |line: &str, cut| line.chars().count() - if cut { CUT.chars().count() } else { 0 };
+        let (short, cut) = cut(line, most);
+        let missing = chars(line, self.line_cut).saturating_sub(chars(&short, cut));
+        self.line_omitted = u16::try_from(missing)
+            .unwrap_or(u16::MAX)
+            .saturating_add(self.line_omitted);
+        self.line_cut = cut;
+        self.command_line = Some(short);
+    }
+
     /// When it started, or ended if it did.
     fn last_seen(&self) -> i64 {
         if self.alive { self.at } else { self.ended }
@@ -213,6 +229,11 @@ impl Autostart {
 /// The beginning and the end of a long command. Spaces are counted once: many of them would push
 /// what the command does out of both.
 pub(super) fn excerpt(command: &str, most: usize) -> String {
+    cut(command, most).0
+}
+
+/// The same, and whether it has [`CUT`] in the place of something.
+fn cut(command: &str, most: usize) -> (String, bool) {
     let command = command.trim();
     // Most lines have single spaces and nothing else to look at: they are not copied for this,
     // which counts where thousands of them start in a minute.
@@ -237,19 +258,19 @@ pub(super) fn excerpt(command: &str, most: usize) -> String {
     ends(&words, most)
 }
 
-fn ends(text: &str, most: usize) -> String {
+fn ends(text: &str, most: usize) -> (String, bool) {
     if text.len() <= most {
-        return text.to_owned();
+        return (text.to_owned(), false);
     }
     let head = text.floor_char_boundary(most * 5 / 8);
     let tail = text.ceil_char_boundary(text.len() - most / 4);
-    format!("{} … {}", &text[..head], &text[tail..])
+    (format!("{}{CUT}{}", &text[..head], &text[tail..]), true)
 }
 
 /// Whether a command line may be what the engine leaves of another when memory is short. Only
 /// the other tells: whoever starts a program can write a line like this.
 pub fn may_be_excerpt(line: &str) -> bool {
-    line.len() <= EXCERPT && line.contains(" … ")
+    line.len() <= EXCERPT && line.contains(CUT)
 }
 
 /// Whether a command line is what the engine leaves of this other when memory is short, with a
@@ -734,15 +755,16 @@ impl RulesEngine {
     /// ends with the sign of it, and is not long.
     fn shorten_line(&mut self, key: ProcessKey) -> bool {
         let before = self.process_bytes(key);
-        let Some(command) = self
-            .processes
-            .get_mut(&key)
-            .and_then(|process| process.command_line.as_mut())
-            .filter(|command| command.len() > EXCERPT)
+        let Some(process) = self.processes.get_mut(&key) else {
+            return false;
+        };
+        let Some(line) = process
+            .command_line
+            .take_if(|command| command.len() > EXCERPT)
         else {
             return false;
         };
-        *command = excerpt(command, EXCERPT);
+        process.cut_line(&line, EXCERPT);
         self.count_process(key, before);
         true
     }

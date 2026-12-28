@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{BuildHasher, Hash, Hasher, RandomState};
+use std::num::NonZeroU64;
 
 mod chains;
 mod closed;
@@ -26,7 +27,7 @@ use crate::definitions::{
 };
 use crate::places::hosts_site;
 use crate::size;
-use crate::tables::{ENCODED_FROM_TRUSTED, weight};
+use crate::tables::{ENCODED_FROM_TRUSTED, TEST_THREATS, weight};
 
 const MINUTE: i64 = 60_000;
 const DAY: i64 = 24 * 60 * MINUTE;
@@ -159,6 +160,11 @@ struct Process {
     only_encoded: bool,
     /// One of its script blocks downloads and runs.
     script_runs: bool,
+    /// `command_line` has the sign of what was cut, which is no part of the line.
+    line_cut: bool,
+    /// Characters of the whole line that `command_line` does not have. Windows has no line of
+    /// more than 32,767, so this is enough, and it takes no more memory in the record.
+    line_omitted: u16,
 }
 
 impl Process {
@@ -178,6 +184,8 @@ impl Process {
             watched: Vec::new(),
             only_encoded: false,
             script_runs: false,
+            line_cut: false,
+            line_omitted: 0,
         }
     }
 
@@ -224,6 +232,9 @@ struct FileRecord {
     /// Time of the last facts: they describe every process started before it.
     read_at: i64,
     analysis: Option<FileAnalysis>,
+    /// The content that something bad was last found in, as a digest. It outlives the analysis:
+    /// a file that cannot be read any more is not a better one.
+    bad: Option<NonZeroU64>,
     used: i64,
 }
 
@@ -703,13 +714,10 @@ impl RulesEngine {
         process.at = at;
         process.parent = parent;
         process.image = image.cloned();
-        process.command_line = command_line.map(|line| {
-            if line.len() > MAX_COMMAND {
-                memory::excerpt(line, MAX_COMMAND)
-            } else {
-                line.to_owned()
-            }
-        });
+        match command_line {
+            Some(line) if line.len() > MAX_COMMAND => process.cut_line(line, MAX_COMMAND),
+            line => process.command_line = line.map(str::to_owned),
+        }
         process.facts = cached;
         process.only_encoded = encoded;
         process.alive = newest && !process.end_seen;
@@ -811,6 +819,9 @@ impl RulesEngine {
         }
         let mut entry = Entry::new(RuleId::RecurringDetection, last, Subject::Defender);
         entry.clue.detail = Some(threat);
+        if TEST_THREATS.contains(&name.as_str()) {
+            entry.clue.weight = Weight::Weak;
+        }
         self.raise_for_setting(Setting::Threat(name), Change::Added, entry);
     }
 
@@ -1027,10 +1038,14 @@ impl RulesEngine {
 
     fn file_analysis(&mut self, at: i64, analysis: &FileAnalysis) {
         let path = &analysis.path;
+        let found = analysis.sha256.and_then(|content| self.content(&content));
         let record = self.files.entry(path.clone()).or_default();
         let before = record.counted(path);
         record.used = self.stamp;
         record.analysis = Some(analysis.clone());
+        if !analysis_clues(analysis).is_empty() {
+            record.bad = found.or(record.bad);
+        }
         let after = record.counted(path);
         self.memory.files.change(before, after);
 
@@ -2432,6 +2447,7 @@ impl RulesEngine {
     fn program(&self, key: ProcessKey, suspected: bool) -> Program {
         let process = self.processes.get(&key);
         Program {
+            command_omitted: process.map_or(0, |process| process.line_omitted.into()),
             process: key,
             parent: process.and_then(|process| process.parent),
             image: process.and_then(|process| process.image.clone()),
@@ -2513,6 +2529,17 @@ impl RulesEngine {
 
     pub(crate) fn facts_of(&self, path: &WinPath) -> Option<&FileFacts> {
         self.files.get(path)?.facts.as_ref()
+    }
+
+    /// Whether the last bad result about this path was about this content.
+    pub(crate) fn was_found_bad(&self, facts: &FileFacts) -> bool {
+        let content = facts.sha256.and_then(|content| self.content(&content));
+        let found = self.files.get(&facts.path).and_then(|record| record.bad);
+        content.is_some() && content == found
+    }
+
+    fn content(&self, sha256: &tripwarden_core::Sha256) -> Option<NonZeroU64> {
+        NonZeroU64::new(self.keys.hash_one(sha256))
     }
 
     pub(crate) fn parent_of(&self, key: ProcessKey) -> Option<ProcessKey> {

@@ -169,6 +169,15 @@ write. It ends with 7 when some list it asked for was cut and nothing else tells
 In `show --json`, the `facts` of a file have a `real_path` when a folder on the way is a link to
 another: it is where the file is. The path of a `quarantine` action is that one.
 
+### Long command lines
+
+A command line over 2,048 bytes is kept as its beginning and its end, with ` … ` between them and
+spaces counted once; a shorter one can be cut to 256 when memory is short. In `show --json` each
+program has `command_omitted`, the characters of the whole line that are not in `command_line`:
+`0` when it is all there, `null` when the line is not known. The text says it on a line under the
+command. Look at the number and not at the ` … `: whoever starts a program can write that too.
+Findings saved by versions that did not count them have `0`.
+
 ## Personal data
 
 The output holds paths, command lines and names from your PC. The technical part of a finding
