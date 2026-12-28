@@ -211,16 +211,28 @@ impl Core {
         if self.archive.is_unsaved(id) {
             return Err(ErrorCode::StorageFull);
         }
-        // Nothing is told or forgotten before it is written: if it cannot be, the finding stays
-        // as it is, also in memory, from which it is saved again.
-        self.archive
-            .set_state(id, State::Dismissed, now)
-            .and_then(|_| self.archive.sync())
-            .map_err(|error| code(&error))?;
-        self.note_state(id, State::Dismissed, now, out);
+        self.close_finding(id, State::Dismissed, now, out)?;
         if let Some(files) = self.moved_away().get(&id) {
             self.findings.forget_files(&stored.finding, files);
         }
+        Ok(())
+    }
+
+    /// Closes a finding the user has decided about. Nothing is told or forgotten before it is
+    /// on the disk: if it cannot be, the finding stays as it is, also in memory, from which it is
+    /// saved again.
+    pub(crate) fn close_finding(
+        &mut self,
+        id: u64,
+        state: State,
+        now: Timestamp,
+        out: &mut Vec<Output>,
+    ) -> Result<(), ErrorCode> {
+        self.archive
+            .set_state(id, state, now)
+            .and_then(|_| self.archive.sync())
+            .map_err(|error| code(&error))?;
+        self.note_state(id, state, now, out);
         Ok(())
     }
 

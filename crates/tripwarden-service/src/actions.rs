@@ -185,9 +185,7 @@ impl Core {
         }
         if finding.actions.is_empty() {
             // Nothing can be done about it: the user has seen it, and closes it.
-            self.set_state(id, State::Resolved, now, out)
-                .and_then(|()| self.archive.sync())
-                .map_err(|error| code(&error))?;
+            self.close_finding(id, State::Resolved, now, out)?;
             return Ok(Response::Done);
         }
 

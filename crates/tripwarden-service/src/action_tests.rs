@@ -625,6 +625,26 @@ fn a_finding_without_actions_is_closed_by_asking_for_none() {
 }
 
 #[test]
+fn a_finding_without_actions_stays_open_when_closing_it_does_not_reach_the_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    allow(&mut core);
+    core.accept(made_up(Vec::new()), at(1), &mut Vec::new());
+    core.archive.fault.sync = true;
+    let mut pc = Pc::default();
+    let (response, outputs) = run_some(&mut core, &mut pc, at(2), 1, Vec::new());
+    assert_eq!(response, Response::Error(ErrorCode::Internal));
+    assert_eq!(news(&outputs).len(), 0);
+    assert_eq!(core.findings.state(1), Some(tripwarden_store::State::Open));
+
+    core.archive.fault.sync = false;
+    repair(&mut core, &mut 60);
+    let (response, _) = run_some(&mut core, &mut pc, at(200), 1, Vec::new());
+    assert_eq!(response, Response::Done);
+    assert_eq!(state(&mut core, 1), State::Resolved);
+}
+
+#[test]
 fn a_full_store_of_open_findings_does_not_stop_the_actions_that_empty_it() {
     let dir = tempfile::tempdir().unwrap();
     let (mut core, mut pc) = infected(dir.path());
