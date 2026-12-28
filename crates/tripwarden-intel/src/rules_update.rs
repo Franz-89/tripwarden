@@ -6,9 +6,10 @@
 //! would take it for the malware it describes.
 //!
 //! At most one attempt a day is made. Its time is recorded in the folder before the download, so
-//! that neither a crash nor a failing network leads to a loop. The exception is a compiler of
-//! another version, which may be unable to read what the old one wrote: it gets one attempt at
-//! once.
+//! that neither a crash nor a failing network leads to a loop. There are two exceptions. After a
+//! download that brought no data the next attempt is an hour later: the network may only not have
+//! been up yet. A compiler of another version, which may be unable to read what the old one wrote,
+//! gets one attempt at once.
 
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -33,7 +34,8 @@ pub const RULES_URL: &str =
 const MAX_PACKAGE_BYTES: u64 = 32 << 20;
 /// Fewer rules than this is not the published set.
 const MIN_RULES: u64 = 1000;
-const DAY: i64 = 86_400_000;
+const HOUR: i64 = 3_600_000;
+const DAY: i64 = 24 * HOUR;
 /// File holding the time of the next permitted attempt and the compiler of the last one, and the
 /// name it is written under first.
 const SCHEDULE: &str = "yara-update.txt";
@@ -212,7 +214,16 @@ impl RulesUpdater {
         self.schedule(now.0.saturating_add(DAY), version)?;
         remove_leftovers(&self.folder, manifest.as_ref().map(|m| m.file.as_str()))?;
 
-        let zip = fetch(source)?;
+        let zip = match fetch(source) {
+            Ok(zip) => zip,
+            Err((error, received)) => {
+                if received == 0 {
+                    // If this cannot be written, the time recorded before the download remains.
+                    let _ = self.schedule(now.0.saturating_add(HOUR), version);
+                }
+                return Err(error);
+            }
+        };
         let package = digest(&zip);
         if let Some(current) = &manifest
             && current.package == package
@@ -291,22 +302,21 @@ fn digest(bytes: &[u8]) -> Sha256 {
     Sha256(Hasher::digest(bytes).into())
 }
 
-/// The package, held in memory.
-fn fetch(source: &mut dyn Fetch) -> Result<Vec<u8>, RulesError> {
+/// The package, held in memory. With an error comes how many bytes had arrived.
+fn fetch(source: &mut dyn Fetch) -> Result<Vec<u8>, (RulesError, u64)> {
     let mut sink = Sink::new(Vec::new(), MAX_PACKAGE_BYTES);
     let answer = source.fetch(RULES_URL, &mut sink);
-    // What the sink saw is more reliable than what the caller made of it.
-    if sink.too_large {
-        return Err(RulesError::TooLarge);
-    }
-    match answer {
-        Ok(()) => Ok(sink.out),
-        Err(DownloadError::Rejected) => Err(RulesError::Refused),
-        Err(DownloadError::RateLimited { .. }) => Err(RulesError::RateLimited),
-        Err(DownloadError::Status(status)) => Err(RulesError::Status(status)),
-        Err(DownloadError::Network(kind)) => Err(RulesError::Network(kind)),
-        Err(DownloadError::Write(error)) => Err(RulesError::Io(error)),
-    }
+    let error = match answer {
+        // What the sink saw is more reliable than what the caller made of it.
+        _ if sink.too_large => RulesError::TooLarge,
+        Ok(()) => return Ok(sink.out),
+        Err(DownloadError::Rejected) => RulesError::Refused,
+        Err(DownloadError::RateLimited { .. }) => RulesError::RateLimited,
+        Err(DownloadError::Status(status)) => RulesError::Status(status),
+        Err(DownloadError::Network(kind)) => RulesError::Network(kind),
+        Err(DownloadError::Write(error)) => RulesError::Io(error),
+    };
+    Err((error, sink.received))
 }
 
 /// Makes sure that the compiled file exists and holds something, puts it on disk for good, and

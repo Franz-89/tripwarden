@@ -280,28 +280,28 @@ fn a_missing_folder_holds_no_rules_and_is_created() {
 }
 
 #[test]
-fn attempts_once_a_day_across_restarts_whatever_happened() {
-    let attempts: [(Vec<u8>, Result<(), DownloadError>); 3] = [
-        (package(1000), Ok(())),
-        (
-            Vec::new(),
-            Err(DownloadError::Network(io::ErrorKind::NotConnected)),
-        ),
-        (b"not a zip".to_vec(), Ok(())),
+fn waits_a_day_after_data_and_an_hour_without_across_restarts() {
+    let cut = || Err(DownloadError::Network(io::ErrorKind::NotConnected));
+    let attempts: [(Vec<u8>, Result<(), DownloadError>, i64); 4] = [
+        (package(1000), Ok(()), DAY),
+        // The network may only not be up yet.
+        (Vec::new(), cut(), HOUR),
+        (package(1000), cut(), DAY),
+        (b"not a zip".to_vec(), Ok(()), DAY),
     ];
-    for answer in attempts {
+    for (body, end, wait) in attempts {
         let folder = Folder::new();
         let mut site = Site::new(&folder);
-        site.answers.push_back(answer);
+        site.answers.push_back((body, end));
         let _ = run(&folder, START, &mut site, &mut Compiler::new());
-        for now in [START, START + HOUR, START + DAY - 1] {
+        for now in [START, START + HOUR - 1, START + wait - 1] {
             let result = run(&folder, now, &mut Site::new(&folder), &mut Compiler::new());
             assert!(
-                matches!(result, Ok(RulesUpdate::NotDue { next }) if next.0 == START + DAY),
+                matches!(result, Ok(RulesUpdate::NotDue { next }) if next.0 == START + wait),
                 "{result:?}"
             );
         }
-        let _ = serve(&folder, START + DAY, package(1000));
+        let _ = serve(&folder, START + wait, package(1000));
     }
 }
 
