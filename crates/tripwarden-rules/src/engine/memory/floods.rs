@@ -1057,9 +1057,12 @@ fn real_runs(bench: &mut Bench) -> Finding {
     second_stage_of(bench, 700)
 }
 
+/// Whether a finding goes on from an earlier one: it is the same, or takes its place, or leaves
+/// it where it is because only that one can still undo the value.
 fn joins(finding: &Finding, first: &Finding) -> bool {
     let rules: Vec<RuleId> = finding.clues.iter().map(|clue| clue.rule).collect();
-    (finding.id == first.id || finding.supersedes.contains(&first.id))
+    let left = undoes_the_value(finding).is_empty() && !undoes_the_value(first).is_empty();
+    (finding.id == first.id || finding.supersedes.contains(&first.id) != left)
         && rules.contains(&RuleId::AutostartHiddenInterpreter)
         && rules.contains(&RuleId::SuspiciousPowershell)
 }
@@ -1122,6 +1125,14 @@ fn waiting_real(bench: &mut Bench, chars: usize) -> Finding {
     first
 }
 
+/// Cuts the commands of the entries that wait, as when memory is short.
+fn cut_waiting(bench: &mut Bench) {
+    let keys: Vec<AutostartKey> = bench.engine.autostarts.keys().copied().collect();
+    for key in keys {
+        bench.engine.shorten_waiting(key);
+    }
+}
+
 fn command_of(bench: &Bench, name: &str) -> String {
     let mut entries = bench.engine.autostarts.values().map(|known| &known.entry);
     let entry = entries.find(|entry| entry.name == name);
@@ -1144,6 +1155,8 @@ fn a_waiting_entry_keeps_an_excerpt_that_no_action_carries() {
     let first = waiting_real(&mut bench, 7_000);
     let whole = undoes_the_value(&first);
     assert_eq!(whole.len(), 1);
+    assert_eq!(command_of(&bench, "real"), whole[0], "there is room");
+    cut_waiting(&mut bench);
     let excerpt = command_of(&bench, "real");
     assert!(excerpt.len() < 300, "{}", excerpt.len());
     assert!(excerpt.starts_with("powershell -w hidden -c C:"));
@@ -1152,6 +1165,8 @@ fn a_waiting_entry_keeps_an_excerpt_that_no_action_carries() {
     let finding = real_runs(&mut bench);
     assert!(joins(&finding, &first));
     assert!(undoes_the_value(&finding).is_empty());
+    // The first one still undoes it, and stays.
+    assert!(finding.supersedes.is_empty());
     // Listed again it is whole again, in the same finding, and can be undone.
     let mut again = hidden_real(7_000, &[]);
     if let EventKind::Autostart { change, .. } = &mut again {
@@ -1161,6 +1176,7 @@ fn a_waiting_entry_keeps_an_excerpt_that_no_action_carries() {
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].id, finding.id);
     assert_eq!(undoes_the_value(&found[0]), whole);
+    assert_eq!(found[0].supersedes, [first.id]);
     assert_eq!(command_of(&bench, "real"), whole[0]);
     assert_eq!(
         found[0].clues.len(),
@@ -1183,6 +1199,7 @@ fn a_short_command_waits_whole_and_can_be_undone() {
 fn a_value_that_says_what_the_excerpt_shows_is_another_one() {
     let mut bench = Bench::with(limits());
     waiting_real(&mut bench, 7_000);
+    cut_waiting(&mut bench);
     let finding = real_runs(&mut bench);
     // Whoever knows how a command is cut writes exactly that.
     let forged = command_of(&bench, "real");
@@ -1200,6 +1217,7 @@ fn a_value_that_says_what_the_excerpt_shows_is_another_one() {
 fn a_value_with_another_command_is_not_the_one_that_waited() {
     let mut bench = Bench::with(limits());
     waiting_real(&mut bench, 7_000);
+    cut_waiting(&mut bench);
     let finding = real_runs(&mut bench);
     let found = bench.send(hidden_real(6_999, &[])).remove(0);
     let hidden = |finding: &Finding| {
@@ -1346,6 +1364,7 @@ fn as_many_entries_can_wait_as_the_limit_of_number_says() {
     bench.at += 25 * 60 * MINUTE;
     bench.start(600, None, TOOL, "");
     bench.start(601, None, TOOL, "");
+    cut_waiting(&mut bench);
     let waiting = bench.engine.autostarts.values().next().expect("it waits");
     assert_eq!((waiting.names(), waiting.dormant.len()), (LONG_NAMES, 1));
     let limit = Limits::default().autostarts;
@@ -1399,4 +1418,58 @@ fn every_clue_of_a_long_entry_waits() {
             bench.counted_right();
         }
     }
+}
+
+#[test]
+fn a_long_command_waits_whole_while_there_is_room() {
+    let mut bench = Bench::with(limits());
+    let first = waiting_real(&mut bench, 7_000);
+    let finding = real_runs(&mut bench);
+    assert_eq!(undoes_the_value(&finding), undoes_the_value(&first));
+    assert_eq!(finding.supersedes, [first.id]);
+    bench.counted_right();
+}
+
+#[test]
+fn commands_are_cut_only_when_what_crowds_the_table_is_not_enough() {
+    let mut bench = Bench::with(limits());
+    waiting_real(&mut bench, 7_000);
+    let whole = command_of(&bench, "real");
+    // Long values without a clue, whose file is known: they leave instead.
+    known_values(&mut bench, 0, 60, 9_000);
+    assert_eq!(command_of(&bench, "real"), whole);
+    bench.counted_right();
+    // Others with a clue, that wait as it does: the lowest level is cut first, then the oldest,
+    // and only as many as needed.
+    let mut low = value("low", 7_000, SUSPECT);
+    if let EventKind::Autostart { entry, .. } = &mut low {
+        entry.command.insert_str(0, SUSPECT);
+    }
+    bench.send(facts(SUSPECT));
+    for index in 0..25 {
+        bench.send(hidden_value(1_000 + index, 7_000));
+    }
+    bench.send(low);
+    bench.at += 25 * 60 * MINUTE;
+    bench.start(610, None, TOOL, "");
+    bench.start(611, None, TOOL, "");
+    assert!(bench.engine.groups.is_empty());
+    let cut = |bench: &Bench, name: &str| command_of(bench, name).len() < 300;
+    assert!(cut(&bench, "low"));
+    assert!(cut(&bench, "real"));
+    assert!(!cut(&bench, "decoy1024"));
+    assert_eq!(
+        bench
+            .engine
+            .autostarts
+            .values()
+            .filter(|known| known.dormant.is_empty())
+            .count(),
+        0
+    );
+    assert_eq!(bench.engine.autostarts.len(), 27);
+    let limit = limits().autostarts.bytes;
+    let held = bench.engine.memory.autostarts.bytes;
+    assert!(held <= limit && held > limit / 2, "{held}");
+    bench.counted_right();
 }

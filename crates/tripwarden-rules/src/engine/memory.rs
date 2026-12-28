@@ -25,8 +25,10 @@ const MB: usize = 1 << 20;
 const LONG_TEXT: usize = 4_096;
 /// Most names of a waiting entry, for it to be an ordinary one. With this, all those that the
 /// limit of number lets wait are within that of bytes.
-const LONG_NAMES: usize = 1_000;
-/// Longest command that an entry keeps while its clues wait.
+const LONG_NAMES: usize = 700;
+/// What is remembered of the finding that the clues of an entry were in, for an ordinary one.
+const CLOSED: usize = 256;
+/// Longest command that an entry keeps while its clues wait, when memory is short.
 const EXCERPT: usize = 256;
 /// What the command line of a process is cut to when memory is short.
 const SHORT_COMMAND_CHARS: usize = 256;
@@ -196,11 +198,11 @@ impl Autostart {
             + self.entry.command.len()
             + self.suspects.len() * size_of::<ProcessKey>()
             + self.dormant.len() * size_of::<Waiting>()
+            + if self.dormant.is_empty() { 0 } else { CLOSED }
     }
 
     /// Leaves only an excerpt of a long command, with the digest that recognises it: the rules
-    /// judged the whole one. So the number of the entries that wait has a limit, and not the
-    /// length that whoever writes them chooses.
+    /// judged the whole one.
     pub(super) fn keep_excerpt(&mut self) {
         if self.cut.is_none() && self.entry.command.len() > EXCERPT {
             self.cut = Some(command_digest(&self.entry.command));
@@ -376,6 +378,7 @@ impl RulesEngine {
         give_back(&mut self.threats);
         give_back(&mut self.member_files);
         give_back(&mut self.file_groups);
+        give_back(&mut self.closed);
         for processes in self.by_image.values_mut() {
             if processes.capacity() > SMALL_TABLE && processes.len() < processes.capacity() / 4 {
                 processes.shrink_to(2 * processes.len());
@@ -556,13 +559,49 @@ impl RulesEngine {
     /// Forgets autostart entries without an open finding. The clues of one that is forgotten do
     /// not join those of its program any more, and the entry counts as new when it is listed
     /// again. Until its file is known, no rule has said all it can: it was perhaps just written.
+    ///
+    /// When it is the bytes that are too many, first go the entries that crowd the table without
+    /// a clue. Then the long commands of those that wait are cut, which loses the action until
+    /// they are listed again, but not the entry: so what decides is the number of the entries
+    /// that wait, and not the length that whoever writes them chooses.
     pub(super) fn shed_autostarts(&mut self) {
+        // All the limit is for these: what the entries of open findings take is within the limit
+        // of the findings, and a flood of those would leave little room to wait.
         let limit = self.limits.autostarts;
-        let mut loose: Vec<Loose<&AutostartKey>> = self
+        let mut loose = self.loose_autostarts();
+        let mut bytes: usize = loose.iter().map(|entry| entry.bytes).sum();
+        if bytes > limit.bytes {
+            let least = limit.bytes - limit.bytes / 8;
+            loose.sort_unstable_by_key(|entry| (entry.awaited, entry.worth, entry.seen));
+            let mut gone = Vec::new();
+            for entry in &loose {
+                if bytes <= least {
+                    break;
+                }
+                if !entry.awaited && entry.worth <= CROWDING {
+                    bytes -= entry.bytes;
+                    gone.push(entry.key);
+                }
+            }
+            self.forget_autostarts(&gone);
+            for entry in &loose {
+                if bytes <= least {
+                    break;
+                }
+                bytes -= self.shorten_waiting(entry.key);
+            }
+            loose = self.loose_autostarts();
+        }
+        self.forget_autostarts(&leaving(loose, limit));
+        self.memory.autostarts.looked(limit.bytes);
+    }
+
+    fn loose_autostarts(&self) -> Vec<Loose<AutostartKey>> {
+        let mut loose: Vec<Loose<AutostartKey>> = self
             .autostarts
             .iter()
             .filter(|(_, known)| !self.is_held(&known.slot))
-            .map(|(key, known)| {
+            .map(|(&key, known)| {
                 let target = known.entry.target.as_ref();
                 let unread = target.is_some_and(|target| self.facts_of(target).is_none());
                 let there = known.slot.change != Some(Change::Removed);
@@ -589,13 +628,20 @@ impl RulesEngine {
                 }
             })
             .collect();
-        // All the limit is for these: what the entries of open findings take is within the limit
-        // of the findings, and a flood of those would leave little room to wait.
-        crowd(&mut loose, limit);
-        let gone = leaving(loose, limit);
-        let gone: Vec<AutostartKey> = gone.into_iter().copied().collect();
-        self.forget_autostarts(&gone);
-        self.memory.autostarts.looked(limit.bytes);
+        crowd(&mut loose, self.limits.autostarts);
+        loose
+    }
+
+    /// Cuts the command of an entry that waits, if it is long; returns the bytes it frees.
+    pub(super) fn shorten_waiting(&mut self, key: AutostartKey) -> usize {
+        let before = self.autostart_bytes(&key);
+        let known = self.autostarts.get_mut(&key);
+        let Some(known) = known.filter(|known| !known.dormant.is_empty()) else {
+            return 0;
+        };
+        known.keep_excerpt();
+        self.count_autostart(&key, before);
+        before - self.autostart_bytes(&key)
     }
 
     /// Forgets settings without an open finding. All they are kept for is not to be reported
@@ -764,4 +810,4 @@ fn is_long(command: &str) -> bool {
 #[cfg(test)]
 mod floods;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

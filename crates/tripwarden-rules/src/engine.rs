@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
+mod closed;
 mod configured;
 mod memory;
 
@@ -118,6 +119,10 @@ pub struct RulesEngine {
     groups: BTreeMap<u64, Group>,
     /// The finding that each one that joined another went to, while that is open.
     became: HashMap<u64, u64>,
+    /// What can be done from the closed findings that another may follow.
+    closed: HashMap<u64, closed::Closed>,
+    /// Those that offer less since the last sweep, because something was undone.
+    withdrawn: BTreeSet<u64>,
     /// For each program file, the findings with processes running it and how many.
     member_files: HashMap<WinPath, BTreeMap<u64, u32>>,
     /// Findings whose clues concern a file that no known process runs.
@@ -419,6 +424,9 @@ impl Entry {
 struct Group {
     entries: Vec<Entry>,
     supersedes: BTreeSet<u64>,
+    /// Closed findings that this one goes on from, and will supersede when it offers all that
+    /// can still be done from them.
+    follows: BTreeSet<u64>,
     /// Processes of the clues, with the number of clues that name each.
     members: BTreeMap<ProcessKey, u32>,
     files: Vec<WinPath>,
@@ -570,6 +578,8 @@ impl RulesEngine {
             memory: memory::Memory::default(),
             groups: BTreeMap::new(),
             became: HashMap::new(),
+            closed: HashMap::new(),
+            withdrawn: BTreeSet::new(),
             member_files: HashMap::new(),
             file_groups: HashMap::new(),
             dirty: BTreeSet::new(),
@@ -812,6 +822,7 @@ impl RulesEngine {
                 known.dormant = Vec::new();
                 self.count_autostart(&key, before);
                 self.dirty.extend(self.finding_of_entry(&key));
+                self.withdraw(&Home::Autostart(key));
             }
             return;
         }
@@ -1330,6 +1341,7 @@ impl RulesEngine {
 
     fn setting_removed(&mut self, setting: &Setting) {
         let now = self.stamp;
+        self.withdraw(&Home::Setting(setting.clone()));
         if let Some(slot) = self.settings.get_mut(setting) {
             slot.change = Some(Change::Removed);
             slot.seen = now;
@@ -1343,9 +1355,7 @@ impl RulesEngine {
 
     fn raise_replacing(&mut self, entry: Entry, home: Option<u64>, expired: Option<u64>) {
         let id = self.raise(entry, home);
-        if let (Some(expired), Some(group)) = (expired, self.groups.get_mut(&id)) {
-            group.supersedes.insert(expired);
-        }
+        self.follow(id, expired);
     }
 
     /// Adds a clue to the finding it belongs to, or to a new one, and returns the id.
@@ -2114,6 +2124,7 @@ impl RulesEngine {
             group.touched = group.touched.max(old.touched);
             group.level = group.level.max(old.level);
             group.supersedes.extend(old.supersedes);
+            group.follows.extend(old.follows);
             if old.reported.is_some() {
                 group.supersedes.insert(gone);
             }
@@ -2137,9 +2148,7 @@ impl RulesEngine {
         for waiting in clues {
             self.add_entry(id, waiting.about(autostart.clone()));
         }
-        if let Some(group) = self.groups.get_mut(&id) {
-            group.supersedes.extend(expired);
-        }
+        self.follow(id, expired);
     }
 
     fn relink_groups_of(&mut self, key: ProcessKey) {
@@ -2170,6 +2179,12 @@ impl RulesEngine {
             if length > MAX_FINDING_BYTES {
                 self.cut(id, finding.level);
                 finding = self.finding(id).unwrap_or(finding);
+                length = size::finding(&finding);
+            }
+            let superseded = self.now_superseded(id, &finding);
+            if !superseded.is_empty() {
+                finding.supersedes.extend(superseded);
+                finding.supersedes.sort_unstable();
                 length = size::finding(&finding);
             }
             self.count_finding(id, length);
@@ -2511,6 +2526,8 @@ impl RulesEngine {
             self.threats.remove(&name);
         }
 
+        self.review_closed();
+
         if now.saturating_sub(self.gave_back) >= GIVE_BACK_INTERVAL {
             self.gave_back = now;
             self.give_back();
@@ -2567,6 +2584,7 @@ impl RulesEngine {
     /// finding is known to the caller before it can close, however full the table is.
     fn close_group(&mut self, id: u64) {
         debug_assert!(!self.dirty.contains(&id), "finding {id} was not returned");
+        self.remember_closed(id);
         let Some(group) = self.groups.remove(&id) else {
             return;
         };
@@ -2577,7 +2595,6 @@ impl RulesEngine {
         for &member in group.members.keys() {
             self.release(id, member);
         }
-        let mut waiting = Vec::new();
         for entry in group.entries {
             if let Subject::Autostart(target) = &entry.clue.subject {
                 let keeps = self.keeps(target);
@@ -2591,7 +2608,6 @@ impl RulesEngine {
                             known.dormant.push(Waiting::new(&entry));
                         }
                         self.count_autostart(&key, before);
-                        waiting.push(key);
                     }
                 }
             } else if let Some(slot) =
@@ -2600,14 +2616,6 @@ impl RulesEngine {
                 slot.group = None;
                 slot.expired = Some(id);
             }
-        }
-        // Only now: the other clues about the same entry recognise it by the whole command.
-        for key in waiting {
-            let before = self.autostart_bytes(&key);
-            if let Some(known) = self.autostarts.get_mut(&key) {
-                known.keep_excerpt();
-            }
-            self.count_autostart(&key, before);
         }
     }
 }

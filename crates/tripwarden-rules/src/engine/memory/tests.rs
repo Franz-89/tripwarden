@@ -9,24 +9,24 @@ use crate::Config;
 
 const T0: i64 = 1_700_000_000_000;
 
-pub(super) struct Bench {
-    pub(super) engine: RulesEngine,
-    pub(super) at: i64,
+pub(in crate::engine) struct Bench {
+    pub(in crate::engine) engine: RulesEngine,
+    pub(in crate::engine) at: i64,
 }
 
 impl Bench {
-    pub(super) fn new() -> Self {
+    pub(in crate::engine) fn new() -> Self {
         Self::with(Limits::default())
     }
 
-    pub(super) fn with(limits: Limits) -> Self {
+    pub(in crate::engine) fn with(limits: Limits) -> Self {
         Self {
             engine: RulesEngine::with_limits(Config::default(), limits),
             at: T0,
         }
     }
 
-    pub(super) fn send(&mut self, kind: EventKind) -> Vec<Finding> {
+    pub(in crate::engine) fn send(&mut self, kind: EventKind) -> Vec<Finding> {
         self.at += 1;
         let next = self.engine.next_id;
         let found = self.engine.observe(&Event {
@@ -44,7 +44,13 @@ impl Bench {
         found
     }
 
-    pub(super) fn start(&mut self, pid: u32, parent: Option<u32>, image: &str, command: &str) {
+    pub(in crate::engine) fn start(
+        &mut self,
+        pid: u32,
+        parent: Option<u32>,
+        image: &str,
+        command: &str,
+    ) {
         self.send(EventKind::ProcessStarted {
             process: key(pid),
             parent: parent.map(key),
@@ -53,17 +59,17 @@ impl Bench {
         });
     }
 
-    pub(super) fn end(&mut self, pid: u32) {
+    pub(in crate::engine) fn end(&mut self, pid: u32) {
         self.send(EventKind::ProcessEnded { process: key(pid) });
     }
 
-    pub(super) fn command(&self, pid: u32) -> Option<usize> {
+    pub(in crate::engine) fn command(&self, pid: u32) -> Option<usize> {
         let process = self.engine.processes.get(&key(pid))?;
         Some(process.command_line.as_ref().map_or(0, String::len))
     }
 
     /// Whether what each table is counted to take is what its records take.
-    pub(super) fn counted_right(&self) {
+    pub(in crate::engine) fn counted_right(&self) {
         let engine = &self.engine;
         let processes: usize = engine.processes.values().map(Process::size).sum();
         assert_eq!(engine.memory.processes.bytes, processes, "processes");
@@ -82,14 +88,14 @@ impl Bench {
     }
 }
 
-pub(super) fn key(pid: u32) -> ProcessKey {
+pub(in crate::engine) fn key(pid: u32) -> ProcessKey {
     ProcessKey {
         pid,
         started: Timestamp(T0),
     }
 }
 
-pub(super) fn facts(path: &str) -> EventKind {
+pub(in crate::engine) fn facts(path: &str) -> EventKind {
     EventKind::FileFacts {
         facts: FileFacts {
             path: WinPath::new(path),
@@ -102,7 +108,7 @@ pub(super) fn facts(path: &str) -> EventKind {
     }
 }
 
-pub(super) fn autostart(name: u32, change: Change, command: String) -> EventKind {
+pub(in crate::engine) fn autostart(name: u32, change: Change, command: String) -> EventKind {
     EventKind::Autostart {
         change,
         entry: AutostartEntry {
@@ -116,7 +122,7 @@ pub(super) fn autostart(name: u32, change: Change, command: String) -> EventKind
     }
 }
 
-pub(super) fn known_malware(path: &str) -> EventKind {
+pub(in crate::engine) fn known_malware(path: &str) -> EventKind {
     EventKind::FileAnalysis {
         analysis: FileAnalysis {
             path: WinPath::new(path),
@@ -130,7 +136,7 @@ pub(super) fn known_malware(path: &str) -> EventKind {
     }
 }
 
-pub(super) fn exclusion(value: String) -> EventKind {
+pub(in crate::engine) fn exclusion(value: String) -> EventKind {
     EventKind::DefenderExclusion {
         change: Change::Added,
         kind: ExclusionKind::Path,
@@ -139,8 +145,8 @@ pub(super) fn exclusion(value: String) -> EventKind {
     }
 }
 
-pub(super) const TOOL: &str = r"C:\Tools\t.exe";
-pub(super) const SUSPECT: &str = r"C:\Users\u\AppData\Local\Temp\a\s.exe";
+pub(in crate::engine) const TOOL: &str = r"C:\Tools\t.exe";
+pub(in crate::engine) const SUSPECT: &str = r"C:\Users\u\AppData\Local\Temp\a\s.exe";
 
 fn line() -> String {
     "x".repeat(2_048)

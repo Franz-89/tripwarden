@@ -1,0 +1,254 @@
+//! A finding takes the place of a closed one only when nothing that can be done is lost.
+
+use tripwarden_core::{
+    AutostartEntry, AutostartKind, EventKind, Finding, RuleId, Signature, Unexamined,
+};
+
+use super::super::memory::tests::{Bench, TOOL, facts, key, known_malware};
+use super::*;
+
+const MINUTE: i64 = 60_000;
+const DAY: i64 = 24 * 60 * MINUTE;
+const FIRST: &str = r"C:\Users\u\AppData\Roaming\Net\first.exe";
+const SECOND: &str = r"C:\Users\u\AppData\Roaming\Net\second.exe";
+/// The program that writes the values, which nothing is known against.
+const WRITER: u32 = 1;
+
+fn value(name: &str, target: &str, chars: usize, writer: bool) -> EventKind {
+    EventKind::Autostart {
+        change: Change::Added,
+        entry: AutostartEntry {
+            kind: AutostartKind::RunKey,
+            location: r"HKCU\Run".into(),
+            name: name.into(),
+            command: format!("{target} {}", "a".repeat(chars)),
+            target: Some(WinPath::new(target)),
+        },
+        suspects: writer.then(|| key(WRITER)).into_iter().collect(),
+    }
+}
+
+fn content(path: &str, content: u8) -> EventKind {
+    let mut read = facts(path);
+    if let EventKind::FileFacts { facts } = &mut read {
+        facts.sha256 = Some(Sha256([content; 32]));
+    }
+    read
+}
+
+/// Two values of files of their own in one finding, because the same program wrote both.
+fn two_values(bench: &mut Bench, chars: usize) -> Finding {
+    bench.start(WRITER, None, TOOL, "");
+    bench.send(content(FIRST, 1));
+    bench.send(content(SECOND, 2));
+    bench.send(value("first", FIRST, chars, true));
+    let both = bench.send(value("second", SECOND, 0, true)).remove(0);
+    assert_eq!((both.clues.len(), both.actions.len()), (2, 4));
+    both
+}
+
+fn rest(bench: &mut Bench, time: i64) {
+    bench.at += time;
+    // Two events: a pause is believed when the second confirms it.
+    bench.start(900, None, TOOL, "");
+    bench.start(901, None, TOOL, "");
+}
+
+/// A program gets a clue of its own.
+fn runs(bench: &mut Bench, pid: u32, image: &str) -> Finding {
+    bench.start(pid, None, image, "");
+    let mut known = known_malware(image);
+    if let EventKind::FileAnalysis { analysis } = &mut known {
+        analysis.sha256 = None;
+    }
+    bench.send(known).pop().expect("a finding")
+}
+
+#[test]
+fn a_finding_about_a_part_leaves_the_first_where_it_is() {
+    let mut bench = Bench::new();
+    let both = two_values(&mut bench, 0);
+    bench.end(WRITER);
+    rest(&mut bench, DAY + MINUTE);
+    let part = runs(&mut bench, 10, FIRST);
+    assert!(part.supersedes.is_empty(), "the second value would be lost");
+    // The same program started both: now all is offered here.
+    bench.start(11, Some(10), SECOND, "");
+    let all = bench.send(known_malware(SECOND)).pop().expect("a finding");
+    assert_eq!((all.id, all.supersedes), (part.id, vec![both.id]));
+    assert!(bench.engine.closed.is_empty());
+}
+
+#[test]
+fn a_finding_takes_the_place_when_the_rest_cannot_be_done_any_more() {
+    // The second value is removed, and its file is another by now.
+    let mut bench = Bench::new();
+    let both = two_values(&mut bench, 0);
+    bench.end(WRITER);
+    rest(&mut bench, DAY + MINUTE);
+    let part = runs(&mut bench, 10, FIRST);
+    bench.send(content(SECOND, 3));
+    let EventKind::Autostart { entry, .. } = value("second", SECOND, 0, false) else {
+        unreachable!()
+    };
+    let removed = EventKind::Autostart {
+        change: Change::Removed,
+        entry,
+        suspects: Vec::new(),
+    };
+    assert!(bench.send(removed).is_empty());
+    bench.at += 31_000;
+    let found = bench.send(EventKind::ProcessEnded { process: key(900) });
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        (found[0].id, &found[0].supersedes),
+        (part.id, &vec![both.id])
+    );
+}
+
+#[test]
+fn a_program_that_still_runs_keeps_the_finding_that_can_end_it() {
+    let mut bench = Bench::new();
+    bench.start(WRITER, None, TOOL, "");
+    bench.send(content(FIRST, 1));
+    let shell = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
+    bench.start(5, Some(WRITER), shell, "powershell -w hidden -c x");
+    let first = bench.send(value("first", FIRST, 0, true)).remove(0);
+    assert_eq!((first.clues.len(), first.actions.len()), (2, 3));
+    bench.end(WRITER);
+    rest(&mut bench, DAY + MINUTE);
+    let second = runs(&mut bench, 10, FIRST);
+    assert!(second.supersedes.is_empty());
+    bench.end(5);
+    bench.at += 31_000;
+    let found = bench.send(EventKind::ProcessEnded { process: key(900) });
+    let found: Vec<_> = found
+        .iter()
+        .map(|found| (found.id, found.supersedes.clone()))
+        .collect();
+    assert_eq!(found, [(second.id, vec![first.id])]);
+}
+
+#[test]
+fn one_value_cut_and_one_whole_are_both_needed() {
+    let mut bench = Bench::new();
+    // Both start the same file.
+    bench.send(content(FIRST, 1));
+    bench.send(value("first", FIRST, 7_000, false));
+    let both = bench.send(value("second", FIRST, 0, false)).remove(0);
+    assert_eq!(both.clues.len(), 2);
+    rest(&mut bench, DAY + MINUTE);
+    let keys: Vec<AutostartKey> = bench.engine.autostarts.keys().copied().collect();
+    for key in keys {
+        bench.engine.shorten_waiting(key);
+    }
+    let part = runs(&mut bench, 10, FIRST);
+    assert_eq!(part.clues.len(), 3);
+    assert!(part.supersedes.is_empty());
+    let mut again = value("first", FIRST, 7_000, false);
+    if let EventKind::Autostart { change, .. } = &mut again {
+        *change = Change::Present;
+    }
+    let all = bench.send(again).remove(0);
+    assert_eq!((all.id, all.supersedes), (part.id, vec![both.id]));
+}
+
+#[test]
+fn a_finding_that_follows_one_that_followed_takes_the_place_of_both() {
+    let mut bench = Bench::new();
+    let both = two_values(&mut bench, 0);
+    bench.end(WRITER);
+    rest(&mut bench, DAY + MINUTE);
+    let second = runs(&mut bench, 10, FIRST);
+    bench.end(10);
+    rest(&mut bench, DAY + MINUTE);
+    let third = runs(&mut bench, 20, FIRST);
+    // The one in the middle offered no more than this one.
+    assert_eq!(third.supersedes, [second.id]);
+    bench.start(21, Some(20), SECOND, "");
+    let all = bench.send(known_malware(SECOND)).pop().expect("a finding");
+    assert_eq!(
+        (all.id, all.supersedes),
+        (third.id, vec![both.id, second.id])
+    );
+}
+
+#[test]
+fn a_clue_that_does_not_hold_any_more_keeps_nothing_open() {
+    let mut bench = Bench::new();
+    let mut held = content(FIRST, 1);
+    if let EventKind::FileFacts { facts } = &mut held {
+        facts.signature = None;
+        facts.sha256 = None;
+        facts.unexamined = Some(Unexamined::Held);
+    }
+    bench.send(held);
+    let mut hidden = value("first", FIRST, 0, false);
+    if let EventKind::Autostart { entry, .. } = &mut hidden {
+        entry.command = format!("powershell -w hidden -c {FIRST}");
+    }
+    // Two clues, so that it is worth an action.
+    bench
+        .engine
+        .config
+        .ignored
+        .push(tripwarden_core::IgnoreEntry {
+            rule: RuleId::AutostartHiddenInterpreter,
+            scope: tripwarden_core::IgnoreScope::Folder(WinPath::new(r"C:\None")),
+        });
+    let first = bench.send(hidden).remove(0);
+    assert!(!first.actions.is_empty());
+    // The strong clue is dropped by hand: only the one that will be disproved waits.
+    let group = bench.engine.groups.get_mut(&first.id).expect("open");
+    group
+        .entries
+        .retain(|entry| entry.clue.rule == RuleId::UnexaminedProgram);
+    group.level = Some(tripwarden_core::Level::High);
+    rest(&mut bench, DAY + MINUTE);
+    assert!(bench.engine.closed.contains_key(&first.id));
+    let mut signed = content(FIRST, 1);
+    if let EventKind::FileFacts { facts } = &mut signed {
+        facts.signature = Some(Signature::Trusted {
+            signer: "Example".into(),
+        });
+    }
+    bench.send(signed);
+    let found = runs(&mut bench, 10, FIRST);
+    assert!(
+        !found
+            .actions
+            .iter()
+            .any(|action| matches!(action, Action::RemoveAutostart(_)))
+    );
+    assert_eq!(found.supersedes, [first.id]);
+}
+
+#[test]
+fn a_finding_that_offers_more_than_is_remembered_stays() {
+    let mut bench = Bench::new();
+    let long = format!(r"C:\Users\u\AppData\Roaming\{}\l.exe", "l".repeat(MAX_PATH));
+    bench.send(content(&long, 1));
+    bench.send(value("first", &long, 0, false));
+    rest(&mut bench, DAY + MINUTE);
+    assert!(runs(&mut bench, 10, &long).supersedes.is_empty());
+}
+
+#[test]
+fn closed_findings_are_forgotten_with_what_leads_to_them() {
+    let mut bench = Bench::new();
+    bench.send(content(FIRST, 1));
+    bench.send(value("first", FIRST, 0, false));
+    rest(&mut bench, DAY + MINUTE);
+    assert_eq!(bench.engine.closed.len(), 1);
+    let EventKind::Autostart { entry, .. } = value("first", FIRST, 0, false) else {
+        unreachable!()
+    };
+    bench.send(EventKind::Autostart {
+        change: Change::Removed,
+        entry,
+        suspects: Vec::new(),
+    });
+    bench.at += 31_000;
+    bench.end(900);
+    assert!(bench.engine.closed.is_empty());
+}
