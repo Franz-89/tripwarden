@@ -429,3 +429,72 @@ fn what_was_listed_before_an_error_is_told_and_counts() {
         assert!(findings(&out).contains(&(5, 1)), "{out}");
     }
 }
+
+fn high(id: u64) -> FindingSummary {
+    summary(id, Level::High, State::Open)
+}
+
+/// The news of this many high findings, numbered from 1.
+fn highs(count: u64) -> Vec<Told> {
+    (1..=count).map(|id| told(high(id))).collect()
+}
+
+/// Longer than a window of lines: each of these takes a millisecond to read.
+fn a_while() -> impl Iterator<Item = Told> {
+    (0..11_000).map(|_| Ok(None))
+}
+
+#[test]
+fn high_findings_over_the_limit_of_lines_are_told_when_there_is_room() {
+    let fake = watching(&[], highs(120));
+    let (out, _) = ran("watch --json --for 60", &fake);
+    let wanted: Vec<(u64, u64)> = (1..=120).map(|id| (id, 1)).collect();
+    assert_eq!(findings(&out), wanted);
+    assert!(!out.contains("left_out"), "{out}");
+}
+
+#[test]
+fn a_high_finding_that_waits_is_told_once_as_it_was_last() {
+    let mut news = highs(50);
+    let mut ended = newer(high(51), 3);
+    ended.state = State::Resolved;
+    news.extend([told(high(51)), told(newer(high(51), 2)), told(ended)]);
+    // Told again as it was: nothing new.
+    news.extend([told(newer(high(52), 2)), told(newer(high(52), 2))]);
+    news.extend(a_while());
+    let fake = watching(&[], news);
+    let (out, _) = ran("watch --json --for 60", &fake);
+    let late: Vec<(u64, u64)> = findings(&out).into_iter().filter(|f| f.0 > 50).collect();
+    assert_eq!(late, [(51, 3), (52, 2)]);
+}
+
+#[test]
+fn a_high_finding_that_waits_goes_before_lesser_ones() {
+    let lesser = || told(summary(90, Level::Info, State::Open));
+    // In the next window, and in the list after a connection that was lost.
+    let mut news = highs(51);
+    news.extend(a_while());
+    news.push(lesser());
+    let fake = watching(&[], news);
+    let (out, _) = ran("watch --json --for 60", &fake);
+    let ids: Vec<u64> = findings(&out).iter().map(|f| f.0).collect();
+    assert_eq!(ids[50..], [51, 90], "{out}");
+}
+
+#[test]
+fn a_high_finding_that_still_waits_is_told_at_the_end() {
+    for line in ["watch --json --for 3", "watch --json --for 60"] {
+        let mut news = highs(60);
+        // The command ends by itself, or because trying again cannot help.
+        if line.ends_with("60") {
+            news.push(Ok(Some(News::Closing(ClosingReason::TooMuchNews))));
+        }
+        let fake = watching(&[], news);
+        if line.ends_with("60") {
+            let version = LinkError::VersionMismatch { ours: 8, theirs: 9 };
+            fake.0.borrow_mut().connections = [Ok(()), Err(version)].into();
+        }
+        let (out, _) = ran(line, &fake);
+        assert_eq!(findings(&out).len(), 60, "{line}: {out}");
+    }
+}

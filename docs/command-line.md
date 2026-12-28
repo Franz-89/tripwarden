@@ -144,6 +144,10 @@ someone else under way.
 | `connection_lost`, `reconnected` | the service went away; the wait grows from 1 to 30 seconds |
 | `left_out` | how many updates of each level were not written because too many came at once |
 
+At most 50 lines of each level are written every 10 seconds. A high finding over that number is
+not left out: it is written as soon as there is room, once, as it was last heard of, before what
+comes after; also when the command ends.
+
 `watch` needs the service when it starts (else 4). Ending while the connection is lost also gives
 4: what happened meanwhile is not known. Without `--json` it writes the same lines as `findings`.
 When standard output is closed, or cannot be written, it ends at the next line it tries to
