@@ -64,7 +64,9 @@ pub struct ProxySetting {
 /// A line of the `hosts` file, which decides the address of a name before any server is asked.
 ///
 /// The file can be very long: only the lines that `tripwarden_rules::hosts_entry_matters` accepts
-/// are worth sending, one event for each name on them.
+/// are worth sending, one event for each name on them. All of those are sent: a limit on their
+/// number would let many decoys hide the next one, so it is the size of the file read that the
+/// collector limits.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct HostsEntry {
     pub address: String,

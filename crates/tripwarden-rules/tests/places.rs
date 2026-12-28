@@ -775,3 +775,46 @@ fn a_shortcut_is_judged_whole_then_followed_and_ignored_as_one_item() {
     assert!(send(&mut bench, &first, Change::Added).is_empty());
     assert_eq!(send(&mut bench, &second, Change::Added).len(), 1);
 }
+
+/// Between two starts of the collector, a change arrives as one more addition.
+#[test]
+fn another_content_added_where_one_was_added_takes_its_place() {
+    let other = r"C:\Users\u\AppData\Roaming\net\other.exe";
+    let cases = [
+        (
+            installed(
+                extension(Browser::Chrome, ExtensionSource::Policy, None),
+                Change::Added,
+                Some(false),
+            ),
+            installed(
+                extension(Browser::Chrome, ExtensionSource::Policy, Some(CHROME_STORE)),
+                Change::Added,
+                Some(false),
+            ),
+        ),
+        (
+            set(local(), Change::Added),
+            set(
+                proxy(ProxyKind::Server, "127.0.0.1:8080", Some(other)),
+                Change::Added,
+            ),
+        ),
+        (
+            saved(shortcut(CHROME, "http://a.invalid"), Change::Added),
+            saved(shortcut(CHROME, "--no-sandbox"), Change::Added),
+        ),
+    ];
+    for (first, second) in cases {
+        let mut bench = Bench::new();
+        bench.send(unsigned(TOOL));
+        bench.send(unsigned(other));
+        let shown = bench.send(first);
+        let changed = bench.send(second.clone());
+        assert_eq!(changed.len(), 1, "{second:?}");
+        assert_eq!(changed[0].id, shown[0].id);
+        assert_eq!(changed[0].clues.len(), 1);
+        assert_ne!(changed[0].clues[0].subject, shown[0].clues[0].subject);
+        assert!(bench.send(second).is_empty());
+    }
+}
