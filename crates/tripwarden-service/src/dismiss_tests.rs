@@ -783,3 +783,40 @@ fn a_file_quarantined_behind_a_link_is_news_when_it_is_back() {
         assert_eq!(seen, (State::Open, true), "restarted {restarted}");
     }
 }
+
+#[test]
+fn a_finding_that_was_closed_is_not_said_to_be_replaced() {
+    for (state, stays) in [
+        (State::Open, false),
+        (State::SetAside, false),
+        (State::Resolved, true),
+        (State::Ignored, true),
+        (State::Dismissed, true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = open(dir.path(), at(0));
+        accept(&mut core, about_a_file(1, 1, Some(1)), 1);
+        core.set_state(1, state, at(2), &mut Vec::new()).unwrap();
+        let mut second = about_a_file(2, 3, Some(2));
+        second.supersedes = vec![1];
+        let mut outputs = Vec::new();
+        core.accept(second.clone(), at(3), &mut outputs);
+        let expected = if stays { state } else { State::Superseded };
+        assert_eq!(state_of(&core, 1), expected);
+        // Nobody is told that it changed when it did not.
+        let told = news(&outputs)
+            .iter()
+            .filter(|summary| summary.id == 1)
+            .count();
+        assert_eq!(told, usize::from(!stays), "{state:?}");
+        // The new one is news of its own, and says which it follows.
+        assert_eq!(state_of(&core, 2), State::Open);
+        assert_eq!(finding(&core, 2).1.supersedes, [1]);
+        // Said again later, and read from the disk.
+        second.level = Level::Review;
+        core.accept(second, at(4), &mut Vec::new());
+        assert_eq!(state_of(&core, 1), expected, "{state:?}");
+        drop(core);
+        assert!(ids_in(dir.path(), expected).contains(&1), "{state:?}");
+    }
+}

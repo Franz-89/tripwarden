@@ -135,8 +135,21 @@ fn superseded_reopened_and_ignored_findings() {
     assert_eq!(state_of(&store, 3), Some(State::Ignored));
     store.save_finding(&finding(3), NOW).unwrap();
     assert_eq!(state_of(&store, 3), Some(State::Open));
+    // What was closed stays as it was closed; what lost its place for lack of room does not.
+    let closed = [State::Resolved, State::Ignored, State::Dismissed];
+    for (id, state) in (10..).zip(closed.into_iter().chain([State::SetAside])) {
+        store.save_finding(&finding(id), NOW).unwrap();
+        store.set_state(id, state, NOW).unwrap();
+    }
+    let mut merged = finding(20);
+    merged.supersedes = vec![10, 11, 12, 13];
+    store.save_finding(&merged, NOW).unwrap();
     drop(store);
-    assert_eq!(state_of(&open(dir.path(), NOW), 1), Some(State::Superseded));
+    let store = open(dir.path(), NOW);
+    assert_eq!(state_of(&store, 1), Some(State::Superseded));
+    let states = [10, 11, 12, 13].map(|id| state_of(&store, id).unwrap());
+    assert_eq!(states[..3], closed);
+    assert_eq!(states[3], State::Superseded);
 }
 
 #[test]

@@ -97,7 +97,7 @@ impl Store {
 
     /// Saves a new finding or the new content of a known one, and returns its revision. It is
     /// open again unless the user ignored it and it still proposes nothing. The findings it
-    /// supersedes are marked as such.
+    /// supersedes are marked as such, except those that were closed.
     pub fn save_finding(&mut self, finding: &Finding, now: Timestamp) -> Result<u64, Error> {
         self.save(finding, None, now)
     }
@@ -119,7 +119,9 @@ impl Store {
         let mut seen = BTreeSet::from([finding.id]);
         for &id in &finding.supersedes {
             let known = self.index.findings.get(&id);
-            if seen.insert(id) && known.is_some_and(|known| known.state != State::Superseded) {
+            let stands =
+                known.is_some_and(|known| matches!(known.state, State::Open | State::SetAside));
+            if seen.insert(id) && stands {
                 revision = after(revision)?;
                 superseded.push((id, revision));
             }

@@ -828,10 +828,12 @@ fn undoing_does_not_reopen_a_finding_that_became_part_of_another() {
     other.id = 2;
     other.supersedes = vec![1];
     core.accept(other, at(11), &mut Vec::new());
-    assert_eq!(state(&mut core, 1), State::Superseded);
+    assert_eq!(state(&mut core, 1), State::Resolved);
     let (response, _) = undo(&mut core, &mut pc, run, vec![1]);
     assert_eq!(undone(response), [(1, None)]);
-    assert_eq!(state(&mut core, 1), State::Superseded);
+    // The other one speaks for it.
+    assert_eq!(state(&mut core, 1), State::Resolved);
+    assert_eq!(state(&mut core, 2), State::Open);
 }
 
 // --- History and quarantine ---------------------------------------------------------------------

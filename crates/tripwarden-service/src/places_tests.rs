@@ -500,7 +500,8 @@ fn what_was_added_and_dismissed_is_not_told_again_days_later() {
     outputs.extend(core.tick(at(later + 6_100)));
     assert_eq!(notified(&outputs), []);
     assert!(core.findings.in_state(State::Open).is_empty());
-    assert_eq!(core.findings.in_state(State::Dismissed).len(), 1);
+    // The first one, and the one that follows it.
+    assert_eq!(core.findings.in_state(State::Dismissed).len(), 2);
 }
 
 #[test]

@@ -716,12 +716,13 @@ impl Core {
         self.tell_of(id, out);
     }
 
-    /// `id` is now part of another finding, which was saved saying so.
+    /// `id` is now part of another finding, which was saved saying so. One that is closed stays
+    /// as it was closed: that is what was done about it.
     fn supersede(&mut self, id: u64, out: &mut Vec<Output>) {
         let Some(known) = self.findings.known.get_mut(&id) else {
             return;
         };
-        if known.state == State::Superseded {
+        if is_closed(known.state) {
             return;
         }
         known.state = State::Superseded;
