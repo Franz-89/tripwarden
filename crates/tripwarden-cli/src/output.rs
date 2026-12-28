@@ -6,8 +6,6 @@ use serde::Serialize;
 use tripwarden_core as core;
 use tripwarden_protocol as protocol;
 
-use crate::time::rfc3339;
-
 #[derive(Serialize)]
 pub(crate) struct Time {
     /// `null` for a time that has no date.
@@ -17,7 +15,7 @@ pub(crate) struct Time {
 
 pub(crate) fn time(at: core::Timestamp) -> Time {
     Time {
-        utc: rfc3339(at),
+        utc: at.rfc3339(),
         ms: at.0,
     }
 }

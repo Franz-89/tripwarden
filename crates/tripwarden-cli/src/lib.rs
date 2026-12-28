@@ -29,7 +29,7 @@ mod output;
 mod paths;
 mod run;
 mod scan;
-mod time;
+mod text;
 mod tree;
 mod watch;
 
@@ -40,4 +40,5 @@ pub use exit::{Exit, Failure, check_exit};
 pub use help::write_help;
 pub use link::{Clock, Link, LinkError, SystemClock};
 pub use run::{Around, FORMAT, run, write_usage_error};
+pub use text::finding_line;
 pub use tree::{Entries, Entry, NodeKind, StdTree, Tree};

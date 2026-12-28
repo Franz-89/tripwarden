@@ -21,7 +21,7 @@ use crate::exit::{Exit, Failure};
 use crate::link::{Link, LinkError};
 use crate::output;
 use crate::run::{Around, Writer, done, listed, unexpected};
-use crate::time::rfc3339;
+use crate::text::finding_line;
 
 /// How long it waits for news before it looks around.
 const NEWS_WAIT: Duration = Duration::from_millis(100);
@@ -351,20 +351,7 @@ impl Watcher<'_, '_> {
         }
         self.told.remember(&finding);
         self.found |= ends && self.options.until_finding;
-        let rules: Vec<String> = finding
-            .rules
-            .iter()
-            .map(|rule| format!("{rule:?}"))
-            .collect();
-        // As `findings` writes it.
-        let line = format!(
-            "{}\t{:?}\t{:?}\t{}\t{}",
-            finding.id,
-            finding.level,
-            finding.state,
-            date(finding.last_at),
-            rules.join(", ")
-        );
+        let line = finding_line(&finding);
         let finding = output::summary(finding);
         self.say(Event::Finding { finding }, line);
         true
@@ -450,14 +437,6 @@ impl Watcher<'_, '_> {
             self.out.bytes(Ok(format!("{line}\n").into_bytes()));
         }
     }
-}
-
-/// The time as the other commands write it.
-fn date(at: Timestamp) -> String {
-    rfc3339(at).map_or_else(
-        || "unknown time".to_owned(),
-        |text| format!("{} {} UTC", &text[..10], &text[11..19]),
-    )
 }
 
 #[cfg(test)]
