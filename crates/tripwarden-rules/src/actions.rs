@@ -31,10 +31,7 @@ impl RulesEngine {
             let Some(image) = &program.image else {
                 continue;
             };
-            let facts = program
-                .facts
-                .as_ref()
-                .map(|facts| self.last_read(facts, clues));
+            let facts = program.facts.as_ref();
             let real = facts.and_then(|facts| facts.real_path.as_deref());
             if self.separates(program.process)
                 || real.is_some_and(|real| self.config.separators.contains(real))
@@ -151,6 +148,13 @@ impl RulesEngine {
         before
             .filter(|before| self.is_bad_inside(before, clues))
             .unwrap_or(facts)
+    }
+
+    pub(crate) fn show_last_read(&self, facts: &mut FileFacts, clues: &[Clue]) {
+        let shown = self.last_read(facts, clues);
+        if shown != facts {
+            *facts = shown.clone();
+        }
     }
 
     /// Whether a clue of the finding is about what is in this file, and something was found in

@@ -2444,6 +2444,14 @@ impl RulesEngine {
             let now = level(&clues);
             group.level.unwrap_or(now).max(now)
         };
+        // What the actions go by is what the user is shown, and what they are checked against
+        // before they are done.
+        for facts in programs
+            .iter_mut()
+            .filter_map(|program| program.facts.as_mut())
+        {
+            self.show_last_read(facts, &clues);
+        }
         let actions = if silent {
             Vec::new()
         } else {
@@ -2451,7 +2459,10 @@ impl RulesEngine {
         };
         // Only now: these are named for the reader, and no action is about them.
         self.add_powershell_starters(&entries, &mut programs);
-        let files = self.idle_files(&entries, &programs);
+        let mut files = self.idle_files(&entries, &programs);
+        for facts in &mut files {
+            self.show_last_read(facts, &clues);
+        }
         let mut finding = Finding {
             id,
             level,
