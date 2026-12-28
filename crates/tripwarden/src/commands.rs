@@ -544,9 +544,7 @@ fn write_clue(
         Subject::Proxy(found) => proxy(found),
         Subject::Hosts(line) => vec![hosts(line)],
         Subject::Shortcut(found) => shortcut(found),
-        Subject::HostsUnread(reason) => {
-            vec![format!("about: the hosts file, not read: {reason:?}")]
-        }
+        Subject::HostsUnread(_) => vec!["about: the hosts file, not read".to_owned()],
         Subject::Tripwarden => vec!["about: Tripwarden itself".to_owned()],
     };
     write_lines(&about, out)?;
@@ -1237,6 +1235,10 @@ fn scope(finding: &Finding, clue: &Clue, folder: bool) -> Option<IgnoreScope> {
                 value: value.clone(),
             });
         }
+        Subject::Extension(found) if !folder => return Some(IgnoreScope::Extension(found.clone())),
+        Subject::Proxy(found) if !folder => return Some(IgnoreScope::Proxy(found.clone())),
+        Subject::Hosts(line) if !folder => return Some(IgnoreScope::Hosts(line.clone())),
+        Subject::Shortcut(found) if !folder => return Some(IgnoreScope::Shortcut(found.clone())),
         _ => {}
     }
     let (file, sha256) = responsible_file(finding, clue)?;
@@ -2049,6 +2051,76 @@ mod tests {
         let mut service = fake([view(7, Vec::new())]);
         let (result, _) = ran_with(&mut service, &["ignore", "3", "2"], "yes\n", true);
         assert!(result.unwrap_err().contains("no clue 2"));
+    }
+
+    #[test]
+    fn a_setting_of_a_browser_or_of_the_network_can_be_ignored_but_has_no_folder() {
+        let shortcut = BrowserShortcut {
+            scope: UserScope::Machine,
+            path: WinPath::new(r"C:\Users\Public\Desktop\Chrome.lnk"),
+            target: WinPath::new(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+            arguments: "--no-sandbox".into(),
+        };
+        let proxy = ProxySetting {
+            scope: UserScope::User("S-1-5-21-1-2-3-1001".into()),
+            kind: ProxyKind::Server,
+            value: "127.0.0.1:8080".into(),
+            local_program: Some(WinPath::new(r"C:\Users\user\net\proxy.exe")),
+        };
+        let extension = BrowserExtension {
+            scope: UserScope::Machine,
+            browser: tripwarden_core::Browser::Edge,
+            id: "abcdefghijklmnop".into(),
+            source: tripwarden_core::ExtensionSource::Policy,
+            update_url: None,
+        };
+        let line = HostsEntry {
+            host: "update.example".into(),
+            address: "0.0.0.0".into(),
+        };
+        let cases = [
+            (
+                RuleId::BrowserShortcut,
+                Subject::Shortcut(shortcut.clone()),
+                IgnoreScope::Shortcut(shortcut),
+            ),
+            (
+                RuleId::UnsignedProxy,
+                Subject::Proxy(proxy.clone()),
+                IgnoreScope::Proxy(proxy),
+            ),
+            (
+                RuleId::OutsideExtension,
+                Subject::Extension(extension.clone()),
+                IgnoreScope::Extension(extension),
+            ),
+            (
+                RuleId::HostsRedirect,
+                Subject::Hosts(line.clone()),
+                IgnoreScope::Hosts(line),
+            ),
+        ];
+        for (rule, subject, expected) in cases {
+            let clue = Clue {
+                rule,
+                weight: Weight::Medium,
+                at: Timestamp(0),
+                subject,
+                detail: None,
+                change: None,
+            };
+            let finding = Finding {
+                id: 3,
+                level: Level::Review,
+                clues: vec![clue.clone()],
+                programs: Vec::new(),
+                files: Vec::new(),
+                actions: Vec::new(),
+                supersedes: Vec::new(),
+            };
+            assert_eq!(scope(&finding, &clue, false), Some(expected));
+            assert_eq!(scope(&finding, &clue, true), None);
+        }
     }
 
     #[test]

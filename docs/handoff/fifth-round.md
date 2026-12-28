@@ -72,33 +72,30 @@ Per ognuno: evento "aggiunto", "cambiato", "rimosso" e "già presente", soggetto
 
 ## S. Correzioni a N e R
 
-N (richiesta 31), O (30) e R (32) sono unite in `initial-development`. La revisione, fatta leggendo il codice, ha trovato questo. Riproduci ogni difetto con un test prima di correggerlo; se uno non è vero, scrivi perché.
-
-Da correggere:
-
-- **Opzioni dei collegamenti nascoste con le virgolette.** `tokens()` non legge gli argomenti come Windows: `--x=\" --load-extension=C:\evil` e `' --load-extension=C:\evil` non danno nulla. Per i collegamenti serve la divisione di Windows (barra rovesciata e virgolette, nessun apice singolo), poi togliere gli spazi ai lati di ogni argomento.
-- **Mettere in quarantena il programma di un proxy lascia il PC senza web:** l'impostazione resta e punta a una porta chiusa. Finché non c'è un'azione annullabile che toglie il proxy, il testo dell'azione deve dirlo.
-- **Manca l'utente** nei quattro tipi nuovi. Proxy, estensioni e collegamenti sono per utente e il servizio li legge tutti: due utenti con `127.0.0.1:8080` serviti da programmi diversi condividono la chiave, e la rimozione dell'uno cancella l'altro. Serve l'ambito (tutto il PC, oppure un utente con il suo identificativo) nei tipi e nelle chiavi. Il primo agente aspetta questo prima di scrivere la lettura da Windows.
-- **Argomenti confrontati dopo il taglio a 2.048 caratteri:** un'opzione aggiunta oltre il taglio non cambia nulla ed è coperta da ciò che era ignorato. Va confrontata anche un'impronta del testo intero.
-- Un collegamento o un'estensione che torna innocuo con "aggiunto" deve valere come rimosso.
-- Un file `hosts` troppo grande o illeggibile deve potersi dire: altrimenti basta gonfiarlo.
-- Le segnalazioni di R devono potersi ignorare anche nel servizio (`ignore.rs`), e le righe `hosts` dello stesso tipo stare in una segnalazione sola.
-- `show` deve scrivere il programma del proxy e quello del collegamento.
-
-Minori:
-
-- Opzioni pericolose da valutare: `ssl-key-log-file`, `allow-running-insecure-content`, `marionette` per Firefox.
-- "Notificato" si scrive quando la notifica è emessa, non quando qualcuno la riceve: da decidere insieme all'interfaccia, per ora solo un appunto nella richiesta.
+Fatte con la richiesta 36, unita. "Notificato" si scrive ancora quando la notifica è emessa, non quando qualcuno la riceve: si decide insieme all'interfaccia.
 
 ## T. Correzioni a P e Q
 
-Le richieste 33, 34 e 35 sono unite. Il primo agente ha già corretto lì due cose: un controllo chiesto con privilegi di amministratore non si ferma senza, e `tripwarden check` dice come è finito il controllo anche se il servizio si arresta. Il lavoro fuori dal filo del motore, in `tripwarden` e `tripwarden-win`, lo sta facendo il primo agente, insieme a `Execute` che parte ancora dopo che le azioni sono state spente (`actions.rs`): non toccare quei punti.
+Il lavoro fuori dal filo del motore è fatto anche su Windows: `Core::stop` dice al motore che il servizio si arresta, e dopo che le azioni sono state spente non parte nessun passo.
 
 - Se durante un'azione la segnalazione viene unita a una nuova, `may_begin` e `end_run` guardano ancora il numero vecchio: seguire `supersedes`.
 - Un annullamento perso o scaduto può avere rimesso il file al suo posto: la segnalazione deve riaprirsi anche quando l'esito è sconosciuto.
 - `StopCheck` senza numero può fermare il controllo successivo: aggiungerlo, facoltativo.
 - Un controllo non ha una durata massima, e ora solo l'autore o un amministratore lo ferma: oltre un limite deve finire come `Incomplete`.
 - `analyses_waiting` non conta i file rimasti fuori dalla coda: contarli o dire che è un minimo.
+
+## U. Correzioni alla richiesta 36
+
+Trovate leggendo il codice: riproduci ognuna con un test prima di correggerla.
+
+- **Il valore del proxy cambia senza `removed`** (`configured.rs`, `Proxy`). Un `added` con un valore nuovo lascia vivo quello vecchio, e se poi il valore vecchio torna non si dice nulla. Per ogni utente e tipo c'è un solo proxy: `added` toglie gli altri con lo stesso ambito e tipo.
+- **L'avviso sul browser senza rete manca** quando l'indizio del proxy non è nella segnalazione che propone l'azione: proxy ignorato, segnalazione vecchia, o programma con firma valida riconosciuto come malware. Vale anche per `RemoveAutostart` di quel programma, dal riavvio. Il motore conosce i proxy in uso: deve dirlo lui, nell'azione o nella segnalazione, così testi e comandi lo leggono dallo stesso posto.
+- **Posto nella tabella dei proxy:** con 64 in attesa si butta il più vecchio, di chiunque sia. Togliere a chi ne ha di più, e confrontare gli identificativi senza maiuscole come altrove.
+- **`hosts` trattenuto** resta `Info` e non viene mai notificato: chi lo cambia e lo tiene chiuso non si fa notare. Se è ancora trattenuto dopo più letture deve pesare di più; chi raccoglie gli eventi ripete `added` a ogni lettura mancata, almeno un minuto dopo la precedente.
+
+## V. Memoria del motore limitata in byte
+
+Le tabelle di `tripwarden-rules` sono limitate nel numero, non nei byte: 20.000 processi con una riga di comando di 2.048 caratteri possono occupare più di 40 MB da soli. Su un PC che compila il servizio è salito da 23 a 50 MB in due ore e non scende quando le compilazioni finiscono: la causa la cerca il primo agente, questo limite serve comunque. Mettere un limite in byte ai processi ricordati (16 MB, come `suspects.rs` in `tripwarden-win`), togliendo prima quelli terminati che nessun indizio cita, e misurare con `performance.rs` un caso con righe lunghe, prima e dopo.
 
 ## Consegna
 

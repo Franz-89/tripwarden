@@ -2,7 +2,8 @@
 //!
 //! Threads: the core thread owns [`tripwarden_service::Core`] and takes everything from one
 //! bounded queue; one thread follows the collector; one analyzes files; one keeps the rules
-//! current; one runs actions; the pipe has its own, and is not needed for the others to work.
+//! current; one runs actions, which the core thread does not wait for; the pipe has its own,
+//! and is not needed for the others to work.
 //! Nothing here is about a console.
 
 mod actions;
@@ -30,6 +31,7 @@ use tripwarden_win::download::RulesDownload;
 use tripwarden_win::rules_compiler::RulesCompiler;
 
 pub(crate) use log::{date, one_line};
+pub(crate) use requests::longest_answer;
 pub(crate) use source::{INSTALLED_SESSION, run_session};
 
 use self::analysis::WindowsTools;
