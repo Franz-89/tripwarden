@@ -137,6 +137,13 @@ I punti J1, J4, J5 e J6 sono a posto. Il primo punto qui sotto **blocca** l'unio
 3. **`given_up` non è contato nei byte** e si pulisce solo quando la catena lascia altro. Contarlo o pulirlo in `remove_clues`.
 4. **Un malware che diventa illeggibile dopo un nuovo avvio:** se i fatti nuovi non hanno impronta, sostituiscono quelli vecchi e la quarantena non è più proposta. Il test copre solo l'analisi illeggibile. Proporla con il contenuto ricordato, oppure scrivere che non succede.
 
+## L. Revisione della richiesta 50 (86d47e5)
+
+Si può unire dopo la 49, che aspetta ancora il punto K1. Due correzioni piccole, da fare sullo stesso ramo della 50:
+
+1. **Chi guarda una segnalazione deve vedere il processo vivo.** Per un programma che si riavvia, la versione salvata propone di terminare un processo già finito, mentre quello vivo aspetta fino a un minuto. Accettare la versione in attesa quando qualcuno chiede quella segnalazione (`Request::Finding`, prima di mostrarla). Con un test.
+2. **Una riga di comando nuova può essere l'attacco.** Un secondo PowerShell dello stesso file e con lo stesso tipo di indizio passa per dettaglio (`said` in `pace.rs` non guarda le righe di comando): arriva fino a un minuto dopo, e si perde con un arresto improvviso. Se è già finito, la segnalazione può chiudersi come risolta prima che l'utente l'abbia letta. Accettare subito una riga mai vista su un processo nominato da un indizio, fino a un piccolo numero per segnalazione, così chi cambia riga ogni volta non fa tornare le troppe scritture. Con i due test, e quello di `writes.rs` con una riga diversa a ogni avvio.
+
 ## Consegna
 
 Come i giri precedenti: contesto, prove eseguite sul Mac, che cosa verificare su Windows, che cosa resta aperto.
