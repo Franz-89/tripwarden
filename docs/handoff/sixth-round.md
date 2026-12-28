@@ -73,6 +73,25 @@ Unite e provate su Windows. `scan` ora è collegato al programma e la lettura de
 5. Esportare `MAX_ASKED`, `READING_PATIENCE` e `QUEUE_PATIENCE`: il programma ne tiene una copia.
 6. `tripwarden-cli/src/scan.rs:495` dice che una fonte "non era attiva", ma il campo ora dice se è stata usata. `watch.rs:385`: oltre 20.000 segnalazioni alte in attesa si perde la più vecchia; tenere le prime.
 
+## G. Seconda revisione della richiesta 43 (3d73fee)
+
+L'ordine nuovo è quello giusto e lo spazio torna indietro: la sezione E è quasi chiusa. **Non è ancora unita** per questi punti, trovati leggendo il codice. Continua sullo stesso ramo; prima un test che fallisce per ciascuno. I percorsi sono in `crates/tripwarden-rules/src`.
+
+Prima di unire:
+
+1. **Alta. Una segnalazione può non nascere.** In `engine.rs:442-450` `sweep()` viene prima di `report()`, e `close_group` toglie l'id da `dirty`. Con 2.000 segnalazioni recenti fatte da programmi, una nuova su un valore `Run` vale `COSTLESS`, esce per prima e non è mai restituita. Non chiudere ciò che è in `dirty`, oppure applicare il numero massimo dopo `report()`.
+2. **Alta. Voci protette senza limite.** `remove_clues` (`engine.rs:1525`) non azzera `slot.group` di voci di avvio e impostazioni quando se ne va il loro ultimo indizio: `is_open` le protegge finché vive la segnalazione. Molti valori che nominano lo stesso programma finiscono in una segnalazione sola, che tiene 100 indizi, ma tutte le voci restano: la memoria cresce senza limite. Provare con 20.000 valori lunghi verso lo stesso file.
+3. **Alta. Le voci in attesa si spingono fuori tra loro.** Circa 1.100 valori `Run` da 7 KB con PowerShell nascosta fanno chiudere la segnalazione vera, poi altri 150 fanno dimenticare la sua voce, che vale quanto le finte ed è la più vecchia. Decisione: una voce in attesa conserva solo ciò che serve a riconoscerla e a unirla (chiave, destinazione, impronta del comando intero, un estratto corto), così i byte non decidono più e resta solo il limite di numero; tra quelle in attesa esce prima il livello più basso. Ciò che resta possibile, cioè migliaia di valori, va scritto con i numeri veri in `docs/rules.md` e nella descrizione: oggi c'è "not with values, however many".
+4. **Media. `memory.rs:445`: "senza costo" guarda solo `chain`.** Un indizio con `suspects` o `members` li perde alla chiusura, e con loro il legame con chi ha scritto il valore e le azioni su di lui. Chiedere che siano vuoti anche quelli.
+5. **Prove.** Le inondazioni di `floods.rs` per le voci di avvio usano solo valori firmati e senza indizi (`floods.rs:403`), e quelle di valori proteggono solo la segnalazione di un programma. Servono finte dello stesso tipo della vera: valori con PowerShell nascosta contro una segnalazione nata da un valore, prima, durante e dopo.
+
+Anche dopo, in una richiesta a parte:
+
+6. Le righe accorciate tengono solo i primi 256 caratteri: molti spazi nascondono la parte pericolosa a chi legge, e il testo corto sostituisce quello intero già salvato dal servizio. Tenere testa e coda.
+7. I processi nella catena di una segnalazione non si tolgono e non sono contati nei suoi byte: contarli.
+8. Collegamenti del browser ed estensioni non richiedono un programma e non sono "senza costo": 2.000 in dieci minuti chiudono segnalazioni vere. Dare un tetto per tipo, o far uscire prima chi arriva a raffica.
+9. `shorten_findings` riconta solo la segnalazione corrente quando un processo è in più di una.
+
 ## Consegna
 
 Come i giri precedenti: contesto, prove eseguite sul Mac, che cosa verificare su Windows, che cosa resta aperto.
