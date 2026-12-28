@@ -907,3 +907,50 @@ fn files_have_a_limit_of_number() {
         &format!(r"C:\2499\{}.dll", "y".repeat(10))
     ));
 }
+
+/// Opens this many findings of programs, all recent.
+fn programs_with_a_finding(bench: &mut Bench, count: usize) {
+    for index in 0..u32::try_from(count).expect("few") {
+        decoy_program(bench, index, "");
+    }
+}
+
+#[test]
+fn a_finding_is_returned_before_it_can_close() {
+    // With the table full of recent findings, the one about a value is the first to close.
+    let mut full = Limits::default();
+    for limits in [limits(), full] {
+        let mut bench = Bench::with(limits);
+        programs_with_a_finding(&mut bench, limits.findings.records);
+        assert_eq!(bench.engine.groups.len(), limits.findings.records);
+        bench.at += 31_000;
+        let found = bench.send(hidden_value(1, 10));
+        assert_eq!(found.len(), 1, "of {}", limits.findings.records);
+        assert!(bench.engine.groups.len() <= limits.findings.records);
+        bench.counted_right();
+    }
+    full.findings.bytes = 1;
+    let mut bench = Bench::with(full);
+    assert_eq!(bench.send(hidden_value(1, 10)).len(), 1);
+}
+
+#[test]
+fn an_old_finding_that_changes_is_returned_before_it_closes() {
+    let mut bench = Bench::with(limits());
+    bench.send(facts(SUSPECT));
+    let first = bench.send(unsigned_value(Change::Added)).remove(0);
+    assert!(!first.actions.is_empty());
+    let start = bench.at;
+    // Two events: a pause is believed when the second confirms it.
+    bench.at = start + 24 * 60 * MINUTE - 20_000;
+    bench.start(500, None, TOOL, "");
+    bench.start(501, None, TOOL, "");
+    // The event that makes it a day old is also the one that undoes the value.
+    bench.at += 40_000;
+    let found = bench.send(unsigned_value(Change::Removed));
+    assert_eq!(found.len(), 1);
+    assert_ne!(found[0].actions, first.actions);
+    bench.at += 31_000;
+    bench.start(502, None, TOOL, "");
+    assert!(bench.engine.groups.is_empty());
+}

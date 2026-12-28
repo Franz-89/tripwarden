@@ -397,10 +397,12 @@ impl RulesEngine {
         }
     }
 
-    /// Brings every table back within its limit. The findings come first: closing one leaves
-    /// processes, settings and entries that nothing holds any more.
-    pub(super) fn keep_within_bytes(&mut self) {
-        if self.memory.findings.is_over(self.limits.findings.bytes) {
+    /// Brings every table back within its limit of bytes, and the findings within that of number
+    /// too: they only close here, once what the event changed was returned. They come first:
+    /// closing one leaves processes, settings and entries that nothing holds any more.
+    pub(super) fn keep_within_limits(&mut self) {
+        let findings = self.limits.findings;
+        if self.groups.len() > findings.records || self.memory.findings.is_over(findings.bytes) {
             self.shed_findings();
         }
         if self.memory.autostarts.is_over(self.limits.autostarts.bytes) {
@@ -422,7 +424,7 @@ impl RulesEngine {
     /// and stays where the caller keeps it: what is lost is that later clues join it. None does
     /// after `CLUE_WINDOW`, except through an autostart entry, where the clue then waits; so the
     /// recent ones close last.
-    pub(super) fn shed_findings(&mut self) {
+    fn shed_findings(&mut self) {
         let limit = self.limits.findings;
         let mut costless = self.loose_findings();
         costless.retain(|finding| finding.worth == COSTLESS);

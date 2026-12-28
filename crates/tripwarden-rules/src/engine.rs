@@ -448,7 +448,7 @@ impl Engine for RulesEngine {
             self.sweep();
         }
         let findings = self.report();
-        self.keep_within_bytes();
+        self.keep_within_limits();
         findings
     }
 }
@@ -2234,7 +2234,6 @@ impl RulesEngine {
             || self.autostarts.len() > self.limits.autostarts.records
             || self.settings.len() > self.limits.settings.records
             || self.threats.len() > MAX_THREATS
-            || self.groups.len() > self.limits.findings.records
     }
 
     /// Forgets what is too old, then the oldest of whatever is still too much.
@@ -2247,14 +2246,13 @@ impl RulesEngine {
         let closed: Vec<u64> = self
             .groups
             .iter()
-            .filter(|(_, group)| now.saturating_sub(group.touched) > FINDING_LIFETIME)
+            .filter(|(id, group)| {
+                now.saturating_sub(group.touched) > FINDING_LIFETIME && !self.dirty.contains(id)
+            })
             .map(|(id, _)| *id)
             .collect();
         for id in closed {
             self.close_group(id);
-        }
-        if self.groups.len() > self.limits.findings.records {
-            self.shed_findings();
         }
 
         let ended: Vec<ProcessKey> = self
@@ -2358,11 +2356,14 @@ impl RulesEngine {
     }
 
     /// Stops updating a finding. Clues about autostart entries wait for something new to join.
+    ///
+    /// Never one that has something to say: whatever is in `dirty` is returned first, so that a
+    /// finding is known to the caller before it can close, however full the table is.
     fn close_group(&mut self, id: u64) {
+        debug_assert!(!self.dirty.contains(&id), "finding {id} was not returned");
         let Some(group) = self.groups.remove(&id) else {
             return;
         };
-        self.dirty.remove(&id);
         self.memory.findings.change(group.bytes, 0);
         for path in &group.files {
             self.forget_file_group(path, id);
