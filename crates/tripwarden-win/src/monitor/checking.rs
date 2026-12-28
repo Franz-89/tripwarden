@@ -10,7 +10,7 @@ use std::sync::mpsc::TrySendError;
 
 use tripwarden_core::{
     BrowserExtension, BrowserShortcut, Change, Event, EventKind, ExclusionKind, HostsEntry,
-    ProxySetting,
+    ProxySetting, UserScope,
 };
 
 use super::{EVERY_SOURCE, Item, State, Who};
@@ -257,27 +257,39 @@ impl State {
     /// Says all that is known of a place just read; what waits for its suspects is told by
     /// that change.
     fn tell_place(&mut self, place: Place, checking: &mut Checking) {
-        let held: HashSet<Subject> = self
+        let whole: Vec<UserScope> = self.places.whole(place).cloned().collect();
+        // What was read only in part is said too, but not listed.
+        for kind in self.unqueued(place, |scope| !whole.contains(scope)) {
+            self.tell_known(checking, kind);
+        }
+        for scope in whole {
+            self.list(place, scope, |state, kind| state.tell_known(checking, kind));
+        }
+    }
+
+    /// What is known of `place`, for the scopes `of`, that is not waiting to be sent.
+    pub(super) fn unqueued(&self, place: Place, of: impl Fn(&UserScope) -> bool) -> Vec<EventKind> {
+        let waiting: HashSet<Subject> = self
             .held
             .iter()
             .filter_map(|held| Subject::of(&held.kind))
             .collect();
-        let mut told = self.places.present(place);
-        told.retain(|kind| Subject::of(kind).is_none_or(|subject| !held.contains(&subject)));
-        drop(held);
-        for kind in told {
-            checking.found.items += 1;
-            if let EventKind::Proxy { proxy, .. } = &kind
-                && let Some(program) = proxy.local_program.as_ref().filter(|path| !path.lossy)
-            {
-                add_file(&mut checking.files, &program.text);
-            }
-            self.tell_present(checking, kind);
+        let mut known = self.places.present(place);
+        known.retain(|kind| {
+            super::key_of(kind).is_some_and(|(_, scope)| of(&scope))
+                && Subject::of(kind).is_none_or(|subject| !waiting.contains(&subject))
+        });
+        known
+    }
+
+    fn tell_known(&mut self, checking: &mut Checking, kind: EventKind) {
+        checking.found.items += 1;
+        if let EventKind::Proxy { proxy, .. } = &kind
+            && let Some(program) = proxy.local_program.as_ref().filter(|path| !path.lossy)
+        {
+            add_file(&mut checking.files, &program.text);
         }
-        let whole: Vec<_> = self.places.whole(place).cloned().collect();
-        for scope in whole {
-            self.mark(place, scope);
-        }
+        self.tell_present(checking, kind);
     }
 
     fn tell_present(&mut self, checking: &mut Checking, kind: EventKind) {
@@ -390,14 +402,15 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use tripwarden_core::{
-        AutostartEntry, AutostartKind, ProcessKey, Timestamp, UserScope, WinPath,
+        AutostartEntry, AutostartKind, BrowserShortcut, HostsEntry, ProcessKey, Timestamp,
+        UserScope, WinPath,
     };
 
-    use super::super::{INBOX_CAPACITY, Message, Setup};
+    use super::super::{INBOX_CAPACITY, Message, RELEASED_AT_ONCE, Setup};
     use super::*;
     use crate::autostart::SourceError;
     use crate::collector::Outbox;
-    use crate::places::{GIVE_UP, awake};
+    use crate::places::{Applied, GIVE_UP, awake};
     use crate::process_table::ProcessTable;
 
     fn state() -> (State, Receiver<Event>) {
@@ -521,6 +534,112 @@ mod tests {
         assert!(!state.reads.pending(None, state.reads.asked()));
     }
 
+    fn shortcut(name: &str) -> BrowserShortcut {
+        BrowserShortcut {
+            path: WinPath::new(format!(r"C:\Users\user\Desktop\{name}.lnk")),
+            target: WinPath::new(r"C:\chrome.exe"),
+            arguments: String::new(),
+            scope: UserScope::Machine,
+        }
+    }
+
+    fn said(received: &Receiver<Event>) -> Vec<(Change, String)> {
+        received
+            .try_iter()
+            .filter_map(|event| match event.kind {
+                EventKind::Shortcut {
+                    change, shortcut, ..
+                } => Some((change, shortcut.path.text)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_scope_is_listed_only_after_all_it_has_was_said() {
+        let (mut state, received) = state();
+        let [old, new] = [shortcut("old"), shortcut("new")];
+        state.places.read_shortcuts(vec![old.clone(), new.clone()]);
+        let added = EventKind::Shortcut {
+            change: Change::Added,
+            shortcut: new.clone(),
+            suspects: Vec::new(),
+        };
+        // A reading that lists the scope again, such as after the folders of a user moved.
+        state.applied(
+            Applied {
+                place: Place::Shortcuts,
+                scope: UserScope::Machine,
+                events: vec![added],
+                listed: true,
+            },
+            Some(now_timestamp()),
+        );
+        state.release(Instant::now(), true);
+        assert_eq!(
+            said(&received),
+            [
+                (Change::Added, new.path.text),
+                (Change::Present, old.path.text)
+            ]
+        );
+        let listed = std::mem::take(&mut *state.shared.places_listed.lock().expect("lock"));
+        assert_eq!(listed, [(Place::Shortcuts, UserScope::Machine)]);
+    }
+
+    /// The one that waits would make the service forget what was said before it, and the next
+    /// one forget it for good.
+    #[test]
+    fn a_new_mark_takes_the_place_of_one_that_still_waits() {
+        let (mut state, received) = state();
+        let [old, new] = [shortcut("old"), shortcut("new")];
+        state.places.read_shortcuts(vec![old.clone(), new.clone()]);
+        let added = EventKind::Shortcut {
+            change: Change::Added,
+            shortcut: new.clone(),
+            suspects: Vec::new(),
+        };
+        state.queue(added, Some(now_timestamp()));
+        for _ in 0..2 {
+            state.list(Place::Shortcuts, UserScope::Machine, |state, kind| {
+                state.queue(kind, None);
+            });
+        }
+        assert_eq!(state.marks.len(), 1);
+        state.release(Instant::now(), true);
+        assert_eq!(
+            said(&received),
+            [
+                (Change::Added, new.path.text),
+                (Change::Present, old.path.text)
+            ]
+        );
+    }
+
+    #[test]
+    fn what_is_queued_by_the_thousand_is_sent_a_part_at_a_time() {
+        let (mut state, received) = state();
+        for number in 0..2 * RELEASED_AT_ONCE {
+            let line = HostsEntry {
+                address: "0.0.0.0".to_owned(),
+                host: format!("h{number}.example.com"),
+            };
+            let kind = EventKind::Hosts {
+                change: Change::Present,
+                entry: line,
+                suspects: Vec::new(),
+            };
+            state.queue(kind, None);
+        }
+        state.list(Place::Hosts, UserScope::Machine, |_, _| {});
+        state.release(Instant::now(), false);
+        assert_eq!(received.try_iter().count(), RELEASED_AT_ONCE);
+        assert!(state.shared.places_listed.lock().expect("lock").is_empty());
+        state.release(Instant::now(), false);
+        assert_eq!(received.try_iter().count(), RELEASED_AT_ONCE);
+        assert!(!state.shared.places_listed.lock().expect("lock").is_empty());
+    }
+
     /// Only reads the system.
     #[test]
     fn no_scope_is_listed_when_one_of_its_events_was_lost() {
@@ -542,8 +661,8 @@ mod tests {
             suspects: Vec::new(),
         };
         state.queue(event, None);
-        state.mark(Place::Hosts, UserScope::Machine);
-        state.mark(Place::Proxy, UserScope::Machine);
+        state.list(Place::Hosts, UserScope::Machine, |_, _| {});
+        state.list(Place::Proxy, UserScope::Machine, |_, _| {});
         state.release(Instant::now(), true);
         let listed = std::mem::take(&mut *shared.places_listed.lock().expect("lock"));
         assert_eq!(listed, [(Place::Proxy, UserScope::Machine)]);

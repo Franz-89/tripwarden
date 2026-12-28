@@ -25,7 +25,7 @@ use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
 use windows_sys::Win32::System::WindowsProgramming::QueryUnbiasedInterruptTime;
 
 use super::hosts::{self, HostsChange, KnownHosts};
-use super::{Known, Place};
+use super::{Found, Known, Place};
 use crate::autostart::registry::{Key, Value};
 use crate::autostart::{User, Variables};
 use crate::watch::{Root, Target};
@@ -58,6 +58,8 @@ pub(crate) struct Request {
     pub(crate) checking: bool,
     /// Where the shortcuts of the user were.
     folders: Option<shortcuts::UserFolders>,
+    /// What was told of the `hosts` file.
+    hosts_memory: hosts::Memory,
     /// Shortcut files that were not reached the last time.
     first: Vec<String>,
     /// The shortcuts already told, by lowercase path.
@@ -103,7 +105,7 @@ pub(crate) struct Applied {
     pub(crate) scope: UserScope,
     /// Without suspects.
     pub(crate) events: Vec<EventKind>,
-    /// The scope has been read whole and all it has is among the events, as present.
+    /// The scope has been read whole and is to be listed.
     pub(crate) listed: bool,
 }
 
@@ -267,7 +269,7 @@ impl<R: Read> Read for Until<R> {
     }
 }
 
-fn read_hosts(env: &Variables, deadline: Instant) -> hosts::Reading {
+fn read_hosts(env: &Variables, memory: &hosts::Memory, deadline: Instant) -> hosts::Reading {
     let Ok(folder) = hosts_folder(env) else {
         return hosts::Reading::unread(Unexamined::Unreadable);
     };
@@ -283,7 +285,7 @@ fn read_hosts(env: &Variables, deadline: Instant) -> hosts::Reading {
         Err(OpenError::NotAccepted(_)) => return hosts::Reading::unread(Unexamined::Unreadable),
     };
     let file = Until(file, deadline);
-    hosts::scan(file, tripwarden_rules::hosts_entry_matters)
+    hosts::scan(file, tripwarden_rules::hosts_entry_site, memory)
         .unwrap_or_else(|error| hosts::Reading::unread(why(&error)))
 }
 
@@ -374,7 +376,7 @@ fn fill(request: &Request, reading: &mut Reading, deadline: Instant) {
             reading.found = Items::Proxy(found);
         }
         Place::Hosts => {
-            let read = read_hosts(&request.env, deadline);
+            let read = read_hosts(&request.env, &request.hosts_memory, deadline);
             if let Some(reason) = read.unread {
                 failures.add("hosts", format!("not read: {reason:?}"));
             }
@@ -456,6 +458,10 @@ impl Places {
                 .get(&(place, scope.clone()))
                 .cloned()
                 .unwrap_or_default(),
+            hosts_memory: match place {
+                Place::Hosts => self.hosts.memory().clone(),
+                _ => hosts::Memory::default(),
+            },
             told: shortcuts
                 .filter(|item| place == Place::Shortcuts && item.scope == scope)
                 .map(|item| item.path.text.to_lowercase())
@@ -532,7 +538,16 @@ impl Places {
                 }
                 events
             }
-            Items::Proxy(found) => {
+            Items::Proxy(mut found) => {
+                // A reading asked before the program of a proxy was found does not know it.
+                for proxy in found
+                    .iter_mut()
+                    .filter(|proxy| proxy.local_program.is_none())
+                {
+                    let mut known = self.proxies.items().iter();
+                    let same = known.find(|known| proxy.says_more_of(known));
+                    proxy.local_program = same.and_then(|same| same.local_program.clone());
+                }
                 let told = self.proxies.update(found, scopes, |_| frozen);
                 told.into_iter()
                     .map(|(change, item)| proxy_event(change, item))
@@ -792,6 +807,14 @@ fn shortcut_event(change: Change, shortcut: BrowserShortcut) -> EventKind {
     }
 }
 
+/// Only for the tests of the monitor.
+#[cfg(test)]
+impl Places {
+    pub(crate) fn read_shortcuts(&mut self, found: Vec<BrowserShortcut>) {
+        self.apply(tests::reading(Place::Shortcuts, Items::Shortcuts(found)));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -824,7 +847,7 @@ mod tests {
             .collect()
     }
 
-    fn reading(place: Place, found: Items) -> Reading {
+    pub(super) fn reading(place: Place, found: Items) -> Reading {
         Reading {
             place,
             scope: UserScope::Machine,
@@ -866,6 +889,25 @@ mod tests {
         read.attempt(|_| panic!("a test"));
         assert!(read.frozen && !read.errors.is_empty());
         assert!(matches!(&read.found, Items::Hosts(found) if found.unread.is_some()));
+    }
+
+    #[test]
+    fn a_proxy_keeps_the_program_that_a_reading_asked_before_did_not_know() {
+        let served = |program: Option<&str>| ProxySetting {
+            kind: tripwarden_core::ProxyKind::Server,
+            value: "127.0.0.1:8080".to_owned(),
+            local_program: program.map(WinPath::new),
+            scope: UserScope::Machine,
+        };
+        let mut places = Places::default();
+        let mut with = |program| {
+            let found = Items::Proxy(vec![served(program)]);
+            places.apply(reading(Place::Proxy, found)).events
+        };
+        with(Some(r"C:\a.exe"));
+        // Asked while the first one was under way, when nobody listened any more.
+        assert!(with(None).is_empty());
+        assert_eq!(places.proxies.items(), [served(Some(r"C:\a.exe"))]);
     }
 
     #[test]

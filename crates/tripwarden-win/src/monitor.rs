@@ -22,8 +22,8 @@ use crate::defender::{self, SeenDetections, defender_state, read_exclusions};
 use crate::event_log::{LogRecord, LogStatus, LogSubscription};
 use crate::facts_worker::FactsJob;
 use crate::places::{
-    Answer, GIVE_UP, MAX_USERS, Place, Places, Reading, Request, Worker, awake, read, thread_cpu,
-    user_scope,
+    Answer, Applied, GIVE_UP, MAX_USERS, Place, Places, Reading, Request, Worker, awake, read,
+    thread_cpu, user_scope,
 };
 use crate::powershell::{self, ScriptAssembler, ScriptBlock};
 use crate::process_table::ProcessTable;
@@ -35,6 +35,9 @@ pub(crate) const INBOX_CAPACITY: usize = 8192;
 /// How long after a change its suspects are chosen: process events arrive with some delay.
 const HOLD: Duration = Duration::from_millis(2500);
 const TICK: Duration = Duration::from_millis(250);
+/// Most events sent before what else waits for the monitor is looked at: a place can have
+/// thousands, and they are not all given to the channel at once.
+const RELEASED_AT_ONCE: usize = 1024;
 const STATUS_EVERY: Duration = Duration::from_secs(1);
 /// Loaded users are looked at this often, in case their notification was missed.
 const USERS_EVERY: Duration = Duration::from_secs(60);
@@ -740,6 +743,11 @@ impl State {
             reading.at
         };
         let applied = self.places.apply(reading);
+        self.applied(applied, at);
+    }
+
+    /// Queues what a reading changed, noticed at `at`.
+    fn applied(&mut self, applied: Applied, at: Option<Timestamp>) {
         self.place_suspects
             .remove(&(applied.place, applied.scope.clone()));
         for kind in applied.events {
@@ -748,12 +756,24 @@ impl State {
             self.queue(kind, at);
         }
         if applied.listed {
-            self.mark(applied.place, applied.scope);
+            self.list(applied.place, applied.scope, |state, kind| {
+                state.queue(kind, None);
+            });
         }
     }
 
-    /// Tells `place` as read whole for `scope` once what is queued now has been sent.
-    fn mark(&mut self, place: Place, scope: UserScope) {
+    /// The only way to tell `place` as read whole for `scope`. Whoever is told then forgets
+    /// what it has not been sent since the last time, so all that is known of it goes to `say`
+    /// first, except what waits to be sent anyway; the mark follows what is queued by then.
+    fn list(&mut self, place: Place, scope: UserScope, mut say: impl FnMut(&mut Self, EventKind)) {
+        // A mark that still waits is given up for this one: between the two, the service would
+        // take what was said before it for not said.
+        self.marks
+            .retain(|(_, marked, of)| (*marked, of) != (place, &scope));
+        let of = |other: &UserScope| *other == scope;
+        for kind in self.unqueued(place, of) {
+            say(self, kind);
+        }
         self.marks.push_back((self.queued, place, scope));
     }
 
@@ -1131,7 +1151,9 @@ impl State {
 
     /// Sends what has waited long enough, or everything.
     fn release(&mut self, now: Instant, all: bool) {
-        while self.held.front().is_some_and(|h| all || h.ready <= now) {
+        let mut room = RELEASED_AT_ONCE;
+        while (all || room > 0) && self.held.front().is_some_and(|h| all || h.ready <= now) {
+            room = room.saturating_sub(1);
             let Some(Held { at, mut kind, .. }) = self.held.pop_front() else {
                 break;
             };

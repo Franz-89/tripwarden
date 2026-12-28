@@ -19,10 +19,11 @@ use tripwarden_core::{
     BrowserExtension, BrowserShortcut, Change, ExtensionSource, HostsEntry, ProxyKind,
     ProxySetting, UserScope,
 };
+use tripwarden_rules::hosts_entry_site;
 
 #[cfg(windows)]
 pub(crate) use reader::{
-    GIVE_UP, MAX_USERS, Places, Reading, Request, awake, read, thread_cpu, user_scope,
+    Applied, GIVE_UP, MAX_USERS, Places, Reading, Request, awake, read, thread_cpu, user_scope,
 };
 #[cfg(windows)]
 pub(crate) use worker::{Answer, Worker};
@@ -43,6 +44,11 @@ pub(crate) trait Found: Clone + Eq + Hash {
     type Key: Eq + Hash;
     fn key(&self) -> Self::Key;
     fn scope(&self) -> UserScope;
+    /// Whether this is `old` with only something else to know about it, so that nothing was
+    /// removed or added.
+    fn says_more_of(&self, _old: &Self) -> bool {
+        false
+    }
 }
 
 impl Found for BrowserExtension {
@@ -63,13 +69,21 @@ impl Found for ProxySetting {
     fn scope(&self) -> UserScope {
         self.scope.clone()
     }
+    /// The program that serves it can start and stop on its own: the service and the rules
+    /// take what is said of it again as the same setting.
+    fn says_more_of(&self, old: &Self) -> bool {
+        (self.kind, &self.value, &self.scope) == (old.kind, &old.value, &old.scope)
+    }
 }
 
 impl Found for HostsEntry {
-    /// The last two labels of the name: every listed site has at least two, so all the lines
-    /// about the site of a removed one are among those that share them.
+    /// The listed site and whether the line only blocks it: the rules take back both together.
+    /// Without a listed site, the last two labels of the name.
     type Key = String;
     fn key(&self) -> String {
+        if let Some(site) = hosts_entry_site(self) {
+            return format!("{site} {}", self.blocks());
+        }
         let host = self.host.trim_end_matches('.').to_ascii_lowercase();
         let start = host.rmatch_indices('.').nth(1).map_or(0, |(at, _)| at + 1);
         host[start..].to_owned()
@@ -121,6 +135,11 @@ impl<T: Found> Known<T> {
         self.scopes.remove(scope);
     }
 
+    /// Drops what `gone` accepts without telling it.
+    pub(crate) fn forget(&mut self, gone: impl Fn(&T) -> bool) {
+        self.items.retain(|item| !gone(item));
+    }
+
     /// Forgets the scopes that are no longer there, and tells what they had as removed.
     pub(crate) fn keep_scopes(&mut self, there: impl Fn(&UserScope) -> bool) -> Vec<(Change, T)> {
         self.scopes.retain(&there);
@@ -159,17 +178,21 @@ impl<T: Found> Known<T> {
             .collect();
         let before: HashSet<&T> = self.items.iter().collect();
         let after: HashSet<&T> = seen.iter().chain(&kept).collect();
-        let mut changes: Vec<(Change, T)> = self
+        let gone: Vec<&T> = self
             .items
             .iter()
             .filter(|item| !after.contains(item))
-            .map(|item| (Change::Removed, item.clone()))
+            .collect();
+        let mut changes: Vec<(Change, T)> = gone
+            .iter()
+            .filter(|old| !fresh.iter().any(|item| item.says_more_of(old)))
+            .map(|&item| (Change::Removed, item.clone()))
             .collect();
         let removed: HashSet<T::Key> = changes.iter().map(|(_, item)| item.key()).collect();
         for item in &fresh {
             if !before.contains(item) {
                 let new_here = !self.read || !self.scopes.contains(&item.scope());
-                let change = if new_here {
+                let change = if new_here || gone.iter().any(|old| item.says_more_of(old)) {
                     Change::Present
                 } else {
                     Change::Added
@@ -232,6 +255,23 @@ mod tests {
             known.update(Vec::new(), &user, |_| false),
             [(Change::Removed, new)]
         );
+    }
+
+    #[test]
+    fn a_proxy_that_only_changes_program_is_still_the_same_setting() {
+        let user = [UserScope::User("S-1".to_owned())];
+        let served = |program: Option<&str>| ProxySetting {
+            local_program: program.map(tripwarden_core::WinPath::new),
+            ..proxy("a:1", "S-1")
+        };
+        let mut known = Known::default();
+        known.update(vec![served(None)], &user, |_| false);
+        for program in [Some(r"C:\a.exe"), Some(r"C:\b.exe"), None] {
+            assert_eq!(
+                known.update(vec![served(program)], &user, |_| false),
+                [(Change::Present, served(program))]
+            );
+        }
     }
 
     #[test]
