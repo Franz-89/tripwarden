@@ -26,6 +26,7 @@ use tripwarden_service::CoreConfig;
 use tripwarden_win::actions::{Places, WindowsSystem, windows_folder};
 
 pub(crate) use log::{date, one_line};
+pub(crate) use source::{INSTALLED_SESSION, run_session};
 
 use self::analysis::WindowsTools;
 use self::engine::{Limits, Parts};
@@ -39,6 +40,8 @@ pub(crate) struct Options {
     pub data: PathBuf,
     /// The name of the pipe.
     pub pipe: String,
+    /// The name of the trace session.
+    pub session: String,
     /// Accept a data folder below folders that others may replace, as a user's own. Unsafe:
     /// only for a run while developing.
     pub unsafe_data_folder: bool,
@@ -92,14 +95,21 @@ pub(crate) fn run(options: &Options, stopper: &Stopper) -> Result<(), String> {
     if options.unsafe_data_folder {
         log.line("unsafe: others may replace the folders above the data folder");
     }
-    let result = protect(data, &options.pipe, queue, Arc::clone(&log));
+    let session = options.session.clone();
+    let result = protect(data, &options.pipe, session, queue, Arc::clone(&log));
     if let Err(error) = &result {
         log.line(error);
     }
     result
 }
 
-fn protect(data: PathBuf, pipe: &str, queue: Arc<Queue>, log: Arc<Log>) -> Result<(), String> {
+fn protect(
+    data: PathBuf,
+    pipe: &str,
+    session: String,
+    queue: Arc<Queue>,
+    log: Arc<Log>,
+) -> Result<(), String> {
     let windows = windows_folder().map_err(|error| format!("no Windows folder: {error}"))?;
     let places = Places::of_this_pc(data.join("quarantine"))
         .map_err(|error| format!("the places of this PC cannot be read: {error}"))?;
@@ -116,7 +126,7 @@ fn protect(data: PathBuf, pipe: &str, queue: Arc<Queue>, log: Arc<Log>) -> Resul
     };
     let (tools_data, tools_log) = (data.clone(), Arc::clone(&log));
     let parts = Parts {
-        source: move |previous, events| source::collect(data, previous, events),
+        source: move |previous, events| source::collect(data, session, previous, events),
         tools: move || WindowsTools::new(program.clone(), &tools_data, Arc::clone(&tools_log)),
         actor: WindowsSystem::new(places),
     };

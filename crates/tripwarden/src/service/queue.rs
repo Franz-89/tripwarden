@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use tripwarden_core::{Event, FileAnalysis};
 use tripwarden_protocol::{Caller, News, Part, Request, Response};
+use tripwarden_win::CheckReport;
 
 /// Events that may wait for the core.
 pub(crate) const EVENTS_WAITING: usize = 4096;
@@ -41,6 +42,8 @@ pub(crate) enum FromSource {
     Status(Vec<(&'static str, Option<String>)>),
     /// Events lost that no event tells.
     Lost(u64),
+    /// How far the full check of this number has come, after all it had found.
+    Check(u64, CheckReport),
     /// Nothing more will come.
     Done,
 }
@@ -89,6 +92,9 @@ struct State {
     stop_told: bool,
     /// The core takes nothing more.
     closed: bool,
+    /// The core wants the check of this number started (`true`) or stopped; the source thread
+    /// has not looked.
+    check: Option<(u64, bool)>,
 }
 
 #[derive(Clone, Copy)]
@@ -237,6 +243,16 @@ impl Queue {
     pub fn stop(&self) {
         self.lock().stop.get_or_insert_with(Instant::now);
         self.arrived.notify_one();
+    }
+
+    /// Asks the source thread to start the check `number`, or to stop it.
+    pub fn want_check(&self, number: u64, on: bool) {
+        self.lock().check = Some((number, on));
+    }
+
+    /// The latest such wish, once.
+    pub fn take_check(&self) -> Option<(u64, bool)> {
+        self.lock().check.take()
     }
 
     /// The core has started, with its threads.

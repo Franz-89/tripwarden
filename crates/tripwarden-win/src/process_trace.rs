@@ -14,11 +14,17 @@ use ferrisetw::parser::Parser;
 use ferrisetw::provider::{Provider, kernel_providers};
 use ferrisetw::trace::{KernelTrace, LoggingMode, TraceProperties, TraceTrait, UserTrace};
 use ferrisetw::{EventRecord, SchemaLocator};
-use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_MORE_DATA, ERROR_SUCCESS};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_SUCCESS,
+    GetLastError, STILL_ACTIVE,
+};
 use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
 use windows_sys::Win32::System::Diagnostics::Etw::{
     CONTROLTRACE_HANDLE, ControlTraceW, EVENT_TRACE_CONTROL, EVENT_TRACE_CONTROL_QUERY,
-    EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_PROPERTIES, WNODE_FLAG_TRACED_GUID,
+    EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_PROPERTIES, QueryAllTracesW, WNODE_FLAG_TRACED_GUID,
+};
+use windows_sys::Win32::System::Threading::{
+    GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
 use crate::device_path::DeviceMap;
@@ -50,6 +56,8 @@ const JOIN_CAPACITY: usize = 4096;
 
 /// Maximum UTF-16 buffer capacity for logger/log file names in `EVENT_TRACE_PROPERTIES`.
 const TRACE_NAME_BUF_LEN: usize = 1024;
+/// More than the sessions that Windows runs at once.
+const MAX_SESSIONS: usize = 128;
 
 /// Event delivery counters for a [`ProcessTrace`] session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -324,6 +332,60 @@ fn spawn(name: &str, body: impl FnOnce() + Send + 'static) -> Result<JoinHandle<
         .map_err(|err| TraceError::from_message(format!("failed to spawn {name} thread: {err}")))
 }
 
+/// The process that owns a session called `prefix` + its pid, with or without the suffix of
+/// the second session.
+fn session_owner(name: &str, prefix: &str) -> Option<u32> {
+    let rest = name.strip_prefix(prefix)?;
+    let pid = rest.strip_suffix(MANIFEST_SESSION_SUFFIX).unwrap_or(rest);
+    pid.bytes().all(|b| b.is_ascii_digit()).then_some(())?;
+    pid.parse().ok()
+}
+
+/// Whether there is no process with this pid any more. When in doubt, there is one.
+fn process_gone(pid: u32) -> bool {
+    // SAFETY: no pointer is passed, and the handle is closed before returning.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return GetLastError() == ERROR_INVALID_PARAMETER;
+        }
+        let mut code = 0;
+        let exited = GetExitCodeProcess(process, &mut code) != 0 && code != STILL_ACTIVE as u32;
+        CloseHandle(process);
+        exited
+    }
+}
+
+/// Stops the sessions called `prefix` + the pid of a process that is gone: what a run that did
+/// not end in order has left. Returns how many were stopped.
+pub fn stop_orphaned_sessions(prefix: &str) -> Result<usize, TraceError> {
+    let mut buffers: Vec<ControlPropertiesBuf> = (0..MAX_SESSIONS)
+        .map(|_| ControlPropertiesBuf::new())
+        .collect();
+    let mut pointers: Vec<*mut EVENT_TRACE_PROPERTIES> = buffers
+        .iter_mut()
+        .map(|buffer| std::ptr::from_mut(buffer).cast())
+        .collect();
+    let mut count = 0;
+    // SAFETY: each pointer is to a whole buffer whose sizes and offsets are set, and there are
+    // as many as told.
+    let status = unsafe { QueryAllTracesW(pointers.as_mut_ptr(), MAX_SESSIONS as u32, &mut count) };
+    if status != ERROR_SUCCESS && status != ERROR_MORE_DATA {
+        return Err(TraceError::from_win32("QueryAllTracesW failed", status));
+    }
+    let mut stopped = 0;
+    for buffer in buffers.iter().take(count as usize) {
+        let length = buffer.logger_name.iter().position(|&c| c == 0);
+        let Some(length) = length else { continue };
+        let name = String::from_utf16_lossy(&buffer.logger_name[..length]);
+        if session_owner(&name, prefix).is_some_and(process_gone) {
+            control_session_lost(&buffer.logger_name[..=length], EVENT_TRACE_CONTROL_STOP)?;
+            stopped += 1;
+        }
+    }
+    Ok(stopped)
+}
+
 #[repr(C)]
 struct ControlPropertiesBuf {
     props: EVENT_TRACE_PROPERTIES,
@@ -485,6 +547,23 @@ mod tests {
                 .iter()
                 .any(|(_, letter)| letter.eq_ignore_ascii_case(&drive))
         );
+    }
+
+    #[test]
+    fn a_session_of_a_development_run_is_told_by_the_pid_in_its_name() {
+        let owner = |name| session_owner(name, "Run-");
+        assert_eq!(owner("Run-12"), Some(12));
+        assert_eq!(owner("Run-12-Image"), Some(12));
+        for other in ["Service", "Run-", "Run-x", "Run-+1", "Run-1-Other"] {
+            assert_eq!(owner(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn a_running_process_is_not_gone() {
+        assert!(!process_gone(std::process::id()));
+        // No process has a pid that is not a multiple of four this high.
+        assert!(process_gone(u32::MAX - 1));
     }
 
     #[test]

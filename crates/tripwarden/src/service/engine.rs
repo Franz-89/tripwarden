@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use tripwarden_core::{Event, EventKind};
 use tripwarden_protocol::{Caller, ClosingReason, ErrorCode, News, Part, Request, Response};
 use tripwarden_service::{CheckProgress, Core, CoreConfig, Output};
-use tripwarden_win::Baseline;
+use tripwarden_win::{Baseline, CheckEnd, CheckReport};
 
 use super::actions::{Actor, Proxy};
 use super::analysis::{Tools, Worker};
@@ -181,6 +181,8 @@ where
         lost: 0,
         lost_told: 0,
         stuck: false,
+        checking: false,
+        check_number: 0,
         rules_missing: false,
         program_broken: false,
         actions_stuck: false,
@@ -256,6 +258,10 @@ struct Engine<A> {
     lost_told: u64,
     /// One job of the analysis thread does not end.
     stuck: bool,
+    /// A check was asked of the source and has not ended.
+    checking: bool,
+    /// The number of the latest check: what the source says of another one is out of date.
+    check_number: u64,
     /// The two reasons for which the YARA rules are a failed part.
     rules_missing: bool,
     program_broken: bool,
@@ -354,17 +360,54 @@ impl<A: Actor> Engine<A> {
                 self.lost = self.lost.saturating_add(count);
                 self.core.lost(count)
             }
+            FromSource::Check(number, report) => self.checked(number, report),
             FromSource::Done => {
                 self.collected = true;
-                // A collector that ends by itself has failed.
-                if self.stopping() {
-                    Vec::new()
+                let mut outputs = if std::mem::take(&mut self.checking) {
+                    self.core.check(CheckProgress::Stopped)
                 } else {
+                    Vec::new()
+                };
+                // A collector that ends by itself has failed.
+                if !self.stopping() {
                     self.log.line("the collector ended");
-                    self.core.part_failed(Part::Collector, true)
+                    outputs.extend(self.core.part_failed(Part::Collector, true));
                 }
+                outputs
             }
         }
+    }
+
+    fn checked(&mut self, number: u64, report: CheckReport) -> Vec<Output> {
+        if !self.checking || number != self.check_number {
+            return Vec::new();
+        }
+        let CheckReport { counts, end } = report;
+        let mut outputs = self.core.check(CheckProgress::Running {
+            done: counts.done,
+            total: counts.total,
+        });
+        let Some(end) = end else {
+            return outputs;
+        };
+        self.checking = false;
+        let (how, progress) = match end {
+            CheckEnd::Complete => ("complete", CheckProgress::Complete),
+            CheckEnd::Stopped => ("stopped", CheckProgress::Stopped),
+        };
+        outputs.extend(self.core.check(progress));
+        self.log.line(&format!(
+            "check {how}: {} of {} items examined, {} files read; not examined: {} files, \
+             {} processes, {} autostart entries with no file to read, {} places",
+            counts.done,
+            counts.total,
+            counts.files,
+            counts.files_unread,
+            counts.processes_unread,
+            counts.without_file,
+            counts.places_unread
+        ));
+        outputs
     }
 
     fn sources(&mut self, status: Vec<(&'static str, Option<String>)>) -> Vec<Output> {
@@ -450,11 +493,8 @@ impl<A: Actor> Engine<A> {
                         self.worker.analyze(path);
                     }
                 }
-                // The full check is not built yet: it stops as soon as it is asked for.
-                Output::StartCheck | Output::StopCheck => {
-                    let outputs = self.core.check(CheckProgress::Stopped);
-                    self.act(outputs);
-                }
+                Output::StartCheck => self.want_check(true),
+                Output::StopCheck => self.want_check(false),
                 Output::StopProtection => self.queue.ask_stop(),
                 Output::SettingsChanged(settings) => {
                     self.log.line(&format!(
@@ -471,6 +511,20 @@ impl<A: Actor> Engine<A> {
         }
         for problem in self.core.take_problems() {
             self.log.line(&format!("store: {problem:?}"));
+        }
+    }
+
+    /// The source thread does it, unless there is none any more.
+    fn want_check(&mut self, on: bool) {
+        if self.collected {
+            let outputs = self.core.check(CheckProgress::Stopped);
+            self.act(outputs);
+        } else {
+            if on {
+                self.check_number += 1;
+                self.checking = true;
+            }
+            self.queue.want_check(self.check_number, on);
         }
     }
 

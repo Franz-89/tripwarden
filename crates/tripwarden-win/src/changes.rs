@@ -20,6 +20,8 @@ pub(crate) struct Known {
     entries: Vec<AutostartEntry>,
     /// Read at least once.
     read: bool,
+    /// The places of the last reading whose entries were kept as they were, not read.
+    stale: HashSet<String>,
     /// `entries` started from an earlier run.
     baseline: bool,
     /// Those of them that this run has not found yet: they are told as present when it does.
@@ -36,7 +38,17 @@ impl Known {
             untold: entries.clone(),
             entries,
             read: false,
+            stale: HashSet::new(),
         }
+    }
+
+    /// The entries as last known, each with whether the last reading found it: one that was
+    /// only kept from before was not examined.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn last(&self) -> impl Iterator<Item = (&AutostartEntry, bool)> {
+        self.entries
+            .iter()
+            .map(|entry| (entry, !self.stale.contains(&entry.location)))
     }
 
     pub(crate) fn read(&self) -> bool {
@@ -115,6 +127,7 @@ impl Known {
             .chain(present.iter().cloned())
             .collect();
         self.untold = without(&self.untold, &heard);
+        self.stale = kept.iter().map(|e| e.location.clone()).collect();
         changes.extend(present.into_iter().map(|entry| (Change::Present, entry)));
         self.read |= answered;
         self.entries = next;

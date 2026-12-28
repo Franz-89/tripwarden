@@ -30,6 +30,7 @@ use windows_sys::Win32::System::Threading::{
     THREAD_MODE_BACKGROUND_END,
 };
 
+use crate::check::CheckRun;
 #[cfg(windows)]
 use crate::collector::{Outbox, event_path, now_timestamp};
 #[cfg(windows)]
@@ -66,7 +67,7 @@ const CLOSE_LIMIT: Duration = Duration::from_secs(1);
 
 /// A file to examine.
 #[cfg_attr(not(windows), allow(dead_code))]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) enum FactsJob {
     /// The image of a program that started.
     Started(String),
@@ -75,6 +76,13 @@ pub(crate) enum FactsJob {
     Background(String),
     /// A file whose facts are old: read again even if it has not changed.
     Refresh(String),
+    /// Every file of a full check, to be read again when nothing else is waiting.
+    Check {
+        files: VecDeque<String>,
+        run: Arc<CheckRun>,
+    },
+    /// One of them, as the queues give it out.
+    CheckFile(String, Arc<CheckRun>),
 }
 
 /// How far the worker has come.
@@ -410,6 +418,9 @@ const MAX_STARTED: usize = 1024;
 const MAX_AUTOSTART: usize = 4096;
 /// While both wait, one job in this many is an autostart target.
 const AUTOSTART_EVERY: u32 = 8;
+/// While other jobs keep coming, one in this many is a file of the check, which would otherwise
+/// never end.
+const CHECK_ONE_IN: u32 = 8;
 
 /// The share of a core the worker takes at most: [`BUDGET`] in each [`WINDOW`].
 const WINDOW: Duration = Duration::from_secs(2);
@@ -496,6 +507,10 @@ struct Queues {
     autostart: Queue,
     /// Started programs taken in a row while an autostart target waited.
     streak: u32,
+    /// Jobs of the others taken in a row while the check waited.
+    check_passed_over: u32,
+    /// The files of the check under way still to be read.
+    check: Option<(VecDeque<String>, Arc<CheckRun>)>,
 }
 
 impl Queues {
@@ -508,17 +523,59 @@ impl Queues {
             FactsJob::Background(path) | FactsJob::Refresh(path) => {
                 self.autostart.push(path, MAX_AUTOSTART)
             }
+            // One check at a time: its list is bounded by what was listed for it.
+            FactsJob::Check { files, run } => {
+                self.check = Some((files, run));
+                Pushed::Queued
+            }
+            FactsJob::CheckFile(path, run) => {
+                self.check = Some(([path].into(), run));
+                Pushed::Queued
+            }
         }
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
     fn is_empty(&self) -> bool {
-        self.started.paths.is_empty() && self.autostart.paths.is_empty()
+        self.started.paths.is_empty() && self.autostart.paths.is_empty() && self.check.is_none()
     }
 
-    /// Started programs first, without ever starving the autostart targets.
+    /// The next file of the check, forgetting one that is over or stopped.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn pop_check(&mut self) -> Option<FactsJob> {
+        let (files, run) = self.check.as_mut()?;
+        let next = if run.is_cancelled() {
+            None
+        } else {
+            files.pop_front().map(|path| (path, Arc::clone(run)))
+        };
+        if next.is_none() || files.is_empty() {
+            self.check = None;
+        }
+        next.map(|(path, run)| FactsJob::CheckFile(path, run))
+    }
+
+    /// Started programs first, without ever starving the autostart targets; the files of a
+    /// check when neither waits, and now and then all the same.
     #[cfg_attr(not(windows), allow(dead_code))]
     fn pop(&mut self) -> Option<FactsJob> {
+        if self.check_passed_over >= CHECK_ONE_IN - 1
+            && let Some(job) = self.pop_check()
+        {
+            self.check_passed_over = 0;
+            return Some(job);
+        }
+        match self.pop_others() {
+            Some(job) => {
+                let waits = self.check.is_some();
+                self.check_passed_over = if waits { self.check_passed_over + 1 } else { 0 };
+                Some(job)
+            }
+            None => self.pop_check(),
+        }
+    }
+
+    fn pop_others(&mut self) -> Option<FactsJob> {
         let waiting = !self.autostart.paths.is_empty();
         if waiting && (self.streak >= AUTOSTART_EVERY - 1 || self.started.paths.is_empty()) {
             self.streak = 0;
@@ -592,6 +649,7 @@ pub(crate) fn run(
             foreground();
             // They stay counted as waiting.
             queues.autostart.drop_all();
+            queues.check = None;
             if worker.is_late() {
                 for _ in 0..queues.started.drop_all() {
                     outbox.lose();
@@ -696,6 +754,9 @@ impl<N: Fn() -> Instant> Worker<'_, N> {
             FactsJob::Started(path) => (path, true, false),
             FactsJob::Background(path) => (path, false, false),
             FactsJob::Refresh(path) => (path, false, true),
+            FactsJob::CheckFile(path, run) => return self.check(path, &run, urgent),
+            // The queues give out its files one at a time.
+            FactsJob::Check { .. } => return,
         };
         let (outbox, stopping) = (self.outbox, self.stopping);
         let event = |facts: &FileFacts| Event {
@@ -784,15 +845,7 @@ impl<N: Fn() -> Instant> Worker<'_, N> {
                             && read
                             && let Some(stamp) = stamp
                         {
-                            // Not to be used again if it was written since the record was
-                            // closed, or can still be written to without a new one.
-                            let keep = stamp.lasts()
-                                && stamp.usn == closed
-                                && file_stamp(&file) == Some(stamp)
-                                && no_writer(&file);
-                            let now = (self.now)();
-                            let wall = now_timestamp().0;
-                            self.cache.examined(key, stamp, facts, now, wall, keep);
+                            self.remember(key, &file, (stamp, closed), facts);
                         }
                     }
                 }
@@ -801,6 +854,76 @@ impl<N: Fn() -> Instant> Worker<'_, N> {
         if !started && !refresh {
             self.progress.done();
         }
+    }
+
+    /// Keeps facts just read and sent, taken with `stamp` after the journal record `closed`.
+    fn remember(
+        &mut self,
+        key: String,
+        file: &Path,
+        (stamp, closed): (FileStamp, Option<i64>),
+        facts: FileFacts,
+    ) {
+        // Not to be used again if it was written since the record was closed, or can still be
+        // written to without a new one.
+        let keep = stamp.lasts()
+            && stamp.usn == closed
+            && file_stamp(file) == Some(stamp)
+            && no_writer(file);
+        let now = (self.now)();
+        let wall = now_timestamp().0;
+        self.cache.examined(key, stamp, facts, now, wall, keep);
+    }
+
+    /// Reads one file of a check, whatever is remembered of it. What cannot be read is counted
+    /// and sends nothing: it must not take the place of what is known. Network paths are never
+    /// opened.
+    fn check(
+        &mut self,
+        path: String,
+        run: &CheckRun,
+        urgent: &mut dyn FnMut() -> Option<FactsJob>,
+    ) {
+        if !is_local(&path) {
+            run.file_done(false);
+            return;
+        }
+        let key = path.to_ascii_lowercase();
+        let file = literal(&path);
+        let closed = close_record(&file);
+        let stamp = file_stamp(&file);
+        let stopping = self.stopping;
+        let left = || stopping.load(Ordering::Acquire) || run.is_cancelled();
+        let mut give_up = || {
+            while !left()
+                && let Some(job) = urgent()
+            {
+                self.examine(job, &mut || None);
+            }
+            left()
+        };
+        let Some(raw) = file_facts_unless(&file, &mut give_up) else {
+            return;
+        };
+        let mut examined = false;
+        if raw.sha256.is_some() {
+            self.progress.examined.fetch_add(1, Ordering::AcqRel);
+            let facts = to_file_facts(event_path(path), raw);
+            let event = Event {
+                at: now_timestamp(),
+                kind: EventKind::FileFacts {
+                    facts: facts.clone(),
+                },
+            };
+            if self.outbox.send_waiting(event, run.cancelled()) {
+                // A signature that cannot be told leaves the file unexamined.
+                examined = facts.signature.is_some();
+                if let Some(stamp) = stamp {
+                    self.remember(key, &file, (stamp, closed), facts);
+                }
+            }
+        }
+        run.file_done(examined);
     }
 }
 
@@ -1036,6 +1159,41 @@ mod tests {
     }
 
     #[test]
+    fn programs_started_all_the_time_do_not_keep_a_check_from_ending() {
+        let mut queues = Queues::default();
+        queues.push(FactsJob::Check {
+            files: [r"C:\c1.exe", r"C:\c2.exe"].map(String::from).into(),
+            run: Arc::default(),
+        });
+        let mut checked = 0;
+        for program in 0..100 {
+            queues.push(FactsJob::Started(format!("p{program}")));
+            let job = queues.pop().expect("a job");
+            checked += u32::from(matches!(job, FactsJob::CheckFile(..)));
+        }
+        assert_eq!(checked, 2);
+    }
+
+    #[test]
+    fn the_files_of_a_check_wait_for_everything_else() {
+        let run = Arc::new(CheckRun::default());
+        let mut queues = Queues::default();
+        let files = [r"C:\c1.exe", r"C:\c2.exe"].map(String::from);
+        queues.push(FactsJob::Check {
+            files: files.into(),
+            run: Arc::clone(&run),
+        });
+        queues.push(FactsJob::Background("a".to_owned()));
+        queues.push(FactsJob::Started("s".to_owned()));
+        assert!(matches!(queues.pop(), Some(FactsJob::Started(_))));
+        assert!(matches!(queues.pop(), Some(FactsJob::Background(_))));
+        assert!(matches!(queues.pop(), Some(FactsJob::CheckFile(path, _)) if path == r"C:\c1.exe"));
+        run.cancel();
+        assert!(queues.pop().is_none(), "a stopped check leaves no work");
+        assert!(queues.is_empty());
+    }
+
+    #[test]
     fn the_worker_keeps_to_a_quarter_of_a_core() {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
@@ -1068,6 +1226,7 @@ mod tests {
         };
 
         use super::*;
+        use crate::check::Listed;
 
         fn temp(name: &str) -> std::path::PathBuf {
             std::env::temp_dir().join(format!("tripwarden-{name}-{}.bin", std::process::id()))
@@ -1099,6 +1258,48 @@ mod tests {
             work(facts_rx, &outbox, false);
             drop(outbox);
             writer_rx.iter().collect()
+        }
+
+        #[test]
+        fn a_check_reads_again_what_the_cache_knows_and_counts_what_it_cannot() {
+            let path = temp("check-read");
+            std::fs::write(&path, b"content").expect("write");
+            let known = path.to_string_lossy().into_owned();
+            let gone = temp("check-gone").to_string_lossy().into_owned();
+            let run_ = Arc::new(CheckRun::default());
+            run_.listed(Listed {
+                files: 3,
+                ..Listed::default()
+            });
+
+            let (facts_tx, facts_rx) = mpsc::sync_channel(8);
+            let (writer_tx, writer_rx) = mpsc::sync_channel(8);
+            facts_tx
+                .send(FactsJob::Started(known.clone()))
+                .expect("send");
+            facts_tx
+                .send(FactsJob::Check {
+                    files: [known, gone, r"\\server\share\a.exe".to_owned()].into(),
+                    run: Arc::clone(&run_),
+                })
+                .expect("send");
+            drop(facts_tx);
+            let outbox = Outbox::new(writer_tx);
+            let progress = Progress::default();
+            let stopping = AtomicBool::new(false);
+            run(facts_rx, &outbox, Instant::now, &stopping, None, &progress);
+            drop(outbox);
+            let _ = std::fs::remove_file(&path);
+
+            // The file is read for the program that started and again for the check.
+            assert_eq!(progress.counts().examined, 2);
+            assert_eq!(progress.counts().cached, 0);
+            let sent: Vec<FileFacts> = writer_rx.iter().map(facts_of).collect();
+            assert_eq!(sent.len(), 2, "unknown facts replace nothing");
+            assert_eq!(sent[0], sent[1]);
+            let report = run_.report();
+            assert_eq!(report.counts.files, 1);
+            assert_eq!(report.counts.files_unread, 2);
         }
 
         #[test]

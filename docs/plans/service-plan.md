@@ -57,7 +57,7 @@ Dipende da: parte F del Mac.
 - Cartella della quarantena: la cartella che la contiene deve appartenere a SYSTEM o agli amministratori e nessun altro deve potervi eliminare o rinominare (il servizio la crea così se manca). Se esiste già ed è di qualcun altro, il servizio la rifiuta: prenderne possesso spetta all'installazione.
 - [x] Named pipe: solo locale, ruolo letto dal token di chi si collega, numero di connessioni limitato, un'altra applicazione che ha già il nome viene riconosciuta.
 - [ ] Segnalare all'utente se il nome della pipe è già occupato: il servizio non può partire. Provare la pipe con il servizio come sistema.
-- [ ] Comandi `tripwarden status` e `check`.
+- [x] Comandi `tripwarden status` e `check`.
 - [ ] Richieste che cambiano qualcosa: piccolo processo con conferma di amministratore.
 
 ## Compito 4: azioni e quarantena
@@ -75,8 +75,11 @@ Limiti noti: un file con più nomi (collegamenti fisici) non va in quarantena; c
 
 ## Compito 5: `Controlla ora`
 
-- [ ] Inventario completo più estensioni dei browser installate dall'esterno, proxy, file `hosts` e collegamenti dei browser.
-- [ ] Interrompibile, bassa priorità, avanzamento. Su questo PC: durata, consumo e falsi allarmi.
+- [x] Inventario completo di avvii automatici, attività, servizi, WMI, esclusioni e processi attivi, con i file riletti da capo.
+- [x] Interrompibile, bassa priorità, avanzamento. Su questo PC: 25 s, un quarto di un core, 15 MB, 881 elementi esaminati su 1.007, nessun avviso ripetuto ([codice](../../crates/tripwarden-win/src/check.rs)).
+- [ ] Estensioni dei browser installate dall'esterno, proxy, file `hosts` e collegamenti dei browser: servono tipi nuovi in `tripwarden-core` e regole, dopo il quarto giro del Mac.
+- [ ] Protocollo, dopo il quarto giro del Mac: numero e autore del controllo, intervallo minimo per utente, messaggio di fine con esito, elementi non letti e analisi in attesa. Un utente non collegato oggi fa finire il controllo come interrotto.
+- [ ] Riconoscere il programma delle attività pianificate che avviano un oggetto COM (124 su questo PC).
 
 ## Compito 6: verifica
 

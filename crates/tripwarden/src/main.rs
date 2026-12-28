@@ -71,6 +71,7 @@ mod win_cli {
         tripwarden status [--pipe <name>]\n       \
         tripwarden findings [--pipe <name>] \
         \n       \
+        tripwarden check [--pipe <name>] [--stop]\n       \
         tripwarden install [--start]\n       \
         tripwarden uninstall [--delete-data [--delete-quarantine-too]]\n       \
         tripwarden start\n       \
@@ -98,6 +99,10 @@ mod win_cli {
         },
         Findings {
             pipe: String,
+        },
+        Check {
+            pipe: String,
+            stop: bool,
         },
         Service,
         Install {
@@ -158,6 +163,10 @@ mod win_cli {
             }) => run_service(&data, pipe, unsafe_data_folder),
             Ok(Command::Status { pipe }) => ask_service(&pipe, crate::client::status),
             Ok(Command::Findings { pipe }) => ask_service(&pipe, crate::client::findings),
+            Ok(Command::Check { pipe, stop: true }) => {
+                ask_service(&pipe, crate::client::stop_check)
+            }
+            Ok(Command::Check { pipe, stop: false }) => run_check(&pipe),
             Ok(Command::Service) => said(crate::installed::run().map(|()| Vec::new())),
             Ok(Command::Install { start }) => said(
                 std::env::current_exe()
@@ -200,7 +209,10 @@ mod win_cli {
             return parse_evaluate(&args[1..]);
         }
 
-        if subcommand == "run" || subcommand == "status" || subcommand == "findings" {
+        if ["run", "status", "findings", "check"]
+            .iter()
+            .any(|name| subcommand == name)
+        {
             return parse_service(subcommand, &args[1..]);
         }
 
@@ -278,6 +290,7 @@ mod win_cli {
         let mut data = None;
         let mut pipe = PIPE_NAME.to_owned();
         let mut unsafe_data_folder = false;
+        let mut stop = false;
         let mut rest = args.iter();
         while let Some(arg) = rest.next() {
             if arg == "-h" || arg == "--help" {
@@ -288,6 +301,8 @@ mod win_cli {
                     .and_then(|value| value.to_str())
                     .ok_or_else(|| "missing or invalid value for --pipe".to_owned())?
                     .to_owned();
+            } else if arg == "--stop" && subcommand == "check" {
+                stop = true;
             } else if arg == "--unsafe-data-folder" && subcommand == "run" {
                 unsafe_data_folder = true;
             } else if arg == "--data" && subcommand == "run" {
@@ -305,6 +320,9 @@ mod win_cli {
         }
         if subcommand == "findings" {
             return Ok(Command::Findings { pipe });
+        }
+        if subcommand == "check" {
+            return Ok(Command::Check { pipe, stop });
         }
         let data = data.ok_or_else(|| "missing required option --data".to_owned())?;
         Ok(Command::Run {
@@ -372,6 +390,30 @@ mod win_cli {
         }
     }
 
+    /// Set by Ctrl+C while `check` follows a check.
+    static CHECK_INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+    /// The first time `check` is told to stop its check; the second time the signal is left to
+    /// Windows.
+    unsafe extern "system" fn on_check_signal(_: u32) -> i32 {
+        i32::from(!CHECK_INTERRUPTED.swap(true, Ordering::SeqCst))
+    }
+
+    fn run_check(pipe: &str) -> ExitCode {
+        // SAFETY: the handler is a function of this program and stays valid for its whole life.
+        if unsafe { SetConsoleCtrlHandler(Some(on_check_signal), 1) } == 0 {
+            eprintln!("Ctrl+C will leave the check running.");
+        }
+        let code = ask_service(pipe, |pipe, out| {
+            crate::client::check(pipe, &CHECK_INTERRUPTED, out)
+        });
+        if CHECK_INTERRUPTED.load(Ordering::SeqCst) {
+            ExitCode::from(1)
+        } else {
+            code
+        }
+    }
+
     /// What Ctrl+C stops.
     static STOPPER: OnceLock<Stopper> = OnceLock::new();
     static STOP_ASKED: AtomicBool = AtomicBool::new(false);
@@ -414,6 +456,7 @@ mod win_cli {
         let options = service::Options {
             data,
             pipe,
+            session: service::run_session(),
             unsafe_data_folder,
         };
         match service::run(&options, stopper) {
@@ -965,6 +1008,24 @@ mod win_cli {
                 one_line("a\tb\r\nc\u{1b}[2J é \\"),
                 "a\\tb\\r\\nc\\u{1b}[2J é \\"
             );
+        }
+
+        #[test]
+        fn parses_the_check_command() {
+            let parse = |args: &[&str]| {
+                let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+                parse_args(&args)
+            };
+            let check = |pipe: &str, stop| {
+                Ok(Command::Check {
+                    pipe: pipe.into(),
+                    stop,
+                })
+            };
+            assert_eq!(parse(&["check"]), check(PIPE_NAME, false));
+            assert_eq!(parse(&["check", "--pipe", "x", "--stop"]), check("x", true));
+            assert!(parse(&["status", "--stop"]).is_err());
+            assert!(parse(&["check", "--data", "x"]).is_err());
         }
 
         #[test]

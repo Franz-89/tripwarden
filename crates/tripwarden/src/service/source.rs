@@ -9,7 +9,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use tripwarden_core::Event;
-use tripwarden_win::{Baseline, Collector, CollectorOptions, FactsCounts};
+use tripwarden_win::{
+    Baseline, CheckCounts, CheckEnd, CheckReport, Collector, CollectorOptions, FactsCounts,
+};
 
 use super::log::Log;
 use super::queue::{FromSource, Queue};
@@ -17,10 +19,15 @@ use super::queue::{FromSource, Queue};
 /// Room in the channel of the collector, also for the processes running at the start, which are
 /// sent before anything is read.
 const CHANNEL: usize = 8192;
+/// How often the progress of a check is told at most.
+const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 /// How often the state of the sources is looked at.
 const STATUS_EVERY: Duration = Duration::from_secs(1);
-/// The name of the trace session.
-const SESSION: &str = "TripwardenService";
+/// The trace session of the installed service. Starting it takes over the one that a crash of
+/// the service has left.
+pub(crate) const INSTALLED_SESSION: &str = "TripwardenService";
+/// What the trace session of a development run is called, before its pid.
+const RUN_SESSION: &str = "TripwardenRun-";
 
 /// The collector, or what a test puts in its place.
 pub(crate) trait Source: Send + 'static {
@@ -32,6 +39,13 @@ pub(crate) trait Source: Send + 'static {
     fn lost_elsewhere(&self) -> u64;
     /// What has been done about the facts of files.
     fn facts(&self) -> FactsCounts;
+    /// Begins a full check of the PC; nothing while one is under way.
+    fn start_check(&mut self);
+    /// Leaves the check under way.
+    fn stop_check(&mut self);
+    /// How far the check has come. Its events are in the channel, or were taken from it, by the
+    /// time it says so.
+    fn check_report(&mut self) -> Option<CheckReport>;
     /// Sends what is left, then drops the sender of the events. Returns the last [`facts`].
     ///
     /// [`facts`]: Source::facts
@@ -42,16 +56,26 @@ pub(crate) trait Source: Send + 'static {
 /// spares the next one work.
 pub(crate) fn collect(
     data: PathBuf,
+    session: String,
     previous: Option<Baseline>,
     events: SyncSender<Event>,
 ) -> Result<Collector, String> {
     let options = CollectorOptions {
-        session: SESSION.to_owned(),
+        session,
         facts: true,
         previous,
         data: Some(data),
     };
     Collector::start(options, events).map_err(|error| error.to_string())
+}
+
+/// The trace session of this development run, which no other run has: one never stops the
+/// trace of another. What runs that are gone have left is stopped first.
+pub(crate) fn run_session() -> String {
+    if let Err(error) = tripwarden_win::stop_orphaned_sessions(RUN_SESSION) {
+        eprintln!("trace sessions of earlier runs cannot be looked for: {error}");
+    }
+    format!("{RUN_SESSION}{}", std::process::id())
 }
 
 impl Source for Collector {
@@ -74,6 +98,18 @@ impl Source for Collector {
 
     fn facts(&self) -> FactsCounts {
         self.counters().facts()
+    }
+
+    fn start_check(&mut self) {
+        Collector::start_check(self);
+    }
+
+    fn stop_check(&mut self) {
+        Collector::stop_check(self);
+    }
+
+    fn check_report(&mut self) -> Option<CheckReport> {
+        Collector::check_report(self)
     }
 
     fn stop(self) -> Result<FactsCounts, String> {
@@ -132,10 +168,18 @@ fn run<S: Source>(
     let (mut listed, mut told, mut lost) = (false, None, 0);
     let (started, mut examined) = (Instant::now(), false);
     let mut look = Instant::now();
+    // The check under way: its number, with what was last told of it.
+    let mut checking: Option<(u64, Option<CheckReport>)> = None;
+    // The number of the latest check asked of this thread.
+    let mut last_check = 0;
+    let mut tell_check = Instant::now();
     loop {
         if (closed || queue.stopping_since().is_some())
             && let Some(source) = source.take()
         {
+            if checking.take().is_some() {
+                log.line("check stopped by the end of the service");
+            }
             // It may wait for room for its last events: they are taken meanwhile.
             let log = Arc::clone(log);
             let spawned = thread::Builder::new()
@@ -161,7 +205,44 @@ fn run<S: Source>(
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
-        let Some(source) = &source else { continue };
+        let Some(source) = &mut source else { continue };
+        if let Some((number, on)) = queue.take_check() {
+            // The one under way, if it has another number, was given up by the core.
+            if checking.is_some_and(|(current, _)| current != number) {
+                source.stop_check();
+                checking = None;
+            }
+            let known = std::mem::replace(&mut last_check, number) == number;
+            if on {
+                source.start_check();
+                checking.get_or_insert((number, None));
+            } else if checking.is_some() {
+                source.stop_check();
+            } else if !known {
+                // Stopped before it was looked at: it never started. One already asked of this
+                // thread has ended, and has told so.
+                let never = CheckReport {
+                    counts: CheckCounts::default(),
+                    end: Some(CheckEnd::Stopped),
+                };
+                closed |= !queue.push_source(FromSource::Check(number, never));
+            }
+        }
+        if let Some((number, told)) = &mut checking
+            && let Some(report) = source.check_report()
+            && (report.end.is_some() || (Instant::now() >= tell_check && *told != Some(report)))
+        {
+            tell_check = Instant::now() + PROGRESS_EVERY;
+            *told = Some(report);
+            // As for the list: what the report counts is in the channel by now.
+            for event in events.try_iter().take(CHANNEL) {
+                hand(event, &mut closed);
+            }
+            closed |= !queue.push_source(FromSource::Check(*number, report));
+            if report.end.is_some() {
+                checking = None;
+            }
+        }
         // Asked before the channel is read: all that was listed is then in it, and no more
         // than it holds is in front of the mark.
         if !listed && source.listed() {

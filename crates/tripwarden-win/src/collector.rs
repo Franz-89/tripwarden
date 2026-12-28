@@ -222,6 +222,22 @@ pub(crate) struct Running {
     pub command_line: Option<String>,
 }
 
+/// Gives each process the command line WMI told for it, when it is the same process.
+#[cfg(windows)]
+pub(crate) fn add_command_lines(running: &mut [Running], told: &[(u32, i64, String)]) {
+    let told: std::collections::HashMap<u32, (i64, &String)> = told
+        .iter()
+        .map(|(pid, created, line)| (*pid, (*created, line)))
+        .collect();
+    for process in running {
+        process.command_line = told
+            .get(&process.key.pid)
+            // WMI and the process times round differently.
+            .filter(|(created, _)| created.abs_diff(process.key.started.0) <= 1)
+            .map(|(_, line)| (*line).clone());
+    }
+}
+
 /// The `ProcessStarted` events of `running`, oldest first. A parent is named only while it is
 /// the same process: one that started after its child is a later holder of the pid.
 fn initial_events(table: &mut ProcessTable, mut running: Vec<Running>) -> Vec<Event> {
@@ -235,18 +251,64 @@ fn initial_events(table: &mut ProcessTable, mut running: Vec<Running>) -> Vec<Ev
                 .parent_pid
                 .filter(|&pid| pid != process.key.pid)
                 .and_then(|pid| table.lookup(pid, at));
-            Event {
-                at,
-                kind: EventKind::ProcessStarted {
-                    process: process.key,
-                    parent,
-                    image: process.image.map(event_path),
-                    command_line: process.command_line,
-                },
-            }
+            process_started(process, parent)
         })
         .collect()
 }
+
+/// The `ProcessStarted` events of `running` for a check, oldest first. One that `table` holds
+/// keeps the key it was told with, so that the rules know it for the same. One that ended
+/// meanwhile is left out, and so is an unknown one so young that the trace is about to tell it.
+pub(crate) fn announced_again(
+    table: &mut ProcessTable,
+    mut running: Vec<Running>,
+    now: Timestamp,
+) -> Vec<Event> {
+    let same = |held: ProcessKey, listed: ProcessKey| {
+        held.started.0.abs_diff(listed.started.0) <= SAME_PROCESS_MS.unsigned_abs()
+    };
+    running.sort_by_key(|process| process.key.started);
+    let mut told = Vec::with_capacity(running.len());
+    for mut process in running {
+        let pid = process.key.pid;
+        let by_then = Timestamp(process.key.started.0.saturating_add(SAME_PROCESS_MS));
+        match table
+            .lookup(pid, by_then)
+            .filter(|&held| same(held, process.key))
+        {
+            Some(held) if table.lookup(pid, now) == Some(held) => process.key = held,
+            // It has ended since the list was taken.
+            Some(_) => continue,
+            None if now.0.saturating_sub(process.key.started.0) < TRACE_DELAY_MS => continue,
+            None => table.seed([process.key]),
+        }
+        told.push(process);
+    }
+    let events = told.into_iter().map(|process| {
+        let at = process.key.started;
+        let parent = process
+            .parent_pid
+            .filter(|&parent| parent != process.key.pid)
+            .and_then(|parent| table.lookup(parent, at));
+        process_started(process, parent)
+    });
+    events.collect()
+}
+
+fn process_started(process: Running, parent: Option<ProcessKey>) -> Event {
+    Event {
+        at: process.key.started,
+        kind: EventKind::ProcessStarted {
+            process: process.key,
+            parent,
+            image: process.image.map(event_path),
+            command_line: process.command_line,
+        },
+    }
+}
+
+/// How long the trace may take to tell that a process started.
+const TRACE_DELAY_MS: i64 = 10_000;
 
 /// Two reports of a pid this close in time are of one process.
 const SAME_PROCESS_MS: i64 = 1000;
@@ -296,7 +358,6 @@ impl Announcements {
 
 #[cfg(windows)]
 mod live {
-    use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TrySendError};
@@ -306,9 +367,12 @@ mod live {
 
     use tripwarden_core::{Event, EventKind};
 
-    use super::{Announcements, Outbox, Running, initial_events, now_timestamp, to_event};
+    use super::{
+        Announcements, Outbox, add_command_lines, initial_events, now_timestamp, to_event,
+    };
     use crate::autostart::process_command_lines;
     use crate::changes::Baseline;
+    use crate::check::{CheckReport, CheckRun};
     use crate::event::RawEvent;
     use crate::facts_worker::{self, FactsCounts, FactsJob, FactsSender, Progress};
     use crate::file_facts::long_path;
@@ -409,6 +473,8 @@ mod live {
         facts: Worker<FactsQueue>,
         facts_stopping: Arc<AtomicBool>,
         loss_report: Worker<mpsc::Sender<()>>,
+        /// The full check under way, until its end has been told.
+        check: Option<Arc<CheckRun>>,
     }
 
     impl Collector {
@@ -544,7 +610,43 @@ mod live {
                 facts,
                 facts_stopping,
                 loss_report,
+                check: None,
             })
+        }
+
+        /// Begins a full check of the PC: every autostart source, Defender and the running
+        /// processes are read and sent again, and every file they name is read again. Follow it
+        /// with [`Collector::check_report`]. Nothing changes while one is under way.
+        pub fn start_check(&mut self) {
+            if self.check.as_ref().is_some_and(|run| !run.is_cancelled()) {
+                return;
+            }
+            let run = Arc::new(CheckRun::default());
+            self.monitor.check(Arc::clone(&run));
+            self.check = Some(run);
+        }
+
+        /// Leaves the check under way. [`Collector::check_report`] tells its end at once.
+        pub fn stop_check(&mut self) {
+            if let Some(run) = &self.check {
+                run.cancel();
+            }
+        }
+
+        /// How far the check has come; `None` when there is none. All that it found is in the
+        /// event channel, or was taken from it, by the time it says so. The report of its end
+        /// is given once.
+        pub fn check_report(&mut self) -> Option<CheckReport> {
+            let run = self.check.as_ref()?;
+            // A thread that is gone would never end it.
+            if self.monitor.is_finished() || self.facts.thread.is_finished() {
+                run.cancel();
+            }
+            let report = run.report();
+            if report.end.is_some() {
+                self.check = None;
+            }
+            Some(report)
         }
 
         /// Why processes are not being traced, when they are not.
@@ -606,7 +708,11 @@ mod live {
                 facts,
                 facts_stopping,
                 loss_report,
+                check,
             } = self;
+            if let Some(run) = check {
+                run.cancel();
+            }
 
             // A failed stop is reported only after the queued events are delivered.
             let stopped = trace.map_or(Ok(NO_TRACE), ProcessTrace::stop);
@@ -636,21 +742,6 @@ mod live {
         lost: 0,
         undecoded: 0,
     };
-
-    /// Gives each process the command line WMI told for it, when it is the same process.
-    fn add_command_lines(running: &mut [Running], told: &[(u32, i64, String)]) {
-        let told: HashMap<u32, (i64, &String)> = told
-            .iter()
-            .map(|(pid, created, line)| (*pid, (*created, line)))
-            .collect();
-        for process in running {
-            process.command_line = told
-                .get(&process.key.pid)
-                // WMI and the process times round differently.
-                .filter(|(created, _)| created.abs_diff(process.key.started.0) <= 1)
-                .map(|(_, line)| (*line).clone());
-        }
-    }
 
     fn total(trace: TraceStats, counters: &CollectorCounters) -> CollectorStats {
         CollectorStats {
@@ -869,6 +960,46 @@ mod tests {
                 if process.pid == std::process::id())
         });
         assert!(mine, "the processes already running are sent");
+    }
+
+    fn started_of(events: &[Event]) -> Vec<(u32, i64)> {
+        events
+            .iter()
+            .map(|event| match event.kind {
+                EventKind::ProcessStarted { process, .. } => (process.pid, process.started.0),
+                ref other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_process_announced_again_keeps_the_identity_it_had() {
+        let now = 100_000;
+        let mut table = ProcessTable::default();
+        // Told by the trace a little after the time the system gives for its creation.
+        table.start(10, None, Timestamp(1_005));
+        // Ended while the check was listing.
+        table.start(20, None, Timestamp(2_000));
+        table.end(20, Timestamp(50_000));
+        // The end of an earlier holder of this pid was lost.
+        table.start(30, None, Timestamp(500));
+        let list = vec![
+            running(10, 1_000, 1),
+            running(20, 2_000, 10),
+            running(30, 9_000, 10),
+            // Never told: its start was lost.
+            running(40, 3_000, 10),
+            // Just started: the trace is about to tell it.
+            running(50, now - 1_000, 10),
+        ];
+        let events = announced_again(&mut table, list, Timestamp(now));
+        assert_eq!(started_of(&events), [(10, 1_005), (40, 3_000), (30, 9_000)]);
+        // From now on the end of the ones that were missing is told.
+        assert!(table.end(40, Timestamp(now)).is_some());
+        assert_eq!(
+            table.lookup(30, Timestamp(now)).map(|key| key.started.0),
+            Some(9_000)
+        );
     }
 
     fn running(pid: u32, started: i64, parent: u32) -> Running {

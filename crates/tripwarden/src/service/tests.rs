@@ -8,6 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+mod checks;
+
 use tripwarden_actions::{Failure, System};
 use tripwarden_core::{
     Action, AutostartEntry, AutostartKind, Change, Event, EventKind, ExclusionKind, FileFacts,
@@ -20,7 +22,7 @@ use tripwarden_rules::SystemFolders;
 use tripwarden_service::CoreConfig;
 use tripwarden_win::defender_scan::DefenderScan;
 use tripwarden_win::pipe::{Handler, Limits as PipeLimits, Server};
-use tripwarden_win::{Baseline, FactsCounts};
+use tripwarden_win::{Baseline, CheckEnd, CheckReport, FactsCounts};
 use windows_sys::Win32::Foundation::{ERROR_INTERNAL_ERROR, WAIT_TIMEOUT};
 
 use super::actions::{Actor, Proxy};
@@ -58,6 +60,9 @@ struct Collected {
     stopped: AtomicBool,
     panic: AtomicBool,
     facts: Mutex<FactsCounts>,
+    checks_started: AtomicUsize,
+    /// What the next look at the check gives.
+    report: Mutex<Option<CheckReport>>,
 }
 
 struct FakeSource(Arc<Collected>);
@@ -78,6 +83,24 @@ impl Source for FakeSource {
 
     fn facts(&self) -> FactsCounts {
         *self.0.facts.lock().unwrap()
+    }
+
+    fn start_check(&mut self) {
+        self.0.report.lock().unwrap().take();
+        self.0.checks_started.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn stop_check(&mut self) {
+        let mut report = self.0.report.lock().unwrap();
+        let counts = report.map(|report| report.counts).unwrap_or_default();
+        *report = Some(CheckReport {
+            counts,
+            end: Some(CheckEnd::Stopped),
+        });
+    }
+
+    fn check_report(&mut self) -> Option<CheckReport> {
+        *self.0.report.lock().unwrap()
     }
 
     fn stop(self) -> Result<FactsCounts, String> {

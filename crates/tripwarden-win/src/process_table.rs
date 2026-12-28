@@ -89,6 +89,13 @@ pub fn snapshot_processes() -> Vec<ProcessKey> {
 /// lines are not among it.
 #[cfg(windows)]
 pub(crate) fn running_processes() -> Vec<Running> {
+    running_processes_counting().map_or_else(Vec::new, |(running, _)| running)
+}
+
+/// As [`running_processes`], with how many processes could not be looked at; `None` when they
+/// could not be listed at all.
+#[cfg(windows)]
+pub(crate) fn running_processes_counting() -> Option<(Vec<Running>, u32)> {
     use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
@@ -116,7 +123,7 @@ pub(crate) fn running_processes() -> Vec<Running> {
     // SAFETY: taking a process list snapshot requires no caller-owned pointers.
     let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snap.is_null() || snap == INVALID_HANDLE_VALUE {
-        return Vec::new();
+        return None;
     }
     let _snap_guard = HandleGuard(snap);
 
@@ -126,14 +133,16 @@ pub(crate) fn running_processes() -> Vec<Running> {
     };
     // SAFETY: `snap` is valid and `entry.dwSize` is initialized to `PROCESSENTRY32W`'s size.
     if unsafe { Process32FirstW(snap, &mut entry) } == 0 {
-        return Vec::new();
+        return None;
     }
 
     let mut out = Vec::new();
+    let mut unread = 0;
     let mut name = vec![0u16; 32 * 1024];
     loop {
         let pid = entry.th32ProcessID;
         if pid != 0 {
+            let before = out.len();
             // SAFETY: queries limited info for `pid`; closed by `HandleGuard` if non-null.
             let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
             if !handle.is_null() {
@@ -167,13 +176,14 @@ pub(crate) fn running_processes() -> Vec<Running> {
                     });
                 }
             }
+            unread += u32::from(out.len() == before);
         }
         // SAFETY: `snap` and `entry` remain valid across iteration.
         if unsafe { Process32NextW(snap, &mut entry) } == 0 {
             break;
         }
     }
-    out
+    Some((out, unread))
 }
 
 #[cfg(test)]

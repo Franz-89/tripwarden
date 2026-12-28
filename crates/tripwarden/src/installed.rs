@@ -3,7 +3,7 @@
 use tripwarden_win::install::{self, Hosted};
 use tripwarden_win::pipe::PIPE_NAME;
 
-use crate::service::{self, Options, Stopper};
+use crate::service::{self, INSTALLED_SESSION, Options, Stopper};
 
 #[derive(Clone)]
 struct Installed {
@@ -44,6 +44,7 @@ pub(crate) fn run() -> Result<(), String> {
         options: Options {
             data,
             pipe: PIPE_NAME.to_owned(),
+            session: INSTALLED_SESSION.to_owned(),
             unsafe_data_folder: false,
         },
         stopper: Stopper::default(),

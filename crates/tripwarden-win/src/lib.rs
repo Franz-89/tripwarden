@@ -8,6 +8,8 @@ pub mod analyzer;
 pub mod autostart;
 #[cfg(any(windows, test))]
 mod changes;
+#[cfg(any(windows, test))]
+mod check;
 
 // Parsing records and assembling script blocks run everywhere; reading Windows is inside.
 pub mod defender;
@@ -55,6 +57,8 @@ pub mod secret_key;
 #[cfg(windows)]
 pub use changes::Baseline;
 #[cfg(windows)]
+pub use check::{CheckCounts, CheckEnd, CheckReport};
+#[cfg(windows)]
 pub use collector::{Collector, CollectorCounters, CollectorOptions, CollectorStats, SourceStatus};
 #[cfg(windows)]
 pub use facts_worker::FactsCounts;
@@ -63,4 +67,6 @@ pub use file_facts::{RawFileFacts, RawSignature, file_facts, map_signature, to_f
 #[cfg(windows)]
 pub use process_table::{ProcessTable, snapshot_processes};
 #[cfg(windows)]
-pub use process_trace::{ProcessTrace, RawEvent, RawProcess, TraceError, TraceStats};
+pub use process_trace::{
+    ProcessTrace, RawEvent, RawProcess, TraceError, TraceStats, stop_orphaned_sessions,
+};

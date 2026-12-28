@@ -100,6 +100,12 @@ impl<K: Ord + Copy> Debounce<K> {
             .collect()
     }
 
+    /// Forgets the changes of `source`, which is about to be read.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn forget(&mut self, source: K) {
+        self.pending.remove(&source);
+    }
+
     pub(crate) fn next_due(&self) -> Option<Instant> {
         self.pending.values().map(Pending::due_at).min()
     }

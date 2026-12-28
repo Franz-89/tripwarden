@@ -1,6 +1,8 @@
 //! The thread that follows everything but the processes: it is told what changed, reads that
 //! source again and sends the differences with their suspects. The system is only read.
 
+mod checking;
+
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
@@ -14,6 +16,7 @@ use tripwarden_core::{
 
 use crate::autostart::{self, Inventory, SourceError, User, Variables, common_startup, registry};
 use crate::changes::{Baseline, Known, KnownExclusions, under};
+use crate::check::CheckRun;
 use crate::collector::{FactsQueue, Outbox, SourceStatus, now_timestamp};
 use crate::defender::{self, SeenDetections, defender_state, read_exclusions};
 use crate::event_log::{LogRecord, LogStatus, LogSubscription};
@@ -101,6 +104,8 @@ pub(crate) struct Shared {
     /// Process events that did not fit, so that suspects may be missing.
     pub(crate) missed: AtomicU64,
     status: Mutex<Vec<SourceStatus>>,
+    /// A check just asked for.
+    check: Mutex<Option<Arc<CheckRun>>>,
 }
 
 pub(crate) struct Setup {
@@ -160,6 +165,17 @@ impl Monitor {
             });
         }
         status
+    }
+
+    /// Asks for a full check, followed through `run`.
+    pub(crate) fn check(&self, run: Arc<CheckRun>) {
+        if let Ok(mut asked) = self.shared.check.lock() {
+            *asked = Some(run);
+        }
+    }
+
+    pub(crate) fn is_finished(&self) -> bool {
+        self.thread.as_ref().is_none_or(JoinHandle::is_finished)
     }
 
     pub(crate) fn listed(&self) -> bool {
@@ -233,6 +249,10 @@ struct State {
     check_at: Instant,
     /// Set while a file of a startup folder was in use, with the time of the change.
     busy: Option<(Instant, Option<Timestamp>)>,
+
+    checking: Option<checking::Checking>,
+    /// Filled by the readings made for a check.
+    seen: Option<checking::Seen>,
 }
 
 impl State {
@@ -277,6 +297,8 @@ impl State {
             users_at: now + USERS_EVERY,
             check_at: now + CHECK_EVERY,
             busy: None,
+            checking: None,
+            seen: None,
             recent: RecentProcesses::new(&windows, std::process::id()),
             started: now,
             env,
@@ -501,7 +523,7 @@ impl State {
             .flatten()
             .min()
             .map_or(TICK, |at| at.saturating_duration_since(now).min(TICK));
-            let wait = if initial.is_empty() {
+            let wait = if initial.is_empty() && !self.check_is_reading() {
                 next
             } else {
                 Duration::ZERO
@@ -528,6 +550,7 @@ impl State {
                 }
                 self.read(item, files, at);
             }
+            self.check_step(initial.is_empty());
             self.release(Instant::now(), false);
             if initial.is_empty() && self.has_listed() {
                 self.shared.listed.store(true, Ordering::Release);
@@ -642,6 +665,7 @@ impl State {
             Item::Services => {
                 let mut found = Inventory::default();
                 autostart::read_services(&self.env, &mut found);
+                self.saw(&found);
                 self.note("services", &found.failed, |_| true);
                 let changes =
                     self.services
@@ -651,6 +675,7 @@ impl State {
             Item::Wmi => {
                 let mut found = Inventory::default();
                 autostart::read_wmi(&self.env, &mut found);
+                self.saw(&found);
                 self.note("wmi", &found.failed, |_| true);
                 let changes = self
                     .wmi
@@ -681,8 +706,9 @@ impl State {
                 .any(|sid| under(&entry.location, &format!(r"HKU\{sid}")))
                 || new_folders.iter().any(|f| under(&entry.location, f))
         };
+        let baseline = self.baseline;
         let as_present = |changes: Vec<(Change, AutostartEntry)>| {
-            let convert = joined && !self.baseline;
+            let convert = joined && !baseline;
             changes
                 .into_iter()
                 .map(|(change, entry)| {
@@ -697,6 +723,7 @@ impl State {
             let mut found = Inventory::default();
             found.failed.clone_from(&listed.failed);
             autostart::read_registry(&self.env, &users, &mut found);
+            self.saw(&found);
             let loaded = &self.loaded;
             // The keys of a hive that is not loaded are not read: they stay as they were.
             let unloaded = |entry: &AutostartEntry| {
@@ -715,6 +742,7 @@ impl State {
         if folders || joined {
             let mut found = Inventory::default();
             autostart::read_folders(&self.env, &users, &mut found);
+            self.saw(&found);
             self.folders.hold_busy(&mut found.entries, &found.busy);
             self.busy = (!found.busy.is_empty()).then(|| (Instant::now() + BUSY_AGAIN, at));
             let users_failed = !listed.failed.is_empty();
@@ -768,6 +796,7 @@ impl State {
             }
             _ => {
                 autostart::read_tasks(&self.env, &mut found);
+                self.saw(&found);
                 self.note("scheduled_tasks", &found.failed, |_| true);
                 self.tasks
                     .update(found.entries, &found.failed, |_| true, |_| false)
@@ -785,7 +814,14 @@ impl State {
 
     fn read_defender(&mut self, at: Option<Timestamp>) {
         let mut errors = BTreeMap::new();
-        match defender_state() {
+        let state = defender_state();
+        if let Some(seen) = &mut self.seen {
+            seen.defender = state;
+            if state.is_none() {
+                seen.failed.push("Defender state".to_owned());
+            }
+        }
+        match state {
             Some(state) if self.defender != Some(state) => {
                 self.defender = Some(state);
                 let (enabled, replaced_by_other) = state;
@@ -805,6 +841,9 @@ impl State {
         }
         match read_exclusions() {
             Ok(found) => {
+                if let Some(seen) = &mut self.seen {
+                    seen.exclusions.clone_from(&found.entries);
+                }
                 for (change, kind, value) in self.exclusions.update(found.entries) {
                     self.queue(
                         EventKind::DefenderExclusion {
@@ -818,6 +857,9 @@ impl State {
                 }
             }
             Err(err) => {
+                if let Some(seen) = &mut self.seen {
+                    seen.failed.push("Defender exclusions".to_owned());
+                }
                 errors.insert("exclusions".to_owned(), format!("exclusions: {err}"));
             }
         }
