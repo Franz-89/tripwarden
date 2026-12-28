@@ -375,6 +375,12 @@ fn write_clue(
         Subject::Hosts(line) => vec![hosts(line)],
         Subject::Shortcut(found) => shortcut(found),
         Subject::HostsUnread(_) => vec!["about: the hosts file, not read".to_owned()],
+        Subject::FolderUnread { location, .. } => {
+            vec![format!(
+                "about the folder, not read whole: {}",
+                path(location)
+            )]
+        }
         Subject::Tripwarden => vec!["about: Tripwarden itself".to_owned()],
     };
     write_lines(&about, out)?;
@@ -741,6 +747,7 @@ fn failure_words(failure: StepFailure) -> String {
         StepFailure::AlreadyGone => "it was already gone".to_owned(),
         StepFailure::Changed => "what it was about has changed since it was seen".to_owned(),
         StepFailure::Refused => "refused as not safe to do".to_owned(),
+        StepFailure::Redirected => tripwarden_cli::failure_words(failure),
         StepFailure::Managed => "it is managed by the organisation of this PC".to_owned(),
         StepFailure::NotAllowed => "Windows did not allow it".to_owned(),
         StepFailure::Other(code) => format!("Windows error {code}"),
@@ -1135,7 +1142,8 @@ fn responsible_file<'a>(
         | RuleId::UnsignedProxy
         | RuleId::HostsRedirect
         | RuleId::BrowserShortcut
-        | RuleId::UnreadHosts => return None,
+        | RuleId::UnreadHosts
+        | RuleId::UnreadFolder => return None,
     };
     match &clue.subject {
         Subject::Process(key) => {
@@ -1310,6 +1318,7 @@ mod tests {
             started: Timestamp(0),
         };
         let facts = FileFacts {
+            real_path: None,
             path: WinPath::new(EVIL),
             sha256: Some(Sha256([0xab; 32])),
             signature: Some(Signature::Unsigned),

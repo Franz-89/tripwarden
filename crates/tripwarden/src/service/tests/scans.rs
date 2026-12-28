@@ -153,6 +153,7 @@ fn paths_that_differ_only_in_capital_letters_are_both_retried() {
     let other = WinPath::new(demo(1).replace("demo", "DEMO"));
     service.send(tripwarden_core::EventKind::FileFacts {
         facts: tripwarden_core::FileFacts {
+            real_path: None,
             path: other.clone(),
             sha256: Some(Sha256([2; 32])),
             signature: Some(tripwarden_core::Signature::Unsigned),
