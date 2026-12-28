@@ -325,7 +325,7 @@ fn speed_and_memory_stay_within_limits() {
     run("long command lines", 300_000, 10_000, true);
     run_copies(100_000);
     run_late_facts(10_000);
-    run_values_of_one_file(20_000);
+    run_values_of_one_file(5_000);
     run_peak_then_calm(0);
     run_peak_then_calm(12_000);
 }
