@@ -73,6 +73,7 @@ mod history;
 mod ignore;
 mod inventory;
 mod jobs;
+mod lines;
 mod notify;
 mod places;
 mod proxies;

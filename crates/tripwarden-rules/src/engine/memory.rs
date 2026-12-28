@@ -245,6 +245,18 @@ fn ends(text: &str, most: usize) -> String {
     format!("{} … {}", &text[..head], &text[tail..])
 }
 
+/// Whether a command line may be what the engine leaves of another when memory is short. Only
+/// the other tells: whoever starts a program can write a line like this.
+pub fn may_be_excerpt(line: &str) -> bool {
+    line.len() <= EXCERPT && line.contains(" … ")
+}
+
+/// Whether a command line is what the engine leaves of this other when memory is short, with a
+/// part of it missing.
+pub fn is_excerpt(short: &str, whole: &str) -> bool {
+    may_be_excerpt(short) && excerpt(whole, EXCERPT) == short
+}
+
 fn setting_bytes(setting: &Setting) -> usize {
     let user = |scope: &UserScope| match scope {
         UserScope::Machine => 0,

@@ -7,7 +7,7 @@ mod closed;
 mod configured;
 mod memory;
 
-pub use memory::{Limit, Limits};
+pub use memory::{Limit, Limits, is_excerpt, may_be_excerpt};
 
 use sha2::Digest;
 use tripwarden_core::{
