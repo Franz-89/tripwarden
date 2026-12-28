@@ -25,10 +25,10 @@ Funzioni pronte nei crate del Mac, che `crates/tripwarden` non chiama ancora.
 
 - `Reading::requested()`: in `service/engine.rs`, all'arrivo di `Output::Analyze`, sceglie tra `read_asked` e `analyze`. Prende il posto del confronto tra il percorso e quelli delle richieste in attesa, che sbaglia quando lo stesso file si legge per una segnalazione; il campo `Waiting::file` non serve più.
 - `Core::cancel_scan(numero)`: quando chi ha mandato uno `ScanFile` non c'è più (connessione chiusa, Ctrl+C), con il numero di `Reply::Later`, sul thread del core; insieme va tolta la voce da `waiting`. Libera subito uno degli otto posti; chi aspetta lo stesso file riceve la sua risposta. La lettura già cominciata non si ferma: il suo risultato va ridato ad `analyzed` come sempre, perché ciò che trova si segnala lo stesso. Chiamarla due volte, tardi o con il numero di un'azione non fa nulla. Perché serva, il pipe deve accorgersi della chiusura mentre aspetta la risposta (vedi l'ultimo punto qui sotto).
+- `Response::read_from(chiesto, letto)`: in `service/requests.rs`, `handle_for`, sulle due risposte che arrivano dal core, con il percorso chiesto dal client e quello dato da `paths::resolve`. Mette nel rapporto `read_path` solo se i due sono diversi (maiuscole ASCII a parte); su ogni altra risposta non fa nulla. Il core non può farlo: riceve solo il percorso già risolto. Finché non è collegata, `read_path` è sempre `null`. Il protocollo passa alla versione 12.
 
 ## Cosa manca nei crate del Mac
 
-- `tripwarden-service`: il rapporto ripete il percorso richiesto, non quello davvero letto.
 - `tripwarden-service/src/scan.rs`: esportare `MAX_ASKED`, `READING_PATIENCE` e `QUEUE_PATIENCE`; l'host ne tiene copie (`service/pipe.rs`, `service/requests.rs`).
 - `tripwarden-win/src/pipe/server.rs` (`ask`): chi chiude la connessione mentre aspetta una risposta tiene il suo posto finché la risposta non è pronta, fino a mezz'ora per un `ScanFile`.
 

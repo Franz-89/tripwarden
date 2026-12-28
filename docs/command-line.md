@@ -129,7 +129,7 @@ not know. A field that changes meaning or disappears changes `format`.
 
 | `event` | |
 |---|---|
-| `file` | a file with something found or not examined (all of them with `--all`): `path`, `sha256`, `signature`, `known` (`name`, `source`: `defender` or `hash_list`), `yara` (`rule`, `weight`, `author`), `not_examined` (`why`, `reason`), `finding` |
+| `file` | a file with something found or not examined (all of them with `--all`): `path`, `read_path` (the path the service read it by, when it is another one; otherwise `null`), `sha256`, `signature`, `known` (`name`, `source`: `defender` or `hash_list`), `yara` (`rule`, `weight`, `author`), `not_examined` (`why`, `reason`), `finding` |
 | `folder` | a folder that was not listed: `path`, `why` |
 | `ended` | the counts: `examined` (in full), `found`, `not_examined`, `reasons`, `folders_not_listed`, `folders_not_entered` (without `--recursive`), `links_not_followed`, `limit`, `stopped_by` (`limit`, `interrupted`, `error` or `null`), `sources` (whether `hash_lists` and `yara_rules` were used for every examined file; `null` when no file was examined) |
 

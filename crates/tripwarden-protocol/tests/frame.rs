@@ -167,7 +167,7 @@ fn a_reading_failure_keeps_its_cause() {
 fn the_greeting_has_a_fixed_form() {
     let mut sent = Vec::new();
     write_hello(&mut sent).unwrap();
-    assert_eq!(sent, framed(br#"{"version":11}"#));
+    assert_eq!(sent, framed(br#"{"version":12}"#));
     read_hello(&mut sent.as_slice()).unwrap();
 }
 

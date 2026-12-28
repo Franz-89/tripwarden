@@ -89,6 +89,7 @@ fn a_requested_file_is_read_and_the_answer_comes_later() {
 
     let outputs = core.result(read(r"C:\Demo\a.exe"), at(2));
     let expected = ScanReport {
+        read_path: None,
         sha256: Some(Sha256([9; 32])),
         signature: None,
         known: None,

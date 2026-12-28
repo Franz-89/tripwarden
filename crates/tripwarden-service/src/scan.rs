@@ -278,6 +278,7 @@ impl Core {
         // Only a comparison that was made to the end has the rules in it.
         let compared = matches!(analysis.outcome, AnalysisOutcome::Completed { .. });
         let report = ScanReport {
+            read_path: None,
             sha256: analysis.sha256,
             signature: finding.and_then(|id| self.signature(id, &analysis)),
             known: analysis.known,
@@ -320,6 +321,7 @@ impl Core {
 /// A report about a file that was not read: no source was consulted for it.
 fn unread(why: NotExamined) -> ScanReport {
     ScanReport {
+        read_path: None,
         sha256: None,
         signature: None,
         known: None,
