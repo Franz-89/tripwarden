@@ -486,6 +486,13 @@ fn what_is_outside_a_record_is_counted_with_it() {
     bench.send(known_malware(TOOL));
     let analysis = size_of::<FileAnalysis>() + TOOL.len();
     assert!(bench.engine.memory.files.bytes >= before + analysis);
+    let before = bench.engine.memory.files.bytes;
+    let mut bad = known_malware(TOOL);
+    if let EventKind::FileAnalysis { analysis } = &mut bad {
+        analysis.sha256 = Some(Sha256([1; 32]));
+    }
+    bench.send(bad);
+    assert!(bench.engine.memory.files.bytes >= before + facts);
 }
 
 #[test]
@@ -500,4 +507,164 @@ fn a_file_replaced_before_a_start_is_judged_again() {
     bench.start(1, None, SUSPECT, "");
     assert!(bench.engine.groups.is_empty());
     assert_eq!(bench.send(facts(SUSPECT)).len(), 1);
+}
+
+/// Malware that a value starts: its content was found bad, and then nobody can read it.
+struct Hidden {
+    bench: Bench,
+    /// Where it is, when the value starts it through a link between folders.
+    real: Option<WinPath>,
+}
+
+impl Hidden {
+    fn new(link: bool) -> Self {
+        let real = link.then(|| WinPath::new(r"C:\Users\u\Other\s.exe"));
+        let bench = Bench::new();
+        let mut hidden = Self { bench, real };
+        hidden.reads(Some(1), Some(Signature::Unsigned));
+        let mut value = autostart(1, Change::Added, SUSPECT.into());
+        if let EventKind::Autostart { entry, .. } = &mut value {
+            entry.target = Some(WinPath::new(SUSPECT));
+        }
+        hidden.bench.send(value);
+        hidden
+    }
+
+    /// The file is read: `content` is `None` when it is there and cannot be.
+    fn reads(&mut self, content: Option<u8>, signature: Option<Signature>) -> Option<Finding> {
+        let mut read = facts(SUSPECT);
+        if let EventKind::FileFacts { facts } = &mut read {
+            facts.sha256 = content.map(|content| Sha256([content; 32]));
+            facts.unexamined = content
+                .is_none()
+                .then_some(tripwarden_core::Unexamined::Held);
+            facts.real_path = self
+                .real
+                .clone()
+                .filter(|_| content.is_some())
+                .map(Box::new);
+            facts.signature = signature;
+        }
+        self.bench.send(read).pop()
+    }
+
+    fn found_bad(&mut self, yara: bool) -> Option<Finding> {
+        let mut bad = known_malware(SUSPECT);
+        if let EventKind::FileAnalysis { analysis } = &mut bad {
+            analysis.sha256 = Some(Sha256([1; 32]));
+            if yara {
+                analysis.known = None;
+                let found = tripwarden_core::YaraMatch {
+                    rule: "Demo".into(),
+                    weight: tripwarden_core::Weight::Medium,
+                    author: None,
+                };
+                analysis.outcome = AnalysisOutcome::Completed { yara: vec![found] };
+            }
+        }
+        self.bench.send(bad).pop()
+    }
+
+    /// What the only finding would put in quarantine.
+    fn quarantines(&self) -> Vec<(String, Sha256)> {
+        let engine = &self.bench.engine;
+        let [id] = engine.groups.keys().collect::<Vec<_>>()[..] else {
+            panic!("one finding");
+        };
+        let actions = engine.finding(*id).expect("open").actions;
+        actions
+            .into_iter()
+            .filter_map(|action| match action {
+                tripwarden_core::Action::Quarantine { path, sha256 } => Some((path.text, sha256)),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn malware_that_cannot_be_read_any_more_can_still_be_put_in_quarantine() {
+    for link in [false, true] {
+        for yara in [false, true] {
+            for starts in [false, true] {
+                let mut hidden = Hidden::new(link);
+                hidden.found_bad(yara);
+                let real = if link {
+                    r"C:\Users\u\Other\s.exe"
+                } else {
+                    SUSPECT
+                };
+                let content = Sha256([1; 32]);
+                assert_eq!(hidden.quarantines(), [(real.to_owned(), content)]);
+                hidden.bench.at += 5 * 60_000;
+                if starts {
+                    hidden.bench.start(2, None, SUSPECT, "");
+                }
+                hidden.reads(None, None);
+                let case = format!("{link} {yara} {starts}");
+                assert_eq!(hidden.quarantines(), [(real.to_owned(), content)], "{case}");
+                hidden.bench.counted_right();
+            }
+        }
+    }
+}
+
+#[test]
+fn only_what_was_found_bad_and_is_still_there_is_put_in_quarantine_unread() {
+    // Never found bad: nothing says what is in it.
+    let mut hidden = Hidden::new(false);
+    hidden.reads(None, None);
+    assert!(hidden.quarantines().is_empty());
+    // Gone.
+    let mut hidden = Hidden::new(false);
+    hidden.found_bad(false);
+    let mut gone = facts(SUSPECT);
+    if let EventKind::FileFacts { facts } = &mut gone {
+        facts.sha256 = None;
+        facts.signature = None;
+    }
+    hidden.bench.send(gone);
+    assert!(hidden.quarantines().is_empty());
+    // Of Microsoft, or nobody knew whether it was.
+    for signature in [Some(Signature::Microsoft), None] {
+        let mut hidden = Hidden::new(false);
+        hidden.reads(Some(1), signature);
+        hidden.found_bad(false);
+        hidden.reads(None, None);
+        assert!(hidden.quarantines().is_empty());
+    }
+    // The user does not want to hear about what was found in it.
+    let mut hidden = Hidden::new(false);
+    let ignored = tripwarden_core::IgnoreEntry {
+        rule: tripwarden_core::RuleId::KnownMalware,
+        scope: tripwarden_core::IgnoreScope::File {
+            path: WinPath::new(SUSPECT),
+            sha256: Sha256([1; 32]),
+        },
+    };
+    hidden.bench.engine.set_ignored(vec![ignored]);
+    hidden.found_bad(false);
+    hidden.reads(None, None);
+    assert!(hidden.quarantines().is_empty());
+    // Another content was read last, before what was found bad was told.
+    let mut hidden = Hidden::new(false);
+    hidden.reads(Some(2), Some(Signature::Unsigned));
+    hidden.found_bad(false);
+    hidden.reads(None, None);
+    assert!(hidden.quarantines().is_empty());
+    // Known to be unsigned only after it was found bad.
+    hidden.reads(Some(1), Some(Signature::Unsigned));
+    hidden.reads(None, None);
+    assert_eq!(
+        hidden.quarantines(),
+        [(SUSPECT.to_owned(), Sha256([1; 32]))]
+    );
+    // Read with another content: that is what counts, and when it is hidden again nobody knows.
+    hidden.reads(Some(3), Some(Signature::Unsigned));
+    assert_eq!(
+        hidden.quarantines(),
+        [(SUSPECT.to_owned(), Sha256([3; 32]))]
+    );
+    hidden.reads(None, None);
+    assert!(hidden.quarantines().is_empty());
 }

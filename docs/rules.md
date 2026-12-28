@@ -123,6 +123,8 @@ Mai proposte:
 
 **File dietro un collegamento tra cartelle.** I fatti di un file portano il percorso reale (`real_path`) quando è diverso da quello dell'evento. La quarantena usa quello reale e la segnalazione mostra tutti e due, prima della conferma; niente si risolve dopo. I divieti qui sopra valgono per entrambi i percorsi: basta che uno sia in `Windows`, di un separatore o `lossy`. Se il percorso reale non comincia con la lettera di un disco (un volume senza lettera, un altro PC) la quarantena non si propone. Dietro un collegamento si propone solo per ciò che il file contiene, cioè `known-malware` o `yara-match`, trovati nello stesso contenuto che si sposterebbe: chiunque può collegare una sua cartella a quella di un altro utente, e la posizione del collegamento o la firma mancante farebbero togliere un file che chi ha creato il collegamento non può toccare. Togliere l'avvio automatico e terminare il processo restano proposti.
 
+**File che non si legge più.** Se l'ultimo contenuto letto era quello di un `known-malware` o di uno `yara-match` della segnalazione, e poi il file c'è ancora ma non si può leggere, la quarantena resta proposta con quel contenuto e con il percorso e la firma letti allora: nascondersi non salva. L'azione confronta comunque il contenuto. Non vale se il file è sparito, se intanto si è letto un altro contenuto o se la firma era di Microsoft o sconosciuta.
+
 ## Elementi ignorati
 
 | Regola | Che cosa si può ignorare |

@@ -198,6 +198,9 @@ impl FileRecord {
             + path.text.len()
             + self.facts.as_deref().map_or(0, facts_bytes)
             + self.analysis.as_deref().map_or(0, analysis_bytes)
+            + self.bad.as_deref().map_or(0, |bad| {
+                size_of_val(bad) + bad.read.as_deref().map_or(0, facts_bytes)
+            })
     }
 }
 

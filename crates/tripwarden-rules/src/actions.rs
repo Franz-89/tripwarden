@@ -31,7 +31,10 @@ impl RulesEngine {
             let Some(image) = &program.image else {
                 continue;
             };
-            let facts = program.facts.as_ref();
+            let facts = program
+                .facts
+                .as_ref()
+                .map(|facts| self.last_read(facts, clues));
             let real = facts.and_then(|facts| facts.real_path.as_deref());
             if self.separates(program.process)
                 || real.is_some_and(|real| self.config.separators.contains(real))
@@ -71,6 +74,7 @@ impl RulesEngine {
                 | Subject::FolderUnread { .. } => {}
                 Subject::File(path) => {
                     let facts = self.facts_of(path);
+                    let facts = facts.map(|facts| self.last_read(facts, clues));
                     if is_unsigned(facts) || is_known_malware(clues, &clue.subject) {
                         quarantine.extend(self.quarantine(facts, clues));
                     }
@@ -80,6 +84,7 @@ impl RulesEngine {
                         settings.push(Action::RemoveAutostart(entry.clone()));
                     }
                     let facts = entry.target.as_ref().and_then(|path| self.facts_of(path));
+                    let facts = facts.map(|facts| self.last_read(facts, clues));
                     if is_unsigned(facts) {
                         quarantine.extend(self.quarantine(facts, clues));
                     }
@@ -137,6 +142,15 @@ impl RulesEngine {
             path: facts.on_disk().clone(),
             sha256: facts.sha256?,
         })
+    }
+
+    /// What is known of a file: of malware that cannot be read any more, what was read before,
+    /// because hiding its content must not save it.
+    fn last_read<'a>(&'a self, facts: &'a FileFacts, clues: &[Clue]) -> &'a FileFacts {
+        let before = self.before_it_was_hidden(facts);
+        before
+            .filter(|before| self.is_bad_inside(before, clues))
+            .unwrap_or(facts)
     }
 
     /// Whether a clue of the finding is about what is in this file, and something was found in

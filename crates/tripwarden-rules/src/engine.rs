@@ -2,7 +2,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{BuildHasher, Hash, Hasher, RandomState};
-use std::num::NonZeroU64;
 use std::sync::Arc;
 
 mod chains;
@@ -16,8 +15,8 @@ use sha2::Digest;
 use tripwarden_core::{
     Action, AnalysisOutcome, AutostartEntry, AutostartKind, Browser, Change, Clue, Engine, Event,
     EventKind, ExclusionKind, ExtensionSource, FileAnalysis, FileFacts, Finding, IgnoreEntry,
-    Level, ProcessKey, Program, ProxyKind, ProxySetting, RuleId, Signature, Subject, Timestamp,
-    Unexamined, UserScope, Weight, WinPath,
+    Level, ProcessKey, Program, ProxyKind, ProxySetting, RuleId, Sha256, Signature, Subject,
+    Timestamp, Unexamined, UserScope, Weight, WinPath,
 };
 
 use crate::actions::is_about_starter;
@@ -251,10 +250,17 @@ struct FileRecord {
     read_at: i64,
     /// In a box, because few files have one, and a table has places for tens of thousands.
     analysis: Option<Box<FileAnalysis>>,
-    /// The content that something bad was last found in, as a digest. It outlives the analysis:
-    /// a file that cannot be read any more is not a better one.
-    bad: Option<NonZeroU64>,
+    /// The last bad thing found in it. It outlives the analysis: a file that cannot be read any
+    /// more is not a better one. In a box, as the analysis.
+    bad: Option<Box<Bad>>,
     used: i64,
+}
+
+/// A content that something bad was found in.
+struct Bad {
+    content: Sha256,
+    /// What was last read of the file, whichever content it had then.
+    read: Option<Arc<FileFacts>>,
 }
 
 /// Where an autostart entry is configured, whatever it starts. A digest, because a name can have
@@ -1010,6 +1016,11 @@ impl RulesEngine {
         }
         let facts = &Arc::new(facts.clone());
         record.facts = Some(Arc::clone(facts));
+        if let Some(bad) = &mut record.bad
+            && facts.sha256.is_some()
+        {
+            bad.read = Some(Arc::clone(facts));
+        }
         let after = record.counted(path);
         self.memory.files.change(before, after);
 
@@ -1060,13 +1071,16 @@ impl RulesEngine {
 
     fn file_analysis(&mut self, at: i64, analysis: &FileAnalysis) {
         let path = &analysis.path;
-        let found = analysis.sha256.and_then(|content| self.content(&content));
         let record = self.files.entry(path.clone()).or_default();
         let before = record.counted(path);
         record.used = self.stamp;
         record.analysis = Some(Box::new(analysis.clone()));
-        if !analysis_clues(analysis).is_empty() {
-            record.bad = found.or(record.bad);
+        if let Some(content) = analysis.sha256
+            && !analysis_clues(analysis).is_empty()
+            && record.bad.as_ref().is_none_or(|bad| bad.content != content)
+        {
+            let read = record.facts.clone();
+            record.bad = Some(Box::new(Bad { content, read }));
         }
         let after = record.counted(path);
         self.memory.files.change(before, after);
@@ -2562,13 +2576,20 @@ impl RulesEngine {
 
     /// Whether the last bad result about this path was about this content.
     pub(crate) fn was_found_bad(&self, facts: &FileFacts) -> bool {
-        let content = facts.sha256.and_then(|content| self.content(&content));
-        let found = self.files.get(&facts.path).and_then(|record| record.bad);
-        content.is_some() && content == found
+        let bad = self
+            .files
+            .get(&facts.path)
+            .and_then(|record| record.bad.as_ref());
+        bad.is_some_and(|bad| facts.sha256 == Some(bad.content))
     }
 
-    fn content(&self, sha256: &tripwarden_core::Sha256) -> Option<NonZeroU64> {
-        NonZeroU64::new(self.keys.hash_one(sha256))
+    /// What was last read of a file that is there and cannot be read any more, when something bad
+    /// was found in it once. What is done to the file checks the content anyway.
+    pub(crate) fn before_it_was_hidden(&self, facts: &FileFacts) -> Option<&FileFacts> {
+        if facts.sha256.is_some() || facts.unexamined.is_none() {
+            return None;
+        }
+        self.files.get(&facts.path)?.bad.as_ref()?.read.as_deref()
     }
 
     pub(crate) fn parent_of(&self, key: ProcessKey) -> Option<ProcessKey> {
