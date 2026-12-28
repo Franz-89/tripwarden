@@ -322,7 +322,6 @@ fn what_is_awaited_leaves_only_when_the_rest_is_not_enough() {
             bytes,
             awaited: index >= others,
             worth: 0,
-            size: 0,
             crowd: 0,
             seen: index as i64,
         });
@@ -353,7 +352,6 @@ fn what_cannot_leave_does_not_take_all_the_room() {
             bytes: 10,
             awaited: false,
             worth: 0,
-            size: 0,
             crowd: 0,
             seen: index as i64,
         });
@@ -2270,4 +2268,156 @@ fn a_program_given_up_comes_back_when_a_clue_turns_out_to_name_it() {
     let group = &bench.engine.groups[&id];
     assert!(group.members.contains_key(&top) && !group.given_up.contains(&top));
     bench.counted_right();
+}
+
+/// A finding of about this many KB, all in the paths of its programs, which nothing cuts: as few
+/// programs as can be, because Windows has no path of more than 32,767 characters.
+fn finding_of(bench: &mut Bench, index: u32, kilobytes: usize) -> u64 {
+    let first = 100_000 + index * 100;
+    let mut left = kilobytes * KB;
+    let mut pid = first;
+    while pid == first || left > 0 {
+        // Each has its path twice, and something besides.
+        let chars = (left.saturating_sub(1_160) / 2).clamp(10, 30_000);
+        left = left.saturating_sub(2 * chars + 1_160);
+        let image = format!(
+            r"C:\Users\u\AppData\Local\Temp\{pid}\{}\p.exe",
+            "d".repeat(chars)
+        );
+        bench.send(facts(&image));
+        bench.start(pid, (pid > first).then_some(first), &image, "");
+        pid += 1;
+    }
+    finding_with(bench, first).expect("told, and still open")
+}
+
+/// Whether the finding made with this index still takes what its program does.
+fn still_joins(bench: &mut Bench, index: u32, id: u64) -> bool {
+    let shell = 90_000 + index % 10_000;
+    hidden_shell(bench, shell, 100_000 + index * 100);
+    finding_with(bench, shell) == Some(id)
+}
+
+#[test]
+fn a_finding_just_come_stays_among_thousands_of_smaller_ones() {
+    // The table is full, by its bytes, of findings of a program each, in which nothing can be
+    // cut. Then comes the real one, and enough others for some to leave.
+    let mut limits = Limits::default();
+    let limit = Limit {
+        records: limits.findings.records / 10,
+        bytes: limits.findings.bytes / 10,
+    };
+    limits.findings = limit;
+    let mut bench = Bench::with(limits);
+    for index in 0..220 {
+        finding_of(&mut bench, index, 9);
+    }
+    let held = bench.engine.memory.findings.bytes;
+    assert!(held > limit.bytes - limit.bytes / 6, "{held}");
+    for (index, kilobytes) in [(5_000, 3), (6_000, 20), (7_000, 200)] {
+        let real = finding_of(&mut bench, index, kilobytes);
+        assert!(bench.engine.groups[&real].bytes.abs_diff(kilobytes * KB) < kilobytes * KB / 3);
+        for more in 1..60 {
+            finding_of(&mut bench, index + more, 9);
+        }
+        assert!(still_joins(&mut bench, index, real), "{kilobytes}");
+    }
+    assert!(bench.engine.memory.findings.bytes <= limit.bytes);
+    bench.counted_right();
+}
+
+#[test]
+fn shortcuts_do_not_push_out_a_large_program_by_their_bytes() {
+    let mut bench = Bench::with(limits());
+    let real = finding_of(&mut bench, 0, 60);
+    for index in 0..200 {
+        bench.send(long_shortcut(index, 12));
+        bench.at += 100;
+    }
+    let held = bench.engine.memory.findings.bytes;
+    assert!(held > limits().findings.bytes / 2 && bench.engine.groups.len() < FINDINGS);
+    assert!(still_joins(&mut bench, 0, real));
+    bench.counted_right();
+}
+
+#[test]
+fn what_came_after_a_record_counts_for_no_more_than_the_record() {
+    // What each takes, from the first seen; the third and the last are of a group of their own.
+    let mut records: Vec<Loose<usize>> = [3, 100, 7, 100, 50, 9]
+        .into_iter()
+        .enumerate()
+        .map(|(key, bytes)| Loose {
+            key,
+            bytes,
+            awaited: true,
+            worth: 1,
+            crowd: 0,
+            seen: key as i64,
+        })
+        .collect();
+    let group = |record: &Loose<usize>| usize::from(matches!(record.key, 2 | 5));
+    let mut shuffled: Vec<&mut Loose<usize>> = records.iter_mut().rev().collect();
+    by_what_came_after(&mut shuffled, group);
+    let after: Vec<u128> = records.iter().map(|record| record.crowd).collect();
+    assert_eq!(after, [9, 150, 7, 50, 0, 0]);
+}
+
+/// A shortcut with a path of this many KB, which its finding has twice.
+fn long_shortcut(index: usize, kilobytes: usize) -> EventKind {
+    let mut long = decoy_shortcut(index);
+    if let EventKind::Shortcut { shortcut, .. } = &mut long {
+        let deep = "x".repeat(kilobytes * KB);
+        shortcut.path = WinPath::new(format!(r"C:\Users\u\Desktop\{deep}\{index}.lnk"));
+    }
+    long
+}
+
+#[test]
+fn a_few_huge_programs_do_not_push_out_what_is_only_written() {
+    let mut bench = Bench::with(limits());
+    bench.engine.limits.findings.records = 100;
+    // Almost as many as the table has places for, and small.
+    let written: Vec<u64> = (0..90)
+        .map(|index| bench.send(decoy_shortcut(index)).remove(0).id)
+        .collect();
+    for index in 0..8 {
+        finding_of(&mut bench, index, 80);
+    }
+    let open = |id: &u64| bench.engine.groups.contains_key(id);
+    assert!(written.iter().all(open));
+    bench.counted_right();
+}
+
+#[test]
+fn what_is_only_written_does_not_choose_which_program_leaves() {
+    let mut bench = Bench::with(limits());
+    bench.engine.limits.findings = Limit {
+        records: 100,
+        bytes: 740 * KB,
+    };
+    for index in 0..20 {
+        finding_of(&mut bench, index, 9);
+    }
+    // The real one is the newest program, and the largest.
+    let real = finding_of(&mut bench, 50, 200);
+    let mut index = 0;
+    while bench.engine.groups.len() == 21 + index {
+        bench.send(long_shortcut(index, 25));
+        index += 1;
+        assert!(index < 20);
+    }
+    assert!(bench.engine.groups.contains_key(&real));
+}
+
+#[test]
+fn when_they_are_too_many_the_oldest_leaves_however_small() {
+    let mut bench = Bench::with(limits());
+    let first = finding_of(&mut bench, 0, 2);
+    let second = finding_of(&mut bench, 1, 6);
+    for index in 2..=FINDINGS as u32 {
+        finding_of(&mut bench, index, 6);
+    }
+    let open = |id: &u64| bench.engine.groups.contains_key(id);
+    assert!(!open(&first) && !open(&second));
+    assert!(bench.engine.memory.findings.bytes <= limits().findings.bytes);
 }

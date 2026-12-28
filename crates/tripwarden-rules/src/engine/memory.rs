@@ -310,9 +310,6 @@ struct Loose<K> {
     awaited: bool,
     /// The lower, the less is lost without it.
     worth: u8,
-    /// How many times it is as large as its part of the table, in powers of two, when that is
-    /// what decides: see [`times_its_part`].
-    size: u32,
     /// How much those like it take, for the tables where that counts: see [`by_crowd`].
     crowd: u128,
     seen: i64,
@@ -341,20 +338,11 @@ fn in_order<K>(records: Vec<Loose<K>>) -> impl Iterator<Item = Loose<K>> {
             let Loose {
                 awaited,
                 worth,
-                size,
                 crowd,
                 ..
             } = *record;
             let bytes = Reverse(record.bytes);
-            Reverse((
-                awaited,
-                worth,
-                Reverse(size),
-                Reverse(crowd),
-                record.seen,
-                bytes,
-                index,
-            ))
+            Reverse((awaited, worth, Reverse(crowd), record.seen, bytes, index))
         })
         .collect();
     let mut records: Vec<Option<Loose<K>>> = records.into_iter().map(Some).collect();
@@ -403,15 +391,23 @@ fn by_crowd<K, G: Ord>(
     }
 }
 
-/// How large a record is for a table with this limit: 0 within the part that is there for each
-/// when the table has as many as it may, 1 up to twice that, 2 up to four times. In steps, so
-/// that nobody pushes out a record with others a little smaller.
-fn times_its_part(bytes: usize, limit: Limit) -> u32 {
-    let part = (limit.bytes / limit.records.max(1)).max(1);
-    let parts = bytes.div_ceil(part);
-    parts
-        .checked_next_power_of_two()
-        .map_or(usize::BITS, usize::ilog2)
+/// Sets how much came after each record in its group, none counted for more than the record
+/// itself: what takes the most of the table is a flood, whether of many or of a few huge ones,
+/// and its oldest leave. A record that just came has nothing after it, however large it is; and
+/// one that is there already counts a few huge ones for as little as itself. So whoever wants to
+/// push out a record has to fill the table with others that are not larger.
+fn by_what_came_after<K: Ord + Copy, G: Ord>(
+    records: &mut [&mut Loose<K>],
+    group: impl Fn(&Loose<K>) -> G,
+) {
+    records.sort_unstable_by_key(|record| Reverse((record.seen, record.key)));
+    let mut newer: BTreeMap<G, Vec<usize>> = BTreeMap::new();
+    for record in records.iter_mut() {
+        let newer = newer.entry(group(record)).or_default();
+        let after: usize = newer.iter().map(|&bytes| bytes.min(record.bytes)).sum();
+        record.crowd = after as u128;
+        newer.push(record.bytes);
+    }
 }
 
 /// What a finding is about, for telling a flood of one kind.
@@ -670,17 +666,15 @@ impl RulesEngine {
         }
     }
 
-    /// When it is the bytes that are too many, the recent ones leave from the largest: a few of
-    /// some MB would otherwise close all the others. To close one, somebody has to fill the
-    /// table with findings that are not larger.
+    /// The recent ones leave from the kind that crowds the table: first of all between those that
+    /// took a program and those that did not, because anybody can write thousands of shortcuts,
+    /// and then among the kinds of these. Without that, the oldest left, which is the real one.
     ///
-    /// Those of a like size leave from the kind that crowds the table: first of all between those
-    /// that took a program and those that did not, because anybody can write thousands of
-    /// shortcuts, and then among the kinds of these. Without that, the oldest left, which is the
-    /// real one.
+    /// In a kind the oldest leaves when they are too many. When it is their bytes that are too
+    /// many, the one after which the most came: see [`by_what_came_after`].
     fn loose_findings(&self) -> Vec<Loose<u64>> {
         let limit = self.limits.findings;
-        let by_size = self.memory.findings.bytes > limit.bytes;
+        let by_bytes = self.memory.findings.bytes > limit.bytes;
         let findings = self.groups.iter();
         let mut findings: Vec<Loose<u64>> = findings
             .map(|(&id, group)| {
@@ -697,11 +691,6 @@ impl RulesEngine {
                     key: id,
                     bytes: group.bytes,
                     awaited: recent,
-                    size: if recent && by_size {
-                        times_its_part(group.bytes, limit)
-                    } else {
-                        0
-                    },
                     worth: match group.graded {
                         _ if waits => COSTLESS,
                         // One just opened has a low level, and may be the start of the worst.
@@ -713,9 +702,13 @@ impl RulesEngine {
                 }
             })
             .collect();
-        // The part of the limits that it takes, of number and of bytes.
+        // What it takes: of the bytes when they are too many, or of both limits.
         let load = |finding: &Loose<u64>| {
-            limit.bytes as u128 + finding.bytes as u128 * limit.records as u128
+            if by_bytes {
+                finding.bytes as u128
+            } else {
+                limit.bytes as u128 + finding.bytes as u128 * limit.records as u128
+            }
         };
         let kind = |finding: &Loose<u64>| {
             let group = self.groups.get(&finding.key);
@@ -725,6 +718,9 @@ impl RulesEngine {
             .iter_mut()
             .filter(|finding| finding.awaited && finding.worth != COSTLESS)
             .collect();
+        if by_bytes {
+            by_what_came_after(&mut recent, kind);
+        }
         by_crowd(&mut recent, kind, load);
         by_crowd(&mut recent, |finding| kind(finding) == Kind::Program, load);
         findings
@@ -843,7 +839,6 @@ impl RulesEngine {
                     } else {
                         ORDINARY
                     },
-                    size: 0,
                     crowd: 0,
                     seen: known.slot.seen,
                 }
@@ -882,7 +877,6 @@ impl RulesEngine {
                 } else {
                     ORDINARY
                 },
-                size: 0,
                 crowd: 0,
                 seen: slot.seen,
             });
@@ -920,7 +914,6 @@ impl RulesEngine {
                     } else {
                         ORDINARY
                     },
-                    size: 0,
                     crowd: 0,
                     seen: record.used,
                 }
@@ -991,7 +984,6 @@ impl RulesEngine {
                         (false, false) => ORDINARY,
                         (false, true) => CROWDING,
                     },
-                    size: 0,
                     crowd: 0,
                     seen: process.last_seen(),
                 }
