@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use tripwarden_core::Action;
 
 use crate::history::{Record, State, StepEvent, states};
+use crate::job::{Answer, Job};
 use crate::run::{Failure, System};
 
 /// Why a step was not undone.
@@ -23,7 +24,7 @@ pub enum Skip {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UndoResult {
     Finished(Result<(), Failure>),
-    /// It could not be recorded first, so it was not tried.
+    /// It could not be recorded first, or was not reached, so it was not tried.
     NotRun,
     Skipped(Skip),
 }
@@ -59,58 +60,146 @@ impl UndoReport {
     }
 }
 
-/// Undoes, last first, all the steps of the history or only those in `steps`, including those
-/// left half done. Every undo is recorded before and after; one recorded as successful is never
-/// repeated, while one without a recorded end is tried again.
+/// Steps of a history being undone, last first, one [`Job`] at a time.
+///
+/// Every undo is recorded before and after; one recorded as successful is never repeated, while
+/// one without a recorded end is tried again. The end of one that nobody knows is not recorded.
+#[derive(Debug)]
+pub struct Undoing {
+    /// The next one is at the end.
+    left: Vec<Next>,
+    /// The one handed out.
+    current: Option<(u32, Action)>,
+    ended: Vec<UndoStep>,
+}
+
+#[derive(Debug)]
+enum Next {
+    Undo {
+        step: u32,
+        action: Action,
+        data: Vec<u8>,
+    },
+    Skip(UndoStep),
+}
+
+impl Next {
+    /// Its report when it is not tried.
+    fn not_run(self) -> UndoStep {
+        match self {
+            Self::Undo { step, action, .. } => UndoStep {
+                step,
+                action: Some(action),
+                result: UndoResult::NotRun,
+                recorded: false,
+            },
+            Self::Skip(report) => report,
+        }
+    }
+}
+
+impl Undoing {
+    /// All the steps of the history or only those in `steps`, including those left half done.
+    pub fn new(history: &[Record], steps: Option<&[u32]>) -> Self {
+        let states = states(history);
+        let chosen: BTreeSet<u32> = match steps {
+            Some(steps) => steps.iter().copied().collect(),
+            None => states.keys().copied().collect(),
+        };
+        let left = chosen.into_iter().map(|step| {
+            let state = states.get(&step);
+            let action = state.map(|state| state.action.clone());
+            match (state.ok_or(Skip::Unknown).and_then(restorable), action) {
+                (Ok(data), Some(action)) => Next::Undo {
+                    step,
+                    action,
+                    data: data.to_vec(),
+                },
+                (data, action) => Next::Skip(UndoStep {
+                    step,
+                    action,
+                    result: UndoResult::Skipped(data.err().unwrap_or(Skip::Unknown)),
+                    recorded: true,
+                }),
+            }
+        });
+        Self {
+            left: left.collect(),
+            current: None,
+            ended: Vec::new(),
+        }
+    }
+
+    /// Begins the next undo, once it is recorded. `None` when there is none.
+    pub fn next_job<E>(&mut self, mut record: impl FnMut(&Record) -> Result<(), E>) -> Option<Job> {
+        while let Some(next) = self.left.pop() {
+            if let Next::Undo { step, action, data } = &next {
+                let begun = record(&Record {
+                    step: *step,
+                    action: action.clone(),
+                    event: StepEvent::UndoStarted,
+                });
+                if begun.is_ok() {
+                    self.current = Some((*step, action.clone()));
+                    return Some(Job::Undo(data.clone()));
+                }
+            }
+            self.ended.push(next.not_run());
+        }
+        None
+    }
+
+    /// Takes the answer to the last job.
+    pub fn take<E>(&mut self, answer: Answer, mut record: impl FnMut(&Record) -> Result<(), E>) {
+        let Some((step, action)) = self.current.take() else {
+            return;
+        };
+        let result = match answer {
+            Answer::Ended(result) => result,
+            // The answer to something else says nothing about this step.
+            _ => Err(Failure::UNKNOWN),
+        };
+        let recorded = !result.is_err_and(Failure::is_unknown)
+            && record(&Record {
+                step,
+                action: action.clone(),
+                event: StepEvent::UndoFinished(result),
+            })
+            .is_ok();
+        self.ended.push(UndoStep {
+            step,
+            action: Some(action),
+            result: UndoResult::Finished(result),
+            recorded,
+        });
+    }
+
+    /// What happened to each step. Those that were not begun were not tried.
+    pub fn report(self) -> UndoReport {
+        let left = self.left.into_iter().rev();
+        UndoReport {
+            steps: self
+                .ended
+                .into_iter()
+                .chain(left.map(Next::not_run))
+                .collect(),
+        }
+    }
+}
+
+/// Undoes at once all the steps of the history or only those in `steps`, in the way described
+/// for [`Undoing`].
 pub fn undo<E>(
     history: &[Record],
     steps: Option<&[u32]>,
     system: &mut impl System,
     mut record: impl FnMut(&Record) -> Result<(), E>,
 ) -> UndoReport {
-    let states = states(history);
-    let chosen: BTreeSet<u32> = match steps {
-        Some(steps) => steps.iter().copied().collect(),
-        None => states.keys().copied().collect(),
-    };
-    let steps = chosen
-        .into_iter()
-        .rev()
-        .map(|number| {
-            let Some(state) = states.get(&number) else {
-                return UndoStep {
-                    step: number,
-                    action: None,
-                    result: UndoResult::Skipped(Skip::Unknown),
-                    recorded: true,
-                };
-            };
-            let mut save = |event| {
-                record(&Record {
-                    step: number,
-                    action: state.action.clone(),
-                    event,
-                })
-                .is_ok()
-            };
-            let (result, recorded) = match restorable(state) {
-                Err(skip) => (UndoResult::Skipped(skip), true),
-                Ok(data) if save(StepEvent::UndoStarted) => {
-                    let result = system.undo(data);
-                    let recorded = save(StepEvent::UndoFinished(result));
-                    (UndoResult::Finished(result), recorded)
-                }
-                Ok(_) => (UndoResult::NotRun, false),
-            };
-            UndoStep {
-                step: number,
-                action: Some(state.action.clone()),
-                result,
-                recorded,
-            }
-        })
-        .collect();
-    UndoReport { steps }
+    let mut undoing = Undoing::new(history, steps);
+    while let Some(job) = undoing.next_job(&mut record) {
+        undoing.take(job.run(system), &mut record);
+    }
+    undoing.report()
 }
 
 /// The data to undo a step with, or why it must be left as it is.

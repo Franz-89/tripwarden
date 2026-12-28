@@ -38,18 +38,42 @@
 //! }
 //! ```
 //!
+//! [`Running`] and [`Undoing`] do the same without waiting for the system: they hand out one
+//! [`Job`] at a time, which another thread may carry out, and go on when they are given its answer.
+//!
+//! ```
+//! use tripwarden_actions::{Plan, Record, Running, System};
+//!
+//! fn run_one_job_at_a_time(plan: Plan, system: &mut impl System) -> bool {
+//!     let mut history: Vec<Record> = Vec::new();
+//!     let mut running = Running::new(plan);
+//!     let mut next = running.next_job();
+//!     while let Some(job) = next {
+//!         let answer = job.run(system);
+//!         let save = |record: &Record| {
+//!             history.push(record.clone());
+//!             Ok::<(), ()>(())
+//!         };
+//!         next = running.take(answer, save).or_else(|| running.next_job());
+//!     }
+//!     running.report().succeeded()
+//! }
+//! ```
+//!
 //! The checks do not trust the rules engine: a finding read back from disk may be damaged.
 
 #![forbid(unsafe_code)]
 
 mod checks;
 mod history;
+mod job;
 mod plan;
 mod run;
 mod undo;
 
 pub use checks::Refusal;
 pub use history::{Interrupted, Outcome, Phase, Record, StepEvent, resume};
+pub use job::{Answer, Job};
 pub use plan::{Plan, PlanError, Refused, Step, plan};
-pub use run::{Failure, Report, StepReport, System, run};
-pub use undo::{Skip, UndoReport, UndoResult, UndoStep, undo};
+pub use run::{Failure, Report, Running, StepReport, System, run};
+pub use undo::{Skip, UndoReport, UndoResult, UndoStep, Undoing, undo};

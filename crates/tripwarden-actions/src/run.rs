@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use tripwarden_core::{Action, AutostartEntry, ExclusionKind, ProcessKey, Sha256, WinPath};
 
 use crate::history::{Outcome, Record, StepEvent};
+use crate::job::{Answer, Job};
 use crate::plan::{Plan, Refused};
 
 /// The real system, implemented where the actions happen.
@@ -57,9 +58,16 @@ pub enum Failure {
     Other(i32),
 }
 
-/// System error codes after which nobody knows how an action ended: it was given up on and may
-/// still happen (`WAIT_TIMEOUT`), or it broke down half way (`ERROR_INTERNAL_ERROR`).
-const UNKNOWN_OUTCOMES: [i32; 2] = [258, 1359];
+impl Failure {
+    /// It was given up on and may still happen (`WAIT_TIMEOUT`).
+    pub(crate) const UNKNOWN: Self = Self::Other(258);
+
+    /// Whether nobody knows what happened: it was given up on, or it broke down half way
+    /// (`ERROR_INTERNAL_ERROR`).
+    pub fn is_unknown(self) -> bool {
+        self == Self::UNKNOWN || self == Self::Other(1359)
+    }
+}
 
 /// What happened to one step of the plan.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,7 +77,7 @@ pub struct StepReport {
     pub action: Action,
     /// Positions in `Finding::actions` that this step covers.
     pub positions: Vec<usize>,
-    /// `None` when the step did not run because it could not be recorded first.
+    /// `None` when the step did not run: it could not be recorded first, or was not reached.
     pub outcome: Option<Outcome>,
     /// `false` when the history does not hold the outcome. If the step ran, it stays there as
     /// half done, with the data to undo it.
@@ -94,68 +102,135 @@ impl Report {
     }
 }
 
-/// Runs the steps in order. For each one `record` is called with the data to undo it, before
-/// anything changes, and again with the outcome; a step that cannot be recorded first does not
-/// run. An outcome that is not known is not recorded: the step stays half done, with the data to
-/// undo it. A failed step does not stop the others.
+/// A plan being run, one [`Job`] at a time: whoever runs the jobs chooses where and when.
+///
+/// For each step `record` is called with the data to undo it, before the job that changes
+/// something is returned, and again with the outcome; a step that cannot be recorded first does
+/// not run. An outcome that is not known is not recorded: the step stays half done, with the data
+/// to undo it. A failed step does not stop the others.
+#[derive(Debug)]
+pub struct Running {
+    plan: Plan,
+    /// The steps that have ended, one way or another.
+    ended: Vec<StepReport>,
+    /// The next one is recorded, and its action was handed out.
+    executing: bool,
+}
+
+impl Running {
+    pub fn new(plan: Plan) -> Self {
+        Self {
+            plan,
+            ended: Vec::new(),
+            executing: false,
+        }
+    }
+
+    /// The number of the step under way, or of the next one.
+    pub fn step(&self) -> u32 {
+        u32::try_from(self.ended.len()).unwrap_or(u32::MAX)
+    }
+
+    /// Begins the next step. `None` when there is none.
+    pub fn next_job(&self) -> Option<Job> {
+        let step = self.plan.steps().get(self.ended.len())?;
+        Some(Job::Prepare(step.action.clone()))
+    }
+
+    /// Takes the answer to the last job. Returns the job that goes on with the same step, if it
+    /// has not ended.
+    pub fn take<E>(
+        &mut self,
+        answer: Answer,
+        mut record: impl FnMut(&Record) -> Result<(), E>,
+    ) -> Option<Job> {
+        let number = self.step();
+        let step = self.plan.steps().get(self.ended.len())?;
+        let mut save = |event| {
+            record(&Record {
+                step: number,
+                action: step.action.clone(),
+                event,
+            })
+            .is_ok()
+        };
+        let executing = std::mem::take(&mut self.executing);
+        let (outcome, recorded) = match answer {
+            Answer::Prepared(Ok(undo)) if !executing => {
+                if save(StepEvent::Started { undo }) {
+                    self.executing = true;
+                    return Some(Job::Execute(step.action.clone()));
+                }
+                (None, false)
+            }
+            // It did not run, whatever the error.
+            Answer::Prepared(Err(failure)) if !executing => {
+                if save(StepEvent::Started { undo: None }) {
+                    let outcome = outcome(Err(failure));
+                    let recorded = save(StepEvent::Finished(outcome.clone()));
+                    (Some(outcome), recorded)
+                } else {
+                    (None, false)
+                }
+            }
+            Answer::Ended(result) if executing => {
+                let outcome = outcome(result);
+                let unknown = result.is_err_and(Failure::is_unknown);
+                let recorded = !unknown && save(StepEvent::Finished(outcome.clone()));
+                (Some(outcome), recorded)
+            }
+            // The answer to something else says nothing about this step.
+            _ => (executing.then_some(outcome(Err(Failure::UNKNOWN))), false),
+        };
+        self.ended.push(StepReport {
+            step: number,
+            action: step.action.clone(),
+            positions: step.positions.clone(),
+            outcome,
+            recorded,
+        });
+        None
+    }
+
+    /// What happened to each step. Those that were not begun did not run.
+    pub fn report(self) -> Report {
+        let mut steps = self.ended;
+        let left = (0u32..).zip(self.plan.steps()).skip(steps.len());
+        let left = left.map(|(number, step)| StepReport {
+            step: number,
+            action: step.action.clone(),
+            positions: step.positions.clone(),
+            outcome: None,
+            recorded: false,
+        });
+        steps.extend(left);
+        Report {
+            finding: self.plan.finding(),
+            steps,
+            refused: self.plan.refused().to_vec(),
+        }
+    }
+}
+
+fn outcome(result: Result<(), Failure>) -> Outcome {
+    match result {
+        Ok(()) => Outcome::Done,
+        Err(Failure::AlreadyGone) => Outcome::AlreadyGone,
+        Err(failure) => Outcome::Failed(failure),
+    }
+}
+
+/// Runs a whole plan at once, in the way described for [`Running`].
 pub fn run<E>(
     plan: &Plan,
     system: &mut impl System,
     mut record: impl FnMut(&Record) -> Result<(), E>,
 ) -> Report {
-    let steps = (0u32..)
-        .zip(plan.steps())
-        .map(|(number, step)| {
-            let mut save = |event| {
-                record(&Record {
-                    step: number,
-                    action: step.action.clone(),
-                    event,
-                })
-                .is_ok()
-            };
-            let (undo, ready) = match system.prepare(&step.action) {
-                Ok(undo) => (undo, Ok(())),
-                Err(failure) => (None, Err(failure)),
-            };
-            let (outcome, recorded) = if save(StepEvent::Started { undo }) {
-                // A step that could not be prepared did not run, whatever the error.
-                let ran = ready.is_ok();
-                let outcome = match ready.and_then(|()| execute(system, &step.action)) {
-                    Ok(()) => Outcome::Done,
-                    Err(Failure::AlreadyGone) => Outcome::AlreadyGone,
-                    Err(failure) => Outcome::Failed(failure),
-                };
-                let unknown = ran
-                    && matches!(outcome, Outcome::Failed(Failure::Other(code))
-                        if UNKNOWN_OUTCOMES.contains(&code));
-                let recorded = !unknown && save(StepEvent::Finished(outcome.clone()));
-                (Some(outcome), recorded)
-            } else {
-                (None, false)
-            };
-            StepReport {
-                step: number,
-                action: step.action.clone(),
-                positions: step.positions.clone(),
-                outcome,
-                recorded,
-            }
-        })
-        .collect();
-    Report {
-        finding: plan.finding(),
-        steps,
-        refused: plan.refused().to_vec(),
+    let mut running = Running::new(plan.clone());
+    let mut next = running.next_job();
+    while let Some(job) = next {
+        let same_step = running.take(job.run(system), &mut record);
+        next = same_step.or_else(|| running.next_job());
     }
-}
-
-fn execute(system: &mut impl System, action: &Action) -> Result<(), Failure> {
-    match action {
-        Action::TerminateProcess(process) => system.terminate(process),
-        Action::Quarantine { path, sha256 } => system.quarantine(path, sha256),
-        Action::RemoveAutostart(entry) => system.remove_autostart(entry),
-        Action::RemoveExclusion { kind, value } => system.remove_exclusion(*kind, value),
-        Action::EnableDefender => system.enable_defender(),
-    }
+    running.report()
 }
