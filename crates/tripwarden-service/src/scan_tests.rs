@@ -246,6 +246,67 @@ fn only_a_few_requested_files_wait_at_a_time() {
 }
 
 #[test]
+fn requests_of_who_is_gone_leave_their_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    // One is being read, slowly, and the others wait.
+    let gone: Vec<u64> = (0..8)
+        .map(|number| later(&mut core, 1, &format!(r"C:\S\{number}")).0)
+        .collect();
+    for &request in &gone {
+        core.cancel_scan(request);
+        // Said twice, or too late, it does no harm.
+        core.cancel_scan(request);
+    }
+    let (request, outputs) = later(&mut core, 2, r"C:\S\new");
+    assert!(asked(&outputs).is_empty(), "one file is read at a time");
+    let outputs = core.result(read(r"C:\S\0"), at(3));
+    assert!(reports(&outputs).is_empty());
+    // What nobody wants any more is not read.
+    assert_eq!(asked(&outputs), [r"C:\S\new"]);
+    let outputs = core.result(read(r"C:\S\new"), at(4));
+    assert_eq!(reports(&outputs)[0].0, request);
+}
+
+#[test]
+fn who_is_gone_takes_no_answer_from_others_who_want_the_same_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    let path = r"C:\S\a";
+    let (other, _) = later(&mut core, 1, r"C:\S\b");
+    let (gone, _) = later(&mut core, 1, path);
+    let (stays, _) = later(&mut core, 1, path);
+    core.cancel_scan(gone);
+    let outputs = core.result(read(r"C:\S\b"), at(2));
+    assert_eq!(reports(&outputs)[0].0, other);
+    // Also when one more goes while the file is read.
+    let (late, _) = later(&mut core, 2, path);
+    core.cancel_scan(late);
+    let outputs = core.result(read(path), at(3));
+    let answered: Vec<u64> = reports(&outputs).iter().map(|(id, _)| *id).collect();
+    assert_eq!(answered, [stays]);
+    assert!(asked(&outputs).is_empty());
+}
+
+#[test]
+fn what_is_found_for_who_is_gone_is_reported_all_the_same() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    let path = r"C:\S\a.exe";
+    let (gone, _) = later(&mut core, 1, path);
+    core.cancel_scan(gone);
+    let outputs = core.result(malware(path), at(2));
+    assert!(reports(&outputs).is_empty());
+    assert_eq!(notified(&outputs).len(), 1);
+    // And known to who asks next.
+    let (request, _) = later(&mut core, 3, path);
+    let outputs = core.result(malware(path), at(4));
+    let (answered, report) = reports(&outputs)[0];
+    assert_eq!(answered, request);
+    assert!(report.finding.is_some());
+}
+
+#[test]
 fn a_reading_answers_only_those_who_asked_before_it_began() {
     let dir = tempfile::tempdir().unwrap();
     let mut core = open(dir.path(), at(0));

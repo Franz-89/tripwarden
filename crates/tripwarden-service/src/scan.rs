@@ -229,6 +229,17 @@ impl Core {
         Ok(Reply::Later(request))
     }
 
+    /// Whoever made this request for a file is gone: it leaves its place to others and gets no
+    /// answer. The others who wait, also for the same file, get theirs. A reading that has begun
+    /// goes on, and what it finds is reported all the same; one that has not is never made when
+    /// nobody else wants it.
+    ///
+    /// `request` is the number of a [`Reply::Later`]. That of an action changes nothing: what an
+    /// administrator wants done is done, whoever is there to hear of it.
+    pub fn cancel_scan(&mut self, request: u64) {
+        self.scans.remove(|asked| asked.request == request);
+    }
+
     /// Takes the result of a reading made for these requests. Only what has something in it goes
     /// to the rules: a walk through a folder must not fill what they remember of files.
     /// `hash_lists` when this reading looked the file up in a list.
