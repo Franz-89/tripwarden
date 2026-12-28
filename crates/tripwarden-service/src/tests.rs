@@ -296,7 +296,7 @@ fn a_finding_that_takes_the_place_of_another_keeps_saying_so() {
     );
     assert_eq!(told, [(1, replaced), (2, open)]);
     // A later version, without the action, still names the one it replaced.
-    see(&mut core, at(102), exclusion(Change::Removed, r"C:\"));
+    see(&mut core, at(170), exclusion(Change::Removed, r"C:\"));
     let last = core.archive.finding(2).unwrap().unwrap().finding;
     assert_eq!((last.actions.len(), last.supersedes), (0, vec![1]));
 }
@@ -370,7 +370,7 @@ fn what_was_resolved_stays_so_until_it_comes_back() {
     core.set_state(1, State::Resolved, at(2), &mut out).unwrap();
     assert_eq!(news(&out).len(), 1);
     // The collector sees it go: the action is no longer proposed, and nothing reopens.
-    let outputs = see(&mut core, at(3), exclusion(Change::Removed, r"C:\"));
+    let outputs = see(&mut core, at(70), exclusion(Change::Removed, r"C:\"));
     assert_eq!(
         news(&outputs)[0].state,
         tripwarden_protocol::State::Resolved
@@ -598,14 +598,15 @@ fn story() -> Vec<(i64, EventKind)> {
         (3, start),
         (3, facts),
         (4, exclusion(Change::Added, r"C:\")),
+        // These only take something away: said at once when a minute has passed.
         (
-            5,
+            65,
             EventKind::ProcessEnded {
                 process: process(10),
             },
         ),
-        (6, exclusion(Change::Removed, r"C:\")),
-        (7, autostart(Change::Added, "Demo")),
+        (66, exclusion(Change::Removed, r"C:\")),
+        (67, autostart(Change::Added, "Demo")),
     ]
 }
 
@@ -617,7 +618,7 @@ fn a_disk_full_at_any_write_loses_nothing_once_there_is_room() {
     for (seconds, kind) in story() {
         expected.extend(notified(&see(&mut core, at(seconds), kind)));
     }
-    assert!(core.close(at(8)));
+    assert!(core.close(at(68)));
     let expected_content = stored(healthy.path());
 
     for room in 0..30 {
@@ -632,7 +633,7 @@ fn a_disk_full_at_any_write_loses_nothing_once_there_is_room() {
         }
         assert_eq!(told, expected, "room {room}");
         core.inventory_read();
-        core.tick(at(9));
+        core.tick(at(69));
         let failing = core.status().failed_parts == [Part::Store];
         assert_eq!(failing, core.archive.is_failing());
         assert!(failing || room > 14, "room {room}");
@@ -643,20 +644,20 @@ fn a_disk_full_at_any_write_loses_nothing_once_there_is_room() {
         }
 
         core.archive.fault.room = None;
-        let outputs = core.tick(at(30));
+        let outputs = core.tick(at(90));
         assert_eq!(core.status().failed_parts, [], "room {room}");
         assert_eq!(!statuses(&outputs).is_empty(), failing);
         // Nothing is left to do.
         assert_eq!(
-            core.tick(at(60))
+            core.tick(at(120))
                 .iter()
                 .filter(|o| matches!(o, Output::News(_)))
                 .count(),
             0
         );
-        assert!(core.close(at(61)));
+        assert!(core.close(at(121)));
         assert_eq!(stored(dir.path()), expected_content, "room {room}");
-        let (store, _) = Store::open(dir.path(), at(62)).unwrap();
+        let (store, _) = Store::open(dir.path(), at(122)).unwrap();
         assert_eq!(store.inventory().unwrap().unwrap().autostarts.len(), 1);
     }
 }

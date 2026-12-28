@@ -2,7 +2,7 @@
 
 use std::io::ErrorKind;
 
-use tripwarden_core::Timestamp;
+use tripwarden_core::{Finding, Timestamp};
 use tripwarden_protocol::{
     ErrorCode, FindingView, FrameError, IgnoreTarget, IgnoredItem, NotExamined, Page, PageLimit,
     Request, Response, Setting, Who, authorize,
@@ -77,7 +77,12 @@ impl Core {
             Request::Status => Response::Status(self.status()),
             Request::SetAside => Response::SetAside(self.archive.set_aside()),
             Request::Findings { cursor, limit } => self.list_findings(cursor, limit)?,
-            Request::Finding { id } => self.show_finding(id)?,
+            Request::Finding { id } => {
+                // Whoever looks at it may act on it: of a program that keeps starting, the last
+                // version saved may offer to end a process that is gone.
+                self.accept_held(id, now, out);
+                self.show_finding(id)?
+            }
             Request::IgnoredItems { cursor, limit } => self.list_ignored(cursor, limit)?,
             Request::History { cursor, limit } => self.list_history(cursor, limit)?,
             Request::QuarantineList { cursor, limit } => self.list_quarantine(cursor, limit)?,
@@ -263,8 +268,26 @@ impl Core {
         if self.archive.is_unsaved(id) {
             return Err(ErrorCode::StorageFull);
         }
-        self.close_finding(id, State::Dismissed, now, out)?;
+        self.close_seen(&stored.finding, State::Dismissed, now, out)?;
         self.forget_moved(id);
+        Ok(())
+    }
+
+    /// Closes a finding of which the user has seen this version. What waits may name a process that
+    /// is not in it, with a command line that is not either: it opens the finding again at once,
+    /// because nobody has decided about that.
+    pub(crate) fn close_seen(
+        &mut self,
+        seen: &Finding,
+        state: State,
+        now: Timestamp,
+        out: &mut Vec<Output>,
+    ) -> Result<(), ErrorCode> {
+        let unseen = self.pace.hides_a_line(seen.id, seen);
+        self.close_finding(seen.id, state, now, out)?;
+        if unseen {
+            self.accept_held(seen.id, now, out);
+        }
         Ok(())
     }
 

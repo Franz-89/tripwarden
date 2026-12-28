@@ -119,3 +119,14 @@ Pacchetto `core` del 2026-12-27, 5.091 regole, tutte valide. Programma `tripward
 ## Percorso dei programmi brevi
 
 Con la sola sessione del kernel, il percorso mancava nel 75% degli avvii, sempre per programmi già terminati. Unendo la fonte `Microsoft-Windows-Kernel-Process`, su 60 s con 100 programmi lampo non è mancato mai.
+
+## Scritture sul disco di una segnalazione che cambia spesso
+
+Un programma che si avvia di continuo cambia ogni volta la sua segnalazione. Le versioni che aggiungono solo dettagli aspettano fino a un minuto (`tripwarden-service/src/pace.rs`). Prova sul Mac con `cargo test -p tripwarden-service --test writes -- --nocapture`: 3.000 avvii dello stesso programma in due ore; byte davvero scritti, riscritture del registro comprese. Dopo, ogni avvio ha una riga di comando diversa, che è il caso peggiore: le prime 16 mai viste non aspettano.
+
+| Segnalazione | Prima | Dopo | Novità mandate, prima e dopo |
+|---|---:|---:|---:|
+| Informativa, 100 processi | 314,7 MB | 12,9 MB | 3.000, 136 |
+| Da rivedere, 100 processi che finiscono | 613,6 MB | 12,5 MB | 6.000, 136 |
+
+Da misurare di nuovo su Windows, nella prova di due ore.

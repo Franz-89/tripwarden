@@ -21,6 +21,7 @@ use crate::flood::{FLOOD, Flood};
 use crate::inventory;
 use crate::jobs::{Job, Jobs};
 use crate::notify::Notifier;
+use crate::pace::Pace;
 use crate::scan::Scans;
 
 /// How the service behaves until the user changes it.
@@ -167,6 +168,7 @@ pub struct Core {
     pub(crate) analyses: Analyses,
     pub(crate) scans: Scans,
     pub(crate) jobs: Jobs,
+    pub(crate) pace: Pace,
     pub(crate) settings: Settings,
     /// The Windows folder, whose content no action touches.
     pub(crate) windows: String,
@@ -216,6 +218,7 @@ impl Core {
             analyses: Analyses::default(),
             scans: Scans::default(),
             jobs: Jobs::default(),
+            pace: Pace::default(),
             settings: DEFAULTS,
             windows,
             stopping: false,
@@ -549,6 +552,7 @@ impl Core {
     pub fn stop(&mut self, now: Timestamp) -> Vec<Output> {
         let mut out = Vec::new();
         self.stopping = true;
+        self.accept_due(true, now, &mut out);
         self.refuse_waiting(now, &mut out);
         self.give_up_all(NotExamined::ServiceStopping, &mut out);
         self.tell_status(&mut out);
@@ -616,6 +620,7 @@ impl Core {
             }
             self.save_waiting(now, &mut out);
         }
+        self.accept_due(false, now, &mut out);
         self.drop_warnings(now, &mut out);
         self.tell_of_flood(now, &mut out);
         if self.checks.is_overdue(now)
@@ -668,6 +673,7 @@ impl Core {
     /// If a job has not come back, its step is on the disk as half done: the next start finds it
     /// so, and repeats nothing. Who asked for it gets no answer.
     pub fn close(mut self, now: Timestamp) -> bool {
+        self.accept_due(true, now, &mut Vec::new());
         self.save_waiting(now, &mut Vec::new());
         if self.inventory.is_unsaved() {
             self.save_inventory(now);

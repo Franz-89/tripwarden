@@ -264,6 +264,14 @@ impl Findings {
             .collect()
     }
 
+    /// Whether a version of this finding, with these facts, takes the place of a finding of an
+    /// earlier run that its last version did not.
+    pub fn replaces_more(&self, id: u64, facts: Vec<Fact>) -> bool {
+        let known = self.known.get(&id).map_or(&[][..], |known| &known.replaces);
+        let said = self.said_by(&facts::remembered(facts));
+        said.iter().any(|other| !known.contains(other))
+    }
+
     /// The open findings of a level, but one, each with when it changed last.
     fn open_at(&self, level: Level, except: u64) -> impl Iterator<Item = (Timestamp, u64)> {
         let known = self.known.iter();
@@ -308,9 +316,9 @@ fn includes(all: &[u64], some: &[u64]) -> bool {
 }
 
 /// Where a new version of a finding stands, and what the user is to be told.
-struct Verdict {
-    state: State,
-    told: Level,
+pub(crate) struct Verdict {
+    pub state: State,
+    pub told: Level,
     /// For a finding raised for the first time, what the user knew already and at which level.
     before: Vec<Fact>,
     level_before: Level,
@@ -331,17 +339,18 @@ impl Verdict {
 }
 
 impl Core {
-    /// Takes a version of a finding returned by the rules: saves it, closes those it replaces,
-    /// tells who has to know. Returns the results of analyses already made for its files.
-    pub(crate) fn accept(
+    /// Takes a version of a finding: saves it, closes those it replaces, tells who has to know.
+    /// Returns the results of analyses already made for its files. The one that waited, if any, is
+    /// older and is dropped. For the versions of the rules see [`accept`](Self::accept).
+    pub(crate) fn accept_now(
         &mut self,
         mut finding: Finding,
         now: Timestamp,
         out: &mut Vec<Output>,
     ) -> Vec<FileAnalysis> {
         let id = finding.id;
+        self.pace.take(id);
         self.keep_whole_lines(&mut finding);
-        self.scans.note(&finding);
         let facts = facts::of(&finding);
         let sorted = facts::remembered(facts.clone());
         let mut replaces = self.findings.said_by(&sorted);
@@ -410,8 +419,11 @@ impl Core {
         if let Some(known) = self.findings.known.get_mut(&id) {
             known.versions = versions.unwrap_or_default().next(revision, &finding);
         }
+        self.note_accepted(&finding, now);
         self.forget_moved(id);
         for &other in &finding.supersedes {
+            // What it had still to say is said by this one.
+            self.pace.take(other);
             self.findings.joined(other, id);
             self.supersede(other, out);
         }
@@ -440,7 +452,13 @@ impl Core {
         self.analyses.want(&finding)
     }
 
-    fn judge(&self, finding: &Finding, facts: &[Fact], merged: &[u64], now: Timestamp) -> Verdict {
+    pub(crate) fn judge(
+        &self,
+        finding: &Finding,
+        facts: &[Fact],
+        merged: &[u64],
+        now: Timestamp,
+    ) -> Verdict {
         let mut verdict = match self.findings.known.get(&finding.id) {
             Some(before) => {
                 // What the user closed under another number, before a restart, may come back as
