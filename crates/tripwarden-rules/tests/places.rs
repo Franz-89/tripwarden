@@ -5,7 +5,7 @@ use tripwarden_core::{
     AutostartEntry, AutostartKind, Browser, BrowserExtension, BrowserShortcut, Change, Engine,
     Event, EventKind, ExtensionSource, FileFacts, Finding, HostsEntry, IgnoreEntry, IgnoreScope,
     Level, ProcessKey, ProxyKind, ProxySetting, RuleId, Sha256, Signature, Subject, Timestamp,
-    Unexamined, Weight, WinPath,
+    Unexamined, UserScope, Weight, WinPath,
 };
 use tripwarden_rules::{Config, RulesEngine, hosts_entry_matters};
 
@@ -1039,4 +1039,60 @@ fn options_that_leak_keys_weaken_pages_or_hand_over_firefox_are_dangerous() {
     }
     // Only Firefox reads it.
     assert_eq!(medium(CHROME, "--marionette"), None);
+}
+
+// --- One proxy for each user and kind -----------------------------------------------------------
+
+#[test]
+fn a_new_value_of_a_proxy_takes_the_place_of_the_old_one() {
+    let elsewhere = proxy(ProxyKind::Server, "proxy.example.invalid:8080", None);
+    for change in [Change::Added, Change::Present] {
+        // Replaced before anything was known about its program: it is not in force any more.
+        let events = vec![
+            set(local(), Change::Present),
+            set(elsewhere.clone(), change),
+            unsigned(TOOL),
+        ];
+        assert_eq!(play(events), [], "{change:?}");
+    }
+    // The old value, set again, is news.
+    let mut bench = Bench::new();
+    bench.send(unsigned(TOOL));
+    let first = bench.send(set(local(), Change::Present));
+    bench.send(set(elsewhere, Change::Added));
+    let back = bench.send(set(local(), Change::Added));
+    assert_eq!(back.len(), 1, "{back:?}");
+    assert_eq!(back[0].id, first[0].id);
+    assert_eq!(back[0].clues.len(), 1);
+    assert_eq!(back[0].clues[0].change, Some(Change::Added));
+}
+
+#[test]
+fn a_proxy_replaces_only_its_own_user_and_kind() {
+    let user = |id: &str, mut proxy: ProxySetting| {
+        proxy.scope = UserScope::User(id.into());
+        proxy
+    };
+    let script = proxy(ProxyKind::Script, "http://127.0.0.1/a.pac", Some(TOOL));
+    let elsewhere = proxy(ProxyKind::Server, "proxy.example.invalid:8080", None);
+    for (other, left) in [
+        (user("s-1-5-21-A", elsewhere.clone()), 0),
+        (user("S-1-5-21-B", elsewhere.clone()), 1),
+        (elsewhere.clone(), 1),
+    ] {
+        let events = vec![
+            set(user("S-1-5-21-a", local()), Change::Present),
+            set(other.clone(), Change::Added),
+            unsigned(TOOL),
+        ];
+        assert_eq!(play(events).len(), left, "{other:?}");
+    }
+    let events = vec![
+        set(local(), Change::Present),
+        set(script, Change::Present),
+        unsigned(TOOL),
+    ];
+    let found = play(events);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].clues.len(), 2, "one of each kind");
 }

@@ -87,12 +87,14 @@ impl RulesEngine {
             kind: proxy.kind,
         };
         let setting = Setting::proxy(&proxy);
-        self.proxies
-            .retain(|known| Setting::proxy(&known.setting) != setting);
         if change == Change::Removed {
+            self.proxies
+                .retain(|known| Setting::proxy(&known.setting) != setting);
             self.setting_removed(&setting);
             return;
         }
+        self.proxy_replaced(&proxy);
+
         // Elsewhere, a proxy says nothing by itself.
         let Some(program) = proxy.local_program.clone() else {
             if change == Change::Added {
@@ -114,6 +116,30 @@ impl RulesEngine {
             suspects: suspects.to_vec(),
         });
         self.evaluate_proxies(&program);
+    }
+
+    /// Forgets what this one takes the place of: the other values of the same user and kind are
+    /// no longer in force, as if removed, and setting one again is news.
+    fn proxy_replaced(&mut self, proxy: &ProxySetting) {
+        let scope = folded(&proxy.scope);
+        self.proxies.retain(|known| {
+            known.setting.kind != proxy.kind || folded(&known.setting.scope) != scope
+        });
+        let new = Setting::proxy(proxy);
+        let others: Vec<Setting> = self
+            .settings
+            .iter()
+            .filter(|(setting, slot)| {
+                matches!(setting, Setting::Proxy(kind, _, other)
+                    if *kind == proxy.kind && *other == scope)
+                    && **setting != new
+                    && slot.change != Some(Change::Removed)
+            })
+            .map(|(setting, _)| setting.clone())
+            .collect();
+        for setting in others {
+            self.setting_removed(&setting);
+        }
     }
 
     pub(super) fn hosts_line(
