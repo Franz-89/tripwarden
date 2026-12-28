@@ -746,6 +746,8 @@ mod tests {
             r#"powershell.exe -wd x""" -w hidden"#,
             r#""C:\Program Files\PowerShell\7\pwsh.exe" -wd x\" -w hidden"#,
             r#"powershell -ExecutionPolicy x\" -enc SQBFAFgA"#,
+            // Windows does not take an apostrophe as a quote.
+            "powershell -wd ' -w hidden",
         ] {
             assert!(hidden_powershell(command, true), "{command}");
             assert!(hidden_powershell(command, false), "{command}");

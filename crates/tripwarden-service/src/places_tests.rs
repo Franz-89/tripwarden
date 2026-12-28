@@ -212,11 +212,42 @@ fn a_removal_is_forgotten_at_once_and_a_change_replaces_what_was_there() {
 }
 
 #[test]
-fn a_flood_of_one_user_pushes_out_neither_another_nor_the_autostart_entries() {
+fn a_flood_of_one_user_does_not_push_out_another() {
     let dir = tempfile::tempdir().unwrap();
     let listed = [(Place::Shortcuts, user(1)), (Place::Shortcuts, user(2))];
     let other = shortcut(Change::Present, user(2), "b", "http://two.invalid");
-    // Autostart entries that fill most of what the inventory may take on disk.
+    let flood = (0..5_000).map(|number| {
+        shortcut(
+            Change::Present,
+            user(1),
+            &number.to_string(),
+            "http://one.invalid",
+        )
+    });
+    let events = flood.chain([other.clone()]).collect::<Vec<_>>();
+    run(dir.path(), &listed, events);
+
+    let store = Store::open(dir.path(), at(2)).unwrap().0;
+    let inventory = store.inventory().unwrap().expect("an inventory");
+    let mut sizes: Vec<_> = inventory
+        .places
+        .iter()
+        .map(|list| list.items.len())
+        .collect();
+    sizes.sort_unstable();
+    assert_eq!(sizes, [1, 1_000]);
+    drop(store);
+    assert_eq!(run(dir.path(), &listed, vec![other]), [false]);
+    // What the other user has is still compared.
+    let changed = shortcut(Change::Present, user(2), "b", "http://three.invalid");
+    assert_eq!(run(dir.path(), &listed, vec![changed]), [true]);
+}
+
+#[test]
+fn the_places_never_keep_the_autostart_entries_from_being_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let listed = [(Place::Shortcuts, user(1))];
+    // Autostart entries that fill almost all that the inventory may take on disk.
     let autostarts = (0..1_000).map(|number| EventKind::Autostart {
         change: Change::Present,
         entry: AutostartEntry {
@@ -228,7 +259,7 @@ fn a_flood_of_one_user_pushes_out_neither_another_nor_the_autostart_entries() {
         },
         suspects: Vec::new(),
     });
-    let flood = (0..5_000).map(|number| {
+    let flood = (0..1_000).map(|number| {
         shortcut(
             Change::Present,
             user(1),
@@ -236,21 +267,10 @@ fn a_flood_of_one_user_pushes_out_neither_another_nor_the_autostart_entries() {
             "http://one.invalid",
         )
     });
-    let events = autostarts
-        .chain(flood)
-        .chain([other.clone()])
-        .collect::<Vec<_>>();
-    run(dir.path(), &listed, events);
+    run(dir.path(), &listed, autostarts.chain(flood).collect());
 
     let store = Store::open(dir.path(), at(2)).unwrap().0;
     let inventory = store.inventory().unwrap().expect("an inventory");
     assert_eq!(inventory.autostarts.len(), 1_000);
-    assert!(
-        inventory
-            .places
-            .iter()
-            .all(|list| list.items.len() <= 1_000)
-    );
-    drop(store);
-    assert_eq!(run(dir.path(), &listed, vec![other]), [false]);
+    assert_eq!(inventory.places, []);
 }
