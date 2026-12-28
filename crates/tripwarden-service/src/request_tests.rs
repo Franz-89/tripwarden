@@ -375,7 +375,8 @@ fn events_of(rule: RuleId, place: &str) -> Vec<EventKind> {
         RuleId::RecurringDetection
         | RuleId::UnexaminedProgram
         | RuleId::OutsideExtension
-        | RuleId::UnsignedProxy => Vec::new(),
+        | RuleId::UnsignedProxy
+        | RuleId::HostsRedirect => Vec::new(),
     }
 }
 

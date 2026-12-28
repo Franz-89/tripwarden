@@ -28,6 +28,7 @@ impl Engine for SummaryEngine {
             EventKind::Autostart { .. } => "autostart",
             EventKind::BrowserExtension { .. } => "browser_extension",
             EventKind::Proxy { .. } => "proxy",
+            EventKind::Hosts { .. } => "hosts",
             EventKind::FileFacts { .. } => "file_facts",
             EventKind::FileAnalysis { .. } => "file_analysis",
             EventKind::EventsLost { .. } => "events_lost",

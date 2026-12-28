@@ -65,7 +65,11 @@
     "proxy_server_added": "il tuo browser è stato impostato per passare da un programma su questo PC, “{program}”, che non risulta firmato: quel programma può vedere e cambiare quello che fai in rete",
     "proxy_server_present": "il tuo browser passa da un programma su questo PC, “{program}”, che non risulta firmato: quel programma può vedere e cambiare quello che fai in rete",
     "proxy_script_added": "il tuo browser è stato impostato per farsi dire dove passare da uno script di un programma su questo PC, “{program}”, che non risulta firmato: quel programma può mandare altrove quello che fai in rete",
-    "proxy_script_present": "il tuo browser si fa dire dove passare da uno script di un programma su questo PC, “{program}”, che non risulta firmato: quel programma può mandare altrove quello che fai in rete"
+    "proxy_script_present": "il tuo browser si fa dire dove passare da uno script di un programma su questo PC, “{program}”, che non risulta firmato: quel programma può mandare altrove quello che fai in rete",
+    "hosts_redirect_added": "il file hosts di Windows è stato cambiato perché “{value}” porti a un altro indirizzo: aprendolo da questo PC puoi finire su un sito che non è quello vero",
+    "hosts_redirect_present": "il file hosts di Windows fa portare “{value}” a un altro indirizzo: aprendolo da questo PC puoi finire su un sito che non è quello vero",
+    "hosts_blocked_added": "il file hosts di Windows è stato cambiato perché questo PC non raggiunga più “{value}”: protezione o aggiornamenti possono smettere di funzionare",
+    "hosts_blocked_present": "il file hosts di Windows impedisce a questo PC di raggiungere “{value}”: protezione o aggiornamenti possono smettere di funzionare"
   },
   "actions": {
     "terminate": "Chiude “{program}” (processo {pid}). Non si può annullare: eventuale lavoro non salvato in quel programma va perso.",
@@ -121,6 +125,9 @@
     "proxy_script": "script di configurazione automatica",
     "proxy_value": "Impostazione",
     "served_by": "Servito da",
+    "hosts_line": "Riga del file hosts",
+    "host_name": "Nome",
+    "sent_to": "Mandato a",
     "omitted": { "one": "1 altro elemento non mostrato", "many": "altri {count} elementi non mostrati" }
   },
   "request": {

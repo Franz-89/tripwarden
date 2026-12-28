@@ -94,6 +94,10 @@ texts! {
         proxy_server_present: String,
         proxy_script_added: String,
         proxy_script_present: String,
+        hosts_redirect_added: String,
+        hosts_redirect_present: String,
+        hosts_blocked_added: String,
+        hosts_blocked_present: String,
     }
     Actions {
         terminate: String,
@@ -149,6 +153,9 @@ texts! {
         proxy_script: String,
         proxy_value: String,
         served_by: String,
+        hosts_line: String,
+        host_name: String,
+        sent_to: String,
         omitted: Counted,
     }
 }

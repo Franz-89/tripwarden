@@ -9,6 +9,7 @@ use crate::definitions::{
     has_parent_step, is_abused_tool, is_critical_process, is_interpreter, program_name,
 };
 use crate::engine::{Entry, RulesEngine, Setting, is_unsigned, signature};
+use crate::places::normal_host;
 
 impl RulesEngine {
     /// Actions that undo what the clues describe. Nothing is proposed for programs that were only
@@ -52,7 +53,10 @@ impl RulesEngine {
         for clue in clues {
             match &clue.subject {
                 // Nothing here can be undone yet.
-                Subject::Process(_) | Subject::Extension(_) | Subject::Proxy(_) => {}
+                Subject::Process(_)
+                | Subject::Extension(_)
+                | Subject::Proxy(_)
+                | Subject::Hosts(_) => {}
                 Subject::File(path) => {
                     let facts = self.facts_of(path);
                     if is_unsigned(facts) || is_known_malware(clues, &clue.subject) {
@@ -134,6 +138,10 @@ impl RulesEngine {
                 (IgnoreScope::Proxy(ignored), Subject::Proxy(proxy)) => {
                     Setting::proxy(ignored) == Setting::proxy(proxy)
                         && ignored.local_program == proxy.local_program
+                }
+                (IgnoreScope::Hosts(ignored), Subject::Hosts(line)) => {
+                    normal_host(&ignored.host) == normal_host(&line.host)
+                        && ignored.address.trim().eq_ignore_ascii_case(&line.address)
                 }
                 (IgnoreScope::File { path, sha256 }, _) => {
                     self.responsible_file(clue).is_some_and(|(image, facts)| {

@@ -18,6 +18,7 @@ use crate::definitions::{
     is_document_program, is_interpreter, is_powershell, is_separator_name, is_shell,
     is_windows_name, launches_hidden_interpreter, only_encoded, program_name,
 };
+use crate::places::hosts_site;
 use crate::size;
 use crate::tables::{ENCODED_FROM_TRUSTED, weight};
 
@@ -242,6 +243,8 @@ pub(crate) enum Setting {
     Threat(String),
     Extension(Browser, String, ExtensionSource),
     Proxy(ProxyKind, String),
+    /// A listed site, and whether the lines only block it.
+    Hosts(&'static str, bool),
 }
 
 /// Links something that lasts to the finding it belongs to.
@@ -407,6 +410,11 @@ impl Engine for RulesEngine {
                 proxy,
                 suspects,
             } => self.proxy(at, *change, proxy, suspects),
+            EventKind::Hosts {
+                change,
+                entry,
+                suspects,
+            } => self.hosts_line(at, *change, entry, suspects),
             EventKind::FileFacts { facts } => self.file_facts(at, facts),
             EventKind::FileAnalysis { analysis } => self.file_analysis(at, analysis),
             EventKind::EventsLost { .. } => {}
@@ -2362,6 +2370,9 @@ impl Setting {
             Subject::Defender => Some(Self::DefenderOff),
             Subject::Extension(extension) => Some(Self::extension(extension)),
             Subject::Proxy(proxy) => Some(Self::proxy(proxy)),
+            Subject::Hosts(line) => {
+                hosts_site(line).map(|(site, blocked)| Self::Hosts(site, blocked))
+            }
             Subject::Process(_) | Subject::File(_) | Subject::Autostart(_) => None,
         }
     }

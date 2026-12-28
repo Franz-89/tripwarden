@@ -5,7 +5,7 @@ use std::hash::{Hash, Hasher};
 use serde::{Deserialize, Serialize};
 
 use crate::file::{FileAnalysis, FileFacts};
-use crate::places::{BrowserExtension, ProxySetting};
+use crate::places::{BrowserExtension, HostsEntry, ProxySetting};
 
 /// Milliseconds since the Unix epoch (1970-01-01T00:00:00Z, UTC).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -250,6 +250,12 @@ pub enum EventKind {
         #[serde(default)]
         suspects: Vec<ProcessKey>,
     },
+    Hosts {
+        change: Change,
+        entry: HostsEntry,
+        #[serde(default)]
+        suspects: Vec<ProcessKey>,
+    },
     FileFacts {
         facts: FileFacts,
     },
@@ -355,6 +361,14 @@ mod tests {
                     update_url: Some("https://ext.invalid/update".into()),
                 },
                 managed: Some(false),
+                suspects: vec![p],
+            },
+            EventKind::Hosts {
+                change: Change::Removed,
+                entry: crate::HostsEntry {
+                    address: "0.0.0.0".into(),
+                    host: "example.invalid".into(),
+                },
                 suspects: vec![p],
             },
             EventKind::Proxy {

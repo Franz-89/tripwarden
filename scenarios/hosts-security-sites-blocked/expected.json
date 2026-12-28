@@ -1,0 +1,7 @@
+{
+  "max_level": "review",
+  "rules": [
+    "hosts-redirect"
+  ],
+  "note": "Antivirus and Windows updates are cut off."
+}

@@ -18,4 +18,4 @@ pub use file::{
 };
 pub use finding::{Clue, Engine, Finding, Level, Program, RuleId, Subject, Weight};
 pub use log::{FORMAT_VERSION, LogError, MAX_LINE_BYTES, read_events, write_event, write_header};
-pub use places::{Browser, BrowserExtension, ExtensionSource, ProxyKind, ProxySetting};
+pub use places::{Browser, BrowserExtension, ExtensionSource, HostsEntry, ProxyKind, ProxySetting};

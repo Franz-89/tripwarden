@@ -5,8 +5,8 @@ use std::collections::{HashMap, HashSet};
 use serde::Serialize;
 use tripwarden_core::{
     Action, AutostartEntry, AutostartKind, Browser, BrowserExtension, Change, Clue, ExclusionKind,
-    ExtensionSource, FileFacts, Finding, Level, ProcessKey, Program, ProxyKind, ProxySetting,
-    RuleId, Signature, Subject, Timestamp, Weight, WinPath,
+    ExtensionSource, FileFacts, Finding, HostsEntry, Level, ProcessKey, Program, ProxyKind,
+    ProxySetting, RuleId, Signature, Subject, Timestamp, Weight, WinPath,
 };
 
 use crate::redact::{INPUT_CHARS, Placeholders, Redactor, hands_address_to_script_host};
@@ -272,7 +272,10 @@ impl Writer<'_> {
             Subject::Process(process) => self.process_name(*process),
             Subject::File(path) => self.file_name(path),
             Subject::Autostart(entry) => self.file_name(entry.target.as_ref()?),
-            Subject::Exclusion { .. } | Subject::Defender | Subject::Extension(_) => None,
+            Subject::Exclusion { .. }
+            | Subject::Defender
+            | Subject::Extension(_)
+            | Subject::Hosts(_) => None,
             Subject::Proxy(proxy) => self.file_name(proxy.local_program.as_ref()?),
         }
     }
@@ -338,6 +341,12 @@ impl Writer<'_> {
                 }
                 _ => pick(&t.proxy_server_added, &t.proxy_server_present),
             },
+            RuleId::HostsRedirect => match &clue.subject {
+                Subject::Hosts(line) if line.blocks() => {
+                    pick(&t.hosts_blocked_added, &t.hosts_blocked_present)
+                }
+                _ => pick(&t.hosts_redirect_added, &t.hosts_redirect_present),
+            },
             RuleId::UnexaminedProgram => match clue.subject {
                 Subject::Autostart(_) => pick(
                     &t.unexamined_autostart_added,
@@ -351,6 +360,7 @@ impl Writer<'_> {
         let value = match &clue.subject {
             Subject::Exclusion { kind, value } => self.exclusion_value(*kind, value),
             Subject::Extension(extension) => self.name(&extension.id),
+            Subject::Hosts(line) => self.name(&line.host),
             _ => String::new(),
         };
         let browser = match &clue.subject {
@@ -458,6 +468,7 @@ impl Writer<'_> {
                         | Subject::Defender
                         | Subject::Extension(_)
                         | Subject::Proxy(_)
+                        | Subject::Hosts(_)
                 )
             });
         if unattributed {
@@ -712,6 +723,17 @@ impl Writer<'_> {
         }
     }
 
+    fn hosts_section(&self, line: &HostsEntry) -> Section {
+        let d = &self.texts.details;
+        Section {
+            title: d.hosts_line.clone(),
+            lines: vec![
+                Self::line(&d.host_name, self.or_unknown(self.name(&line.host))),
+                Self::line(&d.sent_to, self.command(&line.address)),
+            ],
+        }
+    }
+
     /// The names the sources gave to what the clues of `rule` found.
     fn source_section(&self, rule: RuleId, title: &str) -> Option<Section> {
         let mut seen = HashSet::new();
@@ -769,6 +791,7 @@ impl Writer<'_> {
                 }
                 Subject::Extension(extension) => sections.push(self.extension_section(extension)),
                 Subject::Proxy(proxy) => sections.push(self.proxy_section(proxy)),
+                Subject::Hosts(line) => sections.push(self.hosts_section(line)),
                 Subject::Process(_) | Subject::Defender => {}
             }
         }

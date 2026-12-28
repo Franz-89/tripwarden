@@ -84,7 +84,8 @@ pub(crate) fn is_known(
         Subject::Autostart(_)
         | Subject::Exclusion { .. }
         | Subject::Extension(_)
-        | Subject::Proxy(_) => false,
+        | Subject::Proxy(_)
+        | Subject::Hosts(_) => false,
     }
 }
 

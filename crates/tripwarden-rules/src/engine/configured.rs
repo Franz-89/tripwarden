@@ -2,14 +2,16 @@
 //! something configured: listed at every start, changed, removed.
 
 use tripwarden_core::{
-    BrowserExtension, Change, ProcessKey, ProxySetting, RuleId, Subject, WinPath,
+    BrowserExtension, Change, HostsEntry, ProcessKey, ProxySetting, RuleId, Subject, WinPath,
 };
 
 use super::{Entry, RulesEngine, Setting, is_unexamined, is_unsigned, shorten_to};
-use crate::places::extension_weight;
+use crate::places::{extension_weight, hosts_site, normal_host};
 
 /// Longest identifier of an extension. Those of the stores are 32 to about 80 characters.
 const MAX_ID_CHARS: usize = 128;
+/// Longest address of a line of the `hosts` file: the longest IPv6 one, with its zone.
+const MAX_ADDRESS_CHARS: usize = 64;
 /// Longest address, value or argument list kept of what was configured.
 pub(super) const MAX_VALUE_CHARS: usize = 2_048;
 /// Proxy settings remembered for the facts about their program to arrive. Windows has few; the
@@ -92,6 +94,31 @@ impl RulesEngine {
         self.evaluate_proxies(&program);
     }
 
+    pub(super) fn hosts_line(
+        &mut self,
+        at: i64,
+        change: Change,
+        line: &HostsEntry,
+        suspects: &[ProcessKey],
+    ) {
+        // One clue stands for all the lines about a site: a list of thousands of names under it
+        // says no more, and cannot push the lines about other sites out of a finding.
+        let Some((site, blocked)) = hosts_site(line) else {
+            return;
+        };
+        let setting = Setting::Hosts(site, blocked);
+        if change == Change::Removed {
+            self.setting_removed(&setting);
+            return;
+        }
+        let line = HostsEntry {
+            address: shorten_to(line.address.trim(), MAX_ADDRESS_CHARS),
+            host: normal_host(&line.host),
+        };
+        let entry = Entry::new(RuleId::HostsRedirect, at, Subject::Hosts(line));
+        self.raise_configured(setting, change, entry, suspects);
+    }
+
     /// Raises the clues about the proxies that a program serves, given what is known of it.
     pub(super) fn evaluate_proxies(&mut self, program: &WinPath) {
         // Findings already there say something else once more is known.
@@ -142,14 +169,30 @@ impl RulesEngine {
 
     /// Whether the finding says something else about the same place, as after a change.
     pub(super) fn says_otherwise(&self, id: u64, setting: &Setting, subject: &Subject) -> bool {
-        // Elsewhere the place is the whole content, and another spelling is not another thing.
-        matches!(setting, Setting::Extension(..) | Setting::Proxy(..))
-            && self.groups.get(&id).is_some_and(|group| {
-                group.entries.iter().any(|entry| {
-                    entry.clue.subject != *subject
-                        && Setting::of(&entry.clue).as_ref() == Some(setting)
-                })
-            })
+        let about = || {
+            let entries = self
+                .groups
+                .get(&id)
+                .into_iter()
+                .flat_map(|group| &group.entries);
+            entries.filter(|entry| Setting::of(&entry.clue).as_ref() == Some(setting))
+        };
+        match setting {
+            Setting::Extension(..) | Setting::Proxy(..) => {
+                about().any(|entry| entry.clue.subject != *subject)
+            }
+            // One line stands for all those about a site, but not once it is ignored.
+            Setting::Hosts(..) => {
+                let ignores = self
+                    .config
+                    .ignored
+                    .iter()
+                    .any(|ignored| ignored.rule == RuleId::HostsRedirect);
+                ignores && about().all(|entry| self.is_ignored(entry))
+            }
+            // Elsewhere the place is the whole content, and another spelling is nothing new.
+            _ => false,
+        }
     }
 }
 

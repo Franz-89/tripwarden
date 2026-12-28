@@ -19,12 +19,65 @@ pub(crate) const RULES: &[(RuleId, Weight)] = &[
     (RuleId::UnexaminedProgram, Weight::Weak),
     (RuleId::OutsideExtension, Weight::Medium),
     (RuleId::UnsignedProxy, Weight::Medium),
+    (RuleId::HostsRedirect, Weight::Medium),
 ];
 
 /// Host of each browser's store of extensions, and how the path of its update address starts.
 pub(crate) const CHROME_STORE: (&str, &str) = ("clients2.google.com", "/service/update2/crx");
 pub(crate) const EDGE_STORE: (&str, &str) = ("edge.microsoft.com", "/extensionwebstorebase/v1/crx");
 pub(crate) const ADDONS_STORE: (&str, &str) = ("addons.mozilla.org", "/");
+
+// Sites a line of the `hosts` file is judged by: the name itself and every name under it. Few and
+// certain rather than many; none of these lists is complete.
+pub(crate) const SECURITY_SITES: &[&str] = &[
+    "kaspersky.com",
+    "bitdefender.com",
+    "eset.com",
+    "avast.com",
+    "avg.com",
+    "avira.com",
+    "malwarebytes.com",
+    "mcafee.com",
+    "norton.com",
+    "sophos.com",
+    "trendmicro.com",
+    "f-secure.com",
+    "virustotal.com",
+    "wdcp.microsoft.com",
+    "wd.microsoft.com",
+    "smartscreen.microsoft.com",
+];
+
+/// Where Windows, Defender and the browsers fetch their updates.
+pub(crate) const UPDATE_SITES: &[&str] = &[
+    "windowsupdate.com",
+    "update.microsoft.com",
+    "windowsupdate.microsoft.com",
+    "download.microsoft.com",
+    "definitionupdates.microsoft.com",
+    "delivery.mp.microsoft.com",
+    "update.googleapis.com",
+    "aus5.mozilla.org",
+];
+
+/// Large banks of Italy and Spain, and international payment services.
+pub(crate) const BANK_SITES: &[&str] = &[
+    "intesasanpaolo.com",
+    "unicredit.it",
+    "bancobpm.it",
+    "bper.it",
+    "mps.it",
+    "poste.it",
+    "finecobank.com",
+    "bancosantander.es",
+    "santander.com",
+    "bbva.es",
+    "caixabank.es",
+    "bancsabadell.com",
+    "paypal.com",
+    "wise.com",
+    "revolut.com",
+];
 
 /// `suspicious-powershell` when encoding is all there is to say and the program that started
 /// PowerShell has a trusted signature: development tools encode ordinary commands.
@@ -190,7 +243,7 @@ mod tests {
             assert!(RULES[index + 1..].iter().all(|(other, _)| other != rule));
             assert_eq!(weight(*rule), *expected);
         }
-        assert_eq!(RULES.len(), 15);
+        assert_eq!(RULES.len(), 16);
         assert_eq!(weight(RuleId::DefenderNarrowExclusion), Weight::Weak);
         assert_eq!(weight(RuleId::YaraMatch), Weight::Medium);
         assert_eq!(weight(RuleId::RecurringDetection), Weight::Strong);

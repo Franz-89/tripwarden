@@ -65,7 +65,11 @@
     "proxy_server_added": "your browser was set to go through a program on this PC, “{program}”, for which no valid signature was found: that program can see and change what you do online",
     "proxy_server_present": "your browser goes through a program on this PC, “{program}”, for which no valid signature was found: that program can see and change what you do online",
     "proxy_script_added": "your browser was set to take directions from a script of a program on this PC, “{program}”, for which no valid signature was found: that program can reroute what you do online",
-    "proxy_script_present": "your browser takes directions from a script of a program on this PC, “{program}”, for which no valid signature was found: that program can reroute what you do online"
+    "proxy_script_present": "your browser takes directions from a script of a program on this PC, “{program}”, for which no valid signature was found: that program can reroute what you do online",
+    "hosts_redirect_added": "the Windows hosts file was changed so that “{value}” leads to another address: opening it from this PC you can end up on a site that is not the real one",
+    "hosts_redirect_present": "the Windows hosts file makes “{value}” lead to another address: opening it from this PC you can end up on a site that is not the real one",
+    "hosts_blocked_added": "the Windows hosts file was changed so that this PC no longer reaches “{value}”: protection or updates may stop working",
+    "hosts_blocked_present": "the Windows hosts file keeps this PC from reaching “{value}”: protection or updates may stop working"
   },
   "actions": {
     "terminate": "Closes “{program}” (process {pid}). This cannot be undone: any unsaved work in that program is lost.",
@@ -121,6 +125,9 @@
     "proxy_script": "automatic configuration script",
     "proxy_value": "Setting",
     "served_by": "Served by",
+    "hosts_line": "Line of the hosts file",
+    "host_name": "Name",
+    "sent_to": "Sent to",
     "omitted": { "one": "1 more item not shown", "many": "{count} more items not shown" }
   },
   "request": {

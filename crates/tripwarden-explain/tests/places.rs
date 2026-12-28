@@ -1,8 +1,8 @@
 //! What the other places where a program can settle do to the reader.
 
 use tripwarden_core::{
-    Browser, BrowserExtension, Change, Clue, ExtensionSource, FileFacts, Finding, Level, ProxyKind,
-    ProxySetting, RuleId, Subject, Timestamp, Weight, WinPath,
+    Browser, BrowserExtension, Change, Clue, ExtensionSource, FileFacts, Finding, HostsEntry,
+    Level, ProxyKind, ProxySetting, RuleId, Subject, Timestamp, Weight, WinPath,
 };
 use tripwarden_explain::{Context, Explanation, Language, explain};
 
@@ -184,4 +184,57 @@ fn a_proxy_on_this_pc() {
             ),
         ])
     );
+}
+
+#[test]
+fn a_line_of_the_hosts_file() {
+    let line = |address: &str| {
+        Subject::Hosts(HostsEntry {
+            address: address.into(),
+            host: "paypal.com".into(),
+        })
+    };
+    let cases = [
+        (
+            "203.0.113.7",
+            Change::Added,
+            "Il file hosts di Windows è stato cambiato perché “paypal.com” porti a un altro indirizzo: aprendolo da questo PC puoi finire su un sito che non è quello vero.",
+            "The Windows hosts file was changed so that “paypal.com” leads to another address: opening it from this PC you can end up on a site that is not the real one.",
+        ),
+        (
+            "203.0.113.7",
+            Change::Present,
+            "Il file hosts di Windows fa portare “paypal.com” a un altro indirizzo: aprendolo da questo PC puoi finire su un sito che non è quello vero.",
+            "The Windows hosts file makes “paypal.com” lead to another address: opening it from this PC you can end up on a site that is not the real one.",
+        ),
+        (
+            "0.0.0.0",
+            Change::Added,
+            "Il file hosts di Windows è stato cambiato perché questo PC non raggiunga più “paypal.com”: protezione o aggiornamenti possono smettere di funzionare.",
+            "The Windows hosts file was changed so that this PC no longer reaches “paypal.com”: protection or updates may stop working.",
+        ),
+        (
+            "::1",
+            Change::Present,
+            "Il file hosts di Windows impedisce a questo PC di raggiungere “paypal.com”: protezione o aggiornamenti possono smettere di funzionare.",
+            "The Windows hosts file keeps this PC from reaching “paypal.com”: protection or updates may stop working.",
+        ),
+    ];
+    for (address, change, italian, english) in cases {
+        let [it, en] = say(line(address), RuleId::HostsRedirect, None, change);
+        assert_eq!(it.summary, italian);
+        assert_eq!(en.summary, english);
+    }
+
+    let [it, en] = say(
+        line("203.0.113.7"),
+        RuleId::HostsRedirect,
+        None,
+        Change::Added,
+    );
+    assert_eq!(
+        section(&en, "Line of the hosts file"),
+        owned(&[("Name", "paypal.com"), ("Sent to", "203.0.113.7")])
+    );
+    assert_eq!(section(&it, "Riga del file hosts").len(), 2);
 }

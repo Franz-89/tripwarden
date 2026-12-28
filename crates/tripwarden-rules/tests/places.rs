@@ -3,10 +3,11 @@
 use tripwarden_core::Level::{High, Info, Review};
 use tripwarden_core::{
     AutostartEntry, AutostartKind, Browser, BrowserExtension, Change, Engine, Event, EventKind,
-    ExtensionSource, FileFacts, Finding, IgnoreEntry, IgnoreScope, Level, ProcessKey, ProxyKind,
-    ProxySetting, RuleId, Sha256, Signature, Subject, Timestamp, Unexamined, Weight, WinPath,
+    ExtensionSource, FileFacts, Finding, HostsEntry, IgnoreEntry, IgnoreScope, Level, ProcessKey,
+    ProxyKind, ProxySetting, RuleId, Sha256, Signature, Subject, Timestamp, Unexamined, Weight,
+    WinPath,
 };
-use tripwarden_rules::{Config, RulesEngine};
+use tripwarden_rules::{Config, RulesEngine, hosts_entry_matters};
 
 const T0: i64 = 1_700_000_000_000;
 
@@ -436,4 +437,175 @@ fn only_the_latest_proxies_wait_for_facts_and_long_values_are_shortened() {
         panic!("{found:?}");
     };
     assert!(kept.value.chars().count() <= 2_049);
+}
+
+// --- The hosts file -----------------------------------------------------------------------------
+
+fn line(address: &str, host: &str) -> HostsEntry {
+    HostsEntry {
+        address: address.into(),
+        host: host.into(),
+    }
+}
+
+fn written(entry: HostsEntry, change: Change) -> EventKind {
+    EventKind::Hosts {
+        change,
+        entry,
+        suspects: Vec::new(),
+    }
+}
+
+const BLOCKS: [&str; 6] = [
+    "0.0.0.0",
+    "127.0.0.1",
+    "127.0.0.53",
+    "::",
+    "::1",
+    "::ffff:127.0.0.1",
+];
+const ELSEWHERE: [&str; 4] = [
+    "203.0.113.7",
+    "192.168.1.10",
+    "2001:db8::7",
+    "not-an-address",
+];
+
+#[test]
+fn only_lines_about_security_updates_and_banks_matter() {
+    let security = ["kaspersky.com", "www.VirusTotal.com.", "wdcp.microsoft.com"];
+    let updates = [
+        "windowsupdate.com",
+        "ctldl.windowsupdate.com",
+        "update.googleapis.com",
+    ];
+    let banks = [
+        "intesasanpaolo.com",
+        "www.paypal.com",
+        "particulares.bancosantander.es",
+    ];
+    let others = [
+        "ads.example.invalid",
+        "localhost",
+        "google.com",
+        "microsoft.com",
+        // Look-alikes: only whole labels count.
+        "notkaspersky.com",
+        "kaspersky.com.example.invalid",
+        "kaspersky.co",
+        "kaspersk\u{443}.com",
+        "xpaypal.com",
+        "",
+        ".",
+    ];
+    for address in BLOCKS {
+        for host in security.into_iter().chain(updates) {
+            assert!(
+                hosts_entry_matters(&line(address, host)),
+                "{address} {host}"
+            );
+        }
+        // Lists that block advertisements and trackers may name banks' own.
+        for host in banks.into_iter().chain(others) {
+            assert!(
+                !hosts_entry_matters(&line(address, host)),
+                "{address} {host}"
+            );
+        }
+    }
+    for address in ELSEWHERE {
+        for host in security.into_iter().chain(updates).chain(banks) {
+            assert!(
+                hosts_entry_matters(&line(address, host)),
+                "{address} {host}"
+            );
+        }
+        for host in others {
+            assert!(
+                !hosts_entry_matters(&line(address, host)),
+                "{address} {host}"
+            );
+        }
+    }
+    let long = format!("{}.kaspersky.com", "a.".repeat(200));
+    assert!(
+        !hosts_entry_matters(&line("0.0.0.0", &long)),
+        "no such name"
+    );
+}
+
+#[test]
+fn a_line_that_matters_is_a_medium_clue_and_the_others_nothing() {
+    let medium = Some((Review, vec![(RuleId::HostsRedirect, Weight::Medium)]));
+    for change in [Change::Added, Change::Present] {
+        let found = play(vec![written(line("203.0.113.7", "PayPal.com."), change)]);
+        assert_eq!(judged(&found), medium);
+        // As it is compared, so that ignoring it keeps working.
+        let kept = Subject::Hosts(line("203.0.113.7", "paypal.com"));
+        assert_eq!(found[0].clues[0].subject, kept);
+        assert_eq!(found[0].clues[0].change, Some(change));
+    }
+    let ordinary = line("0.0.0.0", "ads.example.invalid");
+    assert_eq!(play(vec![written(ordinary, Change::Present)]), []);
+}
+
+#[test]
+fn a_flood_of_lines_leaves_one_clue_for_a_site_and_hides_no_other() {
+    let mut events: Vec<EventKind> = (0..50_000)
+        .map(|n| line("0.0.0.0", &format!("a{n}.kaspersky.com")))
+        .chain((0..50_000).map(|n| line("0.0.0.0", &format!("a{n}.example.invalid"))))
+        .map(|entry| written(entry, Change::Present))
+        .collect();
+    events.push(written(
+        line("203.0.113.7", "a.kaspersky.com"),
+        Change::Present,
+    ));
+    events.push(written(
+        line("203.0.113.7", "intesasanpaolo.com"),
+        Change::Present,
+    ));
+    let found = play(events);
+    let mut lines: Vec<&Subject> = found
+        .iter()
+        .flat_map(|finding| &finding.clues)
+        .map(|clue| &clue.subject)
+        .collect();
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    lines.retain(|subject| **subject == Subject::Hosts(line("203.0.113.7", "intesasanpaolo.com")));
+    assert_eq!(lines.len(), 1);
+}
+
+#[test]
+fn a_line_is_followed_and_ignored_as_one_item() {
+    let first = line("0.0.0.0", "www.avast.com");
+    let second = line("0.0.0.0", "files.avast.com");
+    let mut bench = Bench::new();
+    let send =
+        |bench: &mut Bench, entry: &HostsEntry, change| bench.send(written(entry.clone(), change));
+    assert_eq!(send(&mut bench, &first, Change::Present).len(), 1);
+    assert!(send(&mut bench, &first, Change::Present).is_empty());
+    assert!(send(&mut bench, &first, Change::Removed).is_empty());
+    assert_eq!(send(&mut bench, &first, Change::Added).len(), 1);
+
+    let ignored = IgnoreEntry {
+        rule: RuleId::HostsRedirect,
+        scope: IgnoreScope::Hosts(first.clone()),
+    };
+    let config = Config {
+        ignored: vec![ignored.clone()],
+        ..Config::default()
+    };
+    let mut bench = Bench::with(config);
+    assert!(send(&mut bench, &line("0.0.0.0", "WWW.Avast.com"), Change::Added).is_empty());
+    // Another line, or the same name sent elsewhere, is not what was ignored.
+    assert_eq!(send(&mut bench, &second, Change::Added).len(), 1);
+
+    // Ignoring the line that stands for a site must not silence the others.
+    let mut bench = Bench::new();
+    send(&mut bench, &first, Change::Present);
+    bench.engine.set_ignored(vec![ignored]);
+    let shown = send(&mut bench, &second, Change::Present);
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].clues.len(), 1);
+    assert_eq!(shown[0].clues[0].subject, Subject::Hosts(second));
 }

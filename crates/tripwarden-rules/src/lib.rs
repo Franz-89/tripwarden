@@ -12,3 +12,4 @@ mod tables;
 
 pub use definitions::SystemFolders;
 pub use engine::{Config, RulesEngine};
+pub use places::hosts_entry_matters;

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::action::Action;
 use crate::event::{AutostartEntry, Change, Event, ExclusionKind, ProcessKey, Timestamp, WinPath};
 use crate::file::FileFacts;
-use crate::places::{BrowserExtension, ProxySetting};
+use crate::places::{BrowserExtension, HostsEntry, ProxySetting};
 
 /// Strength of a single detection clue (`Weak < Medium < Strong`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -44,6 +44,7 @@ pub enum RuleId {
     UnexaminedProgram,
     OutsideExtension,
     UnsignedProxy,
+    HostsRedirect,
 }
 
 /// Tagged entity that a [`Clue`] concerns.
@@ -57,6 +58,7 @@ pub enum Subject {
     Defender,
     Extension(BrowserExtension),
     Proxy(ProxySetting),
+    Hosts(HostsEntry),
 }
 
 /// One rule firing produced from an observed event; `detail` is the name given by the source
@@ -69,7 +71,8 @@ pub struct Clue {
     pub subject: Subject,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
-    /// Set for what stays configured: exclusions, autostart entries, extensions, proxies.
+    /// Set for what stays configured: exclusions, autostart entries, extensions, proxies,
+    /// lines of the `hosts` file.
     /// `None` for every other clue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change: Option<Change>,
@@ -150,6 +153,7 @@ mod tests {
             (RuleId::RecurringDetection, "\"recurring-detection\""),
             (RuleId::OutsideExtension, "\"outside-extension\""),
             (RuleId::UnsignedProxy, "\"unsigned-proxy\""),
+            (RuleId::HostsRedirect, "\"hosts-redirect\""),
         ];
         for (rule, json) in cases {
             assert_eq!(serde_json::to_string(&rule).unwrap(), json);

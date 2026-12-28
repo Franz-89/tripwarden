@@ -2,6 +2,8 @@
 //!
 //! The engine bounds the length of every text, so the collector sends what it read.
 
+use std::net::IpAddr;
+
 use serde::{Deserialize, Serialize};
 
 use crate::event::WinPath;
@@ -57,4 +59,29 @@ pub struct ProxySetting {
     /// collector decides, so that no spelling of this PC's address can get past the rules.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_program: Option<WinPath>,
+}
+
+/// A line of the `hosts` file, which decides the address of a name before any server is asked.
+///
+/// The file can be very long: only the lines that `tripwarden_rules::hosts_entry_matters` accepts
+/// are worth sending, one event for each name on them.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct HostsEntry {
+    pub address: String,
+    pub host: String,
+}
+
+impl HostsEntry {
+    /// Whether the line only keeps the name from being reached: it sends it to this PC or nowhere.
+    pub fn blocks(&self) -> bool {
+        // The zone after `%` says which network card, not which address.
+        let address = self.address.trim();
+        let address = address
+            .split_once('%')
+            .map_or(address, |(address, _)| address);
+        address.parse::<IpAddr>().is_ok_and(|address| {
+            let address = address.to_canonical();
+            address.is_loopback() || address.is_unspecified()
+        })
+    }
 }
