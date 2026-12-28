@@ -155,7 +155,8 @@ someone else under way.
 
 At most 50 lines of each level are written every 10 seconds. A high finding over that number is
 not left out: it is written as soon as there is room, once, as it was last heard of, before what
-comes after; also when the command ends.
+comes after; also when the command ends. At most 20,000 wait: the first ones stay, and
+`left_out` counts the others.
 
 `watch` needs the service when it starts (else 4). Ending while the connection is lost also gives
 4: what happened meanwhile is not known. Without `--json` it writes the same lines as `findings`.

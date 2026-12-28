@@ -539,7 +539,11 @@ fn only_so_many_high_findings_wait() {
         .iter()
         .filter_map(|line| line["data"]["high"].as_u64())
         .sum();
-    assert!(left > 0, "nothing was left out");
+    // Those that came first are told: whoever makes more cannot push them out.
+    let ids: Vec<u64> = findings(&out).iter().map(|f| f.0).collect();
+    let first: Vec<u64> = (1..=ids.len() as u64).collect();
+    assert!(ids == first, "the first are not all there");
+    assert!(ids.len() >= 20_000 && left > 0, "{} told", ids.len());
     // What does not wait is counted, not forgotten.
-    assert_eq!(findings(&out).len() as u64 + left, 25_000);
+    assert_eq!(ids.len() as u64 + left, 25_000);
 }
