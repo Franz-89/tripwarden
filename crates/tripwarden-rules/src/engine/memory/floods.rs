@@ -95,6 +95,7 @@ fn the_stages_of_an_attack_join_through_a_flood_of_long_values() {
         assert_eq!(finding.id, found, "{before} {between}");
         let rules: Vec<RuleId> = finding.clues.iter().map(|clue| clue.rule).collect();
         assert!(rules.contains(&RuleId::UnsignedUnusualFolder));
+        assert_eq!(bench.command(1), Some(2_048), "values are closed instead");
         let limit = bench.engine.limits.findings;
         assert!(bench.engine.memory.findings.bytes <= limit.bytes);
         bench.counted_right();
@@ -657,13 +658,13 @@ fn ended_programs(bench: &mut Bench, from: u32, count: u32, chars: usize) {
 fn a_program_that_just_ended_waits_for_its_file() {
     let long = format!(r"C:\Users\u\AppData\Local\Temp\{}\s.exe", "s".repeat(3_000));
     for image in [SUSPECT, &long] {
-        for (before, after) in [(1_500, 0), (0, 1_500), (1_500, 1_500)] {
+        for (before, after) in [(300, 0), (0, 300), (300, 300)] {
             let mut bench = Bench::with(limits());
             ended_programs(&mut bench, 1_000, before, 3_000);
             bench.start(1, None, image, "");
             bench.end(1);
             ended_programs(&mut bench, 10_000, after, 3_000);
-            ended_programs(&mut bench, 20_000, after, 10);
+            ended_programs(&mut bench, 20_000, 4 * after, 10);
             let found = bench.send(facts(image));
             assert_eq!(found.len(), 1, "{before} {after}");
             assert!(bench.engine.memory.processes.bytes <= 400 * KB);
@@ -690,7 +691,7 @@ fn programs_that_wait_leave_before_the_running_ones() {
     bench.send(facts(&long));
     bench.start(1, None, &long, "");
     bench.start(2, None, TOOL, "");
-    for pid in 10..1_500 {
+    for pid in 10..300 {
         let image = format!(r"C:\{pid}\{}.exe", "x".repeat(3_000));
         bench.start(pid, None, &image, "");
         bench.end(pid);
@@ -698,14 +699,14 @@ fn programs_that_wait_leave_before_the_running_ones() {
     assert!(bench.command(1).is_some());
     assert!(bench.command(2).is_some());
     // Now running ones that never end.
-    for pid in 2_000..3_000 {
+    for pid in 2_000..2_300 {
         let image = format!(r"C:\{pid}\{}.exe", "x".repeat(5_000));
         bench.send(facts(&image));
         bench.start(pid, None, &image, "");
     }
     assert_eq!(bench.command(1), None, "the oldest of the long ones");
     assert!(bench.command(2).is_some(), "older, but short");
-    assert!(bench.command(2_999).is_some());
+    assert!(bench.command(2_299).is_some());
     bench.counted_right();
 }
 

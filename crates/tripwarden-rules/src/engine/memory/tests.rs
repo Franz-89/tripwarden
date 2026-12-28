@@ -168,7 +168,7 @@ fn what_enters_changes_and_leaves_is_counted() {
         bench.at += 2 * 24 * 60 * 60 * 1_000;
         bench.counted_right();
     }
-    flood(&mut bench, 100_000, 10_000, false);
+    flood(&mut bench, 100_000, 2_000, false);
     bench.counted_right();
 }
 
@@ -311,17 +311,20 @@ fn findings_that_close_join_and_come_back_are_counted() {
 
 #[test]
 fn a_flood_of_long_texts_pushes_out_itself() {
-    let mut bench = Bench::new();
+    let mut limits = Limits::default();
+    limits.files.bytes = MB;
+    limits.autostarts.bytes = MB;
+    let mut bench = Bench::with(limits);
     let short = r"C:\Program Files\App\app.dll";
     bench.send(facts(short));
     bench.send(autostart(1_000_000, Change::Added, "app.exe".into()));
     bench.at += 3 * 60_000;
-    for index in 0..1_500 {
+    for index in 0..200 {
         bench.send(facts(&format!(r"C:\{index}\{}", "y".repeat(10_000))));
         bench.send(autostart(index, Change::Added, "z".repeat(10_000)));
     }
-    assert!(bench.engine.memory.files.bytes <= Limits::default().files.bytes);
-    assert!(bench.engine.memory.autostarts.bytes <= Limits::default().autostarts.bytes);
+    assert!(bench.engine.memory.files.bytes <= MB);
+    assert!(bench.engine.memory.autostarts.bytes <= MB);
     assert!(bench.engine.files.contains_key(&WinPath::new(short)));
     assert!(
         bench

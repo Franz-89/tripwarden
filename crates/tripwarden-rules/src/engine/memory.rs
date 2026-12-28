@@ -228,7 +228,9 @@ struct Loose<K> {
     seen: i64,
 }
 
-/// Of a record that is no longer there.
+/// Of a finding whose clues all wait elsewhere for what comes later.
+const COSTLESS: u8 = 0;
+/// Of a record of something that is no longer there.
 const GONE: u8 = 0;
 /// Of one that takes much more than the ordinary ones, or came with too many like it.
 const CROWDING: u8 = 1;
@@ -407,24 +409,31 @@ impl RulesEngine {
         }
     }
 
-    /// Closes findings, after cutting the lines of their programs if that is enough. One that is
-    /// closed was returned when it was written, and stays where the caller keeps it: what is
+    /// Closes findings: first those that cost nothing, then, if cutting the lines of their
+    /// programs is not enough, the others. One that is closed was returned when it was written, and stays where the caller keeps it: what is
     /// lost is that later clues join it. None does after `CLUE_WINDOW`, except through an
     /// autostart entry, where the clue then waits; so the recent ones close last.
     pub(super) fn shed_findings(&mut self) {
         let limit = self.limits.findings;
+        let mut costless = self.loose_findings();
+        costless.retain(|finding| finding.worth == COSTLESS);
+        self.close_some(costless, limit);
         if self.memory.findings.bytes > limit.bytes {
             self.shorten_findings(limit.bytes - limit.bytes / 8);
         }
+        self.close_some(self.loose_findings(), limit);
+        self.memory.findings.looked(limit.bytes);
+        self.memory.processes.check_at = 0;
+    }
+
+    fn close_some(&mut self, findings: Vec<Loose<u64>>, limit: Limit) {
         let holds = Limit {
             records: self.groups.len(),
             bytes: self.memory.findings.bytes,
         };
-        for id in leaving(self.loose_findings(), holds, limit) {
+        for id in leaving(findings, holds, limit) {
             self.close_group(id);
         }
-        self.memory.findings.looked(limit.bytes);
-        self.memory.processes.check_at = 0;
     }
 
     fn loose_findings(&self) -> Vec<Loose<u64>> {
@@ -442,7 +451,7 @@ impl RulesEngine {
                     bytes: group.bytes,
                     awaited: recent,
                     worth: match group.graded {
-                        _ if waits => 0,
+                        _ if waits => COSTLESS,
                         // One just opened has a low level, and may be the start of the worst.
                         Some(level) if !recent => 1 + level as u8,
                         _ => 1,
