@@ -1014,3 +1014,29 @@ fn the_lines_of_one_kind_make_one_finding() {
         ]
     );
 }
+
+#[test]
+fn options_that_leak_keys_weaken_pages_or_hand_over_firefox_are_dangerous() {
+    let medium =
+        |target, arguments| reason(target, arguments).map(|(_, weight, reason)| (weight, reason));
+    let cases = [
+        (
+            CHROME,
+            r"--ssl-key-log-file=C:\Users\u\keys.log",
+            "--ssl-key-log-file",
+        ),
+        (
+            CHROME,
+            "--allow-running-insecure-content",
+            "--allow-running-insecure-content",
+        ),
+        (FIREFOX, "-marionette", "--marionette"),
+        (FIREFOX, "--Marionette", "--marionette"),
+    ];
+    for (target, arguments, name) in cases {
+        let expected = Some((Weight::Medium, name.to_owned()));
+        assert_eq!(medium(target, arguments), expected, "{arguments}");
+    }
+    // Only Firefox reads it.
+    assert_eq!(medium(CHROME, "--marionette"), None);
+}

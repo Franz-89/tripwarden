@@ -49,6 +49,10 @@ pub(crate) const DANGEROUS_OPTIONS: &[&str] = &[
     "load-extension",
     "disable-extensions-except",
     "disable-web-security",
+    // Secure pages then take code sent in the clear.
+    "allow-running-insecure-content",
+    // Writes down the keys of every connection.
+    "ssl-key-log-file",
     "ignore-certificate-errors",
     "no-sandbox",
     "proxy-server",
@@ -64,6 +68,9 @@ pub(crate) const DANGEROUS_OPTIONS: &[&str] = &[
     "utility-cmd-prefix",
     "gpu-launcher",
 ];
+
+/// An option of Firefox only, that lets another program drive it.
+pub(crate) const FIREFOX_OPTION: &str = "marionette";
 
 /// Endings of file names that a name of a site is not mistaken for.
 pub(crate) const PAGE_ENDINGS: &[&str] = &[

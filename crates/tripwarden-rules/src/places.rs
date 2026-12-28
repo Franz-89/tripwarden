@@ -8,8 +8,8 @@ use tripwarden_core::{
 
 use crate::definitions::program_name;
 use crate::tables::{
-    ADDONS_STORE, BANK_SITES, BROWSERS, CHROME_STORE, DANGEROUS_OPTIONS, EDGE_STORE, PAGE_ENDINGS,
-    SECURITY_SITES, UPDATE_SITES,
+    ADDONS_STORE, BANK_SITES, BROWSERS, CHROME_STORE, DANGEROUS_OPTIONS, EDGE_STORE,
+    FIREFOX_OPTION, PAGE_ENDINGS, SECURITY_SITES, UPDATE_SITES,
 };
 
 /// Longest name of a host, with its final dot.
@@ -115,7 +115,8 @@ pub(crate) fn shortcut_reason(shortcut: &BrowserShortcut) -> Option<(Weight, Str
             Some(option) => {
                 let name = option.split('=').next().unwrap_or(option);
                 let name = name.to_ascii_lowercase();
-                if DANGEROUS_OPTIONS.contains(&name.as_str()) {
+                if DANGEROUS_OPTIONS.contains(&name.as_str()) || (firefox && name == FIREFOX_OPTION)
+                {
                     return Some((Weight::Medium, format!("--{name}")));
                 }
                 // Firefox takes the profile as the next word, which may look like a site.
