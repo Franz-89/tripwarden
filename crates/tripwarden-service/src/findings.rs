@@ -1,9 +1,11 @@
 //! What the rules find: saved, compared with what is known already, and told.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-use tripwarden_core::{Action, Clue, FileAnalysis, Finding, Level, RuleId, Timestamp};
+use tripwarden_core::{
+    Action, Clue, FileAnalysis, Finding, Level, RuleId, Subject, Timestamp, UserScope,
+};
 use tripwarden_protocol::{FindingSummary, News};
 use tripwarden_store::{Error, Limit, MAX_FINDINGS, MovedFile, State, StoredFinding};
 
@@ -18,8 +20,11 @@ use crate::proxies::{Fading, Versions, without_proxies};
 const SPARE: usize = 200;
 
 /// Open findings to review at most: the other places of the store are for those of high risk.
-/// Beyond them the service closes the one that has not changed for longest.
+/// Beyond them the service sets one aside: see [`Findings::review_too_many`].
 pub(crate) const MAX_OPEN_REVIEW: usize = 1_500;
+/// Findings to review that are only about the proxies of one user, over which they are taken for
+/// a crowd made on purpose.
+pub(crate) const CROWD: usize = 20;
 
 /// What is remembered of a finding; its content is read from the store.
 #[derive(Clone)]
@@ -44,6 +49,8 @@ pub(crate) struct Known {
     told: Level,
     /// Findings of earlier runs it takes the place of.
     replaces: Vec<u64>,
+    /// Set when it is only about the proxies of one user, which it says without naming them.
+    proxies_of: Option<u64>,
 }
 
 impl Known {
@@ -104,6 +111,7 @@ impl Findings {
                 actions: digests(&finding.actions),
                 told: finding.level,
                 replaces: Vec::new(),
+                proxies_of: proxies_of(finding),
             },
         );
     }
@@ -266,13 +274,31 @@ impl Findings {
             .map(|(&id, known)| (known.changed, id))
     }
 
-    /// The open finding to review that has not changed for longest, when they are too many.
-    fn review_too_many(&self, except: u64) -> Option<u64> {
+    /// The open finding to review that leaves when they are too many: the one that has not
+    /// changed for longest, unless a crowd of them is about the proxies of one user.
+    ///
+    /// Any program can take the port of a proxy, as many times as it has copies, and the first
+    /// finding is then the one worth reading. So the latest of the crowd leaves, but not one
+    /// whose proxy is in force. Which port it is does not matter: that costs nothing to change.
+    fn review_too_many(&self, except: u64, in_force: impl FnOnce() -> HashSet<u64>) -> Option<u64> {
         let reviews = || self.open_at(Level::Review, except);
         if reviews().count() < MAX_OPEN_REVIEW {
             return None;
         }
-        reviews().min().map(|(_, id)| id)
+        let mut crowds: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+        for (_, id) in reviews() {
+            if let Some(user) = self.known.get(&id).and_then(|known| known.proxies_of) {
+                crowds.entry(user).or_default().push(id);
+            }
+        }
+        let largest = crowds.into_values().max_by_key(Vec::len);
+        let crowd = largest.filter(|crowd| crowd.len() > CROWD);
+        crowd
+            .and_then(|crowd| {
+                let in_force = in_force();
+                crowd.into_iter().filter(|id| !in_force.contains(id)).max()
+            })
+            .or_else(|| reviews().min().map(|(_, id)| id))
     }
 }
 
@@ -376,6 +402,7 @@ impl Core {
                 actions,
                 told: told.max(finding.level),
                 replaces: replaces.into_iter().collect(),
+                proxies_of: proxies_of(&finding),
             },
         );
         let revision = self.save(&finding, state, raised, changed, out);
@@ -397,8 +424,11 @@ impl Core {
             self.notify(told, out);
         }
         if state == State::Open && finding.level == Level::Review {
-            while let Some(oldest) = self.findings.review_too_many(id) {
-                if self.set_aside(oldest, now, out).is_err() {
+            while let Some(gone) = self
+                .findings
+                .review_too_many(id, || self.engine.findings_of_proxies_in_force())
+            {
+                if self.set_aside(gone, now, out).is_err() {
                     break;
                 }
             }
@@ -802,6 +832,24 @@ impl Core {
             self.findings.became.remove(&old);
         }
     }
+}
+
+/// The user, as a digest, when a finding says nothing but who serves the proxies of that one.
+fn proxies_of(finding: &Finding) -> Option<u64> {
+    let mut users = finding.clues.iter().map(|clue| match &clue.subject {
+        Subject::Proxy(proxy) => Some(match &proxy.scope {
+            UserScope::Machine => None,
+            // Windows ignores the case of an identifier.
+            UserScope::User(id) => Some(id.to_lowercase()),
+        }),
+        _ => None,
+    });
+    let first = users.next()??;
+    let mut hasher = DefaultHasher::new();
+    first.hash(&mut hasher);
+    users
+        .all(|user| user.is_some_and(|user| user == first))
+        .then(|| hasher.finish())
 }
 
 /// Whether there is nothing left to say about a finding. Setting one aside was nobody's choice.

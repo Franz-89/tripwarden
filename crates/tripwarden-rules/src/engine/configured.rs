@@ -192,6 +192,20 @@ impl RulesEngine {
         }
     }
 
+    /// The findings, also those that get no further updates, about the proxies in force: Windows
+    /// has one of each kind for each user.
+    pub fn findings_of_proxies_in_force(&self) -> HashSet<u64> {
+        let settings = self
+            .proxies
+            .iter()
+            .map(|known| Setting::proxy(&known.setting));
+        settings
+            .filter_map(|setting| self.settings.get(&setting))
+            .flat_map(|slot| [slot.group, slot.expired])
+            .flatten()
+            .collect()
+    }
+
     /// The findings that can propose an action on this program may now warn of something else.
     /// They are reported again only if they do.
     fn proxy_changed(&mut self, program: Option<&WinPath>) {
