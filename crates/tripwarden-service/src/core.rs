@@ -75,6 +75,17 @@ impl fmt::Display for OpenError {
 
 impl std::error::Error for OpenError {}
 
+/// One reading that the core asked for: give it back to [`Core::analyzed`] with its result.
+///
+/// The default stands for no reading of this run: its result answers nobody.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Reading {
+    /// No two readings have the same.
+    pub(crate) number: u64,
+    /// Somebody asked for this file: what has nothing in it then stays out of the rules.
+    pub(crate) requested: bool,
+}
+
 /// Something to be done outside the core.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Output {
@@ -87,9 +98,9 @@ pub enum Output {
         /// Other findings of this level held back since the last notification.
         more: u32,
     },
-    /// Analyse a file and give the result to [`Core::analyzed`], also when it could not be
-    /// analysed: the next file is asked for only then.
-    Analyze { path: WinPath },
+    /// Analyse a file and give the result to [`Core::analyzed`] with this `reading`, also when
+    /// it could not be analysed: the next file is asked for only then.
+    Analyze { path: WinPath, reading: Reading },
     /// Do this on the PC and give the result to [`Core::job_done`]. There is only one at a time.
     Job(Job),
     /// The answer to a request that had to wait, for its jobs or for a file to be read: see
@@ -349,11 +360,23 @@ impl Core {
         out
     }
 
-    /// Takes the result of an analysis, asked for with [`Output::Analyze`] or not.
-    pub fn analyzed(&mut self, analysis: FileAnalysis, now: Timestamp) -> Vec<Output> {
+    /// Takes the result of an analysis: of the [`Output::Analyze`] that came with `reading`, or
+    /// of none with [`Reading::default`].
+    ///
+    /// Only the reading that is waited for answers requests. A result of another one, late or
+    /// read once more, answers nobody: it goes to the rules all the same, except that of a
+    /// requested file with nothing in it.
+    pub fn analyzed(
+        &mut self,
+        analysis: FileAnalysis,
+        reading: Reading,
+        now: Timestamp,
+    ) -> Vec<Output> {
         let mut out = Vec::new();
-        match self.scans.take(&analysis.path) {
+        match self.scans.take(reading, &analysis.path) {
             Some(requests) => self.take_requested(requests, analysis, now, &mut out),
+            // Late, or read once more: nobody waits, but what is found is still true.
+            None if reading.requested => self.take_requested(Vec::new(), analysis, now, &mut out),
             None => self.take_analysis(now, analysis, now, &mut out),
         }
         self.ask_for_analysis(now, &mut out);
@@ -452,8 +475,11 @@ impl Core {
     /// of findings wait.
     pub(crate) fn ask_for_analysis(&mut self, now: Timestamp, out: &mut Vec<Output>) {
         let free = !self.analyses.stopped && !self.analyses.is_running();
-        let path = if free && self.scans.takes_turn(self.analyses.has_waiting()) {
-            self.scans.next(now)
+        let requested = free && self.scans.takes_turn(self.analyses.has_waiting());
+        // One not handed out after all is never used again, which does no harm.
+        let number = self.jobs.number();
+        let path = if requested {
+            self.scans.next(number, now)
         } else {
             let path = self.analyses.next(now, self.scans.is_reading());
             if path.is_some() {
@@ -462,7 +488,8 @@ impl Core {
             path
         };
         if let Some(path) = path {
-            out.push(Output::Analyze { path });
+            let reading = Reading { number, requested };
+            out.push(Output::Analyze { path, reading });
         }
     }
 

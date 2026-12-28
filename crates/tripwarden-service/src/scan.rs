@@ -10,7 +10,7 @@ use tripwarden_protocol::{ErrorCode, NotExamined, Part, Response, ScanReport};
 
 use crate::analysis::is_on_a_disk;
 use crate::clock::Timer;
-use crate::core::{Core, Output};
+use crate::core::{Core, Output, Reading};
 use crate::jobs::Reply;
 
 /// Requests that wait at a time at most, for all callers together.
@@ -38,7 +38,8 @@ struct Asked {
 pub(crate) struct Scans {
     /// The first asked first.
     asked: Vec<Asked>,
-    running: Option<(WinPath, Timer)>,
+    /// The reading that requests wait for: its file, its number and since when.
+    running: Option<(WinPath, u64, Timer)>,
     /// The last file handed out was a requested one: one of the findings goes next.
     had_turn: bool,
     /// The finding about what is in a file, by a hash of the exact text of its path. The rules
@@ -64,13 +65,13 @@ impl Scans {
     /// A path is the same here only when its text is: the rules take `ſetup.exe` for
     /// `setup.exe`, and a folder can tell capital letters apart, so one reading for two
     /// spellings could give a malicious file the answer of another.
-    pub fn next(&mut self, now: Timestamp) -> Option<WinPath> {
+    pub fn next(&mut self, number: u64, now: Timestamp) -> Option<WinPath> {
         let path = self.asked.iter().find(|asked| !asked.reading)?.path.clone();
         for asked in &mut self.asked {
             asked.reading |= asked.path.text == path.text;
         }
         self.had_turn = true;
-        self.running = Some((path.clone(), Timer::started(now)));
+        self.running = Some((path.clone(), number, Timer::started(now)));
         Some(path)
     }
 
@@ -79,16 +80,18 @@ impl Scans {
         self.had_turn = false;
     }
 
-    /// The requests answered by a result for this path; `None` when it was not read for any.
-    pub fn take(&mut self, path: &WinPath) -> Option<Vec<u64>> {
-        self.running
-            .take_if(|(running, _)| running.text == path.text)?;
+    /// The requests answered by a result of this reading for this path; `None` when it is not
+    /// the one that requests wait for.
+    pub fn take(&mut self, reading: Reading, path: &WinPath) -> Option<Vec<u64>> {
+        self.running.take_if(|(running, number, _)| {
+            *number == reading.number && running.text == path.text
+        })?;
         Some(self.remove(|asked| asked.reading))
     }
 
     /// The requests that waited too long. A reading that does not come back leaves its place.
     pub fn expired(&mut self, now: Timestamp) -> Vec<u64> {
-        if let Some((_, since)) = &mut self.running
+        if let Some((_, _, since)) = &mut self.running
             && since.passed(now, PATIENCE)
         {
             self.running = None;
@@ -297,6 +300,20 @@ fn answer(requests: Vec<u64>, report: &ScanReport, out: &mut Vec<Output>) {
 }
 
 #[cfg(test)]
+impl Core {
+    /// The result of a file, with the reading that asked for it when one waits for it.
+    pub(crate) fn result(&mut self, analysis: FileAnalysis, now: Timestamp) -> Vec<Output> {
+        let running = self.scans.running.as_ref();
+        let asked = running.filter(|(path, ..)| path.text == analysis.path.text);
+        let reading = asked.map_or_else(Reading::default, |&(_, number, _)| Reading {
+            number,
+            requested: true,
+        });
+        self.analyzed(analysis, reading, now)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::tests::{at, open};
@@ -324,7 +341,7 @@ mod tests {
             .scans
             .running
             .iter()
-            .map(|(path, _)| path.text.capacity());
+            .map(|(path, ..)| path.text.capacity());
         let bytes: usize =
             paths.chain(running).sum::<usize>() + core.scans.asked.capacity() * size_of::<Asked>();
         println!("{bytes} bytes held for {taken} requests");

@@ -35,7 +35,7 @@ fn analyse_all(core: &mut Core, mut outputs: Vec<Output>, seconds: i64) -> Vec<S
                 break;
             };
             quiet = 0;
-            outputs = core.analyzed(not_analysed(&path), at(second));
+            outputs = core.result(not_analysed(&path), at(second));
             all.push(path);
         }
         // Longer than it takes to read every finding again.
@@ -103,7 +103,7 @@ fn every_copy_of_a_file_gets_the_result() {
             name: None,
             source: MalwareSource::HashList,
         });
-        core.analyzed(analysis, at(2));
+        core.result(analysis, at(2));
         copies(&mut core, before + 1..=before + after, 3);
         for second in 4..10 {
             core.tick(at(second));
@@ -194,14 +194,14 @@ fn the_files_of_open_findings_are_asked_for_again_after_a_restart() {
         }
     }
     // Only one was looked at, and found to be malware, before the service stopped.
-    core.analyzed(result("lsass.exe", 8, true), at(2));
+    core.result(result("lsass.exe", 8, true), at(2));
     assert!(core.close(at(3)));
 
     let mut core = open(dir.path(), at(10));
     let outputs = core.tick(at(11));
     assert_eq!(asked(&outputs), [downloaded("svchost.exe")]);
     // Nothing new, so nothing to say: the one known already is not looked at again.
-    let outputs = core.analyzed(result("svchost.exe", 7, false), at(12));
+    let outputs = core.result(result("svchost.exe", 7, false), at(12));
     assert_eq!(asked(&outputs), [] as [&str; 0]);
     assert_eq!(notified(&outputs), []);
     assert_eq!(asked(&core.tick(at(13))), [] as [&str; 0]);

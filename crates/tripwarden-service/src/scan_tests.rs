@@ -8,7 +8,7 @@ use tripwarden_protocol::{Caller, ErrorCode, NotExamined, Part, Request, Respons
 
 use crate::room_tests::{accept, finding};
 use crate::tests::{answer, asked, at, news, notified, open, see, unsigned};
-use crate::{Core, Output, Reply};
+use crate::{Core, Output, Reading, Reply};
 
 fn scan(core: &mut Core, seconds: i64, path: &str) -> (Reply, Vec<Output>) {
     let request = Request::ScanFile { path: path.into() };
@@ -87,7 +87,7 @@ fn a_requested_file_is_read_and_the_answer_comes_later() {
     assert_eq!(asked(&outputs), [r"C:\Demo\a.exe"]);
     assert!(reports(&outputs).is_empty());
 
-    let outputs = core.analyzed(read(r"C:\Demo\a.exe"), at(2));
+    let outputs = core.result(read(r"C:\Demo\a.exe"), at(2));
     let expected = ScanReport {
         sha256: Some(Sha256([9; 32])),
         signature: None,
@@ -160,7 +160,7 @@ fn a_path_that_is_not_a_plain_file_on_a_disk_is_refused_unopened() {
         r"C:\Windows\System32\notepad.exe",
     ] {
         later(&mut core, 1, path);
-        core.analyzed(read(path), at(1));
+        core.result(read(path), at(1));
     }
 }
 
@@ -174,7 +174,7 @@ fn a_requested_file_goes_before_those_waiting_and_stops_none() {
 
     let (_, outputs) = later(&mut core, 2, r"C:\S\a");
     assert!(asked(&outputs).is_empty(), "one file at a time");
-    let outputs = core.analyzed(read(r"C:\F\1"), at(3));
+    let outputs = core.result(read(r"C:\F\1"), at(3));
     assert_eq!(asked(&outputs), [r"C:\S\a"]);
 }
 
@@ -198,7 +198,7 @@ fn requested_files_and_those_of_findings_take_turns() {
     for _ in 0..6 {
         // Somebody asks again as soon as there is room: the flood never ends.
         ask(&mut core);
-        let outputs = core.analyzed(read(&current), at(3));
+        let outputs = core.result(read(&current), at(3));
         current = asked(&outputs)[0].to_owned();
         order.push(current.clone());
     }
@@ -221,7 +221,7 @@ fn only_a_few_requested_files_wait_at_a_time() {
     assert_eq!(now(&mut core, 1, r"C:\S\8"), busy);
     // Also for a file that is waiting already: each caller takes a place.
     assert_eq!(now(&mut core, 1, r"C:\S\3"), busy);
-    core.analyzed(read(r"C:\S\0"), at(2));
+    core.result(read(r"C:\S\0"), at(2));
     later(&mut core, 2, r"C:\S\8");
     assert_eq!(now(&mut core, 2, r"C:\S\9"), busy);
 }
@@ -235,11 +235,11 @@ fn a_reading_answers_only_those_who_asked_before_it_began() {
     let (second, _) = later(&mut core, 1, r"C:\S\a");
     let (third, _) = later(&mut core, 1, r"C:\S\a");
 
-    let outputs = core.analyzed(read(r"C:\S\a"), at(2));
+    let outputs = core.result(read(r"C:\S\a"), at(2));
     assert_eq!(reports(&outputs).len(), 1);
     assert_eq!(reports(&outputs)[0].0, first);
     assert_eq!(asked(&outputs), [r"C:\S\a"]);
-    let outputs = core.analyzed(read(r"C:\S\a"), at(3));
+    let outputs = core.result(read(r"C:\S\a"), at(3));
     let answered: Vec<u64> = reports(&outputs).iter().map(|(id, _)| *id).collect();
     assert_eq!(answered, [second, third]);
     assert!(asked(&outputs).is_empty());
@@ -252,10 +252,10 @@ fn a_file_of_a_finding_being_read_does_not_answer_a_request() {
     wanting(&mut core, 1, &[r"C:\F\1"]);
     core.tick(at(1));
     let (request, _) = later(&mut core, 2, r"C:\F\1");
-    let outputs = core.analyzed(read(r"C:\F\1"), at(3));
+    let outputs = core.result(read(r"C:\F\1"), at(3));
     assert!(reports(&outputs).is_empty());
     assert_eq!(asked(&outputs), [r"C:\F\1"]);
-    let outputs = core.analyzed(read(r"C:\F\1"), at(4));
+    let outputs = core.result(read(r"C:\F\1"), at(4));
     assert_eq!(reports(&outputs)[0].0, request);
 }
 
@@ -265,7 +265,7 @@ fn known_malware_becomes_a_finding_and_the_answer_names_it() {
     let mut core = open(dir.path(), at(0));
     let path = r"C:\Demo\bad.exe";
     let (_, _) = later(&mut core, 1, path);
-    let outputs = core.analyzed(malware(path), at(2));
+    let outputs = core.result(malware(path), at(2));
     let told = notified(&outputs);
     assert_eq!(told.len(), 1);
     let (id, level) = told[0];
@@ -279,7 +279,7 @@ fn known_malware_becomes_a_finding_and_the_answer_names_it() {
     );
     // The rules have nothing new to say the second time: the answer still names it.
     later(&mut core, 3, path);
-    let outputs = core.analyzed(malware(path), at(4));
+    let outputs = core.result(malware(path), at(4));
     assert!(notified(&outputs).is_empty());
     assert_eq!(reports(&outputs)[0].1.finding, Some(id));
 }
@@ -301,7 +301,7 @@ fn with_the_facts_of_the_file_the_finding_proposes_the_quarantine() {
     // Read by the caller of the core and given to it before the result.
     let outputs = see(&mut core, at(2), EventKind::FileFacts { facts });
     assert!(asked(&outputs).is_empty() && news(&outputs).is_empty());
-    let outputs = core.analyzed(malware(path), at(2));
+    let outputs = core.result(malware(path), at(2));
     let report = reports(&outputs)[0].1;
     assert_eq!(report.signature, Some(Signature::Unsigned));
     let id = report.finding.unwrap();
@@ -335,7 +335,7 @@ fn a_rule_match_is_told_with_its_weight_and_author() {
         },
         ..read(path)
     };
-    let outputs = core.analyzed(analysis, at(2));
+    let outputs = core.result(analysis, at(2));
     let report = reports(&outputs)[0].1;
     assert_eq!(report.yara, [found]);
     let summaries = news(&outputs);
@@ -352,9 +352,9 @@ fn a_match_in_a_program_that_was_started_names_its_finding() {
     }
     let path = r"C:\Users\user\AppData\Local\Temp\seen.exe";
     // The finding about the program has it read; that reading is none of the request's.
-    core.analyzed(read(path), at(2));
+    core.result(read(path), at(2));
     later(&mut core, 3, path);
-    let outputs = core.analyzed(malware(path), at(4));
+    let outputs = core.result(malware(path), at(4));
     let report = reports(&outputs)[0].1;
     assert!(report.finding.is_some());
     assert_eq!(report.signature, Some(Signature::Unsigned));
@@ -368,7 +368,7 @@ fn a_file_in_which_nothing_was_found_is_not_remembered() {
     for number in 0..200 {
         let path = format!(r"C:\S\{number}");
         later(&mut core, 1, &path);
-        core.analyzed(read(&path), at(1));
+        core.result(read(&path), at(1));
     }
     assert_eq!(core.analyses.remembered(), 0);
     // So a finding about the same content has it read.
@@ -391,7 +391,7 @@ fn a_file_that_could_not_be_read_says_why() {
         },
         ..read(r"C:\S\gone")
     };
-    let outputs = core.analyzed(analysis, at(2));
+    let outputs = core.result(analysis, at(2));
     let report = reports(&outputs)[0].1;
     let reason = "é".repeat(500);
     assert_eq!(report.not_examined, Some(NotExamined::Failed { reason }));
@@ -421,10 +421,10 @@ fn a_stopped_analyzer_answers_everyone_and_takes_no_one() {
     // The reading that was under way has not come back: the next one waits for it.
     let (request, outputs) = later(&mut core, 3, r"C:\S\c");
     assert!(asked(&outputs).is_empty());
-    let outputs = core.analyzed(read(r"C:\S\a"), at(4));
+    let outputs = core.result(read(r"C:\S\a"), at(4));
     assert!(reports(&outputs).is_empty());
     assert_eq!(asked(&outputs), [r"C:\S\c"]);
-    let outputs = core.analyzed(read(r"C:\S\c"), at(5));
+    let outputs = core.result(read(r"C:\S\c"), at(5));
     assert_eq!(reports(&outputs)[0].0, request);
 }
 
@@ -460,7 +460,7 @@ fn a_request_without_a_result_is_given_up_and_frees_its_place() {
     wanting(&mut core, 1, &[r"C:\F\1"]);
     let outputs = core.tick(at(1));
     assert_eq!(asked(&outputs), [r"C:\F\1"]);
-    core.analyzed(read(r"C:\F\1"), at(1));
+    core.result(read(r"C:\F\1"), at(1));
     for number in 0..8 {
         later(&mut core, 2, &format!(r"C:\S\{number}"));
     }
@@ -475,7 +475,7 @@ fn a_request_without_a_result_is_given_up_and_frees_its_place() {
     assert!(asked(&outputs).is_empty());
     let (request, outputs) = later(&mut core, 303, r"C:\S\next");
     assert_eq!(asked(&outputs), [r"C:\S\next"]);
-    let outputs = core.analyzed(read(r"C:\S\next"), at(304));
+    let outputs = core.result(read(r"C:\S\next"), at(304));
     assert_eq!(reports(&outputs)[0].0, request);
 }
 
@@ -487,10 +487,11 @@ fn a_late_result_of_a_request_given_up_still_raises_its_finding() {
     core.tick(at(1));
     // Waits behind the file of the finding, then is read with little of its time left.
     later(&mut core, 2, r"C:\S\bad");
-    core.analyzed(read(r"C:\F\1"), at(290));
+    let outputs = core.result(read(r"C:\F\1"), at(290));
+    let reading = readings(&outputs)[0];
     let outputs = core.tick(at(302));
     assert_eq!(reports(&outputs).len(), 1);
-    let outputs = core.analyzed(malware(r"C:\S\bad"), at(303));
+    let outputs = core.analyzed(malware(r"C:\S\bad"), reading, at(303));
     assert!(reports(&outputs).is_empty());
     assert_eq!(notified(&outputs).len(), 1);
 }
@@ -506,13 +507,13 @@ fn files_that_differ_only_in_what_the_rules_ignore_do_not_share_a_reading() {
     later(&mut core, 1, r"C:\Demo\first.exe");
     let (plain, _) = later(&mut core, 1, PLAIN);
     let (twin, _) = later(&mut core, 1, LONG_S);
-    core.analyzed(read(r"C:\Demo\first.exe"), at(2));
+    core.result(read(r"C:\Demo\first.exe"), at(2));
 
-    let outputs = core.analyzed(read(PLAIN), at(3));
+    let outputs = core.result(read(PLAIN), at(3));
     let answered: Vec<u64> = reports(&outputs).iter().map(|(id, _)| *id).collect();
     assert_eq!(answered, [plain]);
     assert_eq!(asked(&outputs), [LONG_S]);
-    let outputs = core.analyzed(malware(LONG_S), at(4));
+    let outputs = core.result(malware(LONG_S), at(4));
     assert_eq!(reports(&outputs)[0].0, twin);
     assert!(reports(&outputs)[0].1.known.is_some());
 }
@@ -521,8 +522,8 @@ fn files_that_differ_only_in_what_the_rules_ignore_do_not_share_a_reading() {
 fn a_result_for_another_spelling_answers_nobody() {
     let dir = tempfile::tempdir().unwrap();
     let mut core = open(dir.path(), at(0));
-    later(&mut core, 1, PLAIN);
-    let outputs = core.analyzed(read(LONG_S), at(2));
+    let (_, outputs) = later(&mut core, 1, PLAIN);
+    let outputs = core.analyzed(read(LONG_S), readings(&outputs)[0], at(2));
     assert!(reports(&outputs).is_empty());
 }
 
@@ -531,11 +532,11 @@ fn an_answer_does_not_name_the_finding_of_another_spelling() {
     let dir = tempfile::tempdir().unwrap();
     let mut core = open(dir.path(), at(0));
     later(&mut core, 1, PLAIN);
-    let outputs = core.analyzed(malware(PLAIN), at(2));
+    let outputs = core.result(malware(PLAIN), at(2));
     assert!(reports(&outputs)[0].1.finding.is_some());
 
     later(&mut core, 3, LONG_S);
-    let outputs = core.analyzed(malware(LONG_S), at(4));
+    let outputs = core.result(malware(LONG_S), at(4));
     assert_eq!(reports(&outputs)[0].1.finding, None);
 }
 
@@ -546,7 +547,7 @@ fn results_of_two_spellings_both_reach_the_rules() {
     // Two contents that are known already: one matches nothing, the other a rule.
     wanting(&mut core, 1, &[r"C:\F\clean", r"C:\F\odd"]);
     core.tick(at(1));
-    core.analyzed(
+    core.result(
         FileAnalysis {
             sha256: Some(Sha256([100; 32])),
             ..read(r"C:\F\clean")
@@ -560,7 +561,7 @@ fn results_of_two_spellings_both_reach_the_rules() {
             author: None,
         }],
     };
-    core.analyzed(
+    core.result(
         FileAnalysis {
             sha256: Some(Sha256([101; 32])),
             outcome: matched,
@@ -583,4 +584,70 @@ fn results_of_two_spellings_both_reach_the_rules() {
     core.give(known, at(2), at(2), &mut outputs);
     let found: Vec<_> = news(&outputs).iter().map(|summary| summary.id).collect();
     assert!(found.iter().any(|&id| id != 20), "{found:?}");
+}
+
+/// The readings that these outputs ask for.
+fn readings(outputs: &[Output]) -> Vec<Reading> {
+    let of = |output: &Output| match output {
+        Output::Analyze { reading, .. } => Some(*reading),
+        _ => None,
+    };
+    outputs.iter().filter_map(of).collect()
+}
+
+#[test]
+fn a_late_result_does_not_answer_a_later_request_for_the_same_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    let path = r"C:\S\a";
+    let (_, outputs) = later(&mut core, 1, path);
+    let lost = readings(&outputs)[0];
+    core.tick(at(302));
+    let (request, outputs) = later(&mut core, 303, path);
+    let current = readings(&outputs)[0];
+    let outputs = core.analyzed(read(path), lost, at(304));
+    assert!(reports(&outputs).is_empty());
+    let outputs = core.analyzed(malware(path), current, at(305));
+    assert_eq!(reports(&outputs)[0].0, request);
+}
+
+#[test]
+fn a_reading_that_nobody_asked_for_answers_nobody() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    let path = r"C:\F\1";
+    wanting(&mut core, 1, &[path]);
+    let outputs = core.tick(at(1));
+    let of_finding = readings(&outputs)[0];
+    core.analyzed(read(path), of_finding, at(2));
+    let (_, outputs) = later(&mut core, 3, path);
+    assert_eq!(readings(&outputs).len(), 1);
+    // The host reads once more a file that was not compared while the analyzer was left alone.
+    let outputs = core.analyzed(read(path), of_finding, at(4));
+    assert!(reports(&outputs).is_empty());
+    let outputs = core.analyzed(read(path), Reading::default(), at(4));
+    assert!(reports(&outputs).is_empty());
+}
+
+#[test]
+fn nothing_found_in_a_requested_file_never_reaches_the_rules() {
+    for why in ["late", "expired", "given up"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = open(dir.path(), at(0));
+        let path = r"C:\S\a";
+        let (_, outputs) = later(&mut core, 1, path);
+        let reading = readings(&outputs)[0];
+        match why {
+            // After its result was taken: the host reads the file once more.
+            "late" => drop(core.analyzed(read(path), reading, at(2))),
+            "expired" => drop(core.tick(at(302))),
+            _ => drop(core.part_failed(Part::Analyzer, true)),
+        }
+        if why == "given up" {
+            core.part_failed(Part::Analyzer, false);
+            core.tick(at(400));
+        }
+        core.analyzed(read(path), reading, at(401));
+        assert_eq!(core.analyses.remembered(), 0, "{why}");
+    }
 }
