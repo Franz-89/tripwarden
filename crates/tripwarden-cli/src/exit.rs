@@ -33,6 +33,8 @@ impl Exit {
     }
 }
 
+const NOT_THE_SERVICE: &str = "not_the_service";
+
 /// Why a command did not do what was asked: a stable word for scripts, a sentence for people and
 /// the code to end with.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +51,19 @@ impl Failure {
             message: message.into(),
             exit,
         }
+    }
+
+    /// What a person can do about it, when the message alone does not say. The JSON of a failure
+    /// ends its message with this; whoever writes text for a person adds it.
+    pub fn advice(&self) -> Option<&'static str> {
+        (self.code == NOT_THE_SERVICE).then_some(
+            "Another program answers under the name of Tripwarden's service, and it may be \
+             hostile: trust nothing it says. To find which it is, search for the handle named \
+             Tripwarden as administrator, with Process Explorer (Find, Find Handle or DLL) or \
+             Handle, both from Microsoft Sysinternals. Remove that program: the service takes \
+             the name as soon as it is free. The Windows event log (source Tripwarden) says \
+             when the name was found taken.",
+        )
     }
 }
 
@@ -76,7 +91,7 @@ impl From<LinkError> for Failure {
                 ),
             ),
             LinkError::NotTheService => unreachable(
-                "not_the_service",
+                NOT_THE_SERVICE,
                 "the pipe does not belong to the service: nothing is sent over it".to_owned(),
             ),
         }

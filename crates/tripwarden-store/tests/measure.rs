@@ -26,6 +26,7 @@ fn finding(id: u64) -> Finding {
     };
     let path = WinPath::new(format!(r"C:\Users\user\AppData\Local\Temp\demo-{id}.exe"));
     let facts = FileFacts {
+        real_path: None,
         path: path.clone(),
         sha256: Some(Sha256([0x5a; 32])),
         signature: Some(Signature::Unsigned),

@@ -2,7 +2,7 @@ mod common;
 
 use common::*;
 use serde_json::{Value, json};
-use tripwarden_cli::{Exit, LinkError};
+use tripwarden_cli::{Exit, LinkError, failure_words};
 use tripwarden_core::{
     Action, Clue, Level, ProxyKind, ProxySetting, RuleId, Subject, Timestamp, UserScope, Weight,
 };
@@ -83,6 +83,31 @@ fn every_failure_has_a_word_and_an_exit_code() {
 }
 
 #[test]
+fn a_pipe_of_another_program_is_told_with_what_to_do() {
+    let said = |line: &str, error| {
+        let fake = Fake::default();
+        fake.0.borrow_mut().connections.push_back(Err(error));
+        let (out, _) = ran(line, &fake);
+        document(&out)["error"]["message"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    for line in ["status --json", "watch --json", r"scan C:\a.exe --json"] {
+        let message = said(line, LinkError::NotTheService);
+        for words in [
+            "does not belong",
+            "may be hostile",
+            "Process Explorer",
+            "Remove",
+        ] {
+            assert!(message.contains(words), "{line}: {message}");
+        }
+        assert!(!said(line, LinkError::NotRunning).contains("hostile"));
+    }
+}
+
+#[test]
 fn wrong_use_is_told_as_json_when_json_was_asked() {
     let fake = Fake::default();
     let (out, exit) = ran("dismiss 7 --json", &fake);
@@ -94,6 +119,27 @@ fn wrong_use_is_told_as_json_when_json_was_asked() {
     assert_eq!(document(&out)["command"], Value::Null);
     assert_eq!(exit, Exit::WrongUse);
     assert!(fake.asked().is_empty());
+}
+
+#[test]
+fn a_folder_that_was_not_read_whole_is_named() {
+    let mut view = view();
+    view.finding.clues[0].rule = RuleId::UnreadFolder;
+    view.finding.clues[0].subject = Subject::FolderUnread {
+        location: path(r"C:\Users\user\Desktop"),
+        reason: tripwarden_core::Unexamined::TooLarge,
+    };
+    let fake = Fake::answering([Response::Finding(Box::new(view))]);
+    let clue = &document(&ran("show 7 --json", &fake).0)["data"]["clues"][0];
+    assert_eq!(clue["rule"], "unread-folder");
+    assert_eq!(
+        clue["subject"],
+        json!({
+            "type": "folder_unread",
+            "path": {"text": r"C:\Users\user\Desktop", "lossy": false},
+            "why": "too_large",
+        })
+    );
 }
 
 #[test]
@@ -439,6 +485,28 @@ fn the_other_changes_send_what_was_asked_and_say_it_is_done() {
         json!({"item": 2, "restored": false, "failure": {"reason": "changed"}})
     );
     assert_eq!(exit, Exit::Failed);
+}
+
+#[test]
+fn every_reason_for_a_failure_has_a_word_and_a_sentence() {
+    let mut seen = std::collections::HashSet::new();
+    for (failure, word) in [
+        (Why::AlreadyGone, "already_gone"),
+        (Why::Changed, "changed"),
+        (Why::Refused, "refused"),
+        (Why::Redirected, "redirected"),
+        (Why::Managed, "managed"),
+        (Why::NotAllowed, "not_allowed"),
+        (Why::Other(5), "windows_error"),
+    ] {
+        let failed = Response::Undone(vec![UndoResult {
+            step: 0,
+            failed: Some(failure),
+        }]);
+        let (out, _) = ran("restore 2 --yes --json", &Fake::answering([failed]));
+        assert_eq!(document(&out)["data"]["failure"]["reason"], word);
+        assert!(seen.insert(failure_words(failure)), "{word}");
+    }
 }
 
 #[test]

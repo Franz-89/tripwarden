@@ -130,6 +130,7 @@ fn is_microsoft_signer(signer: &str) -> bool {
 /// Converts [`RawFileFacts`] gathered from Windows into the shared [`FileFacts`] type.
 pub fn to_file_facts(path: WinPath, raw: RawFileFacts) -> FileFacts {
     FileFacts {
+        real_path: None,
         path,
         sha256: raw.sha256.map(CoreSha256),
         signature: map_signature(raw.signature),

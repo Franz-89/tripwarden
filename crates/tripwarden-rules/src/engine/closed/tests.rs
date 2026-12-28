@@ -428,3 +428,120 @@ fn what_closed_findings_offered_has_a_limit_of_bytes() {
         (0, 0)
     );
 }
+
+/// The two values, of files behind a link, in a finding that is closed.
+fn closed_behind_a_link(bench: &mut Bench) -> (Finding, Finding) {
+    bench.start(WRITER, None, TOOL, "");
+    bench.send(behind(FIRST, 1, r"D:\Store\first.exe"));
+    bench.send(behind(SECOND, 2, r"D:\Store\second.exe"));
+    bench.send(value("first", FIRST, 0, true));
+    let both = bench.send(value("second", SECOND, 0, true)).remove(0);
+    assert_eq!((both.clues.len(), both.actions.len()), (2, 4));
+    bench.end(WRITER);
+    rest(bench, DAY + MINUTE);
+    let part = runs(bench, 10, FIRST);
+    assert!(part.supersedes.is_empty());
+    let EventKind::Autostart { entry, .. } = value("second", SECOND, 0, false) else {
+        unreachable!()
+    };
+    let removed = EventKind::Autostart {
+        change: Change::Removed,
+        entry,
+        suspects: Vec::new(),
+    };
+    bench.send(removed);
+    (both, part)
+}
+
+fn behind(path: &str, digest: u8, real: &str) -> EventKind {
+    let mut read = content(path, digest);
+    if let EventKind::FileFacts { facts } = &mut read {
+        facts.real_path = Some(Box::new(WinPath::new(real)));
+    }
+    read
+}
+
+#[test]
+fn what_is_behind_a_link_is_followed_by_the_path_of_its_events() {
+    let moved = r"D:\Elsewhere\second.exe";
+    let cases = [
+        // Another content where the action would look for it: nothing is left to do.
+        (behind(SECOND, 3, r"D:\Store\second.exe"), true),
+        (content(r"D:\Store\second.exe", 3), true),
+        // The link leads elsewhere, but the file is where it was.
+        (behind(SECOND, 3, moved), false),
+        (content(SECOND, 3), false),
+    ];
+    for (number, (event, superseded)) in cases.into_iter().enumerate() {
+        let mut bench = Bench::new();
+        let (both, part) = closed_behind_a_link(&mut bench);
+        bench.send(event);
+        bench.at += 31_000;
+        let found = bench.send(EventKind::ProcessEnded { process: key(900) });
+        let expected = if superseded {
+            vec![(part.id, vec![both.id])]
+        } else {
+            Vec::new()
+        };
+        let found: Vec<_> = found
+            .iter()
+            .map(|found| (found.id, found.supersedes.clone()))
+            .collect();
+        assert_eq!(found, expected, "case {number}");
+    }
+}
+
+#[test]
+fn a_clue_is_about_the_file_behind_the_link_it_names() {
+    let real = r"D:\Store\first.exe";
+    let mut bench = Bench::new();
+    bench.send(behind(FIRST, 1, real));
+    let finding = bench.send(value("first", FIRST, 0, false)).remove(0);
+    let engine = &bench.engine;
+    let clue = &engine.groups[&finding.id].entries[0];
+    let quarantine = |link: &str| {
+        let mut finding = finding.clone();
+        finding.files[0].path = WinPath::new(link);
+        Offer::of(
+            &Action::Quarantine {
+                path: WinPath::new(real),
+                sha256: Sha256([1; 32]),
+            },
+            &links(&finding),
+        )
+    };
+    assert!(engine.is_about(clue, &quarantine(FIRST)));
+    assert!(!engine.is_about(clue, &quarantine(SECOND)));
+    // A path longer than is remembered is not kept.
+    let long = format!(r"C:\{}.exe", "a".repeat(MAX_PATH));
+    let (short, long) = (quarantine(SECOND), quarantine(&long));
+    assert_eq!(short.size() - long.size(), SECOND.len());
+}
+
+#[test]
+fn a_value_removed_after_its_last_finding_closed_is_not_waited_for_by_the_first() {
+    // A finding of two values; a second one, of the first value alone, which closes too; or a
+    // third after it.
+    for days in [1, 2] {
+        let mut bench = Bench::new();
+        let both = two_values(&mut bench, 0);
+        bench.end(WRITER);
+        for day in 0..days {
+            rest(&mut bench, DAY + MINUTE);
+            let part = runs(&mut bench, 10 + day, FIRST);
+            assert!(!part.supersedes.contains(&both.id));
+            bench.end(10 + day);
+        }
+        rest(&mut bench, DAY + MINUTE);
+        assert!(bench.engine.groups.is_empty());
+        // Its file is another by now, and then the value goes and is forgotten.
+        bench.send(content(FIRST, 3));
+        bench.send(removed(value("first", FIRST, 0, false)));
+        bench.at += 31_000;
+        bench.end(900);
+        assert_eq!(bench.engine.autostarts.len(), 1);
+        // The finding of the other value offers all that is left.
+        let last = runs(&mut bench, 30, SECOND);
+        assert_eq!(last.supersedes, [both.id], "{days}");
+    }
+}

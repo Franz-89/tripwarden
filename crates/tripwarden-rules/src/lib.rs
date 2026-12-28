@@ -12,5 +12,5 @@ mod tables;
 
 pub use actions::names_setting;
 pub use definitions::SystemFolders;
-pub use engine::{Config, Limit, Limits, RulesEngine};
+pub use engine::{Config, Limit, Limits, RulesEngine, is_excerpt, may_be_excerpt};
 pub use places::{browser_of, hosts_entry_matters, hosts_entry_site, shortcut_reason};

@@ -65,7 +65,8 @@ enum Event {
         retry_in_seconds: u64,
     },
     Reconnected,
-    /// Updates not written because too many came at once.
+    /// Not written because too many came at once: findings, each once until it is written, and
+    /// other lines.
     LeftOut {
         high: u64,
         review: u64,
@@ -139,6 +140,9 @@ struct Watcher<'a, 'b> {
     /// High findings to be told as soon as their share has room, each as it was last heard
     /// of: no more than are remembered, and beyond them the first to come.
     waiting: BTreeMap<u64, FindingSummary>,
+    /// Findings left out and not told since, with the kind each was counted as: however often
+    /// one changes it is one. No more than are remembered; beyond them each change counts.
+    omitted: BTreeMap<u64, usize>,
     /// The protection, the settings and the parts that work, as last told.
     status: Option<Status>,
     share: Share,
@@ -168,6 +172,7 @@ pub(crate) fn watch<L: Link>(
             .and_then(|seconds| start.checked_add(Duration::from_secs(seconds))),
         told: Told::default(),
         waiting: BTreeMap::new(),
+        omitted: BTreeMap::new(),
         status: None,
         share: Share {
             since: start,
@@ -378,12 +383,12 @@ impl Watcher<'_, '_> {
         let ends = self.options.until_finding && self.ends(&finding);
         if shared && !ends && !self.share.take(kind) {
             if kind != HIGH {
-                self.share.leave_out(kind);
+                self.omit(finding.id, kind);
                 return false;
             }
             // The first stay: whoever makes many more must not push out the one that matters.
             if self.waiting.len() >= REMEMBERED && !self.waiting.contains_key(&finding.id) {
-                self.share.leave_out(HIGH);
+                self.omit(finding.id, HIGH);
                 return false;
             }
             self.waiting.insert(finding.id, finding);
@@ -394,6 +399,22 @@ impl Watcher<'_, '_> {
         true
     }
 
+    /// Counts a finding that is not written, unless it was counted already at this level or at
+    /// a higher one.
+    fn omit(&mut self, id: u64, kind: usize) {
+        if self
+            .omitted
+            .get(&id)
+            .is_some_and(|&counted| counted <= kind)
+        {
+            return;
+        }
+        if self.omitted.len() < REMEMBERED || self.omitted.contains_key(&id) {
+            self.omitted.insert(id, kind);
+        }
+        self.share.leave_out(kind);
+    }
+
     /// Whether a finding is one that `--until-finding` waits for.
     fn ends(&self, finding: &FindingSummary) -> bool {
         is_open(finding.state) && finding.level >= self.options.level
@@ -402,6 +423,7 @@ impl Watcher<'_, '_> {
     fn write(&mut self, finding: FindingSummary) {
         self.found |= self.options.until_finding && self.ends(&finding);
         self.told.remember(&finding);
+        self.omitted.remove(&finding.id);
         let line = finding_line(&finding);
         let finding = output::summary(finding);
         self.say(Event::Finding { finding }, line);

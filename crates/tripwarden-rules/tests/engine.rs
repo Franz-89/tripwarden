@@ -202,6 +202,7 @@ mod bench {
     pub fn facts(path: &str, signature: Option<Signature>, hidden: Option<bool>) -> EventKind {
         EventKind::FileFacts {
             facts: FileFacts {
+                real_path: None,
                 path: WinPath::new(path),
                 sha256: None,
                 signature,
@@ -1642,6 +1643,7 @@ const TOOL: &str = r"C:\Program Files\Tool\tool.exe";
 fn signed(path: &str, signature: Signature, sha256: u8) -> EventKind {
     EventKind::FileFacts {
         facts: FileFacts {
+            real_path: None,
             path: WinPath::new(path),
             sha256: Some(Sha256([sha256; 32])),
             signature: Some(signature),
@@ -1861,6 +1863,7 @@ mod unexamined {
     fn unread(path: &str, why: Unexamined) -> EventKind {
         EventKind::FileFacts {
             facts: FileFacts {
+                real_path: None,
                 path: WinPath::new(path),
                 sha256: None,
                 signature: None,
@@ -1874,6 +1877,7 @@ mod unexamined {
     fn read(path: &str, signature: Signature) -> EventKind {
         EventKind::FileFacts {
             facts: FileFacts {
+                real_path: None,
                 path: WinPath::new(path),
                 sha256: Some(Sha256([7; 32])),
                 signature: Some(signature),
@@ -1968,6 +1972,7 @@ mod unexamined {
             T0 + 1,
             EventKind::FileFacts {
                 facts: FileFacts {
+                    real_path: None,
                     path: WinPath::new(AGENT),
                     sha256: None,
                     signature: Some(trusted()),

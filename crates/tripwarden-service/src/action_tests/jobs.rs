@@ -862,8 +862,13 @@ fn merge(core: &mut Core, from: u64, to: u64, more: &[Action]) {
     joined.id = to;
     joined.supersedes = vec![from];
     joined.actions.extend_from_slice(more);
+    // One that is dealt with already stays so.
+    let expected = match state(core, from) {
+        State::Resolved => State::Resolved,
+        _ => State::Superseded,
+    };
     core.accept(joined, at(11), &mut Vec::new());
-    assert_eq!(state(core, from), State::Superseded);
+    assert_eq!(state(core, from), expected);
 }
 
 fn decisions_on(core: &Core, id: u64) -> [Request; 2] {

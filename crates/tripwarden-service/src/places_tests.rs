@@ -500,7 +500,8 @@ fn what_was_added_and_dismissed_is_not_told_again_days_later() {
     outputs.extend(core.tick(at(later + 6_100)));
     assert_eq!(notified(&outputs), []);
     assert!(core.findings.in_state(State::Open).is_empty());
-    assert_eq!(core.findings.in_state(State::Dismissed).len(), 1);
+    // The first one, and the one that follows it.
+    assert_eq!(core.findings.in_state(State::Dismissed).len(), 2);
 }
 
 #[test]
@@ -518,4 +519,34 @@ fn a_store_that_comes_back_does_not_bring_back_what_was_replaced() {
     inventory.load(earlier.content());
     let back = event(Change::Present, "http://one.invalid");
     assert!(inventory.observe(&back).is_some());
+}
+
+#[test]
+fn a_folder_that_stays_full_is_told_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let full = |change| EventKind::FolderUnread {
+        change,
+        location: WinPath::new(r"C:\Users\user\Desktop"),
+        reason: Unexamined::TooLarge,
+        suspects: Vec::new(),
+    };
+    let told = |core: &mut Core, seconds, change| {
+        let mut outputs = see(core, at(seconds), full(change));
+        outputs.extend(core.tick(at(seconds + 100)));
+        notified(&outputs).len()
+    };
+    let mut core = open(dir.path(), at(0));
+    assert_eq!(told(&mut core, 1, Change::Added), 1);
+    assert_eq!(told(&mut core, 200, Change::Added), 0);
+    let id = core.findings.in_state(State::Open)[0];
+    core.set_state(id, State::Dismissed, at(400), &mut Vec::new())
+        .unwrap();
+    assert!(core.close(at(401)));
+    // Still so at the next start, where the user left it.
+    let mut core = open(dir.path(), at(500));
+    assert_eq!(told(&mut core, 501, Change::Present), 0);
+    assert!(core.findings.in_state(State::Open).is_empty());
+    // Read whole and filled again: somebody did it now.
+    told(&mut core, 700, Change::Removed);
+    assert_eq!(told(&mut core, 900, Change::Added), 1);
 }

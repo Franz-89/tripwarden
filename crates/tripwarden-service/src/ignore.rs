@@ -105,7 +105,8 @@ fn responsible_file<'a>(
         | RuleId::UnsignedProxy
         | RuleId::HostsRedirect
         | RuleId::BrowserShortcut
-        | RuleId::UnreadHosts => return None,
+        | RuleId::UnreadHosts
+        | RuleId::UnreadFolder => return None,
     };
     let program = |key: ProcessKey| finding.programs.iter().find(|p| p.process == key);
     match &clue.subject {

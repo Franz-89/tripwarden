@@ -20,6 +20,15 @@ Per chi lavora su `crates/tripwarden` e `crates/tripwarden-cli`. La libreria è 
 - I file visti dagli eventi, che nessuno ha chiesto, si leggono seguendo i link uno per uno e solo verso dischi di questo PC; il risultato porta il percorso dell'evento, non quello reale. Un disco locale montato in una cartella viene letto solo per questi file: `scan` lo tratta come una junction (un utente può crearne una uguale), e il suo contenuto si scansiona dalla lettera del disco.
 - Chi chiede un file e se ne va (connessione chiusa, Ctrl+C) perde la richiesta: il pipe tiene una lettura aperta mentre aspetta la risposta (`Handler::handle_leaving`, `Leaving`) e il thread del core chiama `cancel_scan`. Chi manda altri 4 KB senza aspettare la risposta di uno `ScanFile` viene scollegato.
 
+## Da collegare nel programma
+
+Pronto nei crate del Mac; `crates/tripwarden` e `crates/tripwarden-win` compilano ma non lo usano ancora.
+
+- `FileFacts::real_path` (un `Box`, perché da vuoto non occupi memoria per ogni file ricordato): in `tripwarden-win/src/file_facts.rs` (`to_file_facts`), il percorso finale dell'handle da cui si leggono impronta e firma, senza `\\?\` davanti alla lettera del disco, solo se è diverso da quello dell'evento (maiuscole a parte). Un volume senza lettera resta `\\?\Volume{...}`: la quarantena non viene proposta. Finché il campo è vuoto tutto resta come prima.
+- `Failure::Redirected`: in `tripwarden-win/src/actions/quarantine.rs`, `prepare`, dove `open_unredirected` dice `Unsupported` (oggi `Refused`); lo stesso dove la mossa trova un link tra le cartelle. Le parole sono in `tripwarden_cli::failure_words`: la copia in `commands.rs` si può togliere.
+- `EventKind::FolderUnread`: oggi una cartella non letta tutta la dice solo lo stato. Da inviare, per la cartella di avvio e per quelle dei collegamenti, con la cartella sorvegliata in `location` (mai una sottocartella): `added` quando le voci superano il massimo (`TooLarge`), quando un programma la tiene (`Held`) o quando un giro non finisce (`Unreadable`); `present` se era così all'avvio, e poi sempre `present`; `removed` dopo un giro intero. In `tripwarden-win`: i sospetti in `monitor.rs` e `suspects.rs` come per `HostsUnread`, e la chiave della posizione in `key_of`. Un piccolo ritardo prima di `added` evita di dirlo per una cartella tenuta un momento.
+- `Failure::advice()` in `tripwarden-cli`: che cosa fare quando sul pipe risponde un altro programma. Il JSON lo dice già. In `client.rs`, `text_failure` ne tiene una copia da togliere; aggiungerlo in `main.rs` dove si stampa l'errore lo dà anche a `watch` e `scan` senza `--json`, che oggi non lo dicono.
+
 ## Da provare su Windows
 
 - `tripwarden status --json` e `show --json` in PowerShell 5.1, PowerShell 7 e cmd, con percorsi non ASCII: con la console in qualsiasi codepage l'uscita è ASCII.

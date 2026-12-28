@@ -896,6 +896,7 @@ impl<N: Fn() -> Instant> Worker<'_, N> {
                 }
             } else if !(retry && held) {
                 send(&FileFacts {
+                    real_path: None,
                     path: event_path(path.clone()),
                     sha256: None,
                     signature: None,
@@ -1107,6 +1108,7 @@ mod tests {
 
     fn facts() -> FileFacts {
         FileFacts {
+            real_path: None,
             path: WinPath::new(r"C:\a.exe"),
             sha256: None,
             signature: None,

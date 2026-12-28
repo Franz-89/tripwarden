@@ -279,6 +279,7 @@ impl Writer<'_> {
             | Subject::Extension(_)
             | Subject::Hosts(_)
             | Subject::HostsUnread(_)
+            | Subject::FolderUnread { .. }
             | Subject::Shortcut(_) => None,
             Subject::Proxy(proxy) => self.file_name(proxy.local_program.as_ref()?),
         }
@@ -368,6 +369,17 @@ impl Writer<'_> {
                 Subject::HostsUnread(Unexamined::Held) => &t.hosts_held,
                 _ => &t.hosts_unreadable,
             },
+            RuleId::UnreadFolder => match clue.subject {
+                Subject::FolderUnread {
+                    reason: Unexamined::TooLarge,
+                    ..
+                } => &t.folder_too_full,
+                Subject::FolderUnread {
+                    reason: Unexamined::Held,
+                    ..
+                } => &t.folder_held,
+                _ => &t.folder_unreadable,
+            },
             RuleId::FindingsFlood => &t.findings_flood,
             RuleId::UnexaminedProgram => match clue.subject {
                 Subject::Autostart(_) => pick(
@@ -383,6 +395,7 @@ impl Writer<'_> {
             Subject::Exclusion { kind, value } => self.exclusion_value(*kind, value),
             Subject::Extension(extension) => self.name(&extension.id),
             Subject::Hosts(line) => self.name(&line.host),
+            Subject::FolderUnread { location, .. } => self.path(location),
             _ => String::new(),
         };
         let browser = match &clue.subject {
@@ -493,6 +506,7 @@ impl Writer<'_> {
                         | Subject::Proxy(_)
                         | Subject::Hosts(_)
                         | Subject::HostsUnread(_)
+                        | Subject::FolderUnread { .. }
                         | Subject::Shortcut(_)
                         | Subject::Tripwarden
                 )
@@ -584,6 +598,12 @@ impl Writer<'_> {
         }
     }
 
+    /// Where a file behind a link is: an action takes it from there.
+    fn real_path_line(&self, facts: Option<&FileFacts>) -> Option<Line> {
+        let real = facts?.real_path.as_deref()?;
+        Some(Self::line(&self.texts.details.real_path, self.path(real)))
+    }
+
     fn fact_lines(&self, facts: Option<&FileFacts>) -> [Line; 4] {
         let d = &self.texts.details;
         let yes_no = |known: Option<bool>| match known {
@@ -642,6 +662,7 @@ impl Writer<'_> {
             Self::line(&d.process, program.process.pid.to_string()),
             Self::line(&d.parent, parent),
         ];
+        lines.extend(self.real_path_line(program.facts.as_ref()));
         lines.extend(self.fact_lines(program.facts.as_ref()));
         let title = if program.suspected {
             &d.program_suspected
@@ -657,6 +678,7 @@ impl Writer<'_> {
     fn file_section(&self, path: &WinPath, facts: Option<&FileFacts>) -> Section {
         let d = &self.texts.details;
         let mut lines = vec![Self::line(&d.path, self.path(path))];
+        lines.extend(self.real_path_line(facts));
         lines.extend(self.fact_lines(facts));
         Section {
             title: d.file.clone(),
@@ -844,6 +866,10 @@ impl Writer<'_> {
                 Subject::Proxy(proxy) => sections.push(self.proxy_section(proxy)),
                 Subject::Hosts(line) => sections.push(self.hosts_section(line)),
                 Subject::Shortcut(shortcut) => sections.push(self.shortcut_section(shortcut)),
+                Subject::FolderUnread { location, .. } => sections.push(Section {
+                    title: d.folder.clone(),
+                    lines: vec![Self::line(&d.path, self.path(location))],
+                }),
                 Subject::Process(_)
                 | Subject::Defender
                 | Subject::HostsUnread(_)

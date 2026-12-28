@@ -40,6 +40,7 @@ impl Bench {
 fn unsigned(path: &str, byte: u8) -> EventKind {
     EventKind::FileFacts {
         facts: FileFacts {
+            real_path: None,
             path: WinPath::new(path),
             sha256: Some(Sha256([byte; 32])),
             signature: Some(Signature::Unsigned),

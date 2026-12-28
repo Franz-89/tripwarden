@@ -11,26 +11,35 @@ const ITEM: usize = 300;
 /// An id with its comma.
 const ID: usize = 21;
 
+#[cfg(test)]
 pub(crate) fn finding(finding: &Finding) -> usize {
+    without_clues_and_actions(finding)
+        + finding.clues.iter().map(clue).sum::<usize>()
+        + finding.actions.iter().map(action).sum::<usize>()
+}
+
+pub(crate) fn ids(count: usize) -> usize {
+    count * ID
+}
+
+pub(crate) fn without_clues_and_actions(finding: &Finding) -> usize {
     let Finding {
         id: _,
         level: _,
-        clues,
+        clues: _,
         programs,
         files,
-        actions,
+        actions: _,
         proxy_programs,
         supersedes,
     } = finding;
-    ITEM + clues.iter().map(clue).sum::<usize>()
-        + programs.iter().map(program).sum::<usize>()
+    ITEM + programs.iter().map(program).sum::<usize>()
         + files.iter().map(file).sum::<usize>()
-        + actions.iter().map(action).sum::<usize>()
         + proxy_programs
             .iter()
             .map(|file| ITEM + text(&file.text))
             .sum::<usize>()
-        + supersedes.len() * ID
+        + ids(supersedes.len())
 }
 
 pub(crate) fn clue(clue: &Clue) -> usize {
@@ -38,7 +47,7 @@ pub(crate) fn clue(clue: &Clue) -> usize {
         Subject::Process(_) | Subject::Defender | Subject::HostsUnread(_) | Subject::Tripwarden => {
             0
         }
-        Subject::File(path) => text(&path.text),
+        Subject::File(path) | Subject::FolderUnread { location: path, .. } => text(&path.text),
         Subject::Exclusion { value, .. } => text(value),
         Subject::Autostart(entry) => autostart(entry),
         Subject::Extension(extension) => {
@@ -78,7 +87,8 @@ pub(crate) fn file(facts: &FileFacts) -> usize {
         Some(Signature::Trusted { signer }) => text(signer),
         _ => 0,
     };
-    ITEM + text(&facts.path.text) + signer
+    let real = facts.real_path.as_ref();
+    ITEM + text(&facts.path.text) + real.map_or(0, |real| ITEM + text(&real.text)) + signer
 }
 
 pub(crate) fn action(action: &Action) -> usize {
@@ -137,6 +147,7 @@ mod tests {
                     target: Some(path.clone()),
                 };
                 let facts = FileFacts {
+                    real_path: Some(Box::new(path.clone())),
                     path: path.clone(),
                     sha256: Some(Sha256([255; 32])),
                     signature: Some(Signature::Trusted {

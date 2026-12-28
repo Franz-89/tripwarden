@@ -74,6 +74,7 @@ fn entry(name: &str, command: &str, target: &str) -> AutostartEntry {
 fn facts(file: WinPath, sha256: Option<Sha256>, signature: Option<Signature>) -> EventKind {
     EventKind::FileFacts {
         facts: FileFacts {
+            real_path: None,
             path: file,
             sha256,
             signature,
@@ -1311,5 +1312,128 @@ fn listing_the_program_that_started_powershell_proposes_nothing_about_it() {
             .collect();
         assert_eq!(listed, [(starter, false), (shell, false)], "{parent}");
         assert_eq!(finding.actions, [kill(shell)], "{parent}");
+    }
+}
+
+// --- A file behind a link between folders -------------------------------------------------------
+
+const LINKED: &str = r"C:\Users\u\Links\a.exe";
+
+fn behind(link: WinPath, real: WinPath, content: Sha256) -> EventKind {
+    let mut read = facts(link, Some(content), Some(Unsigned));
+    if let EventKind::FileFacts { facts } = &mut read {
+        facts.real_path = Some(Box::new(real));
+    }
+    read
+}
+
+#[test]
+fn a_file_behind_a_link_is_quarantined_where_it_is() {
+    let real = r"D:\Store\a.exe";
+    let mut b = Bench::new();
+    b.send(behind(path(LINKED), path(real), sha(real)));
+    let item = entry("n", LINKED, LINKED);
+    b.autostart(Change::Added, &item);
+    let found = b.live.values().next().unwrap();
+    assert_eq!(
+        found.actions,
+        [quarantine(real), Action::RemoveAutostart(item)]
+    );
+    // Both are said before the user confirms.
+    assert_eq!(found.files[0].path, path(LINKED));
+    assert_eq!(found.files[0].real_path, Some(Box::new(path(real))));
+}
+
+#[test]
+fn neither_path_of_a_file_behind_a_link_may_be_a_protected_one() {
+    let lossy = WinPath {
+        text: "D:\\Store\\x\u{fffd}.exe".into(),
+        lossy: true,
+    };
+    let volume = r"\\?\Volume{0a1b2c3d-0000-0000-0000-100000000000}\a.exe";
+    let free = || path(r"D:\Store\a.exe");
+    let cases = [
+        (path(LINKED), path(r"C:\Windows\System32\a.exe")),
+        (path(LINKED), path(r"D:\Store\..\a.exe")),
+        (path(LINKED), path(TEMP)),
+        (path(LINKED), lossy),
+        // A name that a disk has only while it is mounted there, and one on another PC.
+        (path(LINKED), path(volume)),
+        (path(LINKED), path(r"\\server\share\a.exe")),
+        (path(LINKED), path(r"\\?\D:\Store\a.exe")),
+        (path(r"C:\Windows\Temp\x\a.exe"), free()),
+        (path(TEMP), free()),
+    ];
+    for (link, real) in cases {
+        let case = format!("{} {}", link.text, real.text);
+        let mut b = Bench::with(Config {
+            separators: vec![path(TEMP)],
+            ..Config::default()
+        });
+        b.send(behind(link.clone(), real, sha(LINKED)));
+        let item = entry("n", &link.text, &link.text);
+        b.autostart(Change::Added, &item);
+        assert_eq!(b.actions(), [Action::RemoveAutostart(item)], "{case}");
+    }
+}
+
+#[test]
+fn a_critical_process_run_through_a_link_is_not_terminated() {
+    for (real, stopped) in [
+        (r"C:\Windows\System32\lsass.exe", false),
+        (r"D:\Store\lsass.exe", true),
+    ] {
+        let link = r"C:\Users\u\Links\lsass.exe";
+        let mut b = Bench::new();
+        b.send(behind(path(link), path(real), sha(real)));
+        b.start(None, link, "");
+        b.send(analysis(path(link), Some(sha(real)), None, true));
+        let ends = |action: &Action| matches!(action, Action::TerminateProcess(_));
+        assert_eq!(b.actions().iter().any(ends), stopped, "{real}");
+    }
+}
+
+#[test]
+fn a_link_that_leads_elsewhere_changes_where_the_same_content_is_taken() {
+    let (first, second) = (r"D:\First\a.exe", r"D:\Second\a.exe");
+    // Read again at once, or when it no longer tells which file was started.
+    for (clue_first, wait) in [(true, 0), (false, 0), (true, 600_000), (false, 600_000)] {
+        let mut b = Bench::new();
+        let content = sha(LINKED);
+        b.send(behind(path(LINKED), path(first), content));
+        b.start(None, LINKED, "");
+        let known = analysis(path(LINKED), Some(content), None, true);
+        if clue_first {
+            b.send(known.clone());
+        }
+        b.now += wait;
+        b.send(behind(path(LINKED), path(second), content));
+        b.send(known);
+        let taken: Vec<Action> = b
+            .actions()
+            .into_iter()
+            .filter(|action| matches!(action, Action::Quarantine { .. }))
+            .collect();
+        let expected = Action::Quarantine {
+            path: path(second),
+            sha256: content,
+        };
+        assert_eq!(taken, [expected], "{clue_first} {wait}");
+    }
+}
+
+#[test]
+fn a_separator_run_through_a_link_is_left_alone() {
+    let real = r"D:\Store\a.exe";
+    for separator in [LINKED, real] {
+        let mut b = Bench::with(Config {
+            separators: vec![path(separator)],
+            ..Config::default()
+        });
+        b.send(behind(path(LINKED), path(real), sha(real)));
+        b.start(None, LINKED, "");
+        b.send(analysis(path(LINKED), Some(sha(real)), None, true));
+        assert_eq!(b.live.len(), 1, "{separator}");
+        assert_eq!(b.actions(), [], "{separator}");
     }
 }

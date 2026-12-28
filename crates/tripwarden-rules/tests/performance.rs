@@ -69,6 +69,7 @@ fn facts(at: i64, image: &str, signature: Signature, content: u64) -> Event {
         at,
         EventKind::FileFacts {
             facts: FileFacts {
+                real_path: None,
                 path: WinPath::new(image),
                 sha256: Some(Sha256(hash)),
                 signature: Some(signature),
@@ -211,12 +212,14 @@ fn run_values_of_one_file(values: u64) {
         ids.extend(found.iter().map(|finding| finding.id));
         held = held.max(IN_USE.load(Ordering::Relaxed) - before);
     }
+    let each = started.elapsed().as_secs_f64() * 1_000.0 / values as f64;
     println!(
-        "{values} values of 7,000 characters to one file: {} finding, {:.1} MB held, {:.1} s",
+        "{values} values of 7,000 characters to one file: {} finding, {:.1} MB held, {each:.2} ms \
+         each",
         ids.len(),
-        held as f64 / 1_048_576.0,
-        started.elapsed().as_secs_f64()
+        held as f64 / 1_048_576.0
     );
+    assert!(each < 1.0, "every value reads the texts of all the others");
     assert_eq!(ids.len(), 1);
     assert!(held <= MAX_BYTES, "a finding keeps all that joined it");
 }

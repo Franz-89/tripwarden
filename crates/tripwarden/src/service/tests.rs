@@ -214,6 +214,7 @@ impl Tools for FakeTools {
     fn facts(&mut self, path: &WinPath) -> Option<FileFacts> {
         self.0.examined.fetch_add(1, Ordering::SeqCst);
         Some(FileFacts {
+            real_path: None,
             path: path.clone(),
             sha256: digest_of(path),
             signature: Some(Signature::Unsigned),
@@ -477,6 +478,7 @@ fn suspect(running: &Running, number: u8) {
     let path = WinPath::new(format!(r"C:\Users\user\AppData\Roaming\demo{number}.exe"));
     running.send(EventKind::FileFacts {
         facts: FileFacts {
+            real_path: None,
             path: path.clone(),
             sha256: Some(Sha256([number; 32])),
             signature: Some(Signature::Unsigned),

@@ -1,6 +1,8 @@
 //! Events about the other places where a program can settle. Like an exclusion, each is
 //! something configured: listed at every start, changed, removed.
 
+use std::collections::HashSet;
+
 use sha2::Digest;
 use tripwarden_core::{
     Action, BrowserExtension, BrowserShortcut, Change, ExtensionSource, Finding, HostsEntry,
@@ -190,32 +192,56 @@ impl RulesEngine {
         }
     }
 
+    /// The findings, also those that get no further updates, about the proxies in force: Windows
+    /// has one of each kind for each user.
+    pub fn findings_of_proxies_in_force(&self) -> HashSet<u64> {
+        let settings = self
+            .proxies
+            .iter()
+            .map(|known| Setting::proxy(&known.setting));
+        settings
+            .filter_map(|setting| self.settings.get(&setting))
+            .flat_map(|slot| [slot.group, slot.expired])
+            .flatten()
+            .collect()
+    }
+
     /// The findings that can propose an action on this program may now warn of something else.
     /// They are reported again only if they do.
     fn proxy_changed(&mut self, program: Option<&WinPath>) {
         let Some(program) = program else {
             return;
         };
-        let running = self.member_files.get(program).into_iter().flatten();
-        self.dirty.extend(running.map(|(id, _)| *id));
-        self.dirty
-            .extend(self.file_groups.get(program).into_iter().flatten());
-        let starting = self.by_target.get(program).into_iter().flatten();
-        self.dirty
-            .extend(starting.filter_map(|key| self.autostarts.get(key)?.slot.group));
+        let real = self.on_disk(program).clone();
+        for file in [program, &real] {
+            let running = self.member_files.get(file).into_iter().flatten();
+            self.dirty.extend(running.map(|(id, _)| *id));
+            self.dirty
+                .extend(self.file_groups.get(file).into_iter().flatten());
+            let starting = self.by_target.get(file).into_iter().flatten();
+            self.dirty
+                .extend(starting.filter_map(|key| self.autostarts.get(key)?.slot.group));
+        }
     }
 
-    /// The files served by the proxies in use that the actions of a finding would stop.
+    /// Where a file is, as far as is known.
+    fn on_disk<'a>(&'a self, path: &'a WinPath) -> &'a WinPath {
+        self.facts_of(path).map_or(path, |facts| facts.on_disk())
+    }
+
+    /// The files served by the proxies in use that the actions of a finding would stop, each as
+    /// the action names it: a link can give one file more than one path.
     pub(super) fn proxies_broken_by(&self, finding: &Finding) -> Vec<WinPath> {
         let mut files: Vec<WinPath> = Vec::new();
         if self.proxies.is_empty() {
             return files;
         }
-        let serves = |file: &&WinPath| {
-            self.proxies
-                .iter()
-                .any(|known| known.setting.local_program.as_ref() == Some(*file))
-        };
+        let programs = self
+            .proxies
+            .iter()
+            .filter_map(|known| known.setting.local_program.as_ref());
+        let served: HashSet<&WinPath> = programs.map(|path| self.on_disk(path)).collect();
+        let serves = |file: &&WinPath| served.contains(self.on_disk(file));
         for action in &finding.actions {
             // Looked up by its key: a finding can have a thousand processes to end.
             let file = match action {
@@ -281,6 +307,28 @@ impl RulesEngine {
             self.weigh_unread_hosts();
         }
         self.raise_configured(Setting::HostsUnread, change, entry, suspects);
+    }
+
+    pub(super) fn folder_unread(
+        &mut self,
+        at: i64,
+        change: Change,
+        location: &WinPath,
+        reason: Unexamined,
+        suspects: &[ProcessKey],
+    ) {
+        let location = WinPath {
+            text: kept(&location.text, MAX_VALUE_CHARS),
+            lossy: location.lossy,
+        };
+        let setting = Setting::folder(&location);
+        if change == Change::Removed {
+            self.setting_removed(&setting);
+            return;
+        }
+        let subject = Subject::FolderUnread { location, reason };
+        let entry = Entry::new(RuleId::UnreadFolder, at, subject);
+        self.raise_configured(setting, change, entry, suspects);
     }
 
     /// Counts a failed reading, unless it comes within a minute of the one counted before, and
@@ -446,7 +494,8 @@ impl RulesEngine {
             Setting::Extension(..)
             | Setting::Proxy(..)
             | Setting::Shortcut(..)
-            | Setting::HostsUnread => about().any(|entry| entry.clue.subject != *subject),
+            | Setting::HostsUnread
+            | Setting::FolderUnread(_) => about().any(|entry| entry.clue.subject != *subject),
             // One line stands for all those about a site, but not once it is ignored.
             Setting::Hosts(..) => {
                 let ignores = self
@@ -498,6 +547,11 @@ impl Setting {
             extension.source,
             folded(&extension.scope),
         )
+    }
+
+    pub(crate) fn folder(location: &WinPath) -> Self {
+        let text = location.text.to_lowercase().replace('/', "\\");
+        Self::FolderUnread(text.trim_end_matches('\\').to_owned())
     }
 
     /// The text is the program that serves it, then the address: each program has clues of its

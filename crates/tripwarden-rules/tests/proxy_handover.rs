@@ -83,6 +83,7 @@ fn facts(path: &str, signature: Option<Signature>) -> EventKind {
     let unexamined = signature.is_none().then_some(Unexamined::Unreadable);
     EventKind::FileFacts {
         facts: FileFacts {
+            real_path: None,
             path: WinPath::new(path),
             sha256: signature.is_some().then_some(Sha256([7; 32])),
             signature,
@@ -219,4 +220,32 @@ fn a_port_with_nobody_behind_for_a_moment_says_nothing_new() {
     bench.send(set(None, Change::Removed));
     assert_eq!(bench.send(set(Some(FIRST), Change::Present)), 1);
     assert_kept(&bench, &first);
+}
+
+#[test]
+fn the_finding_of_the_proxy_in_force_is_known_also_when_it_is_closed() {
+    let mut bench = Bench::new();
+    let in_force = |bench: &Bench| -> Vec<u64> {
+        bench
+            .engine
+            .findings_of_proxies_in_force()
+            .into_iter()
+            .collect()
+    };
+    let by_program = |bench: &Bench, program: &str| {
+        let mut live = bench.live.iter();
+        let found = live.find(|(_, finding)| servers_of(finding).any(|by| by == program));
+        *found.unwrap().0
+    };
+    for program in [FIRST, SECOND] {
+        bench.send(unsigned(program));
+        bench.send(set(Some(program), Change::Added));
+        assert_eq!(in_force(&bench), [by_program(&bench, program)]);
+    }
+    bench.at += 2 * DAY;
+    bench.send(unsigned(r"C:\x\a.exe"));
+    bench.send(unsigned(r"C:\x\b.exe"));
+    assert_eq!(in_force(&bench), [by_program(&bench, SECOND)]);
+    bench.send(set(None, Change::Removed));
+    assert!(in_force(&bench).is_empty());
 }

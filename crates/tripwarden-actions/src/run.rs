@@ -50,6 +50,8 @@ pub enum Failure {
     Changed,
     /// The system refused to do it.
     Refused,
+    /// A link among the folders of its path leads elsewhere, and none is followed.
+    Redirected,
     /// The setting is managed by an organisation.
     Managed,
     /// The rights to do it are missing.

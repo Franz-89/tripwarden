@@ -74,6 +74,7 @@ fn autostart(command: String) -> EventKind {
 fn ready(config: Config) -> RulesEngine {
     let mut engine = RulesEngine::new(config);
     let facts = FileFacts {
+        real_path: None,
         path: WinPath::new(PROGRAM),
         sha256: Some(Sha256([1; 32])),
         signature: Some(Signature::Unsigned),

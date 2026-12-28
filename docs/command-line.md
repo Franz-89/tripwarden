@@ -152,7 +152,7 @@ someone else under way.
 | `listed` | the end of a list: the first, or the one after a reconnection |
 | `check_ended` | a check ended |
 | `connection_lost`, `reconnected` | the service went away; the wait grows from 1 to 30 seconds |
-| `left_out` | how many updates of each level were not written because too many came at once |
+| `left_out` | how much was not written because too many came at once: findings of each level (`high`, `review`, `info`), each counted once until it is written, however often it changes, and `other` lines |
 
 At most 50 lines of each level are written every 10 seconds. A high finding over that number is
 not left out: it is written as soon as there is room, once, as it was last heard of, before what
@@ -163,6 +163,11 @@ comes after; also when the command ends. At most 20,000 wait: the first ones sta
 4: what happened meanwhile is not known. Without `--json` it writes the same lines as `findings`.
 When standard output is closed, or cannot be written, it ends at the next line it tries to
 write. It ends with 7 when some list it asked for was cut and nothing else tells how it ended.
+
+### Files behind a link
+
+In `show --json`, the `facts` of a file have a `real_path` when a folder on the way is a link to
+another: it is where the file is. The path of a `quarantine` action is that one.
 
 ## Personal data
 

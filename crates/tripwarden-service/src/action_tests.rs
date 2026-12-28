@@ -545,6 +545,24 @@ fn a_finding_stays_open_until_every_action_is_done() {
 }
 
 #[test]
+fn a_file_behind_a_link_that_was_not_followed_is_said_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut core, mut pc) = infected(dir.path());
+    pc.failing.insert("quarantine", Failure::Redirected);
+    let failed = Some(Outcome::Failed(tripwarden_protocol::Failure::Redirected));
+    let run = ran(run_all(&mut core, &mut pc, at(10)).0);
+    let steps = run.steps.iter().zip(outcomes(&run));
+    let moves = steps.filter(|(step, _)| matches!(step.action, Action::Quarantine { .. }));
+    let moves: Vec<_> = moves.map(|(_, outcome)| outcome).collect();
+    assert_eq!(moves, [failed]);
+    assert_eq!(state(&mut core, 1), State::Open);
+    // Also in the history, read again from the disk.
+    assert!(core.close(at(11)));
+    let mut core = open(dir.path(), at(12));
+    assert!(outcomes(&history(&mut core)[0]).contains(&failed));
+}
+
+#[test]
 fn what_was_done_before_a_new_clue_does_not_count() {
     let dir = tempfile::tempdir().unwrap();
     let (mut core, mut pc) = infected(dir.path());
@@ -586,6 +604,7 @@ fn what_was_done_before_a_new_clue_does_not_count() {
 /// A finding made by hand, as a damaged or tampered store could hold it.
 fn made_up(actions: Vec<Action>) -> Finding {
     let facts = |path: &str| FileFacts {
+        real_path: None,
         path: WinPath::new(path),
         sha256: Some(Sha256([1; 32])),
         signature: Some(Signature::Unsigned),
@@ -809,10 +828,12 @@ fn undoing_does_not_reopen_a_finding_that_became_part_of_another() {
     other.id = 2;
     other.supersedes = vec![1];
     core.accept(other, at(11), &mut Vec::new());
-    assert_eq!(state(&mut core, 1), State::Superseded);
+    assert_eq!(state(&mut core, 1), State::Resolved);
     let (response, _) = undo(&mut core, &mut pc, run, vec![1]);
     assert_eq!(undone(response), [(1, None)]);
-    assert_eq!(state(&mut core, 1), State::Superseded);
+    // The other one speaks for it.
+    assert_eq!(state(&mut core, 1), State::Resolved);
+    assert_eq!(state(&mut core, 2), State::Open);
 }
 
 // --- History and quarantine ---------------------------------------------------------------------

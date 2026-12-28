@@ -4,8 +4,9 @@ use tripwarden_core::{
     Sha256, Signature, Timestamp, WinPath,
 };
 
+use super::super::Said;
 use super::*;
-use crate::Config;
+use crate::{Config, size};
 
 const T0: i64 = 1_700_000_000_000;
 
@@ -85,6 +86,20 @@ impl Bench {
         assert_eq!(engine.memory.settings.bytes, settings, "settings");
         let findings: usize = engine.groups.values().map(|group| group.bytes).sum();
         assert_eq!(engine.memory.findings.bytes, findings, "findings");
+        // What is remembered of the texts is what they say.
+        for (&id, group) in &engine.groups {
+            for entry in &group.entries {
+                let said = Said::new(&entry.clue, &engine.keys);
+                assert_eq!(entry.said.digest, said.digest);
+                assert_eq!(entry.said.bytes, said.bytes);
+            }
+            if let Some(finding) = engine.finding(id) {
+                let written = engine.written(id, &finding);
+                assert_eq!(written.bytes, size::finding(&finding));
+                let chain = engine.chain_bytes(id, &finding);
+                assert_eq!(group.bytes, written.bytes + chain, "finding {id}");
+            }
+        }
     }
 }
 
@@ -98,6 +113,7 @@ pub(in crate::engine) fn key(pid: u32) -> ProcessKey {
 pub(in crate::engine) fn facts(path: &str) -> EventKind {
     EventKind::FileFacts {
         facts: FileFacts {
+            real_path: None,
             path: WinPath::new(path),
             sha256: Some(Sha256([1; 32])),
             signature: Some(Signature::Unsigned),
@@ -186,6 +202,17 @@ fn what_enters_changes_and_leaves_is_counted() {
     }
     flood(&mut bench, 100_000, 2_000, false);
     bench.counted_right();
+}
+
+#[test]
+fn the_real_path_of_a_file_is_counted() {
+    let mut read = facts(TOOL);
+    let EventKind::FileFacts { facts } = &mut read else {
+        unreachable!()
+    };
+    let before = facts_bytes(facts);
+    facts.real_path = Some(Box::new(WinPath::new(r"D:\Store\tool.exe")));
+    assert_eq!(facts_bytes(facts) - before, size_of::<WinPath>() + 17);
 }
 
 #[test]

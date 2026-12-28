@@ -40,6 +40,7 @@ pub(crate) fn finding(id: u64, level: Level) -> Finding {
         }],
         programs: Vec::new(),
         files: vec![FileFacts {
+            real_path: None,
             path,
             sha256: Some(sha256),
             signature: Some(Signature::Unsigned),

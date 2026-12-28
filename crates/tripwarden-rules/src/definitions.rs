@@ -51,6 +51,11 @@ fn is_inside(path: &WinPath, folder: &str) -> bool {
     below(path, folder).is_some_and(|rest| !rest.is_empty())
 }
 
+/// Whether the path begins with the letter of a drive.
+pub(crate) fn is_on_drive(path: &WinPath) -> bool {
+    matches!(path.text.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic())
+}
+
 /// Whether `path` contains `..`: what it names depends on the disk, so it is never taken to be
 /// inside the folders that make a program trusted.
 pub(crate) fn has_parent_step(path: &WinPath) -> bool {

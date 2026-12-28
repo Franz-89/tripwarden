@@ -127,9 +127,12 @@ impl<'a> Writer<'a> {
     }
 
     pub(crate) fn error(&mut self, failure: &Failure) -> Exit {
+        let advised = failure
+            .advice()
+            .map(|advice| format!("{}. {advice}", failure.message));
         self.envelope(Body::<()>::Error {
             code: failure.code,
-            message: &failure.message,
+            message: advised.as_deref().unwrap_or(&failure.message),
         });
         failure.exit
     }

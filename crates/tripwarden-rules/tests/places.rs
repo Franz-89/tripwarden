@@ -246,6 +246,7 @@ fn set(proxy: ProxySetting, change: Change) -> EventKind {
 fn facts(path: &str, signature: Option<Signature>, unexamined: Option<Unexamined>) -> EventKind {
     EventKind::FileFacts {
         facts: FileFacts {
+            real_path: None,
             path: WinPath::new(path),
             sha256: unexamined.is_none().then_some(Sha256([7; 32])),
             signature,
@@ -1411,4 +1412,177 @@ fn a_proxy_pushed_out_of_the_table_no_longer_warns() {
         last.extend(bench.send(set(other, Change::Present)));
     }
     assert!(broken(&last).iter().all(|(_, breaks)| !breaks));
+}
+
+#[test]
+fn an_action_on_a_file_behind_a_link_warns_of_the_proxy_it_serves() {
+    let real = r"D:\Store\proxy.exe";
+    let behind = |path: &str, real: &str| {
+        let mut read = signed(path);
+        if let EventKind::FileFacts { facts } = &mut read {
+            facts.real_path = Some(Box::new(WinPath::new(real)));
+        }
+        read
+    };
+    let mut bench = Bench::new();
+    bench.send(behind(TOOL, real));
+    bench.send(set(local(), Change::Present));
+    bench.send(start(7, TOOL));
+    let found = bench.send(known_malware(TOOL));
+    assert_eq!(broken(&found), ALL_BROKEN);
+
+    // The proxy is known by the link and the finding by the real path, or the other way.
+    for (served, found) in [(TOOL, real), (real, TOOL)] {
+        let mut bench = Bench::new();
+        for path in [TOOL, real] {
+            bench.send(if path == real {
+                signed(path)
+            } else {
+                behind(path, real)
+            });
+        }
+        let proxy = proxy(ProxyKind::Server, "127.0.0.1:8080", Some(served));
+        bench.send(set(proxy, Change::Present));
+        bench.send(start(7, found));
+        let finding = bench.send(known_malware(found));
+        assert_eq!(broken(&finding), ALL_BROKEN, "{served}");
+    }
+    // Set once the finding by the real path is there.
+    let mut bench = Bench::new();
+    bench.send(behind(TOOL, real));
+    bench.send(signed(real));
+    bench.send(start(7, real));
+    let found = bench.send(known_malware(real));
+    assert!(broken(&found).iter().all(|(_, breaks)| !breaks));
+    let found = bench.send(set(local(), Change::Present));
+    assert_eq!(broken(&found), ALL_BROKEN);
+    // Another file behind the same folder is not served.
+    let mut bench = Bench::new();
+    bench.send(behind(TOOL, real));
+    bench.send(set(local(), Change::Present));
+    let other = r"C:\Users\u\AppData\Roaming\net\other.exe";
+    bench.send(behind(other, r"D:\Store\other.exe"));
+    bench.send(start(7, other));
+    let found = bench.send(known_malware(other));
+    assert!(broken(&found).iter().all(|(_, breaks)| !breaks));
+}
+
+// --- A folder that was not read whole -----------------------------------------------------------
+
+const STARTUP: &str = r"C:\Users\u\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup";
+
+fn folder_unread(
+    change: Change,
+    location: &str,
+    reason: Unexamined,
+    suspects: Vec<ProcessKey>,
+) -> EventKind {
+    EventKind::FolderUnread {
+        change,
+        location: WinPath::new(location),
+        reason,
+        suspects,
+    }
+}
+
+#[test]
+fn a_folder_that_is_not_read_whole_is_a_finding_to_review() {
+    let medium = Some((Review, vec![(RuleId::UnreadFolder, Weight::Medium)]));
+    for reason in [
+        Unexamined::TooLarge,
+        Unexamined::Held,
+        Unexamined::Unreadable,
+    ] {
+        for change in [Change::Present, Change::Added] {
+            let found = Bench::new().send(folder_unread(change, STARTUP, reason, Vec::new()));
+            assert_eq!(judged(&found), medium, "{reason:?} {change:?}");
+            let named = Subject::FolderUnread {
+                location: WinPath::new(STARTUP),
+                reason,
+            };
+            assert_eq!(found[0].clues[0].subject, named);
+        }
+    }
+}
+
+#[test]
+fn an_unread_folder_names_who_may_have_filled_it() {
+    let mut bench = Bench::new();
+    for (pid, name) in [(7, "one"), (8, "two")] {
+        bench.send(start(pid, &format!(r"C:\Tools\{name}.exe")));
+    }
+    let key = |pid| ProcessKey {
+        pid,
+        started: Timestamp(T0),
+    };
+    let full = |suspects| folder_unread(Change::Added, STARTUP, Unexamined::TooLarge, suspects);
+    let found = bench.send(full(vec![key(7), key(8)])).remove(0);
+    assert_eq!(found.level, Review);
+    assert!(
+        found.actions.is_empty(),
+        "they may have nothing to do with it"
+    );
+    let named: Vec<_> = found
+        .programs
+        .iter()
+        .map(|program| (program.process.pid, program.suspected))
+        .collect();
+    assert_eq!(named, [(7, true), (8, true)]);
+}
+
+#[test]
+fn an_unread_folder_is_followed_as_one_item() {
+    let full =
+        |location: &str, change| folder_unread(change, location, Unexamined::TooLarge, Vec::new());
+    let mut bench = Bench::new();
+    let first = bench.send(full(STARTUP, Change::Added)).remove(0);
+    // Said again at every round, however it is written.
+    assert!(bench.send(full(STARTUP, Change::Added)).is_empty());
+    assert!(bench.send(full(STARTUP, Change::Present)).is_empty());
+    let other_spelling = format!("{}/", STARTUP.to_uppercase());
+    // For another reason it says something else.
+    let held = folder_unread(Change::Added, STARTUP, Unexamined::Held, Vec::new());
+    let changed = bench.send(held.clone()).remove(0);
+    assert_eq!((changed.id, changed.clues.len()), (first.id, 1));
+    // Another folder is another finding, which filling the first cannot hide.
+    let other = bench
+        .send(full(r"C:\Users\u\Desktop", Change::Added))
+        .remove(0);
+    assert_ne!(other.id, first.id);
+    // Read whole, whatever the spelling, and then not again: it is news.
+    assert!(bench.send(held.clone()).is_empty());
+    bench.send(full(&other_spelling, Change::Removed));
+    let back = bench.send(held).remove(0);
+    assert_eq!((back.id, back.clues.len()), (first.id, 1));
+}
+
+#[test]
+fn the_name_of_an_unread_folder_is_kept_short() {
+    let mut bench = Bench::new();
+    let long = |end: &str| format!(r"C:\{}\{end}", "a".repeat(30_000));
+    let mut ids = Vec::new();
+    for end in ["one", "two"] {
+        let full = folder_unread(Change::Added, &long(end), Unexamined::TooLarge, Vec::new());
+        let found = bench.send(full).remove(0);
+        let Subject::FolderUnread { location, .. } = &found.clues[0].subject else {
+            panic!("{found:?}");
+        };
+        assert!(location.text.chars().count() <= 2_048 + KEPT_MORE);
+        ids.push(found.id);
+    }
+    assert_ne!(ids[0], ids[1]);
+    let gone = folder_unread(
+        Change::Removed,
+        &long("one"),
+        Unexamined::TooLarge,
+        Vec::new(),
+    );
+    bench.send(gone);
+    let back = folder_unread(
+        Change::Added,
+        &long("one"),
+        Unexamined::TooLarge,
+        Vec::new(),
+    );
+    assert_eq!(bench.send(back)[0].id, ids[0]);
 }

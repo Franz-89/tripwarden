@@ -269,6 +269,23 @@ pub enum EventKind {
         #[serde(default)]
         suspects: Vec<ProcessKey>,
     },
+    /// A folder that says what starts, as the startup folders and those with the shortcuts of the
+    /// browsers, is not being read to its end, so something in it may not be known: `removed`
+    /// once it was read whole. Whoever fills it on purpose delays what is really there.
+    ///
+    /// `location` is the folder that is watched, one for each place and user, never one inside
+    /// it: those can be made by the thousand. The reason is [`Unexamined::TooLarge`] for more
+    /// entries than are read at a time, [`Unexamined::Held`] when another program keeps it from
+    /// being read, and [`Unexamined::Unreadable`] when it did not end for another reason. The
+    /// suspects are the programs that may have filled or held it. While it lasts it can be sent
+    /// again, with the same `change`: found so at the start, it stays `present`.
+    FolderUnread {
+        change: Change,
+        location: WinPath,
+        reason: Unexamined,
+        #[serde(default)]
+        suspects: Vec<ProcessKey>,
+    },
     /// Added again with other arguments or another program when it changes.
     Shortcut {
         change: Change,
@@ -346,6 +363,7 @@ mod tests {
             },
             EventKind::FileFacts {
                 facts: FileFacts {
+                    real_path: None,
                     path,
                     sha256: Some(h),
                     signature: Some(Signature::Unsigned),
@@ -394,6 +412,12 @@ mod tests {
             },
             EventKind::HostsUnread {
                 change: Change::Present,
+                reason: crate::Unexamined::TooLarge,
+                suspects: vec![p],
+            },
+            EventKind::FolderUnread {
+                change: Change::Added,
+                location: WinPath::new(r"C:\Users\user\Desktop"),
                 reason: crate::Unexamined::TooLarge,
                 suspects: vec![p],
             },

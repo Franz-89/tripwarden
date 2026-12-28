@@ -51,6 +51,8 @@ pub enum Failure {
     AlreadyGone,
     Changed,
     Refused,
+    /// A link among the folders of its path leads elsewhere, and none is followed.
+    Redirected,
     Managed,
     NotAllowed,
     Other(i32),

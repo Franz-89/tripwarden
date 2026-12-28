@@ -74,6 +74,7 @@ pub(crate) fn rule(rule: core::RuleId) -> &'static str {
         RuleId::HostsRedirect => "hosts-redirect",
         RuleId::BrowserShortcut => "browser-shortcut",
         RuleId::UnreadHosts => "unread-hosts",
+        RuleId::UnreadFolder => "unread-folder",
     }
 }
 
@@ -416,6 +417,7 @@ enum Subject {
     Hosts(Hosts),
     Shortcut(Shortcut),
     HostsUnread { why: &'static str },
+    FolderUnread { path: Path, why: &'static str },
     Tripwarden,
 }
 
@@ -437,6 +439,10 @@ fn subject(subject: core::Subject) -> Subject {
         From::Shortcut(found) => Subject::Shortcut(shortcut(found, true)),
         From::HostsUnread(why) => Subject::HostsUnread {
             why: unexamined(why),
+        },
+        From::FolderUnread { location, reason } => Subject::FolderUnread {
+            path: path(location),
+            why: unexamined(reason),
         },
         From::Tripwarden => Subject::Tripwarden,
     }
@@ -506,6 +512,8 @@ fn signature(signature: core::Signature) -> Signature {
 #[derive(Serialize)]
 struct Facts {
     path: Path,
+    /// Where the file is, when a link leads there from `path`. An action is done there.
+    real_path: Option<Path>,
     sha256: Option<String>,
     signature: Option<Signature>,
     from_internet: Option<bool>,
@@ -516,6 +524,7 @@ struct Facts {
 fn facts(facts: core::FileFacts) -> Facts {
     let core::FileFacts {
         path: file,
+        real_path,
         sha256,
         signature: signed,
         from_internet,
@@ -524,6 +533,7 @@ fn facts(facts: core::FileFacts) -> Facts {
     } = facts;
     Facts {
         path: path(file),
+        real_path: real_path.map(|real| path(*real)),
         sha256: sha256.map(|digest| digest.to_string()),
         signature: signed.map(signature),
         from_internet,
@@ -671,6 +681,7 @@ pub(crate) fn why(failure: protocol::Failure) -> Why {
         Failure::AlreadyGone => ("already_gone", None),
         Failure::Changed => ("changed", None),
         Failure::Refused => ("refused", None),
+        Failure::Redirected => ("redirected", None),
         Failure::Managed => ("managed", None),
         Failure::NotAllowed => ("not_allowed", None),
         Failure::Other(code) => ("windows_error", Some(code)),

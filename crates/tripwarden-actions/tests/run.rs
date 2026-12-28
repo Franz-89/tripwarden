@@ -12,10 +12,11 @@ use tripwarden_core::{
 
 const PATH: &str = r"C:\Users\user\Downloads\tool.exe";
 const STEPS: usize = 5;
-const FAILURES: [Failure; 6] = [
+const FAILURES: [Failure; 7] = [
     Failure::AlreadyGone,
     Failure::Changed,
     Failure::Refused,
+    Failure::Redirected,
     Failure::Managed,
     Failure::NotAllowed,
     Failure::Other(5),
@@ -214,6 +215,7 @@ fn actions() -> [Action; STEPS] {
 
 fn full_plan() -> Plan {
     let facts = FileFacts {
+        real_path: None,
         path: WinPath::new(PATH),
         sha256: Some(Sha256([1; 32])),
         signature: Some(Signature::Unsigned),

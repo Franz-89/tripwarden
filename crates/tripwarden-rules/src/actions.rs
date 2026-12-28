@@ -6,7 +6,7 @@ use tripwarden_core::{
 };
 
 use crate::definitions::{
-    has_parent_step, is_abused_tool, is_critical_process, is_interpreter, program_name,
+    has_parent_step, is_abused_tool, is_critical_process, is_interpreter, is_on_drive, program_name,
 };
 use crate::engine::{Entry, RulesEngine, Setting, is_unsigned, signature};
 use crate::places::normal_host;
@@ -31,10 +31,13 @@ impl RulesEngine {
             let Some(image) = &program.image else {
                 continue;
             };
-            if self.separates(program.process) {
+            let facts = program.facts.as_ref();
+            let real = facts.and_then(|facts| facts.real_path.as_deref());
+            if self.separates(program.process)
+                || real.is_some_and(|real| self.config.separators.contains(real))
+            {
                 continue;
             }
-            let facts = program.facts.as_ref();
             let known = is_known_malware(clues, &Subject::Process(program.process))
                 && signature(facts) != Some(&Signature::Microsoft);
             let unwanted = known || is_unsigned(facts);
@@ -42,9 +45,14 @@ impl RulesEngine {
                 quarantine.extend(self.quarantine(facts));
             }
             let name = program_name(image);
+            let critical = |path: &WinPath| {
+                is_critical_process(program_name(path))
+                    && self.config.folders.may_be_in_windows(path)
+            };
             if (unwanted || is_interpreter(name) || is_abused_tool(name))
                 && self.is_alive(program.process)
-                && !(is_critical_process(name) && self.config.folders.may_be_in_windows(image))
+                && !critical(image)
+                && !real.is_some_and(critical)
             {
                 terminate.push(Action::TerminateProcess(program.process));
             }
@@ -59,7 +67,8 @@ impl RulesEngine {
                 | Subject::Proxy(_)
                 | Subject::Hosts(_)
                 | Subject::Shortcut(_)
-                | Subject::HostsUnread(_) => {}
+                | Subject::HostsUnread(_)
+                | Subject::FolderUnread { .. } => {}
                 Subject::File(path) => {
                     let facts = self.facts_of(path);
                     if is_unsigned(facts) || is_known_malware(clues, &clue.subject) {
@@ -102,17 +111,23 @@ impl RulesEngine {
         actions
     }
 
-    /// Quarantine of a file, only when its content is known and it cannot be part of Windows.
+    /// Quarantine of a file, only when its content is known and it cannot be part of Windows,
+    /// neither by the path it was seen by nor where it is. It is taken from where it is.
     fn quarantine(&self, facts: Option<&FileFacts>) -> Option<Action> {
         let facts = facts?;
         let signature = facts.signature.as_ref()?;
+        let free = |path: &WinPath| {
+            !path.lossy
+                && !self.config.folders.may_be_in_windows(path)
+                // A separator the user added, however the finding comes to name its file.
+                && !self.config.separators.contains(path)
+        };
         let allowed = *signature != Signature::Microsoft
-            && !facts.path.lossy
-            && !self.config.folders.may_be_in_windows(&facts.path)
-            // A separator the user added, however the finding comes to name its file.
-            && !self.config.separators.contains(&facts.path);
+            && free(&facts.path)
+            // A volume with no letter has no path to take the file from.
+            && facts.real_path.as_deref().is_none_or(|real| is_on_drive(real) && free(real));
         allowed.then_some(Action::Quarantine {
-            path: facts.path.clone(),
+            path: facts.on_disk().clone(),
             sha256: facts.sha256?,
         })
     }

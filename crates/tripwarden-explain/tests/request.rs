@@ -233,6 +233,7 @@ fn hostile_values_stay_inside_their_line() {
             // Through events.
             let mut bad = program(1, hostile, hostile);
             bad.facts = Some(FileFacts {
+                real_path: None,
                 path: WinPath::new(hostile),
                 sha256: None,
                 signature: Some(Signature::Trusted {

@@ -214,6 +214,7 @@ fn content_of(path: &str) -> Sha256 {
 fn facts(path: &str, signature: Signature) -> EventKind {
     EventKind::FileFacts {
         facts: FileFacts {
+            real_path: None,
             path: WinPath::new(path),
             sha256: Some(content_of(path)),
             signature: Some(signature),
@@ -367,7 +368,8 @@ fn events_of(rule: RuleId, place: &str) -> Vec<EventKind> {
         RuleId::RecurringDetection
         | RuleId::FindingsFlood
         | RuleId::UnexaminedProgram
-        | RuleId::UnreadHosts => Vec::new(),
+        | RuleId::UnreadHosts
+        | RuleId::UnreadFolder => Vec::new(),
         RuleId::OutsideExtension => vec![EventKind::BrowserExtension {
             change: Change::Added,
             extension: BrowserExtension {

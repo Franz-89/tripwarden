@@ -3,7 +3,7 @@
 use tripwarden_core::{
     Action, AutostartEntry, AutostartKind, Browser, BrowserExtension, BrowserShortcut, Change,
     Clue, ExtensionSource, FileFacts, Finding, HostsEntry, Level, ProcessKey, Program, ProxyKind,
-    ProxySetting, RuleId, Sha256, Subject, Timestamp, UserScope, Weight, WinPath,
+    ProxySetting, RuleId, Sha256, Subject, Timestamp, Unexamined, UserScope, Weight, WinPath,
 };
 use tripwarden_explain::{Context, Explanation, Language, explain, request_text};
 
@@ -499,5 +499,34 @@ fn the_warning_comes_from_the_finding_and_an_autostart_stops_the_browser_later()
         assert!(actions[0].text.contains(now), "{}", actions[0].text);
         assert!(!actions[0].text.contains(later), "{}", actions[0].text);
         assert!(actions[1].text.contains(later), "{}", actions[1].text);
+    }
+}
+
+#[test]
+fn a_folder_that_was_not_read_whole() {
+    let folder = |reason| Subject::FolderUnread {
+        location: WinPath::new("C:\\Users\\giulia\\Desk\u{202e}top"),
+        reason,
+    };
+    for (reason, in_italian, in_english) in [
+        (
+            Unexamined::TooLarge,
+            "riempita per nascondere",
+            "filled to hide",
+        ),
+        (Unexamined::Held, "tenuta occupata", "kept busy"),
+        (Unexamined::Unreadable, "fino in fondo", "to its end"),
+    ] {
+        let said = say(folder(reason), RuleId::UnreadFolder, None, Change::Added);
+        let titles = ["Cartella", "Folder"];
+        for ((said, words), title) in said.iter().zip([in_italian, in_english]).zip(titles) {
+            assert!(said.summary.contains(words), "{}", said.summary);
+            assert!(said.summary.contains("Desk"), "{}", said.summary);
+            let lines = section(said, title);
+            for text in [&said.summary, &lines[0].1] {
+                assert!(!text.contains("giulia"), "{text}");
+                assert!(!text.contains('\u{202e}'), "{text}");
+            }
+        }
     }
 }

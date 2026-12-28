@@ -2,14 +2,16 @@
 
 use tripwarden_core::{
     Action, AnalysisOutcome, Change, EventKind, FileAnalysis, FileFacts, Finding, KnownMalware,
-    MalwareSource, ProxyKind, ProxySetting, Sha256, Signature, UserScope, WinPath,
+    Level, MalwareSource, ProxyKind, ProxySetting, RuleId, Sha256, Signature, UserScope, WinPath,
 };
 use tripwarden_protocol::{Caller, ErrorCode, IgnoreTarget, Request, Response};
 use tripwarden_store::State;
 
 use crate::action_tests::{Pc, allow, ask, finding, infect};
+use crate::findings::{CROWD, MAX_OPEN_REVIEW};
 use crate::news_tests::all;
-use crate::tests::{answer, at, exclusion, open, process, see};
+use crate::room_tests::{accept, count, finding as to_review};
+use crate::tests::{answer, at, exclusion, news, open, process, see};
 use crate::{Core, Output};
 
 const PROGRAM: &str = r"C:\Users\user\AppData\Local\Temp\a.exe";
@@ -52,6 +54,7 @@ fn signed(core: &mut Core) {
         },
         EventKind::FileFacts {
             facts: FileFacts {
+                real_path: None,
                 path: path.clone(),
                 sha256,
                 signature: Some(Signature::Trusted {
@@ -291,4 +294,150 @@ fn a_finding_that_became_part_of_another_is_left_alone() {
     core.tick(at(100));
     assert_eq!(core.findings.state(1), Some(State::Superseded));
     assert_eq!(core.findings.state(2), Some(State::Open));
+}
+
+// --- Many programs that serve a proxy in turn ---------------------------------------------------
+
+fn served(scope: UserScope, number: usize) -> [EventKind; 2] {
+    let path = WinPath::new(format!(r"C:\Users\user\AppData\Roaming\{number}\p.exe"));
+    let facts = FileFacts {
+        real_path: None,
+        path: path.clone(),
+        sha256: Some(Sha256([7; 32])),
+        signature: Some(Signature::Unsigned),
+        from_internet: None,
+        hidden: None,
+        unexamined: None,
+    };
+    let proxy = ProxySetting {
+        kind: ProxyKind::Server,
+        // A port is as easy to change as a program.
+        value: format!("127.0.0.1:{}", number % 60_000),
+        local_program: Some(path),
+        scope,
+    };
+    [
+        EventKind::FileFacts { facts },
+        EventKind::Proxy {
+            change: Change::Added,
+            proxy,
+            suspects: Vec::new(),
+        },
+    ]
+}
+
+/// A program serves the proxy of a user; returns the finding about it.
+fn serve(core: &mut Core, scope: &UserScope, number: usize) -> u64 {
+    let [facts, proxy] = served(scope.clone(), number);
+    let second = i64::try_from(number).unwrap();
+    see(core, at(second), facts);
+    let outputs = see(core, at(second), proxy);
+    let ids: Vec<u64> = news(&outputs)
+        .iter()
+        .filter(|summary| summary.rules == [RuleId::UnsignedProxy])
+        .map(|summary| summary.id)
+        .collect();
+    ids[0]
+}
+
+#[test]
+fn programs_that_take_turns_at_a_proxy_do_not_push_out_the_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    allow(&mut core);
+    let user = |n: u32| UserScope::User(format!("S-1-5-21-{n}"));
+    // Older than all of them, and of another user, whose proxy is no longer in force.
+    accept(&mut core, to_review(100_000, Level::Review), 0);
+    let other = serve(&mut core, &user(2), 1);
+    serve(&mut core, &user(2), 2);
+    let ids: Vec<u64> = (3..MAX_OPEN_REVIEW + 103)
+        .map(|number| serve(&mut core, &user(1), number))
+        .collect();
+    let state = |core: &Core, id| core.findings.state(id).unwrap();
+    for id in [100_000, other] {
+        assert_eq!(state(&core, id), State::Open);
+    }
+    // The first stay, and so does the one in force; the others leave from the latest.
+    let (last, past) = ids.split_last().unwrap();
+    assert_eq!(state(&core, *last), State::Open);
+    let left: Vec<u64> = past
+        .iter()
+        .copied()
+        .filter(|&id| state(&core, id) != State::Open)
+        .collect();
+    assert_eq!(left, past[past.len() - left.len()..]);
+    assert_eq!(left.len(), ids.len() + 3 - MAX_OPEN_REVIEW);
+    let open = usize::try_from(core.status().open_review).unwrap();
+    assert_eq!(open, MAX_OPEN_REVIEW);
+
+    // Set aside is not hidden: it is listed, shown and counted, and a flood is said.
+    let id = *left.last().unwrap();
+    assert_eq!(state(&core, id), State::SetAside);
+    let request = Request::Findings {
+        cursor: None,
+        limit: tripwarden_protocol::PageLimit::new(100).unwrap(),
+    };
+    let (response, _) = answer(&mut core, at(5_000), &request, Caller::User);
+    let Response::Findings(page) = response else {
+        panic!("{response:?}");
+    };
+    let listed = page.items.iter().find(|summary| summary.id == id).unwrap();
+    assert_eq!(listed.state, tripwarden_protocol::State::SetAside);
+    assert_eq!(core.status().open_high, 1);
+}
+
+#[test]
+fn a_program_that_serves_two_users_is_of_no_crowd() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    let user = |id: &str| UserScope::User(id.into());
+    // The latest of both users, so the first to leave if it were of the crowd.
+    let crowd = (1..=CROWD + 1).map(|number| serve(&mut core, &user("S-1-5-21-a"), number));
+    let before = crowd.last().unwrap();
+    let program = CROWD + 2;
+    let both = serve(&mut core, &user("S-1-5-21-a"), program);
+    let [_, second] = served(user("S-1-5-21-b"), program);
+    see(&mut core, at(30), second);
+    assert_eq!(finding(&core, both).1.clues.len(), 2);
+    // The same user, whatever the case of the identifier.
+    let latest = serve(&mut core, &user("S-1-5-21-A"), CROWD + 3);
+    serve(&mut core, &user("S-1-5-21-a"), CROWD + 4);
+    serve(&mut core, &user("S-1-5-21-b"), CROWD + 5);
+    let open = count(CROWD + 5);
+    // Two too many.
+    for id in 100_000..100_002 + count(MAX_OPEN_REVIEW) - open {
+        accept(&mut core, to_review(id, Level::Review), 1_000);
+    }
+    assert_eq!(core.findings.state(both), Some(State::Open));
+    assert_eq!(core.findings.state(latest), Some(State::SetAside));
+    assert_eq!(core.findings.state(before), Some(State::SetAside));
+}
+
+#[test]
+fn a_few_proxies_leave_like_any_other_finding() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    let scope = UserScope::User("S-1-5-21-1".into());
+    let ids: Vec<u64> = (1..=CROWD).map(|n| serve(&mut core, &scope, n)).collect();
+    // Many of another kind, made later: what has not changed for longest leaves.
+    for id in 100_000..100_000 + count(MAX_OPEN_REVIEW - CROWD + 1) {
+        accept(&mut core, to_review(id, Level::Review), 1_000);
+    }
+    assert_eq!(core.findings.state(ids[0]), Some(State::SetAside));
+    assert_eq!(core.findings.state(ids[1]), Some(State::Open));
+}
+
+#[test]
+fn the_actions_of_a_finding_set_aside_still_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    allow(&mut core);
+    signed(&mut core);
+    see(&mut core, at(3), proxy(Change::Added));
+    core.set_state(1, State::SetAside, at(4), &mut Vec::new())
+        .unwrap();
+    let (revision, found) = finding(&core, 1);
+    let place = place(&found, |action| matches!(action, Action::Quarantine { .. }));
+    let response = run(&mut core, 5, revision, place);
+    assert!(ran(&response), "{response:?}");
 }

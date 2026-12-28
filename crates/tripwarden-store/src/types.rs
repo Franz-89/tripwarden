@@ -132,6 +132,7 @@ pub enum Failure {
     AlreadyGone,
     Changed,
     Refused,
+    Redirected,
     Managed,
     NotAllowed,
     Other(i32),

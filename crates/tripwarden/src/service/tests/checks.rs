@@ -167,6 +167,7 @@ fn everything(at: Timestamp) -> Vec<Event> {
         target: Some(program.clone()),
     };
     let facts = FileFacts {
+        real_path: None,
         path: program.clone(),
         sha256: Some(Sha256([7; 32])),
         signature: Some(Signature::Unsigned),

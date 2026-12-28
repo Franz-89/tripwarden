@@ -613,7 +613,7 @@ fn by_rule(id: u64, rule: RuleId, seconds: i64) -> Finding {
 /// Moves the file of a finding to quarantine.
 fn quarantine(core: &mut Core, seconds: i64, id: u64) {
     let file = finding(core, id).1.files[0].clone();
-    let mut pc = Pc::holding(&file.path.text, file.sha256.unwrap());
+    let mut pc = Pc::holding(&file.on_disk().text, file.sha256.unwrap());
     let (response, _) = run_some(core, &mut pc, at(seconds), id, vec![0]);
     let Response::Ran(run) = response else {
         panic!("{response:?}");
@@ -750,4 +750,73 @@ fn a_later_resolution_counts_more_than_an_earlier_dismissal() {
     // there now is news.
     let seen = accept(&mut core, about_a_file(3, 101, Some(1)), 101);
     assert_eq!(seen, (State::Open, true));
+}
+
+#[test]
+fn a_file_quarantined_behind_a_link_is_news_when_it_is_back() {
+    use RuleId::{KnownMalware, YaraMatch};
+    const REAL: &str = r"D:\Store\demo.exe";
+    let behind = |id, rule, seconds| {
+        let mut finding = by_rule(id, rule, seconds);
+        let sha256 = finding.files[0].sha256.unwrap();
+        finding.files[0].real_path = Some(Box::new(WinPath::new(REAL)));
+        finding.actions = vec![Action::Quarantine {
+            path: WinPath::new(REAL),
+            sha256,
+        }];
+        finding
+    };
+    for restarted in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = open(dir.path(), at(0));
+        allow(&mut core);
+        accept(&mut core, behind(1, KnownMalware, 1), 1);
+        dismissed(&mut core, 2, 1);
+        accept(&mut core, behind(2, YaraMatch, 3), 3);
+        quarantine(&mut core, 4, 2);
+        core.tick(at(70));
+        if restarted {
+            assert!(core.close(at(71)));
+            core = open(dir.path(), at(80));
+        }
+        let seen = accept(&mut core, behind(3, KnownMalware, 150), 150);
+        assert_eq!(seen, (State::Open, true), "restarted {restarted}");
+    }
+}
+
+#[test]
+fn a_finding_that_was_closed_is_not_said_to_be_replaced() {
+    for (state, stays) in [
+        (State::Open, false),
+        (State::SetAside, false),
+        (State::Resolved, true),
+        (State::Ignored, true),
+        (State::Dismissed, true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = open(dir.path(), at(0));
+        accept(&mut core, about_a_file(1, 1, Some(1)), 1);
+        core.set_state(1, state, at(2), &mut Vec::new()).unwrap();
+        let mut second = about_a_file(2, 3, Some(2));
+        second.supersedes = vec![1];
+        let mut outputs = Vec::new();
+        core.accept(second.clone(), at(3), &mut outputs);
+        let expected = if stays { state } else { State::Superseded };
+        assert_eq!(state_of(&core, 1), expected);
+        // Nobody is told that it changed when it did not.
+        let told = news(&outputs)
+            .iter()
+            .filter(|summary| summary.id == 1)
+            .count();
+        assert_eq!(told, usize::from(!stays), "{state:?}");
+        // The new one is news of its own, and says which it follows.
+        assert_eq!(state_of(&core, 2), State::Open);
+        assert_eq!(finding(&core, 2).1.supersedes, [1]);
+        // Said again later, and read from the disk.
+        second.level = Level::Review;
+        core.accept(second, at(4), &mut Vec::new());
+        assert_eq!(state_of(&core, 1), expected, "{state:?}");
+        drop(core);
+        assert!(ids_in(dir.path(), expected).contains(&1), "{state:?}");
+    }
 }
