@@ -2372,10 +2372,11 @@ impl RulesEngine {
         }
         for mut entry in group.entries {
             if let Subject::Autostart(target) = &entry.clue.subject {
+                let keeps = self.keeps(target);
                 if let Some(known) = self.autostarts.get_mut(&AutostartKey::new(target)) {
                     known.slot.group = None;
                     known.slot.expired = Some(id);
-                    if known.entry == *target && known.slot.change != Some(Change::Removed) {
+                    if keeps {
                         // Its processes may be forgotten by the time it is used again. The
                         // lists give back their room: it may wait for months.
                         entry.chain = Vec::new();

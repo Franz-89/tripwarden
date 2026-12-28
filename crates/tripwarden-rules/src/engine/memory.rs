@@ -7,8 +7,8 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::hash::Hash;
 
 use tripwarden_core::{
-    AnalysisOutcome, Change, FileAnalysis, FileFacts, ProcessKey, Signature, Subject, UserScope,
-    WinPath,
+    AnalysisOutcome, AutostartEntry, Change, FileAnalysis, FileFacts, ProcessKey, Signature,
+    Subject, UserScope, WinPath,
 };
 
 use super::{
@@ -236,9 +236,9 @@ const GONE: u8 = 0;
 const CROWDING: u8 = 1;
 const ORDINARY: u8 = 2;
 /// Of one that something bad is known about, or that a running program descends from.
-const NEEDED: u8 = 3;
+const NEEDED: u8 = 4;
 /// Of a running program, unless it is the kind that crowds the table.
-const RUNNING: u8 = 5;
+const RUNNING: u8 = 6;
 
 /// The records in the order they leave. Whoever fills a table chooses how many records come,
 /// when and how long: none of these comes before what a record is still needed for. Few of them
@@ -259,9 +259,25 @@ fn in_order<K>(records: Vec<Loose<K>>) -> impl Iterator<Item = Loose<K>> {
     })
 }
 
-/// Lets the records just come, of which more is awaited, keep only half of a table, the newest:
+/// What is left for the records that may leave a table that holds this much in all. Those that
+/// cannot leave take room from them, but always leave them a quarter of the limit: otherwise
+/// nothing new could be followed.
+fn room<K>(loose: &[Loose<K>], holds: Limit, limit: Limit) -> Limit {
+    let left = |limit: usize, all: usize, loose: usize| {
+        limit
+            .saturating_sub(all.saturating_sub(loose))
+            .max(limit / 4)
+    };
+    let bytes = loose.iter().map(|record| record.bytes).sum();
+    Limit {
+        records: left(limit.records, holds.records, loose.len()),
+        bytes: left(limit.bytes, holds.bytes, bytes),
+    }
+}
+
+/// Lets the records just come, of which more is awaited, keep only half of the room, the newest:
 /// a flood of them would otherwise push out all that was there before.
-fn crowd<K>(records: &mut [Loose<K>], limit: Limit) {
+fn crowd<K>(records: &mut [Loose<K>], room: Limit) {
     let mut awaited: Vec<&mut Loose<K>> =
         records.iter_mut().filter(|record| record.awaited).collect();
     awaited.sort_unstable_by_key(|record| Reverse(record.seen));
@@ -269,7 +285,7 @@ fn crowd<K>(records: &mut [Loose<K>], limit: Limit) {
     for record in awaited {
         number += 1;
         bytes += record.bytes;
-        if number > limit.records / 2 || bytes > limit.bytes / 2 {
+        if number > room.records / 2 || bytes > room.bytes / 2 {
             record.awaited = false;
             if record.worth == ORDINARY {
                 record.worth = CROWDING;
@@ -278,19 +294,11 @@ fn crowd<K>(records: &mut [Loose<K>], limit: Limit) {
     }
 }
 
-/// The records that leave a table that holds this much in all, if it is over its limit. Those
-/// that cannot leave take room from the others, which always keep a quarter of the limit:
-/// otherwise nothing new could be followed.
-fn leaving<K>(loose: Vec<Loose<K>>, holds: Limit, limit: Limit) -> Vec<K> {
+/// The records that leave a table with this room for them, if they take more.
+fn leaving<K>(loose: Vec<Loose<K>>, room: Limit) -> Vec<K> {
     let mut records = loose.len();
     let mut bytes: usize = loose.iter().map(|record| record.bytes).sum();
-    let room = |limit: usize, all: usize, loose: usize| {
-        limit
-            .saturating_sub(all.saturating_sub(loose))
-            .max(limit / 4)
-    };
-    let most_records = room(limit.records, holds.records, records);
-    let most_bytes = room(limit.bytes, holds.bytes, bytes);
+    let (most_records, most_bytes) = (room.records, room.bytes);
     // An eighth is freed at once, so that the table is gone through rarely.
     let least = |held: usize, most: usize| if held > most { most - most / 8 } else { most };
     let (least_records, least_bytes) = (least(records, most_records), least(bytes, most_bytes));
@@ -410,9 +418,10 @@ impl RulesEngine {
     }
 
     /// Closes findings: first those that cost nothing, then, if cutting the lines of their
-    /// programs is not enough, the others. One that is closed was returned when it was written, and stays where the caller keeps it: what is
-    /// lost is that later clues join it. None does after `CLUE_WINDOW`, except through an
-    /// autostart entry, where the clue then waits; so the recent ones close last.
+    /// programs is not enough, the others. One that is closed was returned when it was written,
+    /// and stays where the caller keeps it: what is lost is that later clues join it. None does
+    /// after `CLUE_WINDOW`, except through an autostart entry, where the clue then waits; so the
+    /// recent ones close last.
     pub(super) fn shed_findings(&mut self) {
         let limit = self.limits.findings;
         let mut costless = self.loose_findings();
@@ -431,7 +440,8 @@ impl RulesEngine {
             records: self.groups.len(),
             bytes: self.memory.findings.bytes,
         };
-        for id in leaving(findings, holds, limit) {
+        let room = room(&findings, holds, limit);
+        for id in leaving(findings, room) {
             self.close_group(id);
         }
     }
@@ -443,7 +453,8 @@ impl RulesEngine {
                 // Every clue goes back to its autostart entry, and joins what comes later as it
                 // would from here. Such findings cost nothing to make, at any level.
                 let waits = group.entries.iter().all(|entry| {
-                    matches!(entry.clue.subject, Subject::Autostart(_)) && entry.chain.is_empty()
+                    entry.chain.is_empty()
+                        && matches!(&entry.clue.subject, Subject::Autostart(of) if self.keeps(of))
                 });
                 let recent = self.now.saturating_sub(group.touched) <= CLUE_WINDOW;
                 Loose {
@@ -460,6 +471,16 @@ impl RulesEngine {
                 }
             })
             .collect()
+    }
+
+    /// Whether a clue about this entry would wait there once its finding is closed: not if the
+    /// entry was removed, or says something else by now.
+    pub(super) fn keeps(&self, entry: &AutostartEntry) -> bool {
+        self.autostarts
+            .get(&AutostartKey::new(entry))
+            .is_some_and(|known| {
+                known.entry == *entry && known.slot.change != Some(Change::Removed)
+            })
     }
 
     /// Cuts the command lines that findings show, in the order they would close, until they take
@@ -521,23 +542,27 @@ impl RulesEngine {
                     awaited: there && unread && self.is_recent(known.at),
                     worth: if !there {
                         GONE
-                    } else if !known.dormant.is_empty() {
-                        NEEDED
-                    } else if known.texts() > LONG_TEXT {
-                        CROWDING
                     } else {
-                        ORDINARY
+                        // Any value that starts a hidden PowerShell has a clue: among those with
+                        // one too, the long leave first.
+                        match (known.dormant.is_empty(), known.texts() > LONG_TEXT) {
+                            (true, true) => CROWDING,
+                            (true, false) => ORDINARY,
+                            (false, true) => NEEDED - 1,
+                            (false, false) => NEEDED,
+                        }
                     },
                     seen: known.slot.seen,
                 }
             })
             .collect();
-        crowd(&mut loose, limit);
         let holds = Limit {
             records: self.autostarts.len(),
             bytes: self.memory.autostarts.bytes,
         };
-        let gone = leaving(loose, holds, limit);
+        let room = room(&loose, holds, limit);
+        crowd(&mut loose, room);
+        let gone = leaving(loose, room);
         for key in gone.into_iter().cloned().collect::<Vec<_>>() {
             self.forget_autostart(&key);
         }
@@ -567,7 +592,9 @@ impl RulesEngine {
             records: self.settings.len(),
             bytes: self.memory.settings.bytes,
         };
-        let gone = leaving(loose.collect(), holds, limit);
+        let loose: Vec<_> = loose.collect();
+        let room = room(&loose, holds, limit);
+        let gone = leaving(loose, room);
         for setting in gone.into_iter().cloned().collect::<Vec<_>>() {
             self.forget_setting(&setting);
         }
@@ -599,12 +626,13 @@ impl RulesEngine {
                 }
             })
             .collect();
-        crowd(&mut loose, limit);
         let holds = Limit {
             records: self.files.len(),
             bytes: self.memory.files.bytes,
         };
-        let gone = leaving(loose, holds, limit);
+        let room = room(&loose, holds, limit);
+        crowd(&mut loose, room);
+        let gone = leaving(loose, room);
         for path in gone.into_iter().cloned().collect::<Vec<_>>() {
             self.forget_file(&path);
         }
@@ -670,7 +698,9 @@ impl RulesEngine {
             records: self.processes.len(),
             bytes: self.memory.processes.bytes,
         };
-        let gone = leaving(loose.collect(), holds, limit);
+        let loose: Vec<_> = loose.collect();
+        let room = room(&loose, holds, limit);
+        let gone = leaving(loose, room);
         self.forget_processes(&gone);
         self.memory.processes.looked(limit.bytes);
     }

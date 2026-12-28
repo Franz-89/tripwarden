@@ -60,10 +60,14 @@ fn first_stage(bench: &mut Bench) -> u64 {
 
 /// The second: one of them runs a hidden PowerShell.
 fn second_stage(bench: &mut Bench) -> Finding {
+    second_stage_of(bench, 2)
+}
+
+fn second_stage_of(bench: &mut Bench, parent: u32) -> Finding {
     bench
         .send(EventKind::ProcessStarted {
             process: super::tests::key(100),
-            parent: Some(super::tests::key(2)),
+            parent: Some(super::tests::key(parent)),
             image: Some(WinPath::new(POWERSHELL)),
             command_line: Some("powershell -w hidden -c x".into()),
         })
@@ -241,6 +245,65 @@ fn a_value_and_the_program_that_wrote_it_join_through_a_flood() {
     assert_eq!(finding_with(&bench, 2), Some(written[0].id));
 }
 
+/// A value that starts an unsigned program, written by nobody knows whom.
+fn unsigned_value(change: Change) -> EventKind {
+    EventKind::Autostart {
+        change,
+        entry: AutostartEntry {
+            kind: AutostartKind::RunKey,
+            location: r"HKCU\Run".into(),
+            name: "real".into(),
+            command: SUSPECT.into(),
+            target: Some(WinPath::new(SUSPECT)),
+        },
+        suspects: Vec::new(),
+    }
+}
+
+/// The program that the value starts runs a hidden PowerShell.
+fn program_of_the_value(bench: &mut Bench) -> Finding {
+    bench.start(1, None, SUSPECT, "");
+    second_stage_of(bench, 1)
+}
+
+#[test]
+fn a_value_and_its_program_join_after_more_long_values_than_the_table_holds() {
+    let mut bench = Bench::with(limits());
+    bench.send(facts(SUSPECT));
+    let first = bench.send(unsigned_value(Change::Added)).remove(0);
+    for index in 0..600 {
+        bench.send(hidden_value(index, 7_000));
+        bench.at += 100;
+    }
+    let finding = program_of_the_value(&mut bench);
+    assert!(finding.id == first.id || finding.supersedes.contains(&first.id));
+    let rules: Vec<RuleId> = finding.clues.iter().map(|clue| clue.rule).collect();
+    assert!(rules.contains(&RuleId::AutostartUnsigned), "{rules:?}");
+    bench.counted_right();
+}
+
+#[test]
+fn a_value_removed_or_replaced_and_its_program_join_through_a_flood() {
+    // Its clue has no entry to go back to: closing the finding would lose it.
+    let mut replaced = unsigned_value(Change::Added);
+    if let EventKind::Autostart { entry, .. } = &mut replaced {
+        entry.command = format!("{SUSPECT} -again");
+    }
+    for then in [unsigned_value(Change::Removed), replaced] {
+        let mut bench = Bench::with(limits());
+        bench.send(facts(SUSPECT));
+        let first = bench.send(unsigned_value(Change::Added)).remove(0);
+        bench.send(then.clone());
+        for index in 0..600 {
+            bench.send(hidden_value(index, 10));
+            bench.at += 100;
+        }
+        let finding = program_of_the_value(&mut bench);
+        assert_eq!((finding.id, finding.level), (first.id, Level::High));
+        bench.counted_right();
+    }
+}
+
 #[test]
 fn what_is_awaited_leaves_only_when_the_rest_is_not_enough() {
     let limit = Limit {
@@ -259,7 +322,9 @@ fn what_is_awaited_leaves_only_when_the_rest_is_not_enough() {
             records: others + awaited,
             bytes: (others + awaited) * bytes,
         };
-        leaving(records.collect(), holds, limit)
+        let records: Vec<_> = records.collect();
+        let room = room(&records, holds, limit);
+        leaving(records, room)
     };
     assert!(leave(50, 50, 1).is_empty());
     assert_eq!(leave(50, 51, 1), (0..13).collect::<Vec<_>>());
@@ -286,7 +351,9 @@ fn what_cannot_leave_does_not_take_all_the_room() {
             records: loose + 500,
             bytes: loose * 10 + 50_000,
         };
-        leaving(records.collect(), holds, limit)
+        let records: Vec<_> = records.collect();
+        let room = room(&records, holds, limit);
+        leaving(records, room)
     };
     assert!(leave(25).is_empty());
     assert_eq!(leave(26), (0..5).collect::<Vec<_>>());
