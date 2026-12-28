@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 use crate::frame::{FrameError, MAX_RESPONSE_BYTES};
 use crate::request::{PageLimit, Refused};
 use crate::view::{
-    CheckResult, FindingSummary, FindingView, IgnoredItem, QuarantinedItem, Run, Starter, Status,
-    UndoResult,
+    CheckResult, FindingSummary, FindingView, IgnoredItem, QuarantinedItem, Run, ScanReport,
+    Starter, Status, UndoResult,
 };
 
 /// One message from the service.
@@ -85,6 +85,8 @@ pub enum Response {
         /// Asked for by the user who receives this.
         yours: bool,
     },
+    /// What came of [`Request::ScanFile`](crate::Request::ScanFile).
+    Scanned(Box<ScanReport>),
     Error(ErrorCode),
 }
 

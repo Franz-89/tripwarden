@@ -1,0 +1,16 @@
+[package]
+name = "tripwarden-cli"
+description = "What the Tripwarden commands print and how they end"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tripwarden-core.workspace = true
+tripwarden-protocol = { path = "../tripwarden-protocol" }
+
+[lints]
+workspace = true

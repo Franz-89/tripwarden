@@ -1,7 +1,10 @@
 //! What the interface is shown.
 
 use serde::{Deserialize, Serialize};
-use tripwarden_core::{Action, Finding, IgnoreEntry, Level, RuleId, Sha256, Timestamp, WinPath};
+use tripwarden_core::{
+    Action, Finding, IgnoreEntry, KnownMalware, Level, RuleId, Sha256, Signature, Timestamp,
+    WinPath, YaraMatch,
+};
 
 /// Where a finding stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -194,4 +197,45 @@ pub struct Status {
     pub lost_events: u64,
     pub failed_parts: Vec<Part>,
     pub settings: Settings,
+}
+
+/// What reading one file on request found.
+///
+/// Nothing found does not mean that the file is safe: it says only that it matched none of the
+/// sources that were on. Defender is asked too, but only a threat that it names is told, as
+/// [`known`](Self::known): its silence says nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanReport {
+    /// `None` when the file could not be read whole.
+    pub sha256: Option<Sha256>,
+    /// Known only for a file that a finding is about and that was examined for it.
+    pub signature: Option<Signature>,
+    /// Known malware, and who says so. Also with [`not_examined`](Self::not_examined) set.
+    pub known: Option<KnownMalware>,
+    /// The YARA rules that the file matches.
+    pub yara: Vec<YaraMatch>,
+    /// Why the file was not examined in full.
+    pub not_examined: Option<NotExamined>,
+    /// The lists of known malware are on and not reported broken. There may be none yet.
+    pub hash_lists: bool,
+    /// The YARA rules are on and not reported broken.
+    pub yara_rules: bool,
+    /// The finding about this file, when there is something to report about it.
+    pub finding: Option<u64>,
+}
+
+/// Why a file that was asked for was not examined.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotExamined {
+    /// The analysis says why in a sentence of the service: the file is gone, too large, held by
+    /// another program or unreadable, or the rules could not be applied to it.
+    Failed {
+        reason: String,
+    },
+    /// The analyzer does not work.
+    AnalyzerStopped,
+    /// No result came in the time the service waits for one.
+    GaveUp,
+    ServiceStopping,
 }

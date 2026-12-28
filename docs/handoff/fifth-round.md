@@ -74,7 +74,7 @@ Per ognuno: evento "aggiunto", "cambiato", "rimosso" e "già presente", soggetto
 
 Fatte con la richiesta 36, unita. "Notificato" si scrive ancora quando la notifica è emessa, non quando qualcuno la riceve: si decide insieme all'interfaccia.
 
-## T. Correzioni a P e Q
+## T. Correzioni a P e Q (fatto con la richiesta 37)
 
 Il lavoro fuori dal filo del motore è fatto anche su Windows: `Core::stop` dice al motore che il servizio si arresta, e dopo che le azioni sono state spente non parte nessun passo.
 
@@ -84,7 +84,7 @@ Il lavoro fuori dal filo del motore è fatto anche su Windows: `Core::stop` dice
 - Un controllo non ha una durata massima, e ora solo l'autore o un amministratore lo ferma: oltre un limite deve finire come `Incomplete`.
 - `analyses_waiting` non conta i file rimasti fuori dalla coda: contarli o dire che è un minimo.
 
-## U. Correzioni alla richiesta 36
+## U. Correzioni alla richiesta 36 (fatto con la 40; ciò che resta è nel sesto giro)
 
 Trovate leggendo il codice: riproduci ognuna con un test prima di correggerla.
 
@@ -93,7 +93,7 @@ Trovate leggendo il codice: riproduci ognuna con un test prima di correggerla.
 - **Posto nella tabella dei proxy:** con 64 in attesa si butta il più vecchio, di chiunque sia. Togliere a chi ne ha di più, e confrontare gli identificativi senza maiuscole come altrove.
 - **`hosts` trattenuto** resta `Info` e non viene mai notificato: chi lo cambia e lo tiene chiuso non si fa notare. Se è ancora trattenuto dopo più letture deve pesare di più; chi raccoglie gli eventi ripete `added` a ogni lettura mancata, almeno un minuto dopo la precedente.
 
-## V. Memoria del motore limitata in byte
+## V. Memoria del motore limitata in byte (vedi anche la sezione D del sesto giro)
 
 Le tabelle di `tripwarden-rules` sono limitate nel numero, non nei byte: 20.000 processi con una riga di comando di 2.048 caratteri possono occupare più di 40 MB da soli. Su un PC che compila il servizio è salito da 23 a 50 MB in due ore e non scende quando le compilazioni finiscono: la causa la cerca il primo agente, questo limite serve comunque. Mettere un limite in byte ai processi ricordati (16 MB, come `suspects.rs` in `tripwarden-win`), togliendo prima quelli terminati che nessun indizio cita, e misurare con `performance.rs` un caso con righe lunghe, prima e dopo.
 

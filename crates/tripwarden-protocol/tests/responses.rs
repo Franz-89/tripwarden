@@ -1,14 +1,14 @@
 //! Answers: they are read back as written and always fit in one message, or say that they do not.
 
 use tripwarden_core::{
-    Action, Finding, IgnoreEntry, IgnoreScope, Level, ProcessKey, Program, RuleId, Sha256,
-    Timestamp, WinPath,
+    Action, Finding, IgnoreEntry, IgnoreScope, KnownMalware, Level, MalwareSource, ProcessKey,
+    Program, RuleId, Sha256, Signature, Timestamp, Weight, WinPath, YaraMatch,
 };
 use tripwarden_protocol::{
     CheckOutcome, CheckResult, ClosingReason, ErrorCode, Failure, FindingSummary, FindingView,
-    FrameError, IgnoredItem, MAX_RESPONSE_BYTES, News, Outcome, Page, PageLimit, Part,
-    QuarantinedItem, Response, Run, ServerMessage, Settings, Starter, State, Status, Step,
-    StoppedBy, UndoResult, read_frame, write_frame,
+    FrameError, IgnoredItem, MAX_RESPONSE_BYTES, News, NotExamined, Outcome, Page, PageLimit, Part,
+    QuarantinedItem, Response, Run, ScanReport, ServerMessage, Settings, Starter, State, Status,
+    Step, StoppedBy, UndoResult, read_frame, write_frame,
 };
 
 fn send(message: &ServerMessage) -> Result<Vec<u8>, FrameError> {
@@ -164,6 +164,35 @@ fn every_message_of_the_service_is_read_back() {
         reply(Response::Done),
         reply(Response::SetAside(9)),
         reply(Response::Error(ErrorCode::Changed)),
+        reply(Response::Scanned(Box::new(ScanReport {
+            sha256: Some(Sha256([7; 32])),
+            signature: Some(Signature::Unsigned),
+            known: Some(KnownMalware {
+                name: Some("Demo".into()),
+                source: MalwareSource::HashList,
+            }),
+            yara: vec![YaraMatch {
+                rule: "demo".into(),
+                weight: Weight::Medium,
+                author: Some("someone".into()),
+            }],
+            not_examined: None,
+            hash_lists: true,
+            yara_rules: true,
+            finding: Some(3),
+        }))),
+        reply(Response::Scanned(Box::new(ScanReport {
+            sha256: None,
+            signature: None,
+            known: None,
+            yara: Vec::new(),
+            not_examined: Some(NotExamined::Failed {
+                reason: "The file cannot be opened.".into(),
+            }),
+            hash_lists: false,
+            yara_rules: true,
+            finding: None,
+        }))),
     ];
     for message in messages {
         let sent = send(&message).unwrap();

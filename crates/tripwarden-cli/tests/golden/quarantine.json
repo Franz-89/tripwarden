@@ -1,0 +1,1 @@
+{"format":1,"command":"quarantine","data":{"items":[{"item":2,"finding":7,"at":{"utc":"2023-11-14T22:13:20.000Z","ms":1700000000000},"path":{"text":"C:\\Users\\user\\a.exe","lossy":false},"sha256":"abababababababababababababababababababababababababababababababab","size":1234}],"truncated":false}}
