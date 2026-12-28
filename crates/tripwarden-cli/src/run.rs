@@ -190,7 +190,7 @@ fn script<L: Link>(
         Task::History => {
             let mut runs = Vec::new();
             let truncated = history(link, around, |run| {
-                runs.push(output::run(run));
+                runs.push(output::run(run, None));
                 false
             })?;
             out.data(&List {
@@ -716,7 +716,7 @@ fn act(
     };
     let all_done = run.steps.len() >= numbers.len() && run.steps.iter().all(done);
     out.data(&Ran {
-        run: output::run(run),
+        run: output::run(run, Some(&view.finding)),
         actions_asked: numbers.len(),
         all_done,
     });

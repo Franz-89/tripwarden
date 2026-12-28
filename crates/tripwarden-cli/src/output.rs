@@ -575,10 +575,35 @@ pub(crate) struct Action {
     number: u32,
     #[serde(flatten)]
     action: ActionKind,
+    /// The program it ends or moves away serves a proxy: the browser will not reach the internet
+    /// until that setting is removed by hand.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    breaks_proxy: bool,
 }
 
-fn action((number, action): (u32, core::Action)) -> Action {
+/// Whether `action` takes away the program that serves a proxy of `finding`.
+fn breaks_proxy(action: &core::Action, finding: &core::Finding) -> bool {
     use core::Action as From;
+    let program = match action {
+        From::TerminateProcess(key) => finding
+            .programs
+            .iter()
+            .find(|program| program.process == *key)
+            .and_then(|program| program.image.as_ref()),
+        From::Quarantine { path, .. } => Some(path),
+        From::RemoveAutostart(_) | From::RemoveExclusion { .. } | From::EnableDefender => None,
+    };
+    program.is_some_and(|program| {
+        finding.clues.iter().any(|clue| {
+            matches!(&clue.subject, core::Subject::Proxy(proxy)
+                if proxy.local_program.as_ref() == Some(program))
+        })
+    })
+}
+
+fn action(number: u32, action: core::Action, finding: Option<&core::Finding>) -> Action {
+    use core::Action as From;
+    let breaks_proxy = finding.is_some_and(|finding| breaks_proxy(&action, finding));
     let action = match action {
         From::TerminateProcess(key) => ActionKind::TerminateProcess {
             process: process(key),
@@ -596,7 +621,11 @@ fn action((number, action): (u32, core::Action)) -> Action {
         },
         From::EnableDefender => ActionKind::EnableDefender,
     };
-    Action { number, action }
+    Action {
+        number,
+        action,
+        breaks_proxy,
+    }
 }
 
 #[derive(Serialize)]
@@ -618,13 +647,17 @@ pub(crate) fn finding(view: protocol::FindingView) -> Finding {
         state: stands,
         finding,
     } = view;
+    let actions = (1..)
+        .zip(finding.actions.clone())
+        .map(|(number, proposed)| action(number, proposed, Some(&finding)))
+        .collect();
     let core::Finding {
         id,
         level: how_bad,
         clues,
         programs,
         files,
-        actions,
+        actions: _,
         supersedes,
     } = finding;
     Finding {
@@ -635,7 +668,7 @@ pub(crate) fn finding(view: protocol::FindingView) -> Finding {
         clues: (1..).zip(clues).map(clue).collect(),
         programs: programs.into_iter().map(program).collect(),
         files: files.into_iter().map(facts).collect(),
-        actions: (1..).zip(actions).map(action).collect(),
+        actions,
         supersedes,
     }
 }
@@ -697,7 +730,9 @@ pub(crate) struct Run {
     pub(crate) steps: Vec<Step>,
 }
 
-pub(crate) fn run(run: protocol::Run) -> Run {
+/// `finding` is the one the actions were proposed by, when it is at hand.
+pub(crate) fn run(run: protocol::Run, finding: Option<&core::Finding>) -> Run {
+    let proposed_by = finding;
     let protocol::Run {
         run,
         finding,
@@ -712,7 +747,7 @@ pub(crate) fn run(run: protocol::Run) -> Run {
             undone,
         } = step;
         Step {
-            action: action((number, done)),
+            action: action(number, done, proposed_by),
             outcome: ended.map(outcome),
             can_undo,
             undone,

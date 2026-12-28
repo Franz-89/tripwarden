@@ -3,7 +3,9 @@ mod common;
 use common::*;
 use serde_json::{Value, json};
 use tripwarden_cli::{Exit, LinkError};
-use tripwarden_core::{Action, Level, Timestamp};
+use tripwarden_core::{
+    Action, Clue, Level, ProxyKind, ProxySetting, RuleId, Subject, Timestamp, UserScope, Weight,
+};
 use tripwarden_protocol::{
     CheckOutcome, ErrorCode, Failure as Why, IgnoredItem, News, Outcome, Page, QuarantinedItem,
     Request, Response, Run, Setting, State, Step, StoppedBy, UndoResult,
@@ -654,4 +656,43 @@ fn text_output_is_left_to_the_caller() {
     let mut out = Vec::new();
     assert_eq!(run(&invocation, || fake.connect(), &around, &mut out), None);
     assert!(out.is_empty() && fake.0.borrow().connected == 0);
+}
+
+#[test]
+fn ending_or_moving_away_a_proxy_program_says_that_the_browser_stops() {
+    let mut view = view();
+    view.finding.clues.push(Clue {
+        rule: RuleId::UnsignedProxy,
+        weight: Weight::Medium,
+        at: Timestamp(0),
+        subject: Subject::Proxy(ProxySetting {
+            kind: ProxyKind::Server,
+            value: "127.0.0.1:8080".into(),
+            local_program: view.finding.programs[0].image.clone(),
+            scope: UserScope::Machine,
+        }),
+        detail: None,
+        change: None,
+    });
+    let shown = || Response::Finding(Box::new(view.clone()));
+    let said = document(&ran("show 7 --json", &Fake::answering([shown()])).0);
+    let actions = &said["data"]["actions"];
+    assert_eq!(actions[0]["breaks_proxy"], true);
+    assert_eq!(actions[1]["breaks_proxy"], true);
+    assert_eq!(actions[2].get("breaks_proxy"), None);
+
+    let run = Response::Ran(Run {
+        run: 4,
+        finding: 7,
+        at: Timestamp(0),
+        steps: vec![Step {
+            action: view.finding.actions[1].clone(),
+            outcome: Some(Outcome::Done),
+            can_undo: true,
+            undone: false,
+        }],
+    });
+    let fake = Fake::answering([shown(), run]);
+    let said = document(&ran("act 7 2 --yes --revision 3 --json", &fake).0);
+    assert_eq!(said["data"]["steps"][0]["breaks_proxy"], true);
 }

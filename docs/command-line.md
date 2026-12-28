@@ -52,6 +52,9 @@ The same with and without `--json`.
 - Numbers of clues, actions and steps start at 1, as `ignore`, `act` and `undo` take them.
 - Nothing is ever asked: `dismiss`, `act`, `ignore` need `--yes --revision <n>` (the `revision`
   of `show --json`); `undo`, `restore`, `delete` need `--yes`.
+- An action of `show` or a step of `act` with `"breaks_proxy":true` ends or moves away the
+  program that serves a proxy: the browser will not reach the internet until that proxy setting is
+  removed by hand (Settings > Network & internet > Proxy).
 - `act` and `undo` can run only in part: `all_done` is `false` and the exit code 1. When the
   answer to a change is lost, `error.code` is `outcome_unknown`: look with `history` and `show`.
 

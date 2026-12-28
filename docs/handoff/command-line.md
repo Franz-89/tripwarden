@@ -12,7 +12,7 @@ Per chi lavora su `crates/tripwarden`. Il crate nuovo `crates/tripwarden-cli` è
 ## Come collegarla
 
 1. `crates/tripwarden/Cargo.toml`: `tripwarden-cli = { path = "../tripwarden-cli" }`.
-2. `client.rs`: implementare il `Link` della libreria per `Client` (`ask` con l'attesa di 120 s di oggi, `news` con `Client::news`) e togliere il tratto di oggi. Errori:
+2. `client.rs`: implementare il `Link` della libreria per `Client` (`ask` con l'attesa di `wait_for(&request)`, che per le azioni è più lunga di 120 s, e `news` con `Client::news`) e togliere il tratto di oggi. Errori:
 
    | `ClientError` | `LinkError` |
    |---|---|
