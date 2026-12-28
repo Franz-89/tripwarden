@@ -309,6 +309,28 @@ impl RulesEngine {
         self.raise_configured(Setting::HostsUnread, change, entry, suspects);
     }
 
+    pub(super) fn folder_unread(
+        &mut self,
+        at: i64,
+        change: Change,
+        location: &WinPath,
+        reason: Unexamined,
+        suspects: &[ProcessKey],
+    ) {
+        let location = WinPath {
+            text: kept(&location.text, MAX_VALUE_CHARS),
+            lossy: location.lossy,
+        };
+        let setting = Setting::folder(&location);
+        if change == Change::Removed {
+            self.setting_removed(&setting);
+            return;
+        }
+        let subject = Subject::FolderUnread { location, reason };
+        let entry = Entry::new(RuleId::UnreadFolder, at, subject);
+        self.raise_configured(setting, change, entry, suspects);
+    }
+
     /// Counts a failed reading, unless it comes within a minute of the one counted before, and
     /// returns how many there were since the file was last read for a while.
     fn held_reading(&mut self, at: i64) -> u32 {
@@ -472,7 +494,8 @@ impl RulesEngine {
             Setting::Extension(..)
             | Setting::Proxy(..)
             | Setting::Shortcut(..)
-            | Setting::HostsUnread => about().any(|entry| entry.clue.subject != *subject),
+            | Setting::HostsUnread
+            | Setting::FolderUnread(_) => about().any(|entry| entry.clue.subject != *subject),
             // One line stands for all those about a site, but not once it is ignored.
             Setting::Hosts(..) => {
                 let ignores = self
@@ -524,6 +547,11 @@ impl Setting {
             extension.source,
             folded(&extension.scope),
         )
+    }
+
+    pub(crate) fn folder(location: &WinPath) -> Self {
+        let text = location.text.to_lowercase().replace('/', "\\");
+        Self::FolderUnread(text.trim_end_matches('\\').to_owned())
     }
 
     /// The text is the program that serves it, then the address: each program has clues of its

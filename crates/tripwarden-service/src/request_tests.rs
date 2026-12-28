@@ -368,7 +368,8 @@ fn events_of(rule: RuleId, place: &str) -> Vec<EventKind> {
         RuleId::RecurringDetection
         | RuleId::FindingsFlood
         | RuleId::UnexaminedProgram
-        | RuleId::UnreadHosts => Vec::new(),
+        | RuleId::UnreadHosts
+        | RuleId::UnreadFolder => Vec::new(),
         RuleId::OutsideExtension => vec![EventKind::BrowserExtension {
             change: Change::Added,
             extension: BrowserExtension {

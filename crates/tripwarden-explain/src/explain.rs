@@ -279,6 +279,7 @@ impl Writer<'_> {
             | Subject::Extension(_)
             | Subject::Hosts(_)
             | Subject::HostsUnread(_)
+            | Subject::FolderUnread { .. }
             | Subject::Shortcut(_) => None,
             Subject::Proxy(proxy) => self.file_name(proxy.local_program.as_ref()?),
         }
@@ -368,6 +369,17 @@ impl Writer<'_> {
                 Subject::HostsUnread(Unexamined::Held) => &t.hosts_held,
                 _ => &t.hosts_unreadable,
             },
+            RuleId::UnreadFolder => match clue.subject {
+                Subject::FolderUnread {
+                    reason: Unexamined::TooLarge,
+                    ..
+                } => &t.folder_too_full,
+                Subject::FolderUnread {
+                    reason: Unexamined::Held,
+                    ..
+                } => &t.folder_held,
+                _ => &t.folder_unreadable,
+            },
             RuleId::FindingsFlood => &t.findings_flood,
             RuleId::UnexaminedProgram => match clue.subject {
                 Subject::Autostart(_) => pick(
@@ -383,6 +395,7 @@ impl Writer<'_> {
             Subject::Exclusion { kind, value } => self.exclusion_value(*kind, value),
             Subject::Extension(extension) => self.name(&extension.id),
             Subject::Hosts(line) => self.name(&line.host),
+            Subject::FolderUnread { location, .. } => self.path(location),
             _ => String::new(),
         };
         let browser = match &clue.subject {
@@ -493,6 +506,7 @@ impl Writer<'_> {
                         | Subject::Proxy(_)
                         | Subject::Hosts(_)
                         | Subject::HostsUnread(_)
+                        | Subject::FolderUnread { .. }
                         | Subject::Shortcut(_)
                         | Subject::Tripwarden
                 )
@@ -852,6 +866,10 @@ impl Writer<'_> {
                 Subject::Proxy(proxy) => sections.push(self.proxy_section(proxy)),
                 Subject::Hosts(line) => sections.push(self.hosts_section(line)),
                 Subject::Shortcut(shortcut) => sections.push(self.shortcut_section(shortcut)),
+                Subject::FolderUnread { location, .. } => sections.push(Section {
+                    title: d.folder.clone(),
+                    lines: vec![Self::line(&d.path, self.path(location))],
+                }),
                 Subject::Process(_)
                 | Subject::Defender
                 | Subject::HostsUnread(_)

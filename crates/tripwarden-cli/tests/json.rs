@@ -97,6 +97,27 @@ fn wrong_use_is_told_as_json_when_json_was_asked() {
 }
 
 #[test]
+fn a_folder_that_was_not_read_whole_is_named() {
+    let mut view = view();
+    view.finding.clues[0].rule = RuleId::UnreadFolder;
+    view.finding.clues[0].subject = Subject::FolderUnread {
+        location: path(r"C:\Users\user\Desktop"),
+        reason: tripwarden_core::Unexamined::TooLarge,
+    };
+    let fake = Fake::answering([Response::Finding(Box::new(view))]);
+    let clue = &document(&ran("show 7 --json", &fake).0)["data"]["clues"][0];
+    assert_eq!(clue["rule"], "unread-folder");
+    assert_eq!(
+        clue["subject"],
+        json!({
+            "type": "folder_unread",
+            "path": {"text": r"C:\Users\user\Desktop", "lossy": false},
+            "why": "too_large",
+        })
+    );
+}
+
+#[test]
 fn a_finding_is_shown_in_full() {
     let fake = Fake::answering([Response::Finding(Box::new(view()))]);
     let (out, exit) = ran("show 7 --json", &fake);

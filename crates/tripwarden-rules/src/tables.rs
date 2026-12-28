@@ -22,6 +22,7 @@ pub(crate) const RULES: &[(RuleId, Weight)] = &[
     (RuleId::HostsRedirect, Weight::Medium),
     (RuleId::BrowserShortcut, Weight::Medium),
     (RuleId::UnreadHosts, Weight::Weak),
+    (RuleId::UnreadFolder, Weight::Medium),
 ];
 
 /// Host of each browser's store of extensions, and how the path of its update address starts.

@@ -50,6 +50,8 @@ pub enum RuleId {
     BrowserShortcut,
     /// The `hosts` file could not be read.
     UnreadHosts,
+    /// A folder that says what starts could not be read whole.
+    UnreadFolder,
 }
 
 /// Tagged entity that a [`Clue`] concerns.
@@ -70,6 +72,11 @@ pub enum Subject {
     Shortcut(BrowserShortcut),
     /// The `hosts` file as a whole, when it could not be read, and why.
     HostsUnread(Unexamined),
+    /// A folder that was not read whole, and why.
+    FolderUnread {
+        location: WinPath,
+        reason: Unexamined,
+    },
     /// Tripwarden itself, when something is done against it.
     Tripwarden,
 }
@@ -207,6 +214,7 @@ mod tests {
             (RuleId::HostsRedirect, "\"hosts-redirect\""),
             (RuleId::BrowserShortcut, "\"browser-shortcut\""),
             (RuleId::UnreadHosts, "\"unread-hosts\""),
+            (RuleId::UnreadFolder, "\"unread-folder\""),
             (RuleId::FindingsFlood, "\"findings-flood\""),
         ];
         for (rule, json) in cases {
@@ -235,6 +243,10 @@ mod tests {
                 target: None,
             }),
             Subject::Defender,
+            Subject::FolderUnread {
+                location: WinPath::new(r"C:\Users\user\Desktop"),
+                reason: Unexamined::TooLarge,
+            },
             Subject::Tripwarden,
         ];
         for subject in subjects {

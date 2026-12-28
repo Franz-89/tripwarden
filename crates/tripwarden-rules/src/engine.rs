@@ -328,6 +328,7 @@ pub(crate) enum Setting {
     /// A listed site, and whether the lines only block it.
     Hosts(&'static str, bool),
     HostsUnread,
+    FolderUnread(String),
     Shortcut(WinPath, UserScope),
 }
 
@@ -537,6 +538,12 @@ impl Engine for RulesEngine {
                 reason,
                 suspects,
             } => self.hosts_unread(at, *change, *reason, suspects),
+            EventKind::FolderUnread {
+                change,
+                location,
+                reason,
+                suspects,
+            } => self.folder_unread(at, *change, location, *reason, suspects),
             EventKind::FileFacts { facts } => self.file_facts(at, facts),
             EventKind::FileAnalysis { analysis } => self.file_analysis(at, analysis),
             EventKind::EventsLost { .. } => {}
@@ -2665,6 +2672,7 @@ impl Setting {
             }
             Subject::Shortcut(shortcut) => Some(Self::shortcut(shortcut)),
             Subject::HostsUnread(_) => Some(Self::HostsUnread),
+            Subject::FolderUnread { location, .. } => Some(Self::folder(location)),
             Subject::Process(_)
             | Subject::File(_)
             | Subject::Autostart(_)

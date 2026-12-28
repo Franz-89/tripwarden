@@ -107,6 +107,7 @@ pub(crate) fn is_known(
         | Subject::Hosts(_)
         | Subject::Shortcut(_)
         | Subject::HostsUnread(_)
+        | Subject::FolderUnread { .. }
         | Subject::Tripwarden => false,
     }
 }

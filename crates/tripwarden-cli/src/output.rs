@@ -74,6 +74,7 @@ pub(crate) fn rule(rule: core::RuleId) -> &'static str {
         RuleId::HostsRedirect => "hosts-redirect",
         RuleId::BrowserShortcut => "browser-shortcut",
         RuleId::UnreadHosts => "unread-hosts",
+        RuleId::UnreadFolder => "unread-folder",
     }
 }
 
@@ -416,6 +417,7 @@ enum Subject {
     Hosts(Hosts),
     Shortcut(Shortcut),
     HostsUnread { why: &'static str },
+    FolderUnread { path: Path, why: &'static str },
     Tripwarden,
 }
 
@@ -437,6 +439,10 @@ fn subject(subject: core::Subject) -> Subject {
         From::Shortcut(found) => Subject::Shortcut(shortcut(found, true)),
         From::HostsUnread(why) => Subject::HostsUnread {
             why: unexamined(why),
+        },
+        From::FolderUnread { location, reason } => Subject::FolderUnread {
+            path: path(location),
+            why: unexamined(reason),
         },
         From::Tripwarden => Subject::Tripwarden,
     }

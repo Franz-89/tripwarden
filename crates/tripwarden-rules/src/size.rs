@@ -38,7 +38,7 @@ pub(crate) fn clue(clue: &Clue) -> usize {
         Subject::Process(_) | Subject::Defender | Subject::HostsUnread(_) | Subject::Tripwarden => {
             0
         }
-        Subject::File(path) => text(&path.text),
+        Subject::File(path) | Subject::FolderUnread { location: path, .. } => text(&path.text),
         Subject::Exclusion { value, .. } => text(value),
         Subject::Autostart(entry) => autostart(entry),
         Subject::Extension(extension) => {

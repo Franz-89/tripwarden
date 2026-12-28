@@ -237,7 +237,9 @@ fn setting_bytes(setting: &Setting) -> usize {
     };
     let texts = match setting {
         Setting::DefenderOff | Setting::Hosts(..) | Setting::HostsUnread => 0,
-        Setting::Exclusion(_, text) | Setting::Threat(text) => text.len(),
+        Setting::Exclusion(_, text) | Setting::Threat(text) | Setting::FolderUnread(text) => {
+            text.len()
+        }
         Setting::Extension(_, text, _, scope) | Setting::Proxy(_, text, scope) => {
             text.len() + user(scope)
         }
