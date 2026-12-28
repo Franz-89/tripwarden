@@ -42,6 +42,7 @@ pub(crate) struct Index {
     pub steps: BTreeMap<(u64, u32), StepIndex>,
     pub inventory: Option<Place>,
     pub settings: Option<Settings>,
+    pub set_aside: u64,
     /// Where the operations appended after the snapshot begin.
     pub snapshot_end: u64,
 }
@@ -125,6 +126,7 @@ impl Index {
             }
             Record::Inventory(_) => self.inventory = Some(place),
             Record::Settings(settings) => self.settings = Some(settings),
+            Record::SetAside(total) => self.set_aside = total,
         }
     }
 

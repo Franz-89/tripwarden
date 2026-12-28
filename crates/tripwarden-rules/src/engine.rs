@@ -1,10 +1,10 @@
 //! Stateful engine: remembers what the events said, raises clues and joins them into findings.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use tripwarden_core::{
-    AnalysisOutcome, AutostartEntry, AutostartKind, Change, Clue, Engine, Event, EventKind,
+    Action, AnalysisOutcome, AutostartEntry, AutostartKind, Change, Clue, Engine, Event, EventKind,
     ExclusionKind, FileAnalysis, FileFacts, Finding, IgnoreEntry, Level, ProcessKey, Program,
     RuleId, Signature, Subject, Timestamp, Weight, WinPath,
 };
@@ -15,6 +15,7 @@ use crate::definitions::{
     is_document_program, is_interpreter, is_powershell, is_separator_name, is_shell,
     is_windows_name, launches_hidden_interpreter, only_encoded, program_name,
 };
+use crate::size;
 use crate::tables::{ENCODED_FROM_TRUSTED, weight};
 
 const MINUTE: i64 = 60_000;
@@ -47,6 +48,13 @@ const MAX_SUSPECTS: usize = 256;
 const MAX_WATCHED: usize = 256;
 const MAX_ANCESTORS: usize = 64;
 const MAX_COMMAND_CHARS: usize = 2_048;
+/// Longest finding, as JSON. A line of the store and a message hold 8 MiB, and something more
+/// than the finding.
+const MAX_FINDING_BYTES: usize = 4 << 20;
+/// What a finding that got too long is brought back to, so that the next clue finds room.
+const CUT_FINDING_BYTES: usize = 3 << 20;
+/// A clue longer than this, with all it names, stays only when the others leave room.
+const LONG_CLUE_BYTES: usize = CUT_FINDING_BYTES / 8;
 
 /// What the engine must know about the PC and the user's choices.
 #[derive(Debug, Clone)]
@@ -304,6 +312,8 @@ struct Group {
     touched: i64,
     /// Digest of the finding last returned to the caller.
     reported: Option<u64>,
+    /// The level it had before clues were given up because of their length.
+    level: Option<Level>,
 }
 
 /// What a clue is about, for telling repetitions apart: a file, whichever process ran it.
@@ -1280,6 +1290,86 @@ impl RulesEngine {
                 self.leave(id, member);
             }
         }
+        self.remove_clues(id, gone);
+    }
+
+    /// Brings a finding back to a length that can be saved and sent. The same clues as in
+    /// `trim` go first; the level stays the one it had.
+    fn cut(&mut self, id: u64, level: Level) {
+        let Some(group) = self.groups.get(&id) else {
+            return;
+        };
+        let mut programs: HashSet<ProcessKey> = HashSet::new();
+        let mut files: HashSet<&WinPath> = HashSet::new();
+        let mut order = self.expendable(&group.entries);
+        order.reverse();
+        order.sort_by_cached_key(|&index| {
+            let entry = &group.entries[index];
+            self.length(entry, &programs, &files) > LONG_CLUE_BYTES
+        });
+        let mut gone = vec![true; group.entries.len()];
+        let mut room = CUT_FINDING_BYTES;
+        for (position, index) in order.into_iter().enumerate() {
+            let entry = &group.entries[index];
+            let length = self.length(entry, &programs, &files);
+            // A finding has at least one clue. The collector reads no text so long that it
+            // could not be saved with one.
+            if length <= room || position == 0 {
+                gone[index] = false;
+                room = room.saturating_sub(length);
+                programs.extend(self.named_programs(entry));
+                files.extend(named_file(&entry.clue));
+            }
+        }
+        for (index, _) in gone.iter().enumerate().filter(|(_, gone)| **gone) {
+            let members = self
+                .groups
+                .get_mut(&id)
+                .map(|group| std::mem::take(&mut group.entries[index].members));
+            for member in members.into_iter().flatten() {
+                self.leave(id, member);
+            }
+        }
+        self.remove_clues(id, gone);
+        if let Some(group) = self.groups.get_mut(&id) {
+            group.level = group.level.max(Some(level));
+        }
+    }
+
+    /// What a clue adds at most to a finding that has some programs and files already.
+    fn length(
+        &self,
+        entry: &Entry,
+        programs: &HashSet<ProcessKey>,
+        files: &HashSet<&WinPath>,
+    ) -> usize {
+        let named = self.named_programs(entry).into_iter();
+        let programs = named.filter(|key| !programs.contains(key)).map(|key| {
+            let program = self.program(key, false);
+            // Its file may be put in quarantine, and the process ended.
+            let file = program.facts.as_ref().map_or(0, size::file);
+            size::program(&program) + file + size::action(&Action::TerminateProcess(key))
+        });
+        let file = named_file(&entry.clue).filter(|path| !files.contains(path));
+        let file = file.map_or(0, |path| 2 * size::file(&self.facts_or_unknown(path)));
+        // What an action undoes is written as in the clue.
+        2 * size::clue(&entry.clue) + programs.sum::<usize>() + file
+    }
+
+    /// The programs that a finding lists because of a clue.
+    fn named_programs(&self, entry: &Entry) -> BTreeSet<ProcessKey> {
+        let mut named: BTreeSet<ProcessKey> = entry.suspects.iter().copied().collect();
+        named.extend(entry.parent);
+        if let Subject::Process(key) = entry.clue.subject {
+            named.insert(key);
+            if entry.clue.rule == RuleId::SuspiciousPowershell {
+                named.extend(self.parent_of(key));
+            }
+        }
+        named
+    }
+
+    fn remove_clues(&mut self, id: u64, gone: Vec<bool>) {
         let Some(group) = self.groups.get_mut(&id) else {
             return;
         };
@@ -1658,6 +1748,7 @@ impl RulesEngine {
         }
         if let Some(group) = self.groups.get_mut(&keep) {
             group.touched = group.touched.max(old.touched);
+            group.level = group.level.max(old.level);
             group.supersedes.extend(old.supersedes);
             if old.reported.is_some() {
                 group.supersedes.insert(gone);
@@ -1705,31 +1796,33 @@ impl RulesEngine {
         let mut findings = Vec::new();
         for id in std::mem::take(&mut self.dirty) {
             self.trim(id);
+            let Some(mut finding) = self.finding(id) else {
+                continue;
+            };
+            if size::finding(&finding) > MAX_FINDING_BYTES {
+                self.cut(id, finding.level);
+                finding = self.finding(id).unwrap_or(finding);
+            }
+            let digest = digest(&finding);
             if let Some(group) = self.groups.get_mut(&id) {
                 for entry in &mut group.entries {
                     entry.fresh = false;
                 }
-            }
-            let Some(group) = self
-                .groups
-                .get(&id)
-                .filter(|group| !group.entries.is_empty())
-            else {
-                continue;
-            };
-            let finding = self.finding(id, group);
-            let digest = digest(&finding);
-            if let Some(group) = self.groups.get_mut(&id)
-                && group.reported != Some(digest)
-            {
-                group.reported = Some(digest);
-                findings.push(finding);
+                if group.reported != Some(digest) {
+                    group.reported = Some(digest);
+                    findings.push(finding);
+                }
             }
         }
         findings
     }
 
-    fn finding(&self, id: u64, group: &Group) -> Finding {
+    /// A finding as it stands; `None` when it has no clue.
+    fn finding(&self, id: u64) -> Option<Finding> {
+        let group = self.groups.get(&id)?;
+        if group.entries.is_empty() {
+            return None;
+        }
         // A finding cannot be taken back: one left with only ignored clues keeps them, and
         // proposes nothing.
         let all_ignored = group.entries.iter().all(|entry| entry.ignored);
@@ -1741,7 +1834,10 @@ impl RulesEngine {
         let mut clues: Vec<Clue> = entries.iter().map(|entry| entry.clue.clone()).collect();
         clues.sort_by_key(|clue| clue.at);
         let mut programs = self.programs(&entries);
-        let level = level(&clues);
+        let mut level = level(&clues);
+        if !all_ignored {
+            level = group.level.unwrap_or(level).max(level);
+        }
         let actions = if all_ignored {
             Vec::new()
         } else {
@@ -1750,7 +1846,7 @@ impl RulesEngine {
         // Only now: these are named for the reader, and no action is about them.
         self.add_powershell_starters(&entries, &mut programs);
         let files = self.idle_files(&entries, &programs);
-        Finding {
+        Some(Finding {
             id,
             level,
             actions,
@@ -1758,7 +1854,7 @@ impl RulesEngine {
             programs,
             files,
             supersedes: group.supersedes.iter().copied().collect(),
-        }
+        })
     }
 
     fn programs(&self, entries: &[&Entry]) -> Vec<Program> {
@@ -1817,29 +1913,28 @@ impl RulesEngine {
     fn idle_files(&self, entries: &[&Entry], programs: &[Program]) -> Vec<FileFacts> {
         let mut files: Vec<FileFacts> = Vec::new();
         for entry in entries {
-            let path = match &entry.clue.subject {
-                Subject::File(path) => path,
-                Subject::Autostart(AutostartEntry {
-                    target: Some(target),
-                    ..
-                }) => target,
-                _ => continue,
+            let Some(path) = named_file(&entry.clue) else {
+                continue;
             };
             let listed = files.iter().any(|facts| facts.path == *path)
                 || programs
                     .iter()
                     .any(|program| program.image.as_ref() == Some(path));
             if !listed {
-                files.push(self.facts_of(path).cloned().unwrap_or_else(|| FileFacts {
-                    path: path.clone(),
-                    sha256: None,
-                    signature: None,
-                    from_internet: None,
-                    hidden: None,
-                }));
+                files.push(self.facts_or_unknown(path));
             }
         }
         files
+    }
+
+    fn facts_or_unknown(&self, path: &WinPath) -> FileFacts {
+        self.facts_of(path).cloned().unwrap_or_else(|| FileFacts {
+            path: path.clone(),
+            sha256: None,
+            signature: None,
+            from_internet: None,
+            hidden: None,
+        })
     }
 
     // --- Memory ---------------------------------------------------------------------------------
@@ -2148,6 +2243,15 @@ impl Setting {
             Subject::Defender => Some(Self::DefenderOff),
             Subject::Process(_) | Subject::File(_) | Subject::Autostart(_) => None,
         }
+    }
+}
+
+/// The file a clue is about, when no process is named instead.
+fn named_file(clue: &Clue) -> Option<&WinPath> {
+    match &clue.subject {
+        Subject::File(path) => Some(path),
+        Subject::Autostart(entry) => entry.target.as_ref(),
+        _ => None,
     }
 }
 

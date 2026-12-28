@@ -92,7 +92,7 @@ fn every_message_of_the_service_is_read_back() {
     };
     let finding = FindingView {
         revision: 2,
-        state: State::Superseded,
+        state: State::SetAside,
         finding: Finding {
             id: 1,
             level: Level::Review,
@@ -135,6 +135,7 @@ fn every_message_of_the_service_is_read_back() {
             failed: Some(Failure::Changed),
         }])),
         reply(Response::Done),
+        reply(Response::SetAside(9)),
         reply(Response::Error(ErrorCode::Changed)),
     ];
     for message in messages {

@@ -38,7 +38,7 @@ struct Moment {
 }
 
 #[derive(Default)]
-struct Pc {
+pub(crate) struct Pc {
     things: Things,
     next: u64,
     /// Kinds of action that fail, by a word of their name.

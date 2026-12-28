@@ -103,6 +103,7 @@ fn every_request() -> Vec<Request> {
     let cursor = None;
     vec![
         Request::Status,
+        Request::SetAside,
         Request::Findings { cursor, limit },
         Request::Finding { id: 1 },
         Request::History { cursor, limit },

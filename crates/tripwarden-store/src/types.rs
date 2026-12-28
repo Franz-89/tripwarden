@@ -12,6 +12,8 @@ pub enum State {
     Ignored,
     /// Merged into a later finding.
     Superseded,
+    /// Closed to make room, without the user having decided anything.
+    SetAside,
 }
 
 /// A finding in the list, without its content.

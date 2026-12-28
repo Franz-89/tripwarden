@@ -24,6 +24,8 @@ pub struct Call {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     Status,
+    /// How many findings the service has closed for lack of room so far.
+    SetAside,
     Findings {
         cursor: Option<u64>,
         limit: PageLimit,
@@ -84,6 +86,7 @@ impl Request {
         // No catch-all arm: a new request does not compile until this is decided for it.
         match self {
             Self::Status
+            | Self::SetAside
             | Self::Findings { .. }
             | Self::Finding { .. }
             | Self::History { .. }

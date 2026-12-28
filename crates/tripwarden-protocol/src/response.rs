@@ -49,6 +49,8 @@ pub enum ClosingReason {
 #[serde(rename_all = "snake_case")]
 pub enum Response {
     Status(Status),
+    /// Also those that the service no longer keeps, in this run and before.
+    SetAside(u64),
     Findings(Page<FindingSummary>),
     Finding(Box<FindingView>),
     History(Page<Run>),

@@ -205,6 +205,32 @@ fn a_full_store_removes_the_oldest_closed_finding_or_refuses() {
 }
 
 #[test]
+fn what_was_set_aside_makes_room_and_stays_counted() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = open(dir.path(), NOW);
+    let count = u64::try_from(MAX_FINDINGS).unwrap();
+    for id in 1..=count {
+        store.save_finding(&finding(id), NOW).unwrap();
+    }
+    // A store of a version that set nothing aside has no such line.
+    assert_eq!(store.set_aside(), 0);
+    for id in [1, 2] {
+        store.set_state(id, State::SetAside, NOW).unwrap();
+        store.count_set_aside(1).unwrap();
+    }
+    // Something new about one of them opens it again.
+    store.save_finding(&finding(2), NOW).unwrap();
+    assert_eq!(state_of(&store, 2), Some(State::Open));
+    store.save_finding(&finding(count + 1), NOW).unwrap();
+    assert_eq!(state_of(&store, 1), None);
+    assert_eq!(store.set_aside(), 2);
+    drop(store);
+    let store = open(dir.path(), NOW);
+    assert_eq!(state_of(&store, 1), None);
+    assert_eq!(store.set_aside(), 2);
+}
+
+#[test]
 fn ignored_items_are_kept_until_removed() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = open(dir.path(), NOW);

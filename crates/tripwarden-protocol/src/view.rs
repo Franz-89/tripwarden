@@ -12,6 +12,9 @@ pub enum State {
     Ignored,
     /// Merged into a later finding.
     Superseded,
+    /// Closed by the service for lack of room: the user has decided nothing about it. Something
+    /// new about it opens it again. [`Request::SetAside`](crate::Request::SetAside) counts them.
+    SetAside,
 }
 
 /// One line of the list of findings; everything in it is small and bounded.

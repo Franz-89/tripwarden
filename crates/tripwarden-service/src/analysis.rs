@@ -1,20 +1,23 @@
 //! Which files are looked at more closely, one at a time and each content once.
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 
 use tripwarden_core::{
-    FileAnalysis, FileFacts, Finding, Level, Sha256, Signature, Timestamp, Weight, WinPath,
+    FileAnalysis, FileFacts, Finding, Level, Sha256, Signature, Subject, Timestamp, Weight, WinPath,
 };
 
 use crate::clock::Timer;
 
-/// Files waiting to be analysed at most.
-pub(crate) const MAX_WAITING: usize = 100;
+/// Files waiting to be analysed at most: about half a megabyte with paths of ordinary length.
+/// Only one is analysed at a time, so a flood of harmless programs must not push out what comes
+/// after it.
+const MAX_WAITING: usize = 1_000;
 /// After this long an answer is no longer expected.
 const PATIENCE: i64 = 5 * 60_000;
 /// Contents remembered. Beyond them all are forgotten: at worst a file is analysed again.
 const MAX_CONTENTS: usize = 5_000;
-/// Places remembered of one content.
+/// Places remembered of one content. Those of autostart entries take that of the others.
 const MAX_COPIES: usize = 100;
 
 /// What makes two files the same one.
@@ -25,19 +28,35 @@ enum Key {
     Path(WinPath),
 }
 
+/// What goes first: the level of the finding, then whether an autostart entry runs the file.
+type Importance = (Level, bool);
+
 struct Wanted {
     key: Key,
     path: WinPath,
-    level: Level,
+    importance: Importance,
     /// Grows with every request: the first asked goes first.
     order: u64,
 }
 
+impl Wanted {
+    fn rank(&self) -> (Importance, Reverse<u64>) {
+        (self.importance, Reverse(self.order))
+    }
+}
+
+struct Place {
+    path: WinPath,
+    /// An autostart entry runs it.
+    autostart: bool,
+}
+
 #[derive(Default)]
 struct Content {
-    result: Option<FileAnalysis>,
+    /// In a box, because most of those that wait have none.
+    result: Option<Box<FileAnalysis>>,
     /// Every place where it was found.
-    paths: Vec<WinPath>,
+    paths: Vec<Place>,
     /// Places for which nothing was asked, because another one was waiting already.
     copies: Vec<WinPath>,
     /// Waiting, or being analysed.
@@ -71,43 +90,65 @@ impl Analyses {
         let mut known = Vec::new();
         for facts in of_programs.chain(&finding.files) {
             if is_worth_analysing(facts) {
-                known.extend(self.want_file(facts, finding.level));
+                let autostart = finding.clues.iter().any(|clue| {
+                    matches!(&clue.subject, Subject::Autostart(entry)
+                        if entry.target.as_ref() == Some(&facts.path))
+                });
+                known.extend(self.want_file(facts, (finding.level, autostart)));
             }
         }
         known
     }
 
-    fn want_file(&mut self, facts: &FileFacts, level: Level) -> Option<FileAnalysis> {
+    fn want_file(&mut self, facts: &FileFacts, importance: Importance) -> Option<FileAnalysis> {
         let path = &facts.path;
+        let (_, autostart) = importance;
         let key = match facts.sha256 {
             Some(sha256) => Key::Content(sha256),
             None => Key::Path(path.clone()),
         };
+        // One analysis answers for every copy, so the most important one says when.
+        let pending = self.contents.get(&key).is_some_and(|known| known.pending);
+        if pending && let Some(waiting) = self.waiting.iter_mut().find(|wanted| wanted.key == key) {
+            let (level, by_itself) = waiting.importance;
+            waiting.importance = (level.max(importance.0), by_itself || autostart);
+        }
         let content = self.content(key.clone());
-        if content.paths.contains(path) {
-            if let Some(waiting) = self.waiting.iter_mut().find(|wanted| wanted.key == key) {
-                waiting.level = waiting.level.max(level);
-            }
+        if let Some(place) = content.paths.iter_mut().find(|place| place.path == *path) {
+            place.autostart |= autostart;
             return None;
         }
         if content.paths.len() >= MAX_COPIES {
-            return None;
+            if !autostart {
+                return None;
+            }
+            // The latest of the others gives up its place, or the first of all: when the result
+            // is known they have it already.
+            let gone = content.paths.iter().rposition(|place| !place.autostart);
+            let gone = content.paths.remove(gone.unwrap_or(0)).path;
+            content.copies.retain(|copy| *copy != gone);
         }
-        content.paths.push(path.clone());
+        if content.paths.is_empty() {
+            // Most contents are in one place only.
+            content.paths.reserve_exact(1);
+        }
+        content.paths.push(Place {
+            path: path.clone(),
+            autostart,
+        });
         if let Some(result) = &content.result {
             return Some(at_path(result, path));
         }
         if content.pending {
             content.copies.push(path.clone());
         } else {
-            self.enqueue(key, path.clone(), level);
+            self.enqueue(key, path.clone(), importance);
         }
         None
     }
 
-    /// When the queue is full the least important file leaves it, so that a hundred harmless
-    /// ones cannot hide the one that matters. It can be asked for again.
-    fn enqueue(&mut self, key: Key, path: WinPath, level: Level) {
+    /// When the queue is full the least important file leaves it. It can be asked for again.
+    fn enqueue(&mut self, key: Key, path: WinPath, importance: Importance) {
         self.asked += 1;
         if let Some(content) = self.contents.get_mut(&key) {
             content.pending = true;
@@ -115,12 +156,11 @@ impl Analyses {
         self.waiting.push(Wanted {
             key,
             path,
-            level,
+            importance,
             order: self.asked,
         });
         if self.waiting.len() > MAX_WAITING
-            && let Some(least) = (0..self.waiting.len())
-                .min_by_key(|&at| (self.waiting[at].level, u64::MAX - self.waiting[at].order))
+            && let Some(least) = (0..self.waiting.len()).min_by_key(|&at| self.waiting[at].rank())
         {
             let dropped = self.waiting.swap_remove(least);
             self.contents.remove(&dropped.key);
@@ -138,8 +178,7 @@ impl Analyses {
         if self.stopped || self.running.is_some() {
             return None;
         }
-        let first = (0..self.waiting.len())
-            .max_by_key(|&at| (self.waiting[at].level, u64::MAX - self.waiting[at].order))?;
+        let first = (0..self.waiting.len()).max_by_key(|&at| self.waiting[at].rank())?;
         let wanted = self.waiting.swap_remove(first);
         let path = wanted.path.clone();
         self.running = Some((wanted, Timer::started(now)));
@@ -185,15 +224,20 @@ impl Analyses {
         let known = content.result.as_ref().is_some_and(|result| {
             result.outcome == analysis.outcome && result.known == analysis.known
         });
-        content.result = Some(analysis.clone());
-        let others = content.paths.iter().filter(|&path| *path != analysis.path);
+        content.result = Some(Box::new(analysis.clone()));
+        let paths = content.paths.iter().map(|place| &place.path);
+        let known_place = paths.clone().any(|path| *path == analysis.path);
+        let others = paths.filter(|&path| *path != analysis.path);
         let told = if known {
             Vec::new()
         } else {
             others.map(|path| at_path(analysis, path)).collect()
         };
-        if !content.paths.contains(&analysis.path) && content.paths.len() < MAX_COPIES {
-            content.paths.push(analysis.path.clone());
+        if !known_place && content.paths.len() < MAX_COPIES {
+            content.paths.push(Place {
+                path: analysis.path.clone(),
+                autostart: false,
+            });
         }
         told
     }
@@ -213,7 +257,7 @@ impl Analyses {
         };
         content.pending = false;
         if let Some(path) = content.copies.pop() {
-            self.enqueue(wanted.key, path, wanted.level);
+            self.enqueue(wanted.key, path, wanted.importance);
         }
     }
 }
@@ -236,7 +280,9 @@ fn is_worth_analysing(facts: &FileFacts) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use tripwarden_core::{AnalysisOutcome, Clue, RuleId, Subject, YaraMatch};
+    use tripwarden_core::{
+        AnalysisOutcome, AutostartEntry, AutostartKind, Clue, RuleId, Subject, YaraMatch,
+    };
 
     use super::*;
 
@@ -273,6 +319,25 @@ mod tests {
 
     fn medium(files: Vec<FileFacts>) -> Finding {
         finding(Level::Review, Weight::Medium, files)
+    }
+
+    /// A finding about an autostart entry that starts a file.
+    fn started_by_itself(file: FileFacts) -> Finding {
+        let mut finding = medium(vec![file.clone()]);
+        finding.clues[0].subject = Subject::Autostart(AutostartEntry {
+            kind: AutostartKind::RunKey,
+            location: r"HKU\S-1-5-21-1\Run".into(),
+            name: "Demo".into(),
+            command: file.path.text.clone(),
+            target: Some(file.path),
+        });
+        finding
+    }
+
+    fn numbered(number: usize) -> FileFacts {
+        let mut file = facts(&format!(r"C:\Demo\{number}.exe"), 0);
+        file.sha256 = None;
+        file
     }
 
     fn answer(path: &str, content: Option<u8>) -> FileAnalysis {
@@ -400,6 +465,79 @@ mod tests {
         assert_eq!(found, kept);
         analyses.want(&medium(vec![file(MAX_WAITING + 10)]));
         assert_eq!(asked(&mut analyses), [name(MAX_WAITING + 10)]);
+    }
+
+    #[test]
+    fn a_file_that_comes_after_many_others_is_analysed_all_the_same() {
+        let mut analyses = Analyses::default();
+        for number in 0..300 {
+            analyses.want(&medium(vec![numbered(number)]));
+        }
+        analyses.want(&medium(vec![facts(r"C:\Demo\sample.exe", 1)]));
+        let found = asked(&mut analyses);
+        assert_eq!(found.len(), 301);
+        assert_eq!(found[300], r"C:\Demo\sample.exe");
+    }
+
+    #[test]
+    fn what_starts_by_itself_goes_before_the_rest_of_its_level() {
+        let mut analyses = Analyses::default();
+        analyses.want(&medium(vec![facts(r"C:\Demo\b.exe", 8)]));
+        for number in 0..2 * MAX_WAITING {
+            analyses.want(&medium(vec![numbered(number)]));
+        }
+        assert_eq!(analyses.waiting.len(), MAX_WAITING);
+        let known_already = numbered(50);
+        let new = numbered(3 * MAX_WAITING);
+        analyses.want(&finding(
+            Level::High,
+            Weight::Strong,
+            vec![facts(r"C:\Demo\a.exe", 7)],
+        ));
+        // A copy of a file that waits: one analysis is enough for both.
+        analyses.want(&started_by_itself(facts(r"C:\Demo\c.exe", 8)));
+        analyses.want(&started_by_itself(known_already));
+        analyses.want(&started_by_itself(new));
+        let found = asked(&mut analyses);
+        let first = [
+            r"C:\Demo\a.exe",
+            r"C:\Demo\b.exe",
+            r"C:\Demo\50.exe",
+            &format!(r"C:\Demo\{}.exe", 3 * MAX_WAITING),
+            // Nothing was learned from `b`: the next one is its copy.
+            r"C:\Demo\c.exe",
+        ];
+        assert_eq!(found[..5], first);
+    }
+
+    #[test]
+    fn a_copy_that_starts_by_itself_always_gets_the_result() {
+        for answered_first in [true, false] {
+            let mut analyses = Analyses::default();
+            let copies = 0..2 * MAX_COPIES;
+            for number in copies {
+                analyses.want(&medium(vec![facts(&format!(r"C:\Demo\{number}.exe"), 1)]));
+            }
+            // The last one of those that were kept.
+            let last = format!(r"C:\Demo\{}.exe", MAX_COPIES - 1);
+            analyses.want(&started_by_itself(facts(&last, 1)));
+            assert!(analyses.next(NOW).is_some());
+            let result = answer(r"C:\Demo\0.exe", Some(1));
+            let mut told = Vec::new();
+            if answered_first {
+                told = analyses.answer(&result);
+            }
+            let copy = started_by_itself(facts(r"C:\Demo\copy.exe", 1));
+            told.extend(analyses.want(&copy));
+            if !answered_first {
+                told = analyses.answer(&result);
+            }
+            assert!(told.contains(&answer(r"C:\Demo\copy.exe", Some(1))));
+            assert!(told.contains(&answer(&last, Some(1))));
+            assert_eq!(analyses.want(&copy), [], "told once");
+            let paths = analyses.contents.values().map(|c| c.paths.len()).max();
+            assert_eq!(paths, Some(MAX_COPIES));
+        }
     }
 
     #[test]

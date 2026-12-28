@@ -13,6 +13,7 @@ fn all_requests() -> Vec<(Request, bool)> {
     let cursor = Some(3);
     vec![
         (Request::Status, false),
+        (Request::SetAside, false),
         (Request::Findings { cursor, limit }, false),
         (Request::Finding { id: 1 }, false),
         (Request::History { cursor, limit }, false),
