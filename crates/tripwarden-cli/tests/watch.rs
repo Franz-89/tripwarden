@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use tripwarden_cli::{Exit, LinkError};
 use tripwarden_core::{Level, Timestamp};
 use tripwarden_protocol::{
-    CheckOutcome, ClosingReason, FindingSummary, News, Request, Response, State,
+    CheckOutcome, ClosingReason, FindingSummary, News, Page, Request, Response, State,
 };
 
 fn told(finding: FindingSummary) -> Told {
@@ -354,5 +354,78 @@ fn reads_its_options() {
     ] {
         let message = parse(&args(line)).unwrap_err().message;
         assert!(message.contains(why), "{line}: {message}");
+    }
+}
+
+#[test]
+fn it_stops_when_it_can_no_longer_write() {
+    use std::io::ErrorKind;
+    use tripwarden_cli::{Around, Parsed, parse, run};
+    struct Broken(ErrorKind);
+    impl std::io::Write for Broken {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(self.0.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    for (kind, wanted) in [
+        (ErrorKind::BrokenPipe, Exit::Done),
+        (ErrorKind::StorageFull, Exit::Failed),
+    ] {
+        let fake = Fake::default();
+        let Ok(Parsed::Run(invocation)) = parse(&common::args("watch")) else {
+            panic!("a command");
+        };
+        let around = Around {
+            elevated: false,
+            clock: &*fake.1,
+            interrupted: &|| false,
+            tree: &*fake.2,
+        };
+        let exit = run(&invocation, || fake.connect(), &around, &mut Broken(kind));
+        assert_eq!(exit, Some(Ok(wanted)));
+        assert!(fake.1.passed.get().as_secs() < 1);
+    }
+}
+
+fn first_page(level: Level) -> Response {
+    Response::Findings(Page {
+        items: vec![summary(5, level, State::Open)],
+        next: Some(5),
+    })
+}
+
+#[test]
+fn a_list_that_is_cut_does_not_end_well() {
+    let fake = Fake::answering([
+        Response::Done,
+        Response::Status(status()),
+        first_page(Level::Info),
+        first_page(Level::Info),
+    ]);
+    let (_, exit) = ran("watch --json --level high --until-finding --for 2", &fake);
+    assert_eq!(exit, Exit::CheckIncomplete);
+}
+
+#[test]
+fn what_was_listed_before_an_error_is_told_and_counts() {
+    for failing in [
+        Err(LinkError::Lost("gone".to_owned())),
+        // Trying again cannot help after this one.
+        Ok(Response::Done),
+    ] {
+        let fake = Fake::default();
+        fake.0.borrow_mut().answers = [
+            Ok(Response::Done),
+            Ok(Response::Status(status())),
+            Ok(first_page(Level::High)),
+            failing,
+        ]
+        .into();
+        let (out, exit) = ran("watch --json --until-finding --for 60", &fake);
+        assert_eq!(exit, Exit::Found, "{out}");
+        assert!(findings(&out).contains(&(5, 1)), "{out}");
     }
 }

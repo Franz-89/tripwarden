@@ -4,7 +4,8 @@
 > works.
 
 `tripwarden help` lists the commands; `tripwarden help <command>` (or `<command> --help`) says
-what one does, its options, examples and how it can end.
+what one does, its options, examples and how it can end. After `--` everything is a name, also
+what begins with `-`: `tripwarden scan -- -odd-name.exe`.
 
 ## Exit codes
 
@@ -145,7 +146,8 @@ someone else under way.
 
 `watch` needs the service when it starts (else 4). Ending while the connection is lost also gives
 4: what happened meanwhile is not known. Without `--json` it writes the same lines as `findings`.
-When standard output is closed it ends at the next line it tries to write.
+When standard output is closed, or cannot be written, it ends at the next line it tries to
+write. It ends with 7 when some list it asked for was cut and nothing else tells how it ended.
 
 ## Personal data
 

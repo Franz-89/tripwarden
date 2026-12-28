@@ -130,7 +130,9 @@ fn every_example_is_a_command_that_exists_with_options_that_exist() {
 #[test]
 fn the_options_listed_are_those_that_are_read() {
     let flags: Vec<&str> = quoted(ARGS)
-        .filter(|text| text.starts_with("--") && !text.contains(' ') && *text != "--help")
+        // `--` alone ends the options, and is none of them.
+        .filter(|text| text.starts_with("--") && !text.contains(' '))
+        .filter(|text| !["--", "--help"].contains(text))
         .collect();
     assert!(flags.contains(&"--fail-on") && flags.contains(&"--json"));
     for name in names_of_the_program().into_iter().chain(["watch", "scan"]) {

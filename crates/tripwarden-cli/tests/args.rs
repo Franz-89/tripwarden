@@ -125,3 +125,18 @@ fn an_argument_in_a_message_cannot_fake_lines() {
     let message = parse(&args).unwrap_err().message;
     assert!(!message.contains(['\n', '\u{202e}']), "{message:?}");
 }
+
+#[test]
+fn after_two_dashes_everything_is_a_name() {
+    let Ok(Parsed::Run(invocation)) = parse(&args("scan --all -- --json -x --")) else {
+        panic!("a command");
+    };
+    assert!(!invocation.json);
+    let Task::Scan(scan) = invocation.task else {
+        panic!("a scan");
+    };
+    assert_eq!(scan.paths, ["--json", "-x", "--"]);
+    assert!(scan.all);
+    assert_eq!(task("show -- 5"), Task::Show { finding: 5 });
+    assert!(!parse(&args("show -- x --json")).unwrap_err().json);
+}

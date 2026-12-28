@@ -93,7 +93,7 @@ pub fn write_usage_error(error: &UsageError, out: &mut dyn Write) -> Exit {
 pub(crate) struct Writer<'a> {
     out: &'a mut dyn Write,
     command: Option<&'static str>,
-    pub(crate) closed: bool,
+    closed: bool,
     failed: bool,
 }
 
@@ -144,8 +144,13 @@ impl<'a> Writer<'a> {
         self.bytes(line);
     }
 
+    /// Whether nothing more can be written.
+    pub(crate) fn stopped(&self) -> bool {
+        self.closed || self.failed
+    }
+
     pub(crate) fn bytes(&mut self, line: io::Result<Vec<u8>>) {
-        if self.closed || self.failed {
+        if self.stopped() {
             return;
         }
         let written = line.and_then(|line| {

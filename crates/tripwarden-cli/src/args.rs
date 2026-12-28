@@ -239,7 +239,11 @@ pub fn handles(name: &str) -> bool {
 
 /// Reads the arguments of a command, the first being its name.
 pub fn parse(args: &[OsString]) -> Result<Parsed, UsageError> {
-    let json = args.iter().any(|arg| arg == "--json");
+    // After `--` it is the name of a file.
+    let json = args
+        .iter()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| arg == "--json");
     let first = args.first().and_then(|arg| arg.to_str());
     let command = NAMES.iter().copied().find(|name| first == Some(name));
     // The arguments quoted may come from a script that read them from the PC.
@@ -296,8 +300,13 @@ fn read(name: &'static str, args: &[OsString]) -> Result<Parsed, String> {
     let (mut recursive, mut fail_on_found, mut limit) = (false, false, DEFAULT_LIMIT);
     let mut given = Vec::new();
     let mut args = args.iter();
+    let mut only_names = false;
     while let Some(arg) = args.next() {
         let arg = text(arg)?;
+        if only_names {
+            given.push(arg);
+            continue;
+        }
         let mut value = || {
             args.next()
                 .and_then(|value| value.to_str())
@@ -305,6 +314,8 @@ fn read(name: &'static str, args: &[OsString]) -> Result<Parsed, String> {
         };
         match arg.as_str() {
             "-h" | "--help" => return Ok(Parsed::Help(Some(name))),
+            // For the names that begin with `-`.
+            "--" => only_names = true,
             "--pipe" => pipe = Some(value()?.to_owned()),
             "--json" => json = true,
             "--yes" if asks => approval.yes = true,

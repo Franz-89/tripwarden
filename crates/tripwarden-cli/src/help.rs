@@ -136,7 +136,15 @@ const COMMANDS: &[Command] = &[
             "tripwarden watch --json --until-finding --for 3600",
         ],
         kind: Kind::Reads,
-        exits: &[Done, Failed, WrongUse, Unreachable, Refused, Found],
+        exits: &[
+            Done,
+            Failed,
+            WrongUse,
+            Unreachable,
+            Refused,
+            Found,
+            CheckIncomplete,
+        ],
     },
     Command {
         name: "scan",

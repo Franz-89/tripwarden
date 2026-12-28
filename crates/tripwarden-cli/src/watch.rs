@@ -140,6 +140,8 @@ struct Watcher<'a, 'b> {
     listed: bool,
     subscribed_once: bool,
     found: bool,
+    /// Some list was not given to its end.
+    cut: bool,
 }
 
 pub(crate) fn watch<L: Link>(
@@ -168,6 +170,7 @@ pub(crate) fn watch<L: Link>(
         listed: false,
         subscribed_once: false,
         found: false,
+        cut: false,
     };
     let mut wait = FIRST_WAIT;
     // Why there is no connection now.
@@ -175,7 +178,7 @@ pub(crate) fn watch<L: Link>(
     while !watcher.over() {
         let began = around.clock.now();
         let mut subscribed = false;
-        let failure = match watcher.session(connect, &mut subscribed) {
+        let mut failure = match watcher.session(connect, &mut subscribed) {
             Ok(()) => {
                 away = None;
                 break;
@@ -191,6 +194,9 @@ pub(crate) fn watch<L: Link>(
             break;
         }
         if !watcher.subscribed_once || hopeless {
+            if watcher.found {
+                failure.exit = Exit::Found;
+            }
             return Err(failure);
         }
         if around.clock.now().saturating_duration_since(began) >= HEALTHY {
@@ -215,7 +221,8 @@ pub(crate) fn watch<L: Link>(
     match away {
         _ if watcher.found => Ok(Exit::Found),
         // What happened while away is not known.
-        Some(failure) if !watcher.out.closed => Err(failure),
+        Some(failure) if !watcher.out.stopped() => Err(failure),
+        _ if watcher.cut => Ok(Exit::CheckIncomplete),
         _ => Ok(Exit::Done),
     }
 }
@@ -223,7 +230,7 @@ pub(crate) fn watch<L: Link>(
 impl Watcher<'_, '_> {
     /// Whether it was asked to end, or has nobody to write to.
     fn over(&self) -> bool {
-        self.out.closed
+        self.out.stopped()
             || (self.around.interrupted)()
             || self
                 .deadline
@@ -284,7 +291,7 @@ impl Watcher<'_, '_> {
     /// The first time the open findings; after a reconnection what changed since.
     fn list(&mut self, link: &mut impl Link) -> Result<(), Failure> {
         let mut findings = Vec::new();
-        let truncated = listed(link, self.around, &mut findings)?;
+        let listing = listed(link, self.around, &mut findings);
         let first = !self.listed;
         let mut count = 0;
         for finding in findings {
@@ -297,6 +304,9 @@ impl Watcher<'_, '_> {
                 count += 1;
             }
         }
+        // What came before an error was told all the same.
+        let truncated = listing?;
+        self.cut |= truncated;
         self.listed = true;
         let mut line = if first {
             format!("open findings: {count}")
