@@ -4,6 +4,7 @@
 mod checking;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
@@ -14,6 +15,7 @@ use tripwarden_core::{
     AutostartEntry, AutostartKind, Change, Event, EventKind, ProcessKey, Timestamp, UserScope,
 };
 
+use crate::autostart::folders::{self, NOT_ALL_READ, Part};
 use crate::autostart::{self, Inventory, SourceError, User, Variables, common_startup, registry};
 use crate::changes::{Baseline, Known, KnownExclusions, under};
 use crate::check::CheckRun;
@@ -35,6 +37,27 @@ pub(crate) const INBOX_CAPACITY: usize = 8192;
 /// How long after a change its suspects are chosen: process events arrive with some delay.
 const HOLD: Duration = Duration::from_millis(2500);
 const TICK: Duration = Duration::from_millis(250);
+/// How often a folder of shortcuts that takes more than one reading is read on: with the
+/// rest after a reading, at most 100 times what it cost and 60 seconds.
+const TURN_EVERY: Duration = Duration::from_secs(30);
+/// Most changed files of a folder of shortcuts that are read by name.
+///
+/// A round of the turns of a startup folder always ends. A turn passes 1,000 free files, or
+/// about 40 held ones, and comes TURN_EVERY after the one before, its three lists taking up
+/// to 10 s each. A new entry not told by its name is told by the end of the round after the
+/// one under way: with 100,000 free files, 200 turns, a little over two hours; with 5,000
+/// of them held, about 440 turns of at most a minute, some seven and a half hours. This
+/// holds while no more than 1,000 files a turn are added before where the round is.
+const MAX_CHANGED: usize = 1000;
+/// Most entries remembered of one startup folder: past it old ones are forgotten.
+const MAX_KNOWN_IN_FOLDER: usize = 10_000;
+/// Most entries forgotten, and most learnt after the first inventory, told apart by digest.
+const MAX_DIGESTS: usize = 100_000;
+/// The startup folders are read all together.
+const FOLDERS: (Place, UserScope) = (Place::Shortcuts, UserScope::Machine);
+/// How long their reading is waited for. Each folder and file has its own limit: this is for
+/// a request that cannot be cancelled.
+const FOLDERS_GIVE_UP: Duration = Duration::from_secs(20 * 60);
 /// Most events sent before what else waits for the monitor is looked at: a place can have
 /// thousands, and they are not all given to the channel at once.
 const RELEASED_AT_ONCE: usize = 1024;
@@ -90,6 +113,51 @@ const EVERY_PLACE: [Place; 4] = [
     Place::Shortcuts,
 ];
 
+/// The changes of one place and scope noticed and not yet read.
+struct Owed {
+    /// When they were first noticed.
+    at: Timestamp,
+    /// The files named.
+    names: Vec<String>,
+    /// How many times more were named than are kept, and how many of these a reading of
+    /// every folder from its start has made up for.
+    overflows: u64,
+    covered: u64,
+}
+
+/// What the thread of the startup folders is asked, with what is needed to tell what it finds.
+struct FolderRequest {
+    env: Variables,
+    users: Vec<User>,
+    /// The users who have just logged on.
+    new: Vec<String>,
+    joined: bool,
+    at: Option<Timestamp>,
+    /// The list of the users was not whole.
+    users_failed: bool,
+    checking: bool,
+    /// Where each folder with turns left goes on.
+    turns: folders::Turns,
+    /// The files notified as changed, read whatever the turns.
+    named: Vec<String>,
+    /// The files in use at an earlier reading.
+    busy: Vec<String>,
+}
+
+/// What a notice said of the startup folders.
+struct FolderNotice {
+    new: Vec<String>,
+    joined: bool,
+    at: Option<Timestamp>,
+}
+
+pub(crate) struct FoldersRead {
+    request: FolderRequest,
+    found: Inventory,
+    taken: folders::Taken,
+    cost: Duration,
+}
+
 /// Reading these reads every source: `Users` includes the run keys and the startup folders.
 const EVERY_SOURCE: [Item; 9] = [
     Item::Defender,
@@ -122,6 +190,7 @@ pub(crate) enum Message {
     Script(LogRecord),
     /// The answer of a reading of a place, with the number it was asked under.
     PlaceRead(u64, Box<Reading>),
+    FoldersRead(u64, Box<FoldersRead>),
 }
 
 /// What the monitor shares with the collector.
@@ -295,7 +364,8 @@ struct State {
     ever_loaded: HashSet<String>,
     /// The startup folder of each user while their hive was loaded.
     startup: BTreeMap<String, String>,
-    user_targets: Vec<(Item, Target)>,
+    /// Those of each user.
+    user_targets: Vec<Vec<(Item, Target)>>,
     user_watcher: Option<Watcher>,
     machine_watcher: Option<Watcher>,
     logs: Vec<(&'static str, Result<LogSubscription, Option<String>>)>,
@@ -308,8 +378,41 @@ struct State {
     status_at: Instant,
     users_at: Instant,
     check_at: Instant,
-    /// Set while a file of a startup folder was in use, with the time of the change.
-    busy: Option<(Instant, Option<Timestamp>)>,
+    folder_reads: Worker<FolderRequest>,
+    /// What the readings of the startup folders not yet answered were asked, so that one
+    /// asked again keeps it.
+    folders_open: Option<FolderNotice>,
+    /// The last one was given up, never started, or has to be done again.
+    folders_again: bool,
+    folders_missing: bool,
+    /// The folders of the last one asked.
+    folder_paths: Vec<String>,
+    /// The changes of places not yet read.
+    owed: HashMap<(Place, UserScope), Owed>,
+    /// Where the startup folders with turns left go on, and when the next turn is due.
+    folder_turns: folders::Turns,
+    folder_due: Option<Instant>,
+    /// The folders still in the first round of their first reading: what they give was
+    /// there.
+    folders_first: HashSet<String>,
+    /// The files notified as changed in the startup folders and not yet read.
+    folders_named: Vec<String>,
+    /// The startup files in use, to be read again.
+    folders_busy: Vec<String>,
+    /// More were named or in use than are kept: another round is owed once this one ends.
+    folders_owed: bool,
+    /// Most names kept in each of the two lists, and most entries known of a folder.
+    names_kept: usize,
+    known_kept: usize,
+    /// Digests of the entries learnt after the first inventory, which are forgotten before
+    /// those of it, and of the forgotten ones, which are not new when met again.
+    folders_later: HashSet<u64>,
+    folders_forgotten: HashSet<u64>,
+    /// What the reading of the startup folders made for a check could not read.
+    folders_seen: Option<checking::Seen>,
+    turns_at: Instant,
+    /// Set while a file of a startup folder was in use, with what was noticed of it.
+    busy: Option<(Instant, FolderNotice)>,
 
     checking: Option<checking::Checking>,
     /// Filled by the readings made for a check.
@@ -339,7 +442,48 @@ impl State {
             // Nobody listens any more when the monitor has stopped.
             let _ = answers.send(Message::PlaceRead(number, reading));
         });
+        let answers = sender.clone();
+        let folder_reads = Worker::new(FOLDERS_GIVE_UP, move |number, request: FolderRequest| {
+            let used = thread_cpu();
+            let mut found = Inventory::default();
+            let taken = folders::read_turns(
+                &request.env,
+                &request.users,
+                &request.turns,
+                &request.named,
+                &request.busy,
+                folders::MAX_FOLDER_ENTRIES,
+                &mut found,
+            );
+            let cost = thread_cpu().saturating_sub(used);
+            let answer = FoldersRead {
+                request,
+                found,
+                taken,
+                cost,
+            };
+            // Nobody listens any more when the monitor has stopped.
+            let _ = answers.send(Message::FoldersRead(number, Box::new(answer)));
+        });
         let mut state = Self {
+            folder_reads,
+            folders_open: None,
+            folders_again: false,
+            folders_missing: false,
+            folder_paths: Vec::new(),
+            owed: HashMap::new(),
+            folder_turns: folders::Turns::new(),
+            folder_due: None,
+            folders_first: HashSet::new(),
+            folders_named: Vec::new(),
+            folders_busy: Vec::new(),
+            folders_owed: false,
+            names_kept: MAX_CHANGED,
+            known_kept: MAX_KNOWN_IN_FOLDER,
+            folders_later: HashSet::new(),
+            folders_forgotten: HashSet::new(),
+            folders_seen: None,
+            turns_at: now + TURN_EVERY,
             registry: Known::new(earlier(&[AutostartKind::RunKey, AutostartKind::Winlogon])),
             folders: Known::new(earlier(&[AutostartKind::StartupFolder])),
             tasks: Known::new(earlier(&[AutostartKind::ScheduledTask])),
@@ -387,7 +531,7 @@ impl State {
         };
         state.subscribe();
         let targets = state.machine_targets();
-        state.machine_watcher = state.watch(targets);
+        state.machine_watcher = state.watch(vec![targets]);
         let mut found = Inventory::default();
         let users = state.users(&mut found);
         state.watch_users(&users);
@@ -462,7 +606,7 @@ impl State {
         self.logs.push((name, subscription));
     }
 
-    fn watch(&mut self, targets: Vec<(Item, Target)>) -> Option<Watcher> {
+    fn watch(&mut self, targets: Vec<Vec<(Item, Target)>>) -> Option<Watcher> {
         let sender = self.sender.clone();
         let shared = Arc::clone(&self.shared);
         let watcher = Watcher::start(targets, move |item, files| {
@@ -573,8 +717,9 @@ impl State {
 
     /// Watches the keys and folders of `users`, when they are not those already watched.
     fn watch_users(&mut self, users: &[User]) {
-        let mut targets = Vec::new();
+        let mut groups = Vec::new();
         for user in users {
+            let mut targets = Vec::new();
             let who = self.who(&user.sid);
             if user.loaded {
                 let key = |path: &str| Target::Key {
@@ -608,11 +753,12 @@ impl State {
                     },
                 ));
             }
+            groups.push(targets);
         }
-        if targets != self.user_targets {
-            // The new watcher starts before the old one stops: nothing falls in between.
-            self.user_watcher = self.watch(targets.clone());
-            self.user_targets = targets;
+        if groups != self.user_targets {
+            // A folder is told as changed once it is watched: nothing falls in between.
+            self.user_watcher = self.watch(groups.clone());
+            self.user_targets = groups;
         }
     }
 
@@ -694,7 +840,9 @@ impl State {
         ];
         let all = sources.iter().all(|known| known.read()) && self.exclusions.read();
         // What was listed waits behind a change only until that one is sent.
+        // Never without the startup folders, whatever an earlier run saw.
         (self.baseline || all)
+            && self.folders.read()
             && self.places_first
             && !self
                 .held
@@ -716,6 +864,7 @@ impl State {
                 self.debounce.push(item, files, at, Instant::now());
             }
             Message::PlaceRead(number, reading) => self.take_reading(number, *reading),
+            Message::FoldersRead(number, answer) => self.take_folders(number, *answer),
             Message::Script(record) => {
                 let mut blocks = Vec::new();
                 self.scripts
@@ -727,14 +876,21 @@ impl State {
 
     /// What a reading of a place found, unless it was given up.
     fn take_reading(&mut self, number: u64, reading: Reading) {
-        match self.reads.answered(number, awake(), reading.cost) {
-            Answer::Current(_) => {}
+        let key = match self.reads.answered(number, awake(), reading.cost) {
+            Answer::Current(answered) => answered,
             // Too old to be used: what it was of is read again.
             Answer::Late((place, scope)) => {
                 self.places.recovered(place, &scope);
                 return self.ask_again(place, &scope);
             }
             Answer::Unknown => return,
+        };
+        if let Some(owed) = self.owed.get_mut(&key) {
+            owed.names.retain(|name| !reading.changed.contains(name));
+            owed.covered = owed.covered.max(reading.round);
+            if owed.names.is_empty() && owed.covered >= owed.overflows {
+                self.owed.remove(&key);
+            }
         }
         // What a check finds changed happened before its answer came.
         let at = if reading.checking {
@@ -796,10 +952,31 @@ impl State {
         for (place, scope) in self.reads.dispatch(now) {
             self.places.lost(place, &scope);
         }
+        let overdue = self.folder_reads.overdue(now).is_some();
+        if !self.folder_reads.due_again(now).is_empty() {
+            self.debounce
+                .push(Item::Folders, None, None, Instant::now());
+        }
+        if overdue || !self.folder_reads.dispatch(now).is_empty() {
+            (self.folders_again, self.folders_missing) = (true, true);
+            let errors = self.errors.entry("startup_folders").or_default();
+            errors.insert(String::new(), "not read: held up".to_owned());
+        }
     }
 
     /// Asks for what could not be read before.
     fn ask_again(&mut self, place: Place, scope: &UserScope) {
+        let owed = self.owed.get(&(place, scope.clone()));
+        let owed = owed.map(|owed| (owed.at, owed.names.clone()));
+        let (at, files) = match owed {
+            Some((at, names)) => {
+                let names = names.into_iter().map(|name| (name, false));
+                (Some(at), Some(names.collect::<BTreeMap<_, _>>()))
+            }
+            None => (None, None),
+        };
+        // Without a file named, everything is read.
+        let files = files.filter(|files| !files.is_empty());
         let who = match scope {
             UserScope::Machine => Who::Machine,
             UserScope::User(_) => {
@@ -808,7 +985,7 @@ impl State {
                 self.who(&sid)
             }
         };
-        self.ask_place(place, who, None, None);
+        self.ask_place(place, who, files, at);
     }
 
     fn hold_blocks(&mut self, blocks: Vec<ScriptBlock>) {
@@ -854,9 +1031,31 @@ impl State {
                 self.debounce.push(item, None, None, now);
             }
         }
-        if let Some((_, at)) = self.busy.filter(|&(due, _)| now >= due) {
-            self.busy = None;
-            self.debounce.push(Item::Folders, None, at, now);
+        if let Some((_, notice)) = self.busy.take_if(|(due, _)| now >= *due) {
+            let at = notice.at;
+            // Only this reading is given what was noticed before.
+            (self.folders_again, self.folders_open) = (true, Some(notice));
+            self.read_users(false, true, at);
+        }
+        if self.folder_due.take_if(|due| now >= *due).is_some() {
+            self.debounce.push(Item::Folders, None, None, now);
+        }
+        if now >= self.turns_at {
+            self.turns_at = now + TURN_EVERY;
+            // Only while a round is unfinished: the next one waits for a change or a check.
+            let mut scopes = self.places.unfinished();
+            let owed = self.owed.iter().filter(|((place, _), owed)| {
+                *place == Place::Shortcuts
+                    && (owed.covered < owed.overflows || !owed.names.is_empty())
+            });
+            for ((_, scope), _) in owed {
+                if !scopes.contains(scope) {
+                    scopes.push(scope.clone());
+                }
+            }
+            for scope in scopes {
+                self.ask_again(Place::Shortcuts, &scope);
+            }
         }
         if now >= self.status_at {
             self.status_at = now + STATUS_EVERY;
@@ -869,7 +1068,7 @@ impl State {
     fn rearm(&mut self) {
         self.errors.remove("watch");
         let targets = self.machine_targets();
-        if let Some(watcher) = self.watch(targets) {
+        if let Some(watcher) = self.watch(vec![targets]) {
             self.machine_watcher = Some(watcher);
         }
         if let Some(watcher) = self.watch(self.user_targets.clone()) {
@@ -882,7 +1081,10 @@ impl State {
             Item::Defender => self.read_defender(at),
             Item::Users => self.read_users(true, true, at),
             Item::Registry => self.read_users(true, false, at),
-            Item::Folders => self.read_users(false, true, at),
+            Item::Folders => {
+                self.name_in_folders(files.iter().flat_map(BTreeMap::keys).cloned());
+                self.read_users(false, true, at);
+            }
             Item::Tasks => self.read_tasks(files, at),
             Item::Services => {
                 let mut found = Inventory::default();
@@ -930,11 +1132,45 @@ impl State {
             let scope = user.map_or(UserScope::Machine, |user| user_scope(&user.sid));
             let mut request = self.places.request(place, user, &self.env);
             request.at = at;
+            if place == Place::Shortcuts {
+                request.changed = changed_shortcuts(files.as_ref());
+            }
+            if let Some(at) = at {
+                // One asked again keeps the time of the first notice.
+                let owed = self.owed.entry((place, scope.clone()));
+                let owed = owed.or_insert_with(|| Owed {
+                    at,
+                    names: Vec::new(),
+                    overflows: 0,
+                    covered: 0,
+                });
+                request.at = Some(owed.at);
+                for name in request.changed.drain(..) {
+                    if owed.names.contains(&name) {
+                        continue;
+                    }
+                    if owed.names.len() < MAX_CHANGED {
+                        owed.names.push(name);
+                    } else {
+                        owed.overflows += 1;
+                    }
+                }
+                request.changed.clone_from(&owed.names);
+                if owed.covered < owed.overflows {
+                    request.covers(owed.overflows);
+                }
+            }
             request.checking = self.seen.is_some();
             self.reads.ask((place, scope), request.checking, |waiting| {
                 if let Some(waiting) = waiting {
                     request.at = request.at.max(waiting.at);
                     request.checking |= waiting.checking;
+                    let room = MAX_CHANGED.saturating_sub(request.changed.len());
+                    let more = waiting.changed.into_iter();
+                    let more: Vec<String> = more
+                        .filter(|name| !request.changed.contains(name))
+                        .collect();
+                    request.changed.extend(more.into_iter().take(room));
                 }
                 request
             });
@@ -1002,45 +1238,331 @@ impl State {
             changes.extend(as_present(told));
             self.errors.insert("registry", places(&found.failed));
         }
+        self.hold(changes, at);
         if folders || joined {
-            let mut found = Inventory::default();
-            autostart::read_folders(&self.env, &users, &mut found);
-            self.saw(&found);
-            self.folders.hold_busy(&mut found.entries, &found.busy);
-            self.busy = (!found.busy.is_empty()).then(|| (Instant::now() + BUSY_AGAIN, at));
-            let users_failed = !listed.failed.is_empty();
-            let common = common_startup(&self.env, &mut Inventory::default());
-            let was_read = |location: &str| {
-                users
-                    .iter()
-                    .filter_map(|u| u.startup.as_ref())
-                    .chain(common.as_ref())
-                    .any(|folder| location.eq_ignore_ascii_case(folder))
+            self.ask_folders(FolderRequest {
+                env: self.env.clone(),
+                users,
+                new,
+                joined,
+                at,
+                users_failed: !listed.failed.is_empty(),
+                checking: self.seen.is_some(),
+                turns: folders::Turns::new(),
+                named: Vec::new(),
+                busy: Vec::new(),
+            });
+        }
+    }
+
+    /// Notes files of the startup folders to read whatever the turns.
+    fn name_in_folders(&mut self, names: impl IntoIterator<Item = String>) {
+        let kept = self.names_kept;
+        self.folders_owed |= !add_names(&mut self.folders_named, names, kept);
+    }
+
+    /// Asks for the startup folders to be read: they are opened by a thread of their own,
+    /// for their owners can hold them up. The answer comes as a message.
+    fn ask_folders(&mut self, mut request: FolderRequest) {
+        if std::mem::take(&mut self.folders_again)
+            && let Some(first) = &self.folders_open
+        {
+            request.new.extend(first.new.iter().cloned());
+            request.joined |= first.joined;
+            // A logon has no time, and what it brought must not get one from a later notice.
+            request.at = if first.joined && first.at.is_none() {
+                None
+            } else {
+                first.at.or(request.at)
             };
-            // The folder of a user who is not logged on may have been moved where it cannot
-            // be known.
-            let elsewhere = |entry: &AutostartEntry| {
-                (users_failed && !was_read(&entry.location))
-                    || users.iter().filter(|u| !u.loaded).any(|u| {
-                        u.env
-                            .get("USERPROFILE")
-                            .is_some_and(|profile| under(&entry.location, &profile))
-                            && u.startup
-                                .as_ref()
-                                .is_some_and(|f| !entry.location.eq_ignore_ascii_case(f))
-                    })
+        }
+        self.folders_open = Some(FolderNotice {
+            new: request.new.clone(),
+            joined: request.joined,
+            at: request.at,
+        });
+        let common = common_startup(&request.env, &mut Inventory::default());
+        let theirs = request.users.iter().filter_map(|user| user.startup.clone());
+        self.folder_paths = common.into_iter().chain(theirs).collect();
+        request.named = self.folders_named.clone();
+        request.busy = self.folders_busy.clone();
+        request.turns = self.folder_turns.clone();
+        let urgent = request.checking || !self.folders.read();
+        self.folder_reads.ask(FOLDERS, urgent, |waiting| {
+            if let Some(waiting) = waiting {
+                request.new.extend(waiting.new);
+                request.joined |= waiting.joined;
+                request.at = request.at.max(waiting.at);
+                request.checking |= waiting.checking;
+            }
+            request
+        });
+    }
+
+    fn take_folders(&mut self, number: u64, answer: FoldersRead) {
+        match self.folder_reads.answered(number, awake(), answer.cost) {
+            Answer::Current(_) => {}
+            // Too old to be used: they are read again.
+            Answer::Late(_) => {
+                self.folders_again = true;
+                return self
+                    .debounce
+                    .push(Item::Folders, None, None, Instant::now());
+            }
+            Answer::Unknown => return,
+        }
+        let FoldersRead {
+            request,
+            found,
+            taken,
+            ..
+        } = answer;
+        self.folders_missing = false;
+        self.folders_again = false;
+        if !self.folder_reads.pending(None, self.folder_reads.asked()) {
+            self.folders_open = None;
+        }
+        let read =
+            |asked: &[String], name: &String| asked.contains(name) && !taken.left.contains(name);
+        self.folders_named
+            .retain(|name| !read(&request.named, name));
+        self.folders_busy.retain(|name| !read(&request.busy, name));
+        // Still in use: to the back of the list, so that each gets its try.
+        let busy = found.busy.iter().map(|(_, name)| name.clone());
+        let kept = self.names_kept;
+        self.folders_owed |= !add_names(&mut self.folders_busy, busy, kept);
+        // A round always goes on to its end: an answer only moves on from where it was
+        // asked to start, and one asked before the last move says nothing of the turns.
+        for (location, from) in &request.turns {
+            let failed = found.failed.iter().any(|f| f.source == *location);
+            let there = taken.parts.iter().any(|part| part.location == *location);
+            if !there && !failed && self.folder_turns.get(location) == Some(from) {
+                self.folder_turns.remove(location);
+            }
+        }
+        for part in &taken.parts {
+            if self.folder_turns.get(&part.location) != request.turns.get(&part.location) {
+                continue;
+            }
+            match &part.next {
+                Some(next) => self
+                    .folder_turns
+                    .insert(part.location.clone(), next.clone()),
+                None => self.folder_turns.remove(&part.location),
             };
-            let told = self
-                .folders
-                .update(found.entries, &found.failed, |_| true, elsewhere);
-            changes.extend(as_present(told));
-            let mut errors = places(&found.failed);
-            errors.extend(found.busy.iter().map(|(location, name)| {
+        }
+        let another = self.folders_owed && self.folder_turns.is_empty();
+        self.folders_owed &= !another;
+        let unfinished = another || !self.folder_turns.is_empty() || !taken.left.is_empty();
+        if unfinished {
+            // Not put off by every reading in between.
+            self.folder_due
+                .get_or_insert_with(|| Instant::now() + TURN_EVERY);
+        } else {
+            self.folder_due = None;
+        }
+        if request.checking {
+            self.seen = Some(checking::Seen::default());
+        }
+        self.apply_folders(request, found, &taken.parts);
+        if let Some(seen) = self.seen.take() {
+            self.folders_seen = Some(seen);
+        }
+    }
+
+    fn apply_folders(&mut self, request: FolderRequest, mut found: Inventory, parts: &[Part]) {
+        let FolderRequest {
+            users,
+            new,
+            joined,
+            at,
+            users_failed,
+            checking,
+            named,
+            ..
+        } = request;
+        // What a check finds changed happened before its answer came.
+        let at = if checking && !joined {
+            Some(now_timestamp())
+        } else {
+            at
+        };
+        let baseline = self.baseline;
+        let new_folders: Vec<&String> = users
+            .iter()
+            .filter(|u| new.contains(&u.sid))
+            .filter_map(|u| u.startup.as_ref())
+            .collect();
+        let belongs_to_new = |entry: &AutostartEntry| {
+            new.iter()
+                .any(|sid| under(&entry.location, &format!(r"HKU\{sid}")))
+                || new_folders.iter().any(|f| under(&entry.location, f))
+        };
+        self.saw(&found);
+        self.folders.hold_busy(&mut found.entries, &found.busy);
+        // Of a folder read in part, what was known and is still listed stays, and what was
+        // reached is told as ever.
+        let failed: Vec<SourceError> = found
+            .failed
+            .iter()
+            .filter(|failed| failed.error != NOT_ALL_READ)
+            .cloned()
+            .collect();
+        for part in parts {
+            let first = !self.folders.read() || new_folders.iter().any(|f| part.location == **f);
+            if part.next.is_none() {
+                continue;
+            }
+            if first && !baseline {
+                self.folders_first.insert(part.location.clone());
+            }
+        }
+        let unread: Vec<AutostartEntry> = self
+            .folders
+            .last()
+            .map(|(entry, _)| entry)
+            .filter(|known| {
+                parts.iter().any(|part| {
+                    part.location == known.location
+                        && (part.files.as_ref()).is_none_or(|files| files.contains(&known.name))
+                })
+            })
+            .filter(|known| {
+                let same = |entry: &AutostartEntry| {
+                    entry.location == known.location && entry.name == known.name
+                };
+                !found.entries.iter().any(same)
+            })
+            .cloned()
+            .collect();
+        found.entries.extend(unread);
+        let forgotten = self.make_room(&mut found.entries, parts, &named);
+        if found.busy.is_empty() {
+            self.busy = None;
+        } else {
+            let before = self.busy.take().and_then(|(_, notice)| notice.at);
+            let notice = FolderNotice {
+                new: new.clone(),
+                joined,
+                at: at.or(before),
+            };
+            self.busy = Some((Instant::now() + BUSY_AGAIN, notice));
+        }
+        let common = common_startup(&self.env, &mut Inventory::default());
+        let was_read = |location: &str| {
+            users
+                .iter()
+                .filter_map(|u| u.startup.as_ref())
+                .chain(common.as_ref())
+                .any(|folder| location.eq_ignore_ascii_case(folder))
+        };
+        // The folder of a user who is not logged on may have been moved where it cannot
+        // be known.
+        let elsewhere = |entry: &AutostartEntry| {
+            (users_failed && !was_read(&entry.location))
+                || users.iter().filter(|u| !u.loaded).any(|u| {
+                    u.env
+                        .get("USERPROFILE")
+                        .is_some_and(|profile| under(&entry.location, &profile))
+                        && u.startup
+                            .as_ref()
+                            .is_some_and(|f| !entry.location.eq_ignore_ascii_case(f))
+                })
+        };
+        let told = self
+            .folders
+            .update(found.entries, &failed, |_| true, elsewhere);
+        let changes: Vec<(Change, AutostartEntry)> = told
+            .into_iter()
+            // Forgotten for want of room: still there.
+            .filter(|(change, entry)| {
+                *change != Change::Removed
+                    || !forgotten.contains(&(entry.location.clone(), entry.name.clone()))
+            })
+            .map(|(change, entry)| {
+                let convert = joined && !baseline && change == Change::Added;
+                // In the first round what was notified is new all the same.
+                let later_turn = change == Change::Added
+                    && self.folders_first.contains(&entry.location)
+                    && !named.contains(&entry.name);
+                let present = later_turn || convert && belongs_to_new(&entry);
+                (if present { Change::Present } else { change }, entry)
+            })
+            .map(|(change, entry)| {
+                if change != Change::Added {
+                    return (change, entry);
+                }
+                let digest = digest_of(&entry);
+                if self.folders_forgotten.remove(&digest) {
+                    return (Change::Present, entry);
+                }
+                if self.folders_later.len() < MAX_DIGESTS {
+                    self.folders_later.insert(digest);
+                }
+                (change, entry)
+            })
+            .collect();
+        let mut errors = places(&found.failed);
+        errors.extend(
+            found.busy.iter().map(|(location, name)| {
                 (format!(r"{location}\{name}"), "shortcut in use".to_owned())
-            }));
-            self.errors.insert("startup_folders", errors);
+            }),
+        );
+        errors.extend(
+            forgotten
+                .into_iter()
+                .map(|(location, _)| (location, NOT_ALL_READ.to_owned())),
+        );
+        self.errors.insert("startup_folders", errors);
+        for part in parts.iter().filter(|part| part.next.is_none()) {
+            self.folders_first.remove(&part.location);
         }
         self.hold(changes, at);
+    }
+
+    /// Takes out of `entries`, for each folder read in part that has more than are
+    /// remembered of one, old ones that have not changed and were not named, those of the
+    /// first inventory last. What is new is never among them: it is told. Returns those
+    /// taken out, by location and name.
+    fn make_room(
+        &mut self,
+        entries: &mut Vec<AutostartEntry>,
+        parts: &[Part],
+        named: &[String],
+    ) -> HashSet<(String, String)> {
+        let mut forgotten = HashSet::new();
+        for part in parts {
+            let here = entries.iter().filter(|e| e.location == part.location);
+            let excess = here.count().saturating_sub(self.known_kept);
+            if excess == 0 {
+                continue;
+            }
+            let known: HashMap<&str, &AutostartEntry> = self
+                .folders
+                .last()
+                .map(|(entry, _)| entry)
+                .filter(|entry| entry.location == part.location)
+                .map(|entry| (entry.name.as_str(), entry))
+                .collect();
+            let mut old: Vec<(bool, &AutostartEntry)> = entries
+                .iter()
+                .filter(|entry| {
+                    entry.location == part.location
+                        && !named.contains(&entry.name)
+                        && known.get(entry.name.as_str()) == Some(entry)
+                })
+                .map(|entry| (!self.folders_later.contains(&digest_of(entry)), entry))
+                .collect();
+            old.sort_by_key(|(first, _)| *first);
+            for (_, entry) in old.into_iter().take(excess) {
+                if self.folders_forgotten.len() < MAX_DIGESTS {
+                    self.folders_forgotten.insert(digest_of(entry));
+                }
+                forgotten.insert((entry.location.clone(), entry.name.clone()));
+            }
+        }
+        entries.retain(|e| !forgotten.contains(&(e.location.clone(), e.name.clone())));
+        forgotten
     }
 
     fn read_tasks(&mut self, files: Files, at: Option<Timestamp>) {
@@ -1359,6 +1881,41 @@ fn changed(item: Item, at: Timestamp) -> Message {
     }
 }
 
+/// Stands for a startup entry as it was told.
+fn digest_of(entry: &AutostartEntry) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    entry.location.to_lowercase().hash(&mut hasher);
+    entry.name.to_lowercase().hash(&mut hasher);
+    entry.command.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Adds those of `names` not in `list` while it holds fewer than `kept`, and says whether
+/// there was room for all.
+fn add_names(list: &mut Vec<String>, names: impl IntoIterator<Item = String>, kept: usize) -> bool {
+    let mut room = true;
+    for name in names {
+        if list.contains(&name) {
+            continue;
+        }
+        if list.len() < kept {
+            list.push(name);
+        } else {
+            room = false;
+        }
+    }
+    room
+}
+
+/// The shortcut files among `files`.
+fn changed_shortcuts(files: Option<&BTreeMap<String, bool>>) -> Vec<String> {
+    let names = files.into_iter().flat_map(BTreeMap::keys);
+    names
+        .filter(|name| name.to_ascii_lowercase().ends_with(".lnk"))
+        .cloned()
+        .collect()
+}
+
 /// The place and scope that an event of a place is about.
 fn key_of(kind: &EventKind) -> Option<(Place, UserScope)> {
     Some(match kind {
@@ -1509,6 +2066,8 @@ mod tests {
         let mut known = state(Some(Baseline::default()));
         assert!(!known.has_listed());
         known.places_first = true;
+        assert!(!known.has_listed(), "the startup folders have not answered");
+        answer(&mut known.folders);
         assert!(known.has_listed());
     }
 

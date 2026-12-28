@@ -171,7 +171,7 @@ mod live {
     use std::path::Path;
     use std::ptr;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc;
     use std::thread::{self, JoinHandle};
     use std::time::Instant;
@@ -482,6 +482,14 @@ mod live {
         None
     }
 
+    /// [`arm`], saying meanwhile that the thread may be held up.
+    fn open(opening: &AtomicBool, target: &Target) -> Option<Armed> {
+        opening.store(true, Ordering::Release);
+        let armed = arm(target);
+        opening.store(false, Ordering::Release);
+        armed
+    }
+
     struct Slot<T> {
         tag: T,
         target: Target,
@@ -492,7 +500,7 @@ mod live {
 
     impl<T: Copy> Slot<T> {
         /// Asks again for the next change, then reports the one that was signalled.
-        fn fire(&mut self, notify: &mut impl FnMut(T, Files)) {
+        fn fire(&mut self, opening: &AtomicBool, notify: &mut impl FnMut(T, Files)) {
             let Some(mut armed) = self.armed.take() else {
                 return;
             };
@@ -507,7 +515,7 @@ mod live {
                 return notify(self.tag, files);
             }
             drop(armed);
-            self.armed = arm(&self.target);
+            self.armed = open(opening, &self.target);
             let after = self.armed.as_ref().map(|armed| armed.missing);
             // A parent of a missing target changes for other reasons too.
             if before == 0 || after != Some(before) {
@@ -520,34 +528,54 @@ mod live {
         targets: Vec<(T, Target)>,
         stop: &Signal,
         unwatched: &AtomicUsize,
+        opening: &AtomicBool,
         ready: mpsc::Sender<()>,
         mut notify: impl FnMut(T, Files),
     ) {
-        let mut scan = patience::Scan::default();
         let mut slots: Vec<Slot<T>> = targets
             .into_iter()
-            .map(|(tag, target)| {
-                // Folders that are held up must not add up: those left are tried later.
-                let armed = (!scan.spent())
-                    .then(|| scan.file(|| arm(&target)))
-                    .flatten();
-                let retry = armed.is_none().then(|| Retry::new(Instant::now()));
-                Slot {
-                    tag,
-                    target,
-                    armed,
-                    retry,
-                }
+            .map(|(tag, target)| Slot {
+                tag,
+                target,
+                armed: None,
+                retry: None,
             })
             .collect();
+        // Nobody holds up a key: they are watched before the start returns.
+        for slot in &mut slots {
+            if matches!(slot.target, Target::Key { .. }) {
+                slot.armed = arm(&slot.target);
+            }
+        }
         let mut counted = 0;
-        let mut count = |now: usize| {
+        let mut count = |slots: &[Slot<T>]| {
+            let now = slots.iter().filter(|slot| slot.armed.is_none()).count();
             unwatched.fetch_add(now, Ordering::AcqRel);
             unwatched.fetch_sub(counted, Ordering::AcqRel);
             counted = now;
         };
-        count(slots.iter().filter(|slot| slot.armed.is_none()).count());
+        count(&slots);
         let _ = ready.send(());
+        // Folders that are held up must not add up: those left are tried later.
+        let mut scan = patience::Scan::default();
+        for at in 0..slots.len() {
+            if stop.is_set() {
+                return;
+            }
+            let slot = &mut slots[at];
+            if matches!(slot.target, Target::Folder { .. }) && !scan.spent() {
+                slot.armed = scan.file(|| open(opening, &slot.target));
+                if slot.armed.is_some() {
+                    let tag = slot.tag;
+                    count(&slots);
+                    // What changed before now is found by reading it again.
+                    notify(tag, None);
+                }
+            }
+        }
+        for slot in &mut slots {
+            slot.retry = slot.armed.is_none().then(|| Retry::new(Instant::now()));
+        }
         loop {
             let handles: Vec<HANDLE> = std::iter::once(stop.0)
                 .chain(
@@ -580,11 +608,11 @@ mod live {
                     break;
                 }
                 match &slot.armed {
-                    Some(armed) if armed.event.is_set() => slot.fire(&mut notify),
+                    Some(armed) if armed.event.is_set() => slot.fire(opening, &mut notify),
                     Some(_) => {}
                     None if slot.retry.is_some_and(|r| r.at <= Instant::now()) => {
                         slot.armed = (!scan.spent())
-                            .then(|| scan.file(|| arm(&slot.target)))
+                            .then(|| scan.file(|| open(opening, &slot.target)))
                             .flatten();
                         if slot.armed.is_some() {
                             notify(slot.tag, None);
@@ -600,26 +628,31 @@ mod live {
                     (None, Some(_)) => {}
                 }
             }
-            count(slots.iter().filter(|slot| slot.armed.is_none()).count());
+            count(&slots);
         }
         if !stop.is_set() {
-            count(slots.len());
+            slots.iter_mut().for_each(|slot| slot.armed = None);
+            count(&slots);
         }
     }
 
     /// Threads that wait for changes until dropped.
     pub(crate) struct Watcher {
         stop: Arc<Signal>,
-        threads: Vec<JoinHandle<()>>,
+        /// Each with whether it is opening a target now.
+        threads: Vec<(JoinHandle<()>, Arc<AtomicBool>)>,
         unwatched: Arc<AtomicUsize>,
     }
 
     impl Watcher {
-        /// Returns once every target is watched. `notify` is told the tag of what changed, on a
-        /// watching thread; the target is being watched again by then. It must not block for
-        /// long: dropping the watcher waits for it.
+        /// Returns once every key is watched. Folders, which their owner can hold up, are
+        /// opened afterwards on the watching threads, and each is told as changed once it is
+        /// watched. `notify` is told the tag of what changed, on a watching thread; the target
+        /// is being watched again by then. It must not block for long: dropping the watcher
+        /// waits for it. Each group has threads of its own, so that whoever holds up the
+        /// targets of one does not hold up the others.
         pub(crate) fn start<T: Copy + Send + 'static>(
-            targets: Vec<(T, Target)>,
+            groups: Vec<Vec<(T, Target)>>,
             notify: impl FnMut(T, Files) + Clone + Send + 'static,
         ) -> Result<Self, String> {
             let stop = Signal::new(false).map_err(|err| err.to_string())?;
@@ -629,16 +662,23 @@ mod live {
                 unwatched: Arc::new(AtomicUsize::new(0)),
             };
             let (ready, armed) = mpsc::channel();
-            let mut targets = targets.into_iter().peekable();
-            while targets.peek().is_some() {
-                let share: Vec<(T, Target)> = targets.by_ref().take(PER_THREAD).collect();
+            let mut shares = Vec::new();
+            for group in groups {
+                let mut targets = group.into_iter().peekable();
+                while targets.peek().is_some() {
+                    shares.push(targets.by_ref().take(PER_THREAD).collect::<Vec<_>>());
+                }
+            }
+            for share in shares {
                 let (stop, unwatched) = (Arc::clone(&watcher.stop), Arc::clone(&watcher.unwatched));
+                let opening = Arc::new(AtomicBool::new(false));
+                let theirs = Arc::clone(&opening);
                 let (ready, notify) = (ready.clone(), notify.clone());
                 let thread = thread::Builder::new()
                     .name("tripwarden-watch".to_owned())
-                    .spawn(move || wait(share, &stop, &unwatched, ready, notify))
+                    .spawn(move || wait(share, &stop, &unwatched, &theirs, ready, notify))
                     .map_err(|err| format!("failed to spawn a watching thread: {err}"))?;
-                watcher.threads.push(thread);
+                watcher.threads.push((thread, opening));
             }
             drop(ready);
             for _ in &watcher.threads {
@@ -658,8 +698,11 @@ mod live {
     impl Drop for Watcher {
         fn drop(&mut self) {
             self.stop.set();
-            for thread in self.threads.drain(..) {
-                let _ = thread.join();
+            for (thread, opening) in self.threads.drain(..) {
+                // One held up in an open is left behind: it ends once that does.
+                if !opening.load(Ordering::Acquire) {
+                    let _ = thread.join();
+                }
             }
         }
     }
@@ -802,6 +845,7 @@ pub(crate) mod system_tests {
     use crate::autostart::registry::{run_key, wide};
     use crate::autostart::{Inventory, diff, variables};
     use crate::winpath::oplock::{Oplock, held};
+    use crate::winpath::patience;
 
     const PARENT: &str = r"Software\TripwardenTest";
 
@@ -815,12 +859,36 @@ pub(crate) mod system_tests {
         };
         let lock = Oplock::closed_folder(&folder);
         let unwatched = held(lock, Duration::from_secs(60), || {
-            let watcher = Watcher::start(vec![((), target)], |(), _| {}).expect("start");
+            let watcher = Watcher::start(vec![vec![((), target)]], |(), _| {}).expect("start");
             watcher.unwatched()
         });
         // Left to be tried again.
         assert_eq!(unwatched, 1);
         std::fs::remove_dir(&folder).expect("remove folder");
+    }
+
+    #[test]
+    fn a_held_folder_delays_neither_the_start_nor_the_other_groups() {
+        let [first, second] = [TempDir::new(), TempDir::new()];
+        let lock = Oplock::closed_folder(&first.0);
+        let groups = vec![vec![(1, first.target(""))], vec![(2, second.target(""))]];
+        let (tx, rx) = mpsc::channel();
+        // Less than the time a held folder is waited for: what comes within it did not wait.
+        let soon = patience::PATIENCE;
+        held(lock, Duration::from_secs(60), move || {
+            let began = Instant::now();
+            let watcher = Watcher::start(groups, move |tag, files| {
+                let _ = tx.send((tag, files));
+            })
+            .expect("start");
+            // Told once it is watched: what changed before is to be read then.
+            assert_eq!(rx.recv_timeout(Duration::from_secs(30)), Ok((2, None)));
+            assert!(began.elapsed() < soon);
+            assert_eq!(watcher.unwatched(), 1);
+            let began = Instant::now();
+            drop(watcher);
+            assert!(began.elapsed() < soon);
+        });
     }
 
     fn unique() -> String {
@@ -972,11 +1040,16 @@ pub(crate) mod system_tests {
     }
 
     fn watch(target: Target) -> (Watcher, Receiver<Files>) {
+        let folder = matches!(target, Target::Folder { .. });
         let (tx, rx) = mpsc::channel();
-        let watcher = Watcher::start(vec![((), target)], move |(), files| {
+        let watcher = Watcher::start(vec![vec![((), target)]], move |(), files| {
             let _ = tx.send(files);
         })
         .expect("start watching");
+        if folder {
+            // Told once it is watched.
+            assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(None));
+        }
         assert_eq!(watcher.unwatched(), 0);
         (watcher, rx)
     }

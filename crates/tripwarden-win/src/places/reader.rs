@@ -11,6 +11,7 @@ mod proxy;
 mod shortcuts;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Read};
 use std::panic::{self, AssertUnwindSafe};
 use std::time::{Duration, Instant};
@@ -30,6 +31,27 @@ use crate::autostart::registry::{Key, Value};
 use crate::autostart::{User, Variables};
 use crate::watch::{Root, Target};
 use crate::winpath::{OpenError, canonical, open_local_file, patience};
+
+/// Most shortcuts remembered of one scope, as many as the service keeps.
+const MAX_KNOWN_SHORTCUTS: usize = 1000;
+/// Most forgotten ones of one scope that are still told apart from new ones.
+const MAX_FORGOTTEN: usize = 100_000;
+/// Stands for a shortcut as it was told.
+fn digest(item: &BrowserShortcut) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    item.path.text.to_lowercase().hash(&mut hasher);
+    item.target.text.hash(&mut hasher);
+    item.arguments.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Whether `path` is one of the files `changed` names below a folder.
+fn named(path: &str, changed: &[String]) -> bool {
+    let path = path.to_lowercase();
+    changed
+        .iter()
+        .any(|name| path.ends_with(&format!(r"\{}", name.to_lowercase())))
+}
 
 /// Most users whose places are read: one user cannot add to them.
 pub(crate) const MAX_USERS: usize = 100;
@@ -60,7 +82,14 @@ pub(crate) struct Request {
     folders: Option<shortcuts::UserFolders>,
     /// What was told of the `hosts` file.
     hosts_memory: hosts::Memory,
-    /// Shortcut files that were not reached the last time.
+    /// Where the folders of shortcuts that take more than one reading go on.
+    turns: shortcuts::Turns,
+    /// Shortcut files notified as changed, as the watch of their folder names them.
+    pub(crate) changed: Vec<String>,
+    /// The overflows of the names that this reading makes up for, being made of every
+    /// folder from its start; 0 for none.
+    pub(crate) round: u64,
+    /// Shortcuts already known, looked at again while their folder is read in turns.
     first: Vec<String>,
     /// The shortcuts already told, by lowercase path.
     told: HashSet<String>,
@@ -83,7 +112,13 @@ pub(crate) struct Reading {
     /// What could not be read, and why.
     errors: BTreeMap<String, String>,
     folders: Option<shortcuts::UserFolders>,
-    skipped: Vec<String>,
+    /// Where the folders of shortcuts go on.
+    /// The files asked for by name that were read.
+    pub(crate) changed: Vec<String>,
+    pub(crate) round: u64,
+    /// Known shortcuts that are not there any more.
+    missing: Vec<String>,
+    turns: shortcuts::Turns,
     /// Whether an organisation manages this PC, when it was asked.
     managed: Option<Option<bool>>,
     /// The user logged off while their settings were being read: what was found says nothing.
@@ -118,7 +153,13 @@ pub(crate) struct Places {
     shortcuts: Known<BrowserShortcut>,
     /// The folders each user had at their last reading.
     folders: BTreeMap<String, shortcuts::UserFolders>,
-    skipped: HashMap<(Place, UserScope), Vec<String>>,
+    turns: HashMap<(Place, UserScope), shortcuts::Turns>,
+    /// What was told of the shortcuts forgotten for want of room, as digests.
+    forgotten: HashMap<UserScope, HashSet<u64>>,
+    /// Those told as new after the first inventory, which are forgotten before those of it.
+    later: HashMap<UserScope, HashSet<u64>>,
+    /// The folders, by scope, whose first turns are not over: what they give was there.
+    first_turns: HashMap<UserScope, HashSet<String>>,
     /// The scopes of which the last reading was whole.
     whole: HashSet<(Place, UserScope)>,
     /// The scopes that have been read whole once: all they had has been told.
@@ -390,11 +431,23 @@ fn fill(request: &Request, reading: &mut Reading, deadline: Instant) {
             }
             reading.found = Items::Shortcuts(read.found);
             reading.unread = read.unread;
-            reading.skipped = read.skipped;
+            reading.turns = read.turns;
+            reading.changed = read.changed;
+            reading.missing = read.missing;
             reading.folders = read.folders;
         }
     }
     reading.errors.extend(failures.errors);
+}
+
+impl Request {
+    /// Notes that this reading makes up for `overflows` of the names, if no round is under
+    /// way: one that is goes on to its end.
+    pub(crate) fn covers(&mut self, overflows: u64) {
+        if self.turns.is_empty() {
+            self.round = overflows;
+        }
+    }
 }
 
 impl Reading {
@@ -432,7 +485,10 @@ impl Reading {
             unread: Vec::new(),
             errors: BTreeMap::new(),
             folders: None,
-            skipped: Vec::new(),
+            changed: Vec::new(),
+            round: request.round,
+            missing: Vec::new(),
+            turns: shortcuts::Turns::new(),
             managed: None,
             gone: false,
             cost: Duration::ZERO,
@@ -452,11 +508,23 @@ impl Places {
             env: env.clone(),
             at: None,
             checking: false,
+            changed: Vec::new(),
+            round: 0,
             folders: self.folders.get(sid_of(&scope)).cloned(),
-            first: self
-                .skipped
+            turns: self
+                .turns
                 .get(&(place, scope.clone()))
                 .cloned()
+                .unwrap_or_default(),
+            first: self
+                .turns
+                .get(&(place, scope.clone()))
+                .filter(|turns| !turns.is_empty())
+                .map(|_| {
+                    let of_scope = self.shortcuts.items().iter();
+                    let of_scope = of_scope.filter(|item| item.scope == scope);
+                    of_scope.map(|item| item.path.text.clone()).collect()
+                })
                 .unwrap_or_default(),
             hosts_memory: match place {
                 Place::Hosts => self.hosts.memory().clone(),
@@ -488,7 +556,9 @@ impl Places {
             unread,
             errors,
             folders,
-            skipped,
+            changed,
+            missing,
+            turns,
             managed,
             gone,
             ..
@@ -568,9 +638,28 @@ impl Places {
                         .iter()
                         .any(|place| crate::changes::under(path, place))
                 };
-                let told = self
-                    .shortcuts
-                    .update(found, scopes, |item| frozen || under(&item.path.text));
+                let read: HashSet<String> =
+                    found.iter().map(|item| item.path.text.clone()).collect();
+                let told = self.shortcuts.update(found, scopes, |item| {
+                    frozen && !missing.contains(&item.path.text) || under(&item.path.text)
+                });
+                let back = self.back_again(&scope, &told);
+                let mut was_there = self.was_there(&scope, &turns, &told);
+                // What was just notified is new, whatever the turns have not reached yet.
+                was_there.retain(|item| !named(&item.path.text, &changed));
+                was_there.extend(back);
+                let added: HashSet<&BrowserShortcut> = told
+                    .iter()
+                    .filter(|(change, item)| *change == Change::Added && !was_there.contains(item))
+                    .map(|(_, item)| item)
+                    .collect();
+                self.forget_oldest_shortcuts(&scope, &read, &changed, &added);
+                let later = self.later.entry(scope.clone()).or_default();
+                for item in added {
+                    if later.len() < MAX_FORGOTTEN {
+                        later.insert(digest(item));
+                    }
+                }
                 let appeared = |item: &BrowserShortcut| {
                     known_before
                         .as_ref()
@@ -579,12 +668,15 @@ impl Places {
                 told.into_iter()
                     .map(|(change, item)| match change {
                         Change::Present if appeared(&item) => shortcut_event(Change::Added, item),
+                        Change::Added if was_there.contains(&item) => {
+                            shortcut_event(Change::Present, item)
+                        }
                         change => shortcut_event(change, item),
                     })
                     .collect()
             }
         };
-        self.skipped.insert((place, scope.clone()), skipped);
+        self.turns.insert((place, scope.clone()), turns);
         let of_place = self.errors.entry(place).or_default();
         if errors.is_empty() {
             of_place.remove(sid_of(&scope));
@@ -596,6 +688,8 @@ impl Places {
         } else {
             self.whole.remove(&(place, scope.clone()));
         }
+        // A scope whose folders never fit one reading is never whole: it gets no mark, and
+        // what is gone from it is not told.
         let listed = whole && self.listed.insert((place, scope.clone()));
         Applied {
             place,
@@ -603,6 +697,101 @@ impl Places {
             events,
             listed,
         }
+    }
+
+    /// The shortcuts of `told` found new only because this is the first time their turn has
+    /// come; then notes which folders have had all their turns.
+    fn was_there(
+        &mut self,
+        scope: &UserScope,
+        turns: &shortcuts::Turns,
+        told: &[(Change, BrowserShortcut)],
+    ) -> HashSet<BrowserShortcut> {
+        if !self.turns.contains_key(&(Place::Shortcuts, scope.clone())) {
+            let folders = turns.keys().cloned().collect();
+            self.first_turns.insert(scope.clone(), folders);
+            return HashSet::new();
+        }
+        let Some(folders) = self.first_turns.get_mut(scope) else {
+            return HashSet::new();
+        };
+        // One that changed, which is told as removed and added, is a change.
+        let gone = told.iter().filter(|(change, _)| *change == Change::Removed);
+        let gone: HashSet<&str> = gone.map(|(_, item)| item.path.text.as_str()).collect();
+        let was_there = told
+            .iter()
+            .filter(|(change, item)| {
+                *change == Change::Added
+                    && !gone.contains(item.path.text.as_str())
+                    && folders
+                        .iter()
+                        .any(|folder| crate::changes::under(&item.path.text, folder))
+            })
+            .map(|(_, item)| item.clone())
+            .collect();
+        folders.retain(|folder| turns.contains_key(folder));
+        was_there
+    }
+
+    /// Turns bring one part of a folder after another: past what the service keeps of a
+    /// scope, old shortcuts are forgotten, never a notified one. Those learnt after the
+    /// first inventory go first, and of each kind those not just read; what this reading
+    /// found new goes last.
+    fn forget_oldest_shortcuts(
+        &mut self,
+        scope: &UserScope,
+        read: &HashSet<String>,
+        changed: &[String],
+        added: &HashSet<&BrowserShortcut>,
+    ) {
+        let later = self.later.get(scope);
+        let items = self.shortcuts.items().iter();
+        let of_scope: Vec<&BrowserShortcut> = items.filter(|item| item.scope == *scope).collect();
+        let excess = of_scope.len().saturating_sub(MAX_KNOWN_SHORTCUTS);
+        if excess == 0 {
+            return;
+        }
+        let mut old: Vec<&BrowserShortcut> = of_scope
+            .into_iter()
+            .filter(|item| !named(&item.path.text, changed))
+            .collect();
+        old.sort_by_cached_key(|item| {
+            (
+                added.contains(item),
+                !later.is_some_and(|later| later.contains(&digest(item))),
+                read.contains(&item.path.text),
+            )
+        });
+        let gone: HashSet<BrowserShortcut> = old.into_iter().take(excess).cloned().collect();
+        let forgotten = self.forgotten.entry(scope.clone()).or_default();
+        for item in &gone {
+            if forgotten.len() < MAX_FORGOTTEN {
+                forgotten.insert(digest(item));
+            }
+        }
+        self.shortcuts.forget(|item| gone.contains(item));
+    }
+
+    /// The shortcuts of `told` that were forgotten and are there as they were: not news.
+    fn back_again(
+        &mut self,
+        scope: &UserScope,
+        told: &[(Change, BrowserShortcut)],
+    ) -> Vec<BrowserShortcut> {
+        let Some(forgotten) = self.forgotten.get_mut(scope) else {
+            return Vec::new();
+        };
+        told.iter()
+            .filter(|(change, item)| *change == Change::Added && forgotten.remove(&digest(item)))
+            .map(|(_, item)| item.clone())
+            .collect()
+    }
+
+    /// The scopes with folders of shortcuts that have turns left.
+    pub(crate) fn unfinished(&self) -> Vec<UserScope> {
+        let turns = self.turns.iter();
+        let unfinished = turns.filter(|(_, turns)| !turns.is_empty());
+        unfinished.map(|((_, scope), _)| scope.clone()).collect()
     }
 
     /// A reading that was given up has come after all: nothing is stuck any more.
@@ -644,7 +833,10 @@ impl Places {
         events.extend(shortcuts.map(|(change, item)| shortcut_event(change, item)));
         self.folders
             .retain(|sid, _| sid.is_empty() || there(&user_scope(sid)));
-        self.skipped.retain(|(_, scope), _| there(scope));
+        self.turns.retain(|(_, scope), _| there(scope));
+        self.first_turns.retain(|scope, _| there(scope));
+        self.forgotten.retain(|scope, _| there(scope));
+        self.later.retain(|scope, _| there(scope));
         self.listed.retain(|(_, scope)| there(scope));
         self.whole.retain(|(_, scope)| there(scope));
         for errors in self.errors.values_mut() {
@@ -810,6 +1002,16 @@ fn shortcut_event(change: Change, shortcut: BrowserShortcut) -> EventKind {
 /// Only for the tests of the monitor.
 #[cfg(test)]
 impl Places {
+    pub(crate) fn read_in_turns(&mut self, more: bool) {
+        let mut read = tests::reading(Place::Shortcuts, Items::Shortcuts(Vec::new()));
+        read.frozen = more;
+        if more {
+            let folder = r"C:\Users\user\Desktop".to_owned();
+            read.turns.insert(folder, vec!["next.lnk".to_owned()]);
+        }
+        self.apply(read);
+    }
+
     pub(crate) fn read_shortcuts(&mut self, found: Vec<BrowserShortcut>) {
         self.apply(tests::reading(Place::Shortcuts, Items::Shortcuts(found)));
     }
@@ -858,7 +1060,10 @@ mod tests {
             unread: Vec::new(),
             errors: BTreeMap::new(),
             folders: None,
-            skipped: Vec::new(),
+            changed: Vec::new(),
+            round: 0,
+            missing: Vec::new(),
+            turns: shortcuts::Turns::new(),
             managed: None,
             gone: false,
             cost: Duration::ZERO,
@@ -908,6 +1113,137 @@ mod tests {
         // Asked while the first one was under way, when nobody listened any more.
         assert!(with(None).is_empty());
         assert_eq!(places.proxies.items(), [served(Some(r"C:\a.exe"))]);
+    }
+
+    fn numbered(number: usize) -> BrowserShortcut {
+        BrowserShortcut {
+            path: WinPath::new(format!(r"C:\Users\user\Desktop\{number}.lnk")),
+            target: WinPath::new(r"C:\chrome.exe"),
+            arguments: String::new(),
+            scope: UserScope::Machine,
+        }
+    }
+
+    fn in_turns(found: Vec<BrowserShortcut>, more: bool) -> Reading {
+        let mut read = reading(Place::Shortcuts, Items::Shortcuts(found));
+        read.frozen = more;
+        if more {
+            let folder = r"C:\Users\user\Desktop".to_owned();
+            read.turns.insert(folder, vec!["next.lnk".to_owned()]);
+        }
+        read
+    }
+
+    fn changes(events: Vec<EventKind>) -> Vec<Change> {
+        events
+            .into_iter()
+            .filter_map(|kind| match kind {
+                EventKind::Shortcut { change, .. } => Some(change),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn what_the_first_turns_find_was_there_and_what_later_ones_find_is_new() {
+        let mut places = Places::default();
+        let mut with = |found, more| changes(places.apply(in_turns(found, more)).events);
+        assert_eq!(with(vec![numbered(0)], true), [Change::Present]);
+        assert_eq!(with(vec![numbered(1)], true), [Change::Present]);
+        // The turns are over.
+        let mut last = in_turns(vec![numbered(2)], false);
+        last.frozen = true;
+        assert_eq!(changes(places.apply(last).events), [Change::Present]);
+        let mut with = |found, more| changes(places.apply(in_turns(found, more)).events);
+        let found = vec![numbered(2), numbered(3)];
+        assert_eq!(with(found, true), [Change::Added]);
+    }
+
+    #[test]
+    fn a_known_shortcut_that_is_gone_is_removed_while_turns_are_left() {
+        let mut places = Places::default();
+        places.apply(in_turns(vec![numbered(0), numbered(1)], true));
+        let mut read = in_turns(Vec::new(), true);
+        read.missing = vec![numbered(0).path.text];
+        assert_eq!(changes(places.apply(read).events), [Change::Removed]);
+    }
+
+    #[test]
+    fn one_forgotten_as_soon_as_it_is_back_stays_told() {
+        let mut places = Places::default();
+        let all: Vec<BrowserShortcut> = (0..3 * MAX_KNOWN_SHORTCUTS).map(numbered).collect();
+        places.apply(in_turns(all.clone(), true));
+        places.first_turns.clear();
+        // Back, and forgotten again by the same reading.
+        places.apply(in_turns(all, true));
+        let events = places.apply(in_turns(vec![numbered(0)], true)).events;
+        assert_eq!(changes(events), [Change::Present]);
+    }
+
+    #[test]
+    fn what_was_learnt_later_is_forgotten_before_the_first_inventory() {
+        let mut places = Places::default();
+        let first: Vec<BrowserShortcut> = (0..MAX_KNOWN_SHORTCUTS).map(numbered).collect();
+        places.apply(in_turns(first.clone(), true));
+        places.first_turns.clear();
+        for number in [2000, 2001] {
+            let events = places.apply(in_turns(vec![numbered(number)], true)).events;
+            assert_eq!(changes(events), [Change::Added]);
+        }
+        let known = places.shortcuts.items();
+        assert!(known.contains(&numbered(2001)) && !known.contains(&numbered(2000)));
+        let of_first = first.iter().filter(|item| known.contains(item)).count();
+        assert_eq!(of_first, MAX_KNOWN_SHORTCUTS - 1);
+    }
+
+    #[test]
+    fn a_shortcut_forgotten_for_want_of_room_is_not_new_again() {
+        let mut places = Places::default();
+        places.apply(in_turns(vec![numbered(5000)], true));
+        for turn in 0..8 {
+            let found = (0..200).map(|n| numbered(turn * 200 + n)).collect();
+            places.apply(in_turns(found, true));
+        }
+        places.first_turns.clear();
+        assert!(!places.shortcuts.items().contains(&numbered(5000)));
+        let events = places.apply(in_turns(vec![numbered(5000)], true)).events;
+        assert_eq!(changes(events), [Change::Present]);
+    }
+
+    #[test]
+    fn names_past_the_room_do_not_start_a_round_over() {
+        let mut places = Places::default();
+        places.apply(in_turns(vec![numbered(0)], true));
+        let env = Variables::default();
+        let mut request = places.request(Place::Shortcuts, None, &env);
+        request.covers(1);
+        assert!(!request.turns.is_empty());
+        assert_eq!(request.round, 0);
+        places.apply(in_turns(Vec::new(), false));
+        let mut request = places.request(Place::Shortcuts, None, &env);
+        request.covers(1);
+        assert_eq!(request.round, 1);
+    }
+
+    #[test]
+    fn a_notified_shortcut_is_new_even_in_the_first_turns() {
+        let mut places = Places::default();
+        places.apply(in_turns(vec![numbered(0)], true));
+        let mut read = in_turns(vec![numbered(1)], true);
+        read.changed = vec!["1.lnk".to_owned()];
+        assert_eq!(changes(places.apply(read).events), [Change::Added]);
+    }
+
+    #[test]
+    fn turns_do_not_make_what_is_known_grow_without_end() {
+        let mut places = Places::default();
+        for turn in 0..8 {
+            let found = (0..200).map(|n| numbered(turn * 200 + n)).collect();
+            places.apply(in_turns(found, true));
+        }
+        let known = places.shortcuts.items();
+        assert_eq!(known.len(), MAX_KNOWN_SHORTCUTS);
+        assert_eq!(known.last(), Some(&numbered(1599)));
     }
 
     #[test]

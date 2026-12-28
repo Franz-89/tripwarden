@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::sync::mpsc::TrySendError;
 
 use tripwarden_core::{
-    BrowserExtension, BrowserShortcut, Change, Event, EventKind, ExclusionKind, HostsEntry,
-    ProxySetting, UserScope,
+    AutostartKind, BrowserExtension, BrowserShortcut, Change, Event, EventKind, ExclusionKind,
+    HostsEntry, ProxySetting, UserScope,
 };
 
 use super::{EVERY_SOURCE, Item, State, Who};
@@ -31,6 +31,8 @@ pub(super) struct Checking {
     /// The sources still to be read.
     sources: VecDeque<Item>,
     /// The place whose readings have been asked for and have not all come.
+    /// A source that also waits for the startup folders, with what it could not read.
+    folders: Option<(Item, Seen, u64)>,
     awaiting: Option<(Place, u64)>,
     found: Listed,
     /// The files to read, each once, by lowercase path.
@@ -52,6 +54,13 @@ pub(super) struct Seen {
     pub(super) failed: Vec<String>,
 }
 
+impl Seen {
+    fn add(&mut self, other: Seen) {
+        self.busy.extend(other.busy);
+        self.failed.extend(other.failed);
+    }
+}
+
 impl State {
     /// Notes what could not be read, when a check reads.
     pub(super) fn saw(&mut self, found: &Inventory) {
@@ -64,9 +73,11 @@ impl State {
 
     /// Whether the check has work for the next turn.
     pub(super) fn check_is_reading(&self) -> bool {
-        self.checking
-            .as_ref()
-            .is_some_and(|checking| !checking.sources.is_empty() && checking.awaiting.is_none())
+        self.checking.as_ref().is_some_and(|checking| {
+            !checking.sources.is_empty()
+                && checking.awaiting.is_none()
+                && checking.folders.is_none()
+        })
     }
 
     /// Does the next part of a check: one source at a time, so that changes are followed
@@ -78,6 +89,7 @@ impl State {
                 run,
                 sources: EVERY_SOURCE.into(),
                 awaiting: None,
+                folders: None,
                 found: Listed::default(),
                 files: BTreeMap::new(),
                 failed: BTreeSet::new(),
@@ -93,6 +105,18 @@ impl State {
         if first_listing_over {
             if checking.job.is_some() {
                 // Taken below.
+            } else if let Some((source, mut seen, round)) = checking.folders.take() {
+                if self.folder_reads.pending(None, round) {
+                    checking.folders = Some((source, seen, round));
+                } else {
+                    if let Some(folders) = self.folders_seen.take() {
+                        seen.add(folders);
+                    }
+                    if self.folders_missing {
+                        seen.failed.extend(self.folder_paths.iter().cloned());
+                    }
+                    self.tell_source(source, seen, &mut checking);
+                }
             } else if let Some((place, round)) = checking.awaiting {
                 if !self.reads.pending(Some(place), round) {
                     checking.awaiting = None;
@@ -134,6 +158,7 @@ impl State {
             self.debounce.forget(item);
         }
         self.seen = Some(Seen::default());
+        self.folders_seen = None;
         // The answers of a place come later: all of it is told then.
         if let Item::Place(place, _) = source {
             self.read(source, None, Some(now_timestamp()));
@@ -154,6 +179,12 @@ impl State {
         let Some(seen) = self.seen.take() else {
             return;
         };
+        // The answer of the startup folders comes later: all is told then.
+        let round = self.folder_reads.asked();
+        if self.folder_reads.pending(None, round) {
+            checking.folders = Some((source, seen, round));
+            return;
+        }
         self.tell_source(source, seen, checking);
     }
 
@@ -191,6 +222,9 @@ impl State {
                 checking.failed.insert(entry.location.clone());
             }
         }
+        // What was not read is not examined, however well it was known.
+        let missing = self.folders_missing;
+        entries.retain(|entry| !(missing && entry.kind == AutostartKind::StartupFolder));
         for entry in entries {
             match &entry.target {
                 Some(target) if !target.lossy => {
@@ -406,11 +440,18 @@ mod tests {
         UserScope, WinPath,
     };
 
-    use super::super::{INBOX_CAPACITY, Message, RELEASED_AT_ONCE, Setup};
+    use super::super::{
+        FOLDERS, FolderRequest, INBOX_CAPACITY, Message, RELEASED_AT_ONCE, Setup, TURN_EVERY,
+    };
     use super::*;
     use crate::autostart::SourceError;
+    use crate::autostart::folders::NOT_ALL_READ;
+    use crate::autostart::folders::{Part, Taken, read_turns};
+    use crate::autostart::{User, Variables};
     use crate::collector::Outbox;
-    use crate::places::{Applied, GIVE_UP, awake};
+    use crate::monitor::FoldersRead;
+    use crate::places::read;
+    use crate::places::{Applied, GIVE_UP, Worker, awake};
     use crate::process_table::ProcessTable;
 
     fn state() -> (State, Receiver<Event>) {
@@ -431,6 +472,7 @@ mod tests {
             run: Arc::default(),
             sources: VecDeque::new(),
             awaiting: None,
+            folders: None,
             found: Listed::default(),
             files: BTreeMap::new(),
             failed: BTreeSet::new(),
@@ -614,6 +656,438 @@ mod tests {
                 (Change::Present, old.path.text)
             ]
         );
+    }
+
+    /// Only reads the system.
+    #[test]
+    fn folders_of_shortcuts_with_turns_left_are_read_again_without_waiting_for_a_check() {
+        let (mut state, _received) = state();
+        let start = Instant::now();
+        let pending = |state: &State| {
+            state
+                .reads
+                .pending(Some(Place::Shortcuts), state.reads.asked())
+        };
+        state.places.read_in_turns(true);
+        state.periodic(start + TURN_EVERY);
+        assert!(pending(&state));
+        state.reads = Worker::new(GIVE_UP, |_, _| {});
+        // A round that is over is followed at the usual pace.
+        state.places.read_in_turns(false);
+        state.periodic(start + 2 * TURN_EVERY);
+        assert!(!pending(&state));
+    }
+
+    /// Only reads the system.
+    #[test]
+    fn a_check_waits_for_the_startup_folders() {
+        let (events, _received) = mpsc::sync_channel(100_000);
+        let (sender, inbox) = mpsc::sync_channel(INBOX_CAPACITY);
+        let setup = Setup {
+            outbox: Arc::new(Outbox::new(events)),
+            facts: Arc::default(),
+            table: Arc::new(Mutex::new(ProcessTable::default())),
+            previous: None,
+            shared: Arc::default(),
+        };
+        let mut state = State::new(setup, sender);
+        let mut checking = checking();
+        checking.sources = VecDeque::from([Item::Folders]);
+        state.checking = Some(checking);
+        state.check_step(true);
+        let left = state.checking.as_ref().expect("still under way");
+        assert!(left.folders.is_some());
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !state.folders.read() {
+            assert!(Instant::now() < deadline, "no answer");
+            state.read_next(awake());
+            if let Ok(message) = inbox.recv_timeout(Duration::from_millis(50)) {
+                state.take(message);
+            }
+        }
+        state.check_step(true);
+        let left = state.checking.as_ref().expect("still under way");
+        assert!(left.folders.is_none());
+    }
+
+    fn folder_request(joined: bool, new: &[&str]) -> FolderRequest {
+        FolderRequest {
+            env: crate::autostart::variables(),
+            users: Vec::new(),
+            new: new.iter().map(|sid| (*sid).to_owned()).collect(),
+            joined,
+            at: None,
+            users_failed: false,
+            checking: false,
+            turns: Default::default(),
+            named: Vec::new(),
+            busy: Vec::new(),
+        }
+    }
+
+    /// Readings that are sent and given up at once.
+    fn give_up(state: &mut State) {
+        let now = awake();
+        state.read_next(now);
+        state.read_next(now + Duration::from_millis(1));
+    }
+
+    #[test]
+    fn startup_folders_that_are_not_read_fail_the_check_and_hold_back_the_listing() {
+        let (mut state, _received) = state();
+        state.baseline = true;
+        state.places_first = true;
+        state.folder_reads = Worker::new(Duration::ZERO, |_, _| {});
+        let mut checking = checking();
+        checking.sources = VecDeque::from([Item::Folders]);
+        state.checking = Some(checking);
+        state.check_step(true);
+        give_up(&mut state);
+        state.check_step(true);
+        let failed = &state.checking.as_ref().expect("still under way").failed;
+        assert!(!failed.is_empty());
+        assert!(!state.has_listed());
+    }
+
+    #[test]
+    fn startup_folders_asked_again_keep_what_the_first_notice_said() {
+        let (mut state, _received) = state();
+        state.folder_reads = Worker::new(Duration::ZERO, |_, _| {});
+        state.ask_folders(folder_request(true, &["S-1"]));
+        give_up(&mut state);
+        state.ask_folders(folder_request(false, &[]));
+        let mut asked = None;
+        state.folder_reads.ask(FOLDERS, false, |waiting| {
+            let waiting = waiting.expect("waits");
+            asked = Some((waiting.joined, waiting.new.clone()));
+            waiting
+        });
+        assert_eq!(asked, Some((true, vec!["S-1".to_owned()])));
+    }
+
+    #[test]
+    fn a_place_asked_again_keeps_the_time_of_the_first_notice() {
+        let (mut state, _received) = state();
+        state.reads = Worker::new(GIVE_UP, |_, _| {});
+        let first = Timestamp(123);
+        state.read(Item::Place(Place::Hosts, Who::All), None, Some(first));
+        state.read_next(awake());
+        state.ask_again(Place::Hosts, &UserScope::Machine);
+        let mut asked = None;
+        state
+            .reads
+            .ask((Place::Hosts, UserScope::Machine), false, |waiting| {
+                let waiting = waiting.expect("waits");
+                asked = waiting.at;
+                waiting
+            });
+        assert_eq!(asked, Some(first));
+    }
+
+    #[test]
+    fn what_a_startup_folder_read_in_part_had_is_not_removed() {
+        let (mut state, _received) = state();
+        let known = [entry(r"C:\s", "a.lnk", None), entry(r"C:\s", "b.lnk", None)];
+        state
+            .folders
+            .update(known.to_vec(), &[], |_| true, |_| false);
+        let mut found = Inventory::default();
+        found.entries = vec![entry(r"C:\s", "c.lnk", None)];
+        found.failed.push(SourceError {
+            source: r"C:\s".to_owned(),
+            error: NOT_ALL_READ.to_owned(),
+        });
+        let parts = [Part {
+            location: r"C:\s".to_owned(),
+            files: Some(["a.lnk", "c.lnk"].map(str::to_owned).into()),
+            next: Some("d".to_owned()),
+        }];
+        state.apply_folders(folder_request(false, &[]), found, &parts);
+        let changes: Vec<Change> = state
+            .held
+            .iter()
+            .filter_map(|held| match &held.kind {
+                EventKind::Autostart { change, .. } => Some(*change),
+                _ => None,
+            })
+            .collect();
+        // The one that is not listed any more is gone.
+        assert_eq!(changes, [Change::Removed, Change::Added]);
+    }
+
+    #[test]
+    fn a_busy_startup_file_does_not_date_later_notices() {
+        let (mut state, _received) = state();
+        state.folder_reads = Worker::new(GIVE_UP, |_, _| {});
+        let mut request = folder_request(true, &["S-1"]);
+        request.at = Some(Timestamp(1));
+        state.ask_folders(request);
+        state.read_next(awake());
+        let mut found = Inventory::default();
+        found.busy = vec![(r"C:\s".to_owned(), "a.lnk".to_owned())];
+        let answer = FoldersRead {
+            request: folder_request(false, &[]),
+            found,
+            taken: Default::default(),
+            cost: Duration::ZERO,
+        };
+        state.take_folders(state.folder_reads.asked(), answer);
+        assert_eq!(state.folders_busy, ["a.lnk"]);
+        let mut later = folder_request(false, &[]);
+        later.at = Some(Timestamp(2));
+        state.ask_folders(later);
+        let mut asked = None;
+        state.folder_reads.ask(FOLDERS, false, |waiting| {
+            let waiting = waiting.expect("waits");
+            asked = Some((waiting.joined, waiting.at));
+            waiting
+        });
+        assert_eq!(asked, Some((false, Some(Timestamp(2)))));
+    }
+
+    #[test]
+    fn startup_folders_with_turns_left_go_on_and_tell_what_was_there_as_present() {
+        let (mut state, _received) = state();
+        state.folder_reads = Worker::new(GIVE_UP, |_, _| {});
+        let part = |next: Option<&str>| Part {
+            location: r"C:\s".to_owned(),
+            files: None,
+            next: next.map(str::to_owned),
+        };
+        state.ask_folders(folder_request(false, &[]));
+        state.read_next(awake());
+        let answer = FoldersRead {
+            request: folder_request(false, &[]),
+            found: Inventory::default(),
+            taken: Taken {
+                parts: vec![part(Some("m"))],
+                ..Taken::default()
+            },
+            cost: Duration::ZERO,
+        };
+        state.take_folders(state.folder_reads.asked(), answer);
+        assert_eq!(state.folder_turns.len(), 1);
+        let due = state.folder_due.expect("another turn");
+        assert!(due >= Instant::now() + Duration::from_secs(29));
+        state.periodic(due);
+        assert!(state.folder_due.is_none());
+
+        // In the first round, only what was notified is new.
+        let mut found = Inventory::default();
+        found.entries = vec![
+            entry(r"C:\s", "old.lnk", None),
+            entry(r"C:\s", "new.lnk", None),
+        ];
+        state.held.clear();
+        let mut request = folder_request(false, &[]);
+        request.named = vec!["new.lnk".to_owned()];
+        state.apply_folders(request, found, &[part(None)]);
+        let changes: Vec<Change> = state
+            .held
+            .iter()
+            .filter_map(|held| match &held.kind {
+                EventKind::Autostart { change, .. } => Some(*change),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(changes, [Change::Present, Change::Added]);
+    }
+
+    /// One turn of `folder`, as the thread of the startup folders reads it, taken back into
+    /// `state`. Also reads the common startup folder, which only reads the system.
+    fn folder_turn(state: &mut State, folder: &str, most: usize) -> Vec<String> {
+        let mut request = folder_request(false, &[]);
+        request.users = vec![User {
+            sid: "S-1".to_owned(),
+            loaded: true,
+            env: Variables::default(),
+            startup: Some(folder.to_owned()),
+        }];
+        // A thread of its own each time, which owes no rest to the one before.
+        state.folder_reads = Worker::new(GIVE_UP, |_, _| {});
+        state.ask_folders(folder_request(false, &[]));
+        // What the monitor asks for.
+        state.folder_reads.ask(FOLDERS, true, |waiting| {
+            let waiting = waiting.expect("asked");
+            request.turns = waiting.turns.clone();
+            request.named = waiting.named.clone();
+            request.busy = waiting.busy.clone();
+            waiting
+        });
+        state.read_next(awake());
+        let mut found = Inventory::default();
+        let (turns, named, busy) = (&request.turns, &request.named, &request.busy);
+        let taken = read_turns(
+            &request.env,
+            &request.users,
+            turns,
+            named,
+            busy,
+            most,
+            &mut found,
+        );
+        let names = found
+            .entries
+            .iter()
+            .filter(|entry| entry.location == folder)
+            .map(|entry| entry.name.clone())
+            .collect();
+        let answer = FoldersRead {
+            request,
+            found,
+            taken,
+            cost: Duration::ZERO,
+        };
+        // The first reading this thread was sent.
+        state.take_folders(1, answer);
+        names
+    }
+
+    #[test]
+    fn a_new_startup_entry_is_told_within_two_rounds_whatever_happens() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let temp = crate::file_facts::long_path(std::env::temp_dir().display().to_string());
+        let folder = format!(r"{temp}\tripwarden-bound-{}", std::process::id());
+        std::fs::create_dir_all(&folder).expect("create folder");
+        let write = |name: &str| {
+            std::fs::write(format!(r"{folder}\{name}"), b"").expect("write");
+        };
+        let (decoys, most) = (12, 3);
+        write("a.lnk");
+        (0..decoys).for_each(|n| write(&format!("m{n:02}.txt")));
+        // Held: no one else may open it.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(format!(r"{folder}\a.lnk"))
+            .expect("hold");
+        let (mut state, _received) = state();
+        state.names_kept = 2;
+        folder_turn(&mut state, &folder, most);
+        folder_turn(&mut state, &folder, most);
+        // Behind where the round is, and never told by its name.
+        write("m03a.txt");
+        let bound = 2 * (decoys + 2usize).div_ceil(most);
+        let told = (1..=bound + 1).find(|_| {
+            state.name_in_folders((0..5).map(|n| format!("churn{n}")));
+            folder_turn(&mut state, &folder, most)
+                .iter()
+                .any(|name| name == "m03a.txt")
+        });
+        drop(held);
+        std::fs::remove_dir_all(&folder).expect("remove folder");
+        assert!(told.is_some_and(|turns| turns <= bound), "{told:?}");
+    }
+
+    #[test]
+    fn a_full_startup_folder_tells_what_is_new_and_forgets_an_old_one() {
+        let (mut state, _received) = state();
+        state.known_kept = 2;
+        let file = |name: &str| entry(r"C:\s", name, None);
+        let known = [file("a.lnk"), file("b.lnk")];
+        state
+            .folders
+            .update(known.to_vec(), &[], |_| true, |_| false);
+        let part = || Part {
+            location: r"C:\s".to_owned(),
+            files: Some(["a.lnk", "b.lnk", "c.lnk"].map(str::to_owned).into()),
+            next: Some("d".to_owned()),
+        };
+        let apply = |state: &mut State, name: &str| {
+            state.held.clear();
+            let mut found = Inventory::default();
+            found.entries = vec![file(name)];
+            let mut request = folder_request(false, &[]);
+            request.named = vec![name.to_owned()];
+            state.apply_folders(request, found, &[part()]);
+            state
+                .held
+                .iter()
+                .filter_map(|held| match &held.kind {
+                    EventKind::Autostart { change, entry, .. } => {
+                        Some((*change, entry.name.clone()))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let remembered = |state: &State| -> Vec<String> {
+            let known = state.folders.last();
+            let mut names: Vec<String> = known.map(|(entry, _)| entry.name.clone()).collect();
+            names.sort();
+            names
+        };
+        assert_eq!(
+            apply(&mut state, "c.lnk"),
+            [(Change::Added, "c.lnk".to_owned())]
+        );
+        assert_eq!(state.errors["startup_folders"][r"C:\s"], NOT_ALL_READ);
+        let after = remembered(&state);
+        assert!(after.len() == 2 && after.contains(&"c.lnk".to_owned()));
+        // The forgotten one is met again: not new, and the one learnt later goes first.
+        let gone = if after.contains(&"a.lnk".to_owned()) {
+            "b.lnk"
+        } else {
+            "a.lnk"
+        };
+        assert_eq!(
+            apply(&mut state, gone),
+            [(Change::Present, gone.to_owned())]
+        );
+        assert_eq!(remembered(&state), ["a.lnk", "b.lnk"]);
+    }
+
+    #[test]
+    fn a_name_owed_to_a_place_goes_only_once_it_is_read() {
+        let (mut state, _received) = state();
+        state.reads = Worker::new(GIVE_UP, |_, _| {});
+        let key = (Place::Shortcuts, UserScope::Machine);
+        let notify = |state: &mut State, names: Vec<String>| {
+            let files = names.into_iter().map(|name| (name, false)).collect();
+            let item = Item::Place(Place::Shortcuts, Who::Machine);
+            state.read(item, Some(files), Some(Timestamp(1)));
+        };
+        notify(&mut state, vec!["a.lnk".to_owned()]);
+        let first = state.reads.asked();
+        state.read_next(awake());
+        notify(&mut state, vec!["b.lnk".to_owned()]);
+        // The answer to the first request.
+        let mut request = state.places.request(Place::Shortcuts, None, &state.env);
+        request.changed = vec!["a.lnk".to_owned()];
+        let mut reading = read(request);
+        reading.changed = vec!["a.lnk".to_owned()];
+        state.take_reading(first, reading);
+        assert_eq!(state.owed[&key].names, ["b.lnk"]);
+        notify(&mut state, (0..2000).map(|n| format!("{n}.lnk")).collect());
+        assert!(state.owed[&key].covered < state.owed[&key].overflows);
+    }
+
+    /// Only reads the system.
+    #[test]
+    fn the_startup_folders_are_not_opened_by_the_monitor() {
+        let (events, _received) = mpsc::sync_channel(100_000);
+        let (sender, inbox) = mpsc::sync_channel(INBOX_CAPACITY);
+        let setup = Setup {
+            outbox: Arc::new(Outbox::new(events)),
+            facts: Arc::default(),
+            table: Arc::new(Mutex::new(ProcessTable::default())),
+            previous: None,
+            shared: Arc::default(),
+        };
+        let mut state = State::new(setup, sender);
+        state.read(Item::Folders, None, None);
+        assert!(!state.folders.read());
+        // Without them nothing is listed.
+        state.places_first = true;
+        assert!(!state.has_listed());
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !state.folders.read() {
+            assert!(Instant::now() < deadline, "no answer");
+            state.read_next(awake());
+            if let Ok(message) = inbox.recv_timeout(Duration::from_millis(50)) {
+                state.take(message);
+            }
+        }
     }
 
     #[test]

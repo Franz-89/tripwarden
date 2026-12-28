@@ -1,14 +1,88 @@
 //! Startup folders and the shortcuts in them.
 
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsString;
 use std::io::{self, Read};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use tripwarden_core::{AutostartKind, WinPath};
 
-use super::com::read_shortcut;
-use super::{Inventory, Variables, quote};
+use super::com::{Com, read_shortcut};
+use super::registry::common_startup;
+use super::{Inventory, User, Variables, quote};
 use crate::file_facts::long_path;
 use crate::winpath::{canonical, is_local, patience};
+
+/// Most files of one startup folder that one reading takes, far more than one holds in
+/// earnest, and the longest it goes on. The next reading of a folder past either goes on
+/// from there.
+pub(crate) const MAX_FOLDER_ENTRIES: usize = 1000;
+const FOLDER_TIME: Duration = Duration::from_secs(10);
+/// How long a file is looked at once others have held up a list for all its time: one that
+/// does not answer is told as in use.
+const QUICK_LOOK: Duration = Duration::from_millis(50);
+/// What `failed` says of such a folder.
+pub(crate) const NOT_ALL_READ: &str = "not all read";
+
+/// Where the reading of each folder with more than one reading takes goes on: the name of
+/// the next file.
+pub(crate) type Turns = BTreeMap<String, String>;
+
+/// A folder of which a reading took only a part.
+pub(crate) struct Part {
+    pub location: String,
+    /// The names of the files in it, to tell which are gone; none when they could not all
+    /// be listed.
+    pub files: Option<HashSet<String>>,
+    /// Where the next reading goes on; none when this one ends the round.
+    pub next: Option<String>,
+}
+
+/// What a reading of the startup folders took of them.
+#[derive(Default)]
+pub(crate) struct Taken {
+    pub parts: Vec<Part>,
+    /// The names asked for that there was no time to read.
+    pub left: HashSet<String>,
+}
+
+/// One turn of the common startup folder and of those of `users`, each from where `turns`
+/// says, of at most `most` files of each list: those called `named`, those in use before
+/// called `busy`, then the next in turn.
+pub(crate) fn read_turns(
+    env: &Variables,
+    users: &[User],
+    turns: &Turns,
+    named: &[String],
+    busy: &[String],
+    most: usize,
+    found: &mut Inventory,
+) -> Taken {
+    let _com = Com::start();
+    let mut taken = Taken::default();
+    let common = common_startup(env, found).map(|folder| (folder, env));
+    let theirs = users
+        .iter()
+        .filter_map(|user| Some((user.startup.clone()?, &user.env)));
+    for (folder, env) in common.into_iter().chain(theirs) {
+        let turn = Turn {
+            from: turns.get(&folder).map(String::as_str),
+            named,
+            busy,
+            most,
+            quick_once_held: true,
+        };
+        // Each folder by itself, so that what one holds takes no room from the next.
+        let mut theirs = Inventory::default();
+        let path = Path::new(&folder);
+        read_turn(path, None, env, turn, &mut theirs, &mut taken);
+        found.entries.extend(theirs.entries);
+        found.failed.extend(theirs.failed);
+        found.busy.extend(theirs.busy);
+    }
+    taken
+}
 
 /// Adds what the startup folder `folder` runs; a folder that does not exist runs nothing.
 /// The caller keeps COM started on this thread.
@@ -23,6 +97,35 @@ pub(crate) fn read_folder_of(
     env: &Variables,
     found: &mut Inventory,
 ) {
+    let turn = Turn {
+        from: None,
+        named: &[],
+        busy: &[],
+        most: MAX_FOLDER_ENTRIES,
+        quick_once_held: false,
+    };
+    read_turn(folder, only, env, turn, found, &mut Taken::default());
+}
+
+/// What one reading of a folder is to take.
+struct Turn<'a> {
+    from: Option<&'a str>,
+    named: &'a [String],
+    busy: &'a [String],
+    most: usize,
+    /// Once others have held up a list for its time, each file of the rest is still looked
+    /// at, briefly, instead of being told as in use without being opened.
+    quick_once_held: bool,
+}
+
+fn read_turn(
+    folder: &Path,
+    only: Option<&str>,
+    env: &Variables,
+    turn: Turn<'_>,
+    found: &mut Inventory,
+    taken: &mut Taken,
+) {
     let location = folder.to_string_lossy().into_owned();
     // Opening a network folder would reach the network.
     if !is_local(&location) {
@@ -35,9 +138,16 @@ pub(crate) fn read_folder_of(
         Err(err) if err.kind() == io::ErrorKind::NotFound => return,
         Err(err) => return found.fail(&location, err.to_string()),
     };
-    // For all the shortcuts together: many held ones must not add up.
-    let mut scan = patience::Scan::default();
+    // The folder of a user is theirs to fill, and holds up the reading of those after it.
+    let deadline = Instant::now() + FOLDER_TIME;
+    let order = |name: &str| (name.to_uppercase(), name.to_owned());
+    let mut listed: Vec<((String, String), OsString)> = Vec::new();
+    let mut whole = true;
     for entry in entries {
+        if Instant::now() >= deadline {
+            whole = false;
+            break;
+        }
         let entry = match entry {
             Ok(entry) => entry,
             Err(err) => {
@@ -53,7 +163,98 @@ pub(crate) fn read_folder_of(
         {
             continue;
         }
-        let path = entry.path();
+        listed.push((order(&name), entry.file_name()));
+    }
+    listed.sort();
+    let files: HashMap<&str, &OsString> = listed
+        .iter()
+        .map(|((_, name), file)| (name.as_str(), file))
+        .collect();
+    let wanted: HashSet<&str> = (turn.named.iter().chain(turn.busy))
+        .map(String::as_str)
+        .collect();
+    // Each list has its own time, so that none spends another's, and takes one file at
+    // least: the reading always gets further.
+    let out =
+        |read: usize, until: Instant| read > 0 && (read >= turn.most || Instant::now() >= until);
+    let mut done = HashSet::new();
+    let mut left = false;
+    for list in [turn.named, turn.busy] {
+        let (mut read, mut scan) = (0, patience::Scan::default());
+        let until = Instant::now() + FOLDER_TIME;
+        for name in list {
+            let Some(file) = files.get(name.as_str()) else {
+                continue;
+            };
+            if done.contains(name) {
+                continue;
+            }
+            if out(read, until) {
+                taken.left.insert(name.clone());
+                left = true;
+                continue;
+            }
+            read += 1;
+            done.insert(name);
+            let path = folder.join(file);
+            add(&location, name, &path, env, &turn, &mut scan, found);
+        }
+    }
+    let start = turn.from.map(order);
+    let rest = listed.iter().filter(|(key, _)| {
+        !wanted.contains(key.1.as_str()) && start.as_ref().is_none_or(|start| key >= start)
+    });
+    // For all the shortcuts together: many held ones must not add up.
+    let mut scan = patience::Scan::default();
+    let until = Instant::now() + FOLDER_TIME;
+    let (mut next, mut last) = (None, None);
+    for (read, ((_, name), file)) in rest.enumerate() {
+        if out(read, until) {
+            next = Some(name.clone());
+            break;
+        }
+        last = Some(name);
+        add(
+            &location,
+            name,
+            &folder.join(file),
+            env,
+            &turn,
+            &mut scan,
+            found,
+        );
+    }
+    if !whole {
+        // Just after the last one read, so that a folder never listed whole gets further.
+        let after = last.map(|name| format!("{name}\0"));
+        next = next.or(after).or_else(|| turn.from.map(str::to_owned));
+    }
+    if next.is_some() || !whole {
+        found.fail(&location, NOT_ALL_READ.to_owned());
+    }
+    if next.is_some() || turn.from.is_some() || !whole || left {
+        let files = whole.then(|| listed.into_iter().map(|((_, name), _)| name).collect());
+        taken.parts.push(Part {
+            location,
+            files,
+            next,
+        });
+    }
+}
+
+/// Adds what the file called `name` at `path` runs.
+fn add(
+    location: &str,
+    name: &str,
+    path: &Path,
+    env: &Variables,
+    turn: &Turn<'_>,
+    scan: &mut patience::Scan,
+    found: &mut Inventory,
+) {
+    {
+        let location = location.to_owned();
+        let name = name.to_owned();
         let text = path.to_string_lossy().into_owned();
         let is_shortcut = path
             .extension()
@@ -64,16 +265,22 @@ pub(crate) fn read_folder_of(
                 text: long_path(canonical(&text)),
             };
             (quote(&text), Some(target))
-        } else if scan.spent() {
-            found.busy.push((location.clone(), name.clone()));
-            (quote(&text), None)
         } else {
+            let look = || {
+                if !is_local(&text) {
+                    return (None, false);
+                }
+                load(|| read_shortcut(path), || in_use(path))
+            };
             // One limit for both opens of a shortcut that another program may hold up.
-            let (shortcut, busy) = scan.file(|| {
-                let shortcut = is_local(&text).then(|| read_shortcut(&path)).flatten();
-                let busy = shortcut.is_none() && is_local(&text) && in_use(&path);
-                (shortcut, busy)
-            });
+            let (shortcut, busy) = if !scan.spent() {
+                scan.file(look)
+            } else if turn.quick_once_held {
+                patience::new_file();
+                patience::within(QUICK_LOOK, || Ok(look())).unwrap_or((None, true))
+            } else {
+                (None, true)
+            };
             match shortcut {
                 Some((program, arguments)) => {
                     let program = quote(&env.expand(&program));
@@ -102,6 +309,18 @@ pub(crate) fn read_folder_of(
     }
 }
 
+/// What `read` gives, or whether another program is in the way: one that lets go between
+/// the two looks is read after all.
+fn load<T>(mut read: impl FnMut() -> Option<T>, held: impl FnOnce() -> bool) -> (Option<T>, bool) {
+    if let Some(value) = read() {
+        return (Some(value), false);
+    }
+    if held() {
+        return (None, true);
+    }
+    (read(), false)
+}
+
 /// Whether a file that is there cannot be read now, as when someone holds it open.
 fn in_use(path: &Path) -> bool {
     use windows_sys::Win32::Foundation::ERROR_OPERATION_ABORTED;
@@ -122,6 +341,107 @@ mod tests {
     use super::*;
     use crate::autostart::com::{Com, create_shortcut};
     use crate::file_facts::short_path;
+    use crate::winpath::oplock::{Oplock, held};
+
+    #[test]
+    fn a_folder_with_too_many_files_is_read_in_part_and_said_so() {
+        let temp = long_path(std::env::temp_dir().to_string_lossy().into_owned());
+        let folder = Path::new(&temp).join(format!("tripwarden-full-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).expect("create folder");
+        for number in 0..=MAX_FOLDER_ENTRIES {
+            std::fs::write(folder.join(format!("{number}.txt")), b"").expect("write");
+        }
+        let mut found = Inventory::default();
+        read_folder(&folder, &Variables::default(), &mut found);
+        std::fs::remove_dir_all(&folder).expect("remove folder");
+        assert_eq!(found.entries.len(), MAX_FOLDER_ENTRIES);
+        assert_eq!(found.failed.len(), 1);
+        assert_eq!(found.failed[0].error, NOT_ALL_READ);
+    }
+
+    #[test]
+    fn every_file_of_a_full_folder_gets_its_turn_the_named_ones_first() {
+        let temp = long_path(std::env::temp_dir().to_string_lossy().into_owned());
+        let folder = Path::new(&temp).join(format!("tripwarden-turns-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).expect("create folder");
+        for name in ["a1.txt", "a2.txt", "a3.txt", "m.txt", "z.txt"] {
+            std::fs::write(folder.join(name), b"").expect("write");
+        }
+        let read = |from: Option<&str>, named: &[String]| {
+            let mut found = Inventory::default();
+            let mut taken = Taken::default();
+            let turn = Turn {
+                from,
+                named,
+                busy: &[],
+                most: 2,
+                quick_once_held: true,
+            };
+            let env = Variables::default();
+            read_turn(&folder, None, &env, turn, &mut found, &mut taken);
+            let names: Vec<String> = found.entries.into_iter().map(|e| e.name).collect();
+            let part = taken.parts.pop().expect("a part");
+            assert_eq!(found.failed.len(), usize::from(part.next.is_some()));
+            assert_eq!(part.files.map(|files| files.len()), Some(5));
+            (names, part.next)
+        };
+        let (names, next) = read(None, &["z.txt".to_owned()]);
+        assert_eq!(names, ["z.txt", "a1.txt", "a2.txt"]);
+        let (names, next) = read(next.as_deref(), &[]);
+        assert_eq!(names, ["a3.txt", "m.txt"]);
+        let (names, next) = read(next.as_deref(), &[]);
+        std::fs::remove_dir_all(&folder).expect("remove folder");
+        assert_eq!((names, next), (vec!["z.txt".to_owned()], None));
+    }
+
+    #[test]
+    fn many_held_files_do_not_cost_a_turn_each() {
+        let temp = long_path(std::env::temp_dir().to_string_lossy().into_owned());
+        let folder = Path::new(&temp).join(format!("tripwarden-stuck-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).expect("create folder");
+        let names = ["a.lnk", "b.lnk", "c.lnk", "d.lnk", "e.lnk"];
+        for name in names {
+            std::fs::write(folder.join(name), b"").expect("write");
+        }
+        let [a, b, c, d] = [0, 1, 2, 3].map(|n: usize| Oplock::file(&folder.join(names[n])));
+        let limit = Duration::from_secs(60);
+        let read = || {
+            let _com = Com::start();
+            let mut found = Inventory::default();
+            let mut taken = Taken::default();
+            let turn = Turn {
+                from: None,
+                named: &[],
+                busy: &[],
+                most: 10,
+                quick_once_held: true,
+            };
+            let env = Variables::default();
+            read_turn(&folder, None, &env, turn, &mut found, &mut taken);
+            (found, taken.parts.len())
+        };
+        let began = Instant::now();
+        let (found, parts) = held(a, limit, || {
+            held(b, limit, || held(c, limit, || held(d, limit, read)))
+        });
+        let took = began.elapsed();
+        std::fs::remove_dir_all(&folder).expect("remove folder");
+        // All in one turn: the time of one held file, then a short look at each.
+        assert_eq!(parts, 0);
+        assert_eq!((found.entries.len(), found.busy.len()), (5, 4));
+        assert!(took < 2 * patience::PATIENCE, "{took:?}");
+    }
+
+    #[test]
+    fn a_shortcut_let_go_of_between_two_looks_is_read() {
+        let mut looks = 0;
+        let read = || {
+            looks += 1;
+            (looks > 1).then_some(looks)
+        };
+        assert_eq!(load(read, || false), (Some(2), false));
+        assert_eq!(load(|| None::<u8>, || true), (None, true));
+    }
 
     #[test]
     fn a_folder_that_leads_to_the_network_is_not_opened() {

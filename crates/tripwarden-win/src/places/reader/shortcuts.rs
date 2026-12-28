@@ -3,14 +3,12 @@
 //! opened without following links and read as bytes, never given to the shell. What a shortcut
 //! starts is never looked at.
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BinaryHeap, HashSet};
 use std::fs::File;
 use std::io;
-use std::rc::Rc;
 use std::time::Instant;
 
-use tripwarden_core::{BrowserShortcut, UserScope, Weight};
-use tripwarden_rules::{browser_of, shortcut_reason};
+use tripwarden_core::{BrowserShortcut, UserScope};
 use windows_sys::Win32::Foundation::ERROR_MORE_DATA;
 use windows_sys::Win32::System::Registry::{HKEY, HKEY_LOCAL_MACHINE, HKEY_USERS};
 
@@ -27,11 +25,12 @@ use crate::winpath::{canonical, patience};
 /// that one folder does not take the room of another. Other files cost only their listing.
 const MAX_ENTRIES: usize = 4000;
 const MAX_FILES: usize = 1000;
-/// Most shortcuts kept of one user, or of the machine, and most memory they take.
+/// Most shortcuts not known before that one reading of a folder takes, and most memory they
+/// take: the next one goes on from there.
 const MAX_KEPT: usize = 200;
 const MAX_KEPT_BYTES: usize = 512 * 1024;
-/// Most files that were not reached and are remembered.
-const MAX_SKIPPED: usize = 1000;
+/// Most known shortcuts looked at again in one reading.
+const MAX_KNOWN: usize = MAX_KEPT;
 /// The longest configured folder taken: every path below it repeats it.
 const MAX_FOLDER_PATH: usize = 4096;
 /// How deep the Start menu is walked.
@@ -41,9 +40,21 @@ const SHELL_FOLDERS: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer
 const USER_SHELL_FOLDERS: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders";
 
-/// A folder still to be walked: the open folder and the name to open in it, none for the
-/// first one; its path and how deep it is.
-type Below = (Option<(Rc<File>, String)>, String, usize);
+/// Where the next reading of a folder with more than one reading takes goes on: the names of
+/// the entry it starts at, from that folder down.
+pub(super) type Cursor = Vec<String>;
+/// The cursors of the folders of one scope, by path.
+pub(super) type Turns = BTreeMap<String, Cursor>;
+
+/// Most changed files that are read by name.
+pub(super) const MAX_CHANGED: usize = MAX_FILES;
+
+/// What of one folder has been looked at.
+#[derive(Default)]
+struct Count {
+    entries: usize,
+    files: usize,
+}
 
 /// Where the shortcuts of one user are, as they have configured it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -73,8 +84,12 @@ pub(super) struct Gathered {
     pub found: Vec<BrowserShortcut>,
     /// Files and folders that could not be read.
     pub unread: Vec<String>,
-    /// Files that were not reached: they are read first the next time.
-    pub skipped: Vec<String>,
+    /// The folders that take more readings, with where each goes on.
+    pub turns: Turns,
+    /// The files asked for by name that were read.
+    pub changed: Vec<String>,
+    /// Known shortcuts that are not there any more.
+    pub missing: Vec<String>,
     /// There was more than is read or kept.
     pub cut: bool,
     /// A configured folder, or where they are configured, could not be read: nothing that was
@@ -239,10 +254,7 @@ pub(super) fn read(request: &Request, deadline: Instant, failures: &mut Failures
         .collect();
     let told = |path: &str| request.told.contains(&path.to_lowercase());
     let mut walk = Walk::new(&scope, env, &told, deadline);
-    walk.first(&folders, &request.first);
-    for (index, folder) in folders.iter().enumerate() {
-        walk.folder(index, folder);
-    }
+    let turns = walk.all(&folders, &request.turns, &request.changed, &request.first);
     let found = walk.kept();
     for path in &walk.unread {
         failures.add(path, "not read");
@@ -250,45 +262,39 @@ pub(super) fn read(request: &Request, deadline: Instant, failures: &mut Failures
     Gathered {
         found,
         unread: walk.unread,
-        skipped: walk.skipped,
+        turns,
+        changed: walk.changed,
+        missing: walk.missing,
         cut: walk.cut,
         frozen: frozen || walk.frozen,
         folders: configured,
     }
 }
 
-/// Shortcuts, each with how much the rules would say of it.
-type Ranked = Vec<(u8, BrowserShortcut)>;
-
 struct Walk<'a> {
     scope: &'a UserScope,
     env: &'a Variables,
     told: &'a dyn Fn(&str) -> bool,
     deadline: Instant,
-    /// For all the files together: many held ones must not add up.
+    /// For the files read one after the other: many held ones must not add up. Each folder
+    /// and each list of files has one of its own, so that none spends another's.
     scan: patience::Scan,
-    /// The shortcuts found, by folder and browser, those the rules say most of in front.
-    groups: BTreeMap<(usize, Option<&'static str>), Ranked>,
+    found: Vec<BrowserShortcut>,
+    changed: Vec<String>,
+    missing: Vec<String>,
+    /// Those not known before found in the folder being walked, and the memory they take.
+    fresh: usize,
+    fresh_bytes: usize,
     /// Read already, by lowercase path.
     done: HashSet<String>,
     unread: Vec<String>,
-    skipped: Vec<String>,
+    /// Most of each folder looked at and read in one reading.
+    most_entries: usize,
+    most_files: usize,
+    most_kept: usize,
     cut: bool,
     /// A configured folder could not be read.
     frozen: bool,
-}
-
-/// How much the rules would say of a shortcut: the lower, the more. The last are of no
-/// browser: they are kept only to tell what a shortcut told before has become.
-fn rank(found: &BrowserShortcut) -> u8 {
-    if browser_of(&found.target).is_none() {
-        return 3;
-    }
-    match shortcut_reason(found) {
-        Some((Weight::Weak, _)) => 1,
-        Some(_) => 0,
-        None => 2,
-    }
 }
 
 fn is_link_file(name: &str) -> bool {
@@ -315,10 +321,16 @@ impl<'a> Walk<'a> {
             told,
             deadline,
             scan: patience::Scan::default(),
-            groups: BTreeMap::new(),
+            found: Vec::new(),
+            changed: Vec::new(),
+            missing: Vec::new(),
+            fresh: 0,
+            fresh_bytes: 0,
             done: HashSet::new(),
             unread: Vec::new(),
-            skipped: Vec::new(),
+            most_entries: MAX_ENTRIES,
+            most_files: MAX_FILES,
+            most_kept: MAX_KEPT,
             cut: false,
             frozen: false,
         }
@@ -328,91 +340,178 @@ impl<'a> Walk<'a> {
         self.scan.spent() || Instant::now() >= self.deadline
     }
 
-    /// Reads the files of `paths` that are still in one of the folders.
-    fn first(&mut self, folders: &[Folder], paths: &[String]) {
-        for path in paths.iter().take(MAX_SKIPPED) {
-            let index = folders
+    /// One reading of `folders`: the files `changed` names, whose turn may be far; a turn of
+    /// each folder; then those `known`, to see what has become of them.
+    fn all(
+        &mut self,
+        folders: &[Folder],
+        turns: &Turns,
+        changed: &[String],
+        known: &[String],
+    ) -> Turns {
+        self.named(folders, changed);
+        let mut next = Turns::new();
+        for folder in folders {
+            let from = turns.get(&folder.path).map_or(&[][..], Vec::as_slice);
+            self.scan = patience::Scan::default();
+            if let Some(cursor) = self.folder(folder, from) {
+                next.insert(folder.path.clone(), cursor);
+            }
+        }
+        self.scan = patience::Scan::default();
+        for path in known.iter().take(MAX_KNOWN) {
+            if folders
                 .iter()
-                .position(|folder| crate::changes::under(path, &folder.path));
-            if let Some(index) = index
+                .any(|folder| crate::changes::under(path, &folder.path))
+                && !self.done.contains(&path.to_lowercase())
                 && !self.out_of_time()
+                && self.file(path, || held::file(path))
             {
-                self.file(index, path, || held::file(path));
+                self.missing.push(path.clone());
+            }
+        }
+        next
+    }
+
+    /// Reads the files named `changed` below a folder, as its watch names them.
+    fn named(&mut self, folders: &[Folder], changed: &[String]) {
+        for name in changed.iter().take(MAX_CHANGED) {
+            // What there is no time for stays to be read.
+            let mut read = true;
+            for folder in folders {
+                if folder.deep || !name.contains('\\') {
+                    if self.out_of_time() {
+                        read = false;
+                        continue;
+                    }
+                    let path = format!(r"{}\{name}", folder.path.trim_end_matches('\\'));
+                    if !self.done.contains(&path.to_lowercase()) {
+                        self.file(&path, || held::file(&path));
+                    }
+                }
+            }
+            if read {
+                self.changed.push(name.clone());
             }
         }
     }
 
-    fn folder(&mut self, index: usize, folder: &Folder) {
-        let mut left: VecDeque<Below> = VecDeque::from([(None, folder.path.clone(), 0)]);
-        let (mut entries, mut files) = (0, 0);
-        while let Some((within, path, depth)) = left.pop_front() {
-            if self.out_of_time() {
-                self.cut = true;
-                return;
+    /// Reads from `from` on, and says where the next reading goes on when this one does not
+    /// reach the end. Entries are taken in the order of their names, whatever the order they
+    /// are listed in, so that each one has its turn.
+    fn folder(&mut self, folder: &Folder, from: &[String]) -> Option<Cursor> {
+        // What comes before is not looked at now: nothing that was known is taken back.
+        self.cut |= !from.is_empty();
+        if self.out_of_time() {
+            self.cut = true;
+            return Some(from.to_vec());
+        }
+        match held::folder(&folder.path) {
+            Ok(opened) => {
+                let mut count = Count::default();
+                (self.fresh, self.fresh_bytes) = (0, 0);
+                let next = self.directory(folder.deep, &opened, &folder.path, 0, from, &mut count);
+                self.cut |= next.is_some();
+                next
             }
-            let opened = match &within {
-                None => held::folder(&path),
-                Some((parent, name)) => held::subfolder(parent, name),
-            };
-            let opened = match opened {
-                Ok(opened) => Rc::new(opened),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                // A link found on the way down is not part of the folder: Windows has its own.
-                Err(error) if depth > 0 && error.kind() == io::ErrorKind::Unsupported => continue,
-                Err(_) => {
-                    self.frozen |= depth == 0;
-                    self.unread.push(path);
-                    continue;
-                }
-            };
-            let mut names = Vec::new();
-            let listed = held::entries(&opened, |name, is_folder| {
-                if Instant::now() >= self.deadline {
-                    self.cut = true;
-                    return false;
-                }
-                if !is_folder && !is_link_file(&name) {
-                    return true;
-                }
-                entries += 1;
-                if entries > MAX_ENTRIES {
-                    self.cut = true;
-                    return false;
-                }
-                names.push((name, is_folder));
-                true
-            });
-            if listed.is_err() {
-                self.frozen |= depth == 0;
-                self.unread.push(path.clone());
-            }
-            for (name, is_folder) in names {
-                let below = format!(r"{}\{name}", path.trim_end_matches('\\'));
-                // Not valid UTF-16: it cannot be opened by what it was turned into.
-                if name.contains(char::REPLACEMENT_CHARACTER) {
-                    self.unread.push(below);
-                } else if is_folder {
-                    if folder.deep && depth < MAX_DEPTH {
-                        let within = Some((Rc::clone(&opened), name));
-                        left.push_back((within, below, depth + 1));
-                    }
-                } else if !self.done.contains(&below.to_lowercase()) {
-                    if files >= MAX_FILES || self.out_of_time() {
-                        self.cut = true;
-                        if self.skipped.len() < MAX_SKIPPED {
-                            self.skipped.push(below);
-                        }
-                        continue;
-                    }
-                    files += 1;
-                    self.file(index, &below, || held::file_in(&opened, &name));
-                }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(_) => {
+                self.frozen = true;
+                self.unread.push(folder.path.clone());
+                (!from.is_empty()).then(|| from.to_vec())
             }
         }
+    }
+
+    /// [`Self::folder`] for the open directory at `path`, `depth` below the folder.
+    fn directory(
+        &mut self,
+        deep: bool,
+        opened: &File,
+        path: &str,
+        depth: usize,
+        from: &[String],
+        count: &mut Count,
+    ) -> Option<Cursor> {
+        // As NTFS orders names, and then letter by letter where it takes two as different.
+        let order = |name: &str| (name.to_uppercase(), name.to_owned());
+        let start = from.first().map(|name| order(name));
+        // The first entries in order, one more than can be looked at so as to know the next.
+        let most = self.most_entries.saturating_sub(count.entries) + 1;
+        let mut first = BinaryHeap::new();
+        let listed = held::entries(opened, |name, is_folder| {
+            if Instant::now() >= self.deadline {
+                self.cut = true;
+                return false;
+            }
+            let taken = if is_folder {
+                deep && depth < MAX_DEPTH
+            } else {
+                is_link_file(&name)
+            };
+            if taken {
+                let (upper, name) = order(&name);
+                let entry = (upper, name, is_folder);
+                let before = start
+                    .as_ref()
+                    .is_some_and(|(upper, name)| (&entry.0, &entry.1) < (upper, name));
+                if !before {
+                    first.push(entry);
+                    if first.len() > most {
+                        first.pop();
+                    }
+                }
+            }
+            true
+        });
+        if listed.is_err() {
+            self.frozen |= depth == 0;
+            self.unread.push(path.to_owned());
+        }
+        for (_, name, is_folder) in first.into_sorted_vec() {
+            let rest = match from.split_first() {
+                Some((at, rest)) if *at == name => rest,
+                _ => &[],
+            };
+            if self.out_of_time()
+                || count.entries >= self.most_entries
+                || (!is_folder
+                    && (count.files >= self.most_files
+                        || self.fresh >= self.most_kept
+                        || self.fresh_bytes >= MAX_KEPT_BYTES))
+            {
+                return Some([&[name], rest].concat());
+            }
+            count.entries += 1;
+            let below = format!(r"{}\{name}", path.trim_end_matches('\\'));
+            // Not valid UTF-16: it cannot be opened by what it was turned into.
+            if name.contains(char::REPLACEMENT_CHARACTER) {
+                self.unread.push(below);
+            } else if is_folder {
+                match held::subfolder(opened, &name) {
+                    Ok(inner) => {
+                        let next = self.directory(deep, &inner, &below, depth + 1, rest, count);
+                        if let Some(next) = next {
+                            return Some([vec![name], next].concat());
+                        }
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    // A link found on the way down is not part of the folder: Windows has its
+                    // own.
+                    Err(error) if error.kind() == io::ErrorKind::Unsupported => {}
+                    Err(_) => self.unread.push(below),
+                }
+            } else if !self.done.contains(&below.to_lowercase()) {
+                count.files += 1;
+                self.file(&below, || held::file_in(opened, &name));
+            }
+        }
+        None
     }
 
     /// Reads the shortcut at `path`, which `open` opens.
-    fn file(&mut self, index: usize, path: &str, open: impl FnOnce() -> io::Result<File>) {
+    /// Says whether there is nothing there.
+    fn file(&mut self, path: &str, open: impl FnOnce() -> io::Result<File>) -> bool {
         self.done.insert(path.to_lowercase());
         let read = self.scan.file(|| {
             let mut file = open()?;
@@ -425,57 +524,27 @@ impl<'a> Walk<'a> {
                 let told = (self.told)(path);
                 let found = of_a_browser(&link, path, folder, self.scope, told, expand);
                 if let Some(found) = found {
-                    self.keep(index, found);
+                    self.keep(found);
                 }
             }
             Ok(None) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return true,
             Err(_) => self.unread.push(path.to_owned()),
         }
+        false
     }
 
-    fn keep(&mut self, index: usize, found: BrowserShortcut) {
-        let rank = rank(&found);
-        let group = self
-            .groups
-            .entry((index, browser_of(&found.target)))
-            .or_default();
-        let at = group.partition_point(|(kept, _)| *kept <= rank);
-        group.insert(at, (rank, found));
-        // The last one is the one the rules say least of.
-        let bytes: usize = group.iter().map(|(_, kept)| size(kept)).sum();
-        if group.len() > MAX_KEPT || (bytes > MAX_KEPT_BYTES && group.len() > 1) {
-            group.pop();
-            self.cut = true;
+    /// What is known already takes no room from what is not.
+    fn keep(&mut self, found: BrowserShortcut) {
+        if !(self.told)(&found.path.text) {
+            self.fresh += 1;
+            self.fresh_bytes += size(&found);
         }
+        self.found.push(found);
     }
 
-    /// Shares the room among the folders and browsers: one of each in turn, those the rules
-    /// say most of first.
     fn kept(&mut self) -> Vec<BrowserShortcut> {
-        let groups: Vec<Ranked> = std::mem::take(&mut self.groups).into_values().collect();
-        let longest = groups.iter().map(Vec::len).max().unwrap_or(0);
-        let turns = (0..=3).flat_map(|rank| {
-            let groups = &groups;
-            (0..longest).flat_map(move |at| {
-                groups
-                    .iter()
-                    .filter_map(move |group| group.get(at))
-                    .filter(move |(of, _)| *of == rank)
-                    .map(|(_, found)| found)
-            })
-        });
-        let mut kept = Vec::new();
-        let mut bytes = 0;
-        for found in turns {
-            if kept.len() >= MAX_KEPT || bytes + size(found) > MAX_KEPT_BYTES {
-                self.cut = true;
-                continue;
-            }
-            bytes += size(found);
-            kept.push(found.clone());
-        }
-        kept
+        std::mem::take(&mut self.found)
     }
 }
 
@@ -512,8 +581,6 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
-    use tripwarden_core::WinPath;
-
     use super::*;
     use crate::autostart::com::{Com, create_shortcut};
     use crate::file_facts::long_path;
@@ -535,8 +602,157 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(60);
         let told = |_: &str| false;
         let mut walk = Walk::new(&UserScope::Machine, &env, &told, deadline);
-        walk.folder(0, &folder);
+        walk.folder(&folder, &[]);
         (walk.kept(), walk.unread)
+    }
+
+    /// Readings in turns of at most `entries` and `files` each, until one finds the shortcut
+    /// to the program; how many it took.
+    fn readings_until_found(root: &Path, entries: usize, files: usize) -> usize {
+        let env = Variables::default();
+        let folder = Folder {
+            path: root.to_string_lossy().into_owned(),
+            deep: true,
+        };
+        let told = |_: &str| false;
+        let mut from = Cursor::new();
+        for reading in 1..=20 {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let mut walk = Walk::new(&UserScope::Machine, &env, &told, deadline);
+            (walk.most_entries, walk.most_files) = (entries, files);
+            let next = walk.folder(&folder, &from);
+            // A part of the folder says nothing of what is gone from the rest.
+            assert_eq!(walk.cut, next.is_some() || !from.is_empty());
+            if !walk.kept().is_empty() {
+                return reading;
+            }
+            from = next.unwrap_or_default();
+        }
+        panic!("never found");
+    }
+
+    /// `count` shortcuts to a browser in `root`, and their paths in the order of the turns.
+    fn browser_shortcuts(root: &Path, count: usize) -> Vec<String> {
+        let browser = root.join("chrome.exe");
+        std::fs::write(&browser, b"x").expect("write program");
+        let _com = Com::start();
+        (0..count)
+            .map(|number| {
+                let link = root.join(format!("s{number:03}.lnk"));
+                create_shortcut(&link, &browser, "--profile-directory=x").expect("create");
+                link.to_string_lossy().into_owned()
+            })
+            .collect()
+    }
+
+    fn at_the_top(root: &Path) -> [Folder; 1] {
+        [Folder {
+            path: root.to_string_lossy().into_owned(),
+            deep: false,
+        }]
+    }
+
+    fn one_reading(
+        root: &Path,
+        most_kept: usize,
+        turns: &Turns,
+        changed: &[String],
+        known: &[String],
+    ) -> (Vec<String>, Turns) {
+        let env = Variables::default();
+        let told = |path: &str| known.iter().any(|known| known == path);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut walk = Walk::new(&UserScope::Machine, &env, &told, deadline);
+        walk.most_kept = most_kept;
+        let next = walk.all(&at_the_top(root), turns, changed, known);
+        let found = walk.kept().into_iter().map(|found| found.path.text);
+        (found.collect(), next)
+    }
+
+    #[test]
+    fn a_held_known_shortcut_does_not_keep_the_turns_from_going_on() {
+        let root = temp("held-known");
+        let paths = browser_shortcuts(&root, 3);
+        let lock = Oplock::file(Path::new(&paths[0]));
+        let first = [paths[0].clone()];
+        let turns = Turns::from([(at_the_top(&root)[0].path.clone(), vec!["s001.lnk".into()])]);
+        let (found, next) = held(lock, Duration::from_secs(60), || {
+            one_reading(&root, MAX_KEPT, &turns, &[], &first)
+        });
+        std::fs::remove_dir_all(&root).expect("remove folder");
+        assert_eq!(found, paths[1..]);
+        assert!(next.is_empty());
+    }
+
+    #[test]
+    fn what_there_is_no_room_for_is_found_at_the_next_turn() {
+        let root = temp("room");
+        let paths = browser_shortcuts(&root, 5);
+        let (found, turns) = one_reading(&root, 2, &Turns::new(), &[], &[]);
+        assert_eq!(found, paths[..2]);
+        let (found, turns) = one_reading(&root, 2, &turns, &[], &[]);
+        assert_eq!(found, paths[2..4]);
+        let (found, turns) = one_reading(&root, 2, &turns, &[], &[]);
+        assert_eq!(found, paths[4..]);
+        assert!(turns.is_empty());
+        // Those already known take no room from a new one.
+        let (found, turns) = one_reading(&root, 2, &Turns::new(), &[], &paths[..4]);
+        std::fs::remove_dir_all(&root).expect("remove folder");
+        assert!(found.contains(&paths[4]) && found.len() == 5);
+        assert!(turns.is_empty());
+    }
+
+    #[test]
+    fn a_known_shortcut_that_is_not_there_is_said_missing() {
+        let root = temp("missing");
+        let gone = root.join("gone.lnk").to_string_lossy().into_owned();
+        let env = Variables::default();
+        let told = |_: &str| true;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut walk = Walk::new(&UserScope::Machine, &env, &told, deadline);
+        walk.all(
+            &at_the_top(&root),
+            &Turns::new(),
+            &[],
+            std::slice::from_ref(&gone),
+        );
+        std::fs::remove_dir_all(&root).expect("remove folder");
+        assert_eq!(walk.missing, [gone]);
+    }
+
+    #[test]
+    fn a_changed_file_is_read_whatever_the_turn() {
+        let root = temp("changed");
+        let paths = browser_shortcuts(&root, 3);
+        let turns = Turns::from([(at_the_top(&root)[0].path.clone(), vec!["s002.lnk".into()])]);
+        let changed = ["s000.lnk".to_owned()];
+        let (found, _) = one_reading(&root, MAX_KEPT, &turns, &changed, &[]);
+        std::fs::remove_dir_all(&root).expect("remove folder");
+        assert_eq!(found, [paths[0].clone(), paths[2].clone()]);
+    }
+
+    #[test]
+    fn a_folder_with_too_many_entries_is_read_in_turns() {
+        let root = temp("turns");
+        let browser = root.join("chrome.exe");
+        std::fs::write(&browser, b"x").expect("write program");
+        for number in 0..9 {
+            std::fs::write(root.join(format!("A{number}.lnk")), b"").expect("write");
+            std::fs::create_dir(root.join(format!("b{number}"))).expect("create folder");
+            std::fs::write(root.join("sub").join(format!("c{number}.lnk")), b"").expect("write");
+        }
+        {
+            let _com = Com::start();
+            let link = root.join("sub").join("z.lnk");
+            create_shortcut(&link, &browser, "--profile-directory=x").expect("create");
+        }
+        // 9 empty files and 9 empty folders, then the folder with 9 more before the real one;
+        // going back into a folder takes an entry again.
+        let few_files = readings_until_found(&root, 100, 4);
+        let few_entries = readings_until_found(&root, 5, 100);
+        let all = readings_until_found(&root, 100, 100);
+        std::fs::remove_dir_all(&root).expect("remove folder");
+        assert_eq!((few_files, few_entries, all), (5, 7, 1));
     }
 
     #[test]
@@ -548,7 +764,7 @@ mod tests {
         {
             let _com = Com::start();
             let link = root.join("sub").join("a.lnk");
-            create_shortcut(&link, &browser, "--load-extension=x").expect("create");
+            create_shortcut(&link, &browser, "--profile-directory=x").expect("create");
             create_shortcut(&root.join("b.lnk"), &root.join("sub"), "").expect("create");
         }
         let top = walked(&root, false);
@@ -557,7 +773,7 @@ mod tests {
         assert!(top.0.is_empty());
         let (found, unread) = all;
         assert_eq!(found.len(), 1);
-        assert_eq!(found[0].arguments, "--load-extension=x");
+        assert_eq!(found[0].arguments, "--profile-directory=x");
         assert!(
             found[0]
                 .target
@@ -636,30 +852,6 @@ mod tests {
         assert_eq!(unread.len(), 1);
     }
 
-    #[test]
-    fn decoys_do_not_take_the_room_of_one_the_rules_speak_of() {
-        let env = Variables::default();
-        let told = |_: &str| false;
-        let deadline = Instant::now() + Duration::from_secs(60);
-        let mut walk = Walk::new(&UserScope::Machine, &env, &told, deadline);
-        let found = |name: String, arguments: &str| BrowserShortcut {
-            path: WinPath::new(&name),
-            target: WinPath::new(r"C:\chrome.exe"),
-            arguments: arguments.to_owned(),
-            scope: UserScope::Machine,
-        };
-        for n in 0..3 * MAX_KEPT {
-            walk.keep(0, found(format!("d{n}"), "--profile-directory=x"));
-        }
-        walk.keep(0, found("address".to_owned(), "http://a.example"));
-        walk.keep(0, found("dangerous".to_owned(), "--load-extension=c"));
-        let kept = walk.kept();
-        assert_eq!(kept.len(), MAX_KEPT);
-        let first: Vec<&str> = kept.iter().take(2).map(|one| &*one.path.text).collect();
-        assert_eq!(first, ["dangerous", "address"]);
-    }
-
-    /// Only reads the system.
     #[test]
     fn a_folder_that_cannot_be_read_keeps_what_was_known() {
         let root = temp("frozen");
@@ -757,29 +949,5 @@ mod tests {
             startup: None,
         };
         assert!(folders_of(&user, Some(&UserFolders::at(r"C:\a"))).denied);
-    }
-
-    #[test]
-    fn the_room_is_shared_and_arguments_come_first() {
-        let env = Variables::default();
-        let told = |_: &str| false;
-        let deadline = Instant::now() + Duration::from_secs(60);
-        let mut walk = Walk::new(&UserScope::Machine, &env, &told, deadline);
-        let found = |name: String, program: &str, arguments: &str| BrowserShortcut {
-            path: WinPath::new(&name),
-            target: WinPath::new(program),
-            arguments: arguments.to_owned(),
-            scope: UserScope::Machine,
-        };
-        for n in 0..3 * MAX_KEPT {
-            walk.keep(1, found(format!("d{n}"), "chrome.exe", ""));
-        }
-        walk.keep(2, found("s".to_owned(), "chrome.exe", "--load-extension=c"));
-        walk.keep(2, found("m".to_owned(), "msedge.exe", ""));
-        let kept = walk.kept();
-        assert_eq!(kept.len(), MAX_KEPT);
-        assert_eq!(kept[0].path.text, "s");
-        assert!(kept.iter().any(|one| one.path.text == "m"));
-        assert!(walk.cut);
     }
 }

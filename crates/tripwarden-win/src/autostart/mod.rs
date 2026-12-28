@@ -125,8 +125,7 @@ pub(crate) use registry::{User, common_startup, users};
 pub(crate) use system::Variables;
 #[cfg(windows)]
 pub(crate) use system::{
-    read_changed_tasks, read_folders, read_registry, read_services, read_tasks, read_wmi,
-    task_folder, variables,
+    read_changed_tasks, read_registry, read_services, read_tasks, read_wmi, task_folder, variables,
 };
 #[cfg(windows)]
 pub(crate) use wmi::process_command_lines;
