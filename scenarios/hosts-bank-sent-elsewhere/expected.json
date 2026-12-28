@@ -1,0 +1,7 @@
+{
+  "max_level": "review",
+  "rules": [
+    "hosts-redirect"
+  ],
+  "note": "The bank's name leads to another address."
+}

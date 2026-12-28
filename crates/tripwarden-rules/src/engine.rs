@@ -3,10 +3,13 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
+mod configured;
+
 use tripwarden_core::{
-    Action, AnalysisOutcome, AutostartEntry, AutostartKind, Change, Clue, Engine, Event, EventKind,
-    ExclusionKind, FileAnalysis, FileFacts, Finding, IgnoreEntry, Level, ProcessKey, Program,
-    RuleId, Signature, Subject, Timestamp, Unexamined, Weight, WinPath,
+    Action, AnalysisOutcome, AutostartEntry, AutostartKind, Browser, Change, Clue, Engine, Event,
+    EventKind, ExclusionKind, ExtensionSource, FileAnalysis, FileFacts, Finding, IgnoreEntry,
+    Level, ProcessKey, Program, ProxyKind, ProxySetting, RuleId, Signature, Subject, Timestamp,
+    Unexamined, Weight, WinPath,
 };
 
 use crate::actions::is_about_starter;
@@ -15,6 +18,7 @@ use crate::definitions::{
     is_document_program, is_interpreter, is_powershell, is_separator_name, is_shell,
     is_windows_name, launches_hidden_interpreter, only_encoded, program_name,
 };
+use crate::places::hosts_site;
 use crate::size;
 use crate::tables::{ENCODED_FROM_TRUSTED, weight};
 
@@ -103,6 +107,7 @@ pub struct RulesEngine {
     by_target: HashMap<WinPath, Vec<AutostartKey>>,
     settings: HashMap<Setting, Slot>,
     threats: HashMap<String, Vec<i64>>,
+    proxies: Vec<configured::Proxy>,
     groups: BTreeMap<u64, Group>,
     /// For each program file, the findings with processes running it and how many.
     member_files: HashMap<WinPath, BTreeMap<u64, u32>>,
@@ -236,6 +241,11 @@ pub(crate) enum Setting {
     DefenderOff,
     Exclusion(ExclusionKind, String),
     Threat(String),
+    Extension(Browser, String, ExtensionSource),
+    Proxy(ProxyKind, String),
+    /// A listed site, and whether the lines only block it.
+    Hosts(&'static str, bool),
+    Shortcut(WinPath),
 }
 
 /// Links something that lasts to the finding it belongs to.
@@ -390,6 +400,27 @@ impl Engine for RulesEngine {
                 entry,
                 suspects,
             } => self.autostart(at, *change, entry, suspects),
+            EventKind::BrowserExtension {
+                change,
+                extension,
+                managed,
+                suspects,
+            } => self.extension(at, *change, extension, *managed, suspects),
+            EventKind::Proxy {
+                change,
+                proxy,
+                suspects,
+            } => self.proxy(at, *change, proxy, suspects),
+            EventKind::Hosts {
+                change,
+                entry,
+                suspects,
+            } => self.hosts_line(at, *change, entry, suspects),
+            EventKind::Shortcut {
+                change,
+                shortcut,
+                suspects,
+            } => self.shortcut(at, *change, shortcut, suspects),
             EventKind::FileFacts { facts } => self.file_facts(at, facts),
             EventKind::FileAnalysis { analysis } => self.file_analysis(at, analysis),
             EventKind::EventsLost { .. } => {}
@@ -423,6 +454,7 @@ impl RulesEngine {
             by_target: HashMap::new(),
             settings: HashMap::new(),
             threats: HashMap::new(),
+            proxies: Vec::new(),
             groups: BTreeMap::new(),
             member_files: HashMap::new(),
             file_groups: HashMap::new(),
@@ -742,6 +774,7 @@ impl RulesEngine {
             }
         }
         self.evaluate_file(path, at);
+        self.evaluate_proxies(path);
         for key in self.by_target.get(path).cloned().unwrap_or_default() {
             self.evaluate_autostart(&key);
             if let Some(group) = self.autostarts.get(&key).and_then(|known| known.slot.group) {
@@ -1036,6 +1069,12 @@ impl RulesEngine {
                 .target
                 .as_ref()
                 .is_some_and(|target| signature(self.facts_of(target)).is_some()),
+            (RuleId::UnsignedProxy, Subject::Proxy(proxy)) if entry.presumed => {
+                proxy.local_program.as_ref().is_some_and(|program| {
+                    let facts = self.facts_of(program);
+                    signature(facts).is_some() && !is_unsigned(facts)
+                })
+            }
             (RuleId::AbusedWindowsTool, Subject::Process(key)) if entry.presumed => self
                 .parent_of(*key)
                 .and_then(|parent| self.program_file(parent))
@@ -1091,13 +1130,15 @@ impl RulesEngine {
         let now = self.stamp;
         let slot = self.settings.entry(setting.clone()).or_default();
         slot.seen = now;
-        let home = slot.group;
-        if home.is_some() {
-            let repeated = matches!(setting, Setting::Threat(_));
-            if !repeated && !slot.is_renewed_by(change) {
-                return;
-            }
+        let (home, renewed) = (slot.group, slot.is_renewed_by(change));
+        if let Some(home) = home
+            && !renewed
+            && !matches!(setting, Setting::Threat(_))
+            && !self.says_otherwise(home, &setting, &entry.clue.subject)
+        {
+            return;
         }
+        let slot = self.settings.entry(setting.clone()).or_default();
         slot.change = Some(change);
         let expired = slot.expired.take();
         self.drop_clues(home, |clue| {
@@ -1658,6 +1699,10 @@ impl RulesEngine {
             Subject::Autostart(AutostartEntry {
                 target: Some(target),
                 ..
+            })
+            | Subject::Proxy(ProxySetting {
+                local_program: Some(target),
+                ..
             }) if self.joins(target, self.facts_of(target)) => {
                 links.lasting_files.push(target.clone());
             }
@@ -1777,7 +1822,18 @@ impl RulesEngine {
                     }
                 }
             }
-            if matches!(entry.clue.subject, Subject::Autostart(_)) {
+            let served = self
+                .proxies
+                .iter()
+                .filter(|known| known.setting.local_program.as_ref() == Some(file));
+            found.extend(
+                served
+                    .filter_map(|known| self.settings.get(&Setting::proxy(&known.setting))?.group),
+            );
+            if matches!(
+                entry.clue.subject,
+                Subject::Autostart(_) | Subject::Proxy(_)
+            ) {
                 let runs_it = |key: &ProcessKey| {
                     self.program_file(*key)
                         .is_some_and(|(image, _)| image == file)
@@ -2164,7 +2220,12 @@ impl RulesEngine {
             .files
             .iter()
             .filter(|(path, _)| {
-                !self.by_target.contains_key(path) && !self.file_groups.contains_key(path)
+                !self.by_target.contains_key(path)
+                    && !self.file_groups.contains_key(path)
+                    && !self
+                        .proxies
+                        .iter()
+                        .any(|known| known.setting.local_program.as_ref() == Some(*path))
             })
             .map(|(path, record)| (path, record.used));
         let unused: Vec<WinPath> = oldest(removable, self.files.len(), MAX_FILES)
@@ -2313,6 +2374,12 @@ impl Setting {
                 .as_ref()
                 .map(|threat| Self::Threat(threat.to_lowercase())),
             Subject::Defender => Some(Self::DefenderOff),
+            Subject::Extension(extension) => Some(Self::extension(extension)),
+            Subject::Proxy(proxy) => Some(Self::proxy(proxy)),
+            Subject::Hosts(line) => {
+                hosts_site(line).map(|(site, blocked)| Self::Hosts(site, blocked))
+            }
+            Subject::Shortcut(shortcut) => Some(Self::Shortcut(shortcut.path.clone())),
             Subject::Process(_)
             | Subject::File(_)
             | Subject::Autostart(_)
@@ -2326,6 +2393,7 @@ fn named_file(clue: &Clue) -> Option<&WinPath> {
     match &clue.subject {
         Subject::File(path) => Some(path),
         Subject::Autostart(entry) => entry.target.as_ref(),
+        Subject::Proxy(proxy) => proxy.local_program.as_ref(),
         _ => None,
     }
 }
@@ -2414,9 +2482,13 @@ fn digest(finding: &Finding) -> u64 {
 
 /// Keeps the beginning of very long command lines.
 fn shorten(command: &str) -> String {
-    match command.char_indices().nth(MAX_COMMAND_CHARS) {
-        Some((end, _)) => format!("{}…", &command[..end]),
-        None => command.to_owned(),
+    shorten_to(command, MAX_COMMAND_CHARS)
+}
+
+fn shorten_to(text: &str, chars: usize) -> String {
+    match text.char_indices().nth(chars) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_owned(),
     }
 }
 

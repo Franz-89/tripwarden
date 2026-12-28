@@ -36,7 +36,7 @@ Dipende da: parte I del Mac ([terzo giro](../handoff/third-round.md)).
 - [x] Correggere i difetti della seconda revisione: fatti conservati di un file cambiato, file enormi, azioni che superano il limite, collegamenti trattenuti, pause dell'analizzatore.
 - [x] Un registro di Windows che elimina i record vecchi non deve sembrare svuotato, e record persi una volta non devono far dichiarare guasta la raccolta.
 - [ ] Prova di molte ore: la memoria non deve crescere di continuo. Fatta per sei ore (`docs/bench.md`): entro il limite, ma cresce ancora piano. Da ripetere con le tabelle dimezzate.
-- [ ] Un file troppo grande per essere esaminato (oltre 512 MiB) deve dare un indizio: oggi basta gonfiare un programma per sfuggire alle regole sui programmi non firmati. Serve una regola nuova in `tripwarden-core`, `tripwarden-rules` e protocollo: dopo il quarto giro del Mac.
+- [x] Un file che non si può esaminare (oltre 512 MiB, trattenuto, illeggibile) dà un indizio; quelli trattenuti si riprovano quattro volte in dieci minuti.
 - [ ] Il motore non deve aspettare la fine di un'azione: una quarantena di un file grande lo ferma fino a 11 minuti. Serve un risultato in ritardo in `tripwarden-service`: dopo il quarto giro del Mac.
 - [x] Eventi veri di questo PC attraverso il motore per 30 minuti, senza installare nulla: [osservazione](../observation.md).
 
@@ -46,7 +46,7 @@ Dipende da: parte I del Mac ([terzo giro](../handoff/third-round.md)).
 - [x] Il servizio apre il file e invia solo il contenuto. I file solo online non si scaricano.
 - [x] Analisi solo con almeno un indizio medio o da `Controlla ora`, da un solo thread insieme a Defender. Gli avvii di programmi aspettano l'uno l'altro, così nessuno eredita i canali dell'analizzatore.
 - [x] Aggiornamento delle regole YARA una volta al giorno: scaricate solo dagli indirizzi ammessi, compilate nel processo isolato, usate senza riavvio. Prova con il pacchetto vero: 5.091 regole in 3,1 s, 169 MB nel compilatore.
-- [ ] Primo aggiornamento scaricato dal programma stesso, dal vero GitHub: con il consenso dell'utente.
+- [x] Primo aggiornamento scaricato dal programma stesso, dal vero GitHub, con il consenso dell'utente (2026-12-28): 5.091 regole installate 4 s dopo l'inizio del controllo, usate subito e di nuovo dopo un riavvio.
 - [x] Defender su richiesta per lo stesso file, leggendo codice di uscita e testo.
 - [x] Impronte: `Download` via HTTPS senza mai scrivere l'indirizzo nei messaggi. Chiave conservata solo per il sistema.
 - [x] Misurare memoria e tempi con le regole YARA Forge ([risultati](../bench.md)). Sul disco le regole restano solo compresse o cifrate, altrimenti Defender le scambia per malware.

@@ -5,9 +5,9 @@ use std::ffi::OsString;
 use std::io::{BufRead, Write};
 
 use tripwarden_core::{
-    Action, AutostartEntry, AutostartKind, Change, Clue, ExclusionKind, FileFacts, Finding,
-    IgnoreScope, Level, ProcessKey, Program, RuleId, Sha256, Signature, Subject, Timestamp,
-    Unexamined, Weight, WinPath,
+    Action, AutostartEntry, AutostartKind, BrowserExtension, BrowserShortcut, Change, Clue,
+    ExclusionKind, FileFacts, Finding, HostsEntry, IgnoreScope, Level, ProcessKey, Program,
+    ProxySetting, RuleId, Sha256, Signature, Subject, Timestamp, Unexamined, Weight, WinPath,
 };
 use tripwarden_explain::{Context, Language, explain};
 use tripwarden_protocol::{
@@ -535,6 +535,10 @@ fn write_clue(
         Subject::Exclusion { kind, value } => vec![exclusion(*kind, value)],
         Subject::Autostart(entry) => autostart(entry),
         Subject::Defender => vec!["about: Microsoft Defender".to_owned()],
+        Subject::Extension(found) => vec![extension(found)],
+        Subject::Proxy(found) => vec![proxy(found)],
+        Subject::Hosts(line) => vec![hosts(line)],
+        Subject::Shortcut(found) => shortcut(found),
         Subject::Tripwarden => vec!["about: Tripwarden itself".to_owned()],
     };
     write_lines(&about, out)?;
@@ -669,6 +673,38 @@ fn autostart(entry: &AutostartEntry) -> Vec<String> {
                 .as_ref()
                 .map_or_else(|| "unknown".to_owned(), path)
         ),
+    ]
+}
+
+fn extension(extension: &BrowserExtension) -> String {
+    format!(
+        "browser extension ({:?}, installed by {:?}): {}",
+        extension.browser,
+        extension.source,
+        shown(&extension.id, NAME_CHARS)
+    )
+}
+
+fn proxy(proxy: &ProxySetting) -> String {
+    format!(
+        "proxy ({:?}): {}",
+        proxy.kind,
+        shown(&proxy.value, COMMAND_CHARS)
+    )
+}
+
+fn hosts(line: &HostsEntry) -> String {
+    format!(
+        "hosts file: {} is sent to {}",
+        shown(&line.host, NAME_CHARS),
+        shown(&line.address, NAME_CHARS)
+    )
+}
+
+fn shortcut(shortcut: &BrowserShortcut) -> Vec<String> {
+    vec![
+        format!("shortcut: {}", path(&shortcut.path)),
+        format!("arguments: {}", shown(&shortcut.arguments, COMMAND_CHARS)),
     ]
 }
 
@@ -1190,7 +1226,11 @@ fn responsible_file<'a>(
         | RuleId::DefenderNarrowExclusion
         | RuleId::DefenderWeakened
         | RuleId::RecurringDetection
-        | RuleId::FindingsFlood => return None,
+        | RuleId::FindingsFlood
+        | RuleId::OutsideExtension
+        | RuleId::UnsignedProxy
+        | RuleId::HostsRedirect
+        | RuleId::BrowserShortcut => return None,
     };
     match &clue.subject {
         Subject::Process(key) => {
@@ -1223,6 +1263,10 @@ fn scope_lines(scope: &IgnoreScope) -> Vec<String> {
         IgnoreScope::Exclusion { kind, value } => {
             ("this Defender exclusion", vec![exclusion(*kind, value)])
         }
+        IgnoreScope::Extension(found) => ("this browser extension", vec![extension(found)]),
+        IgnoreScope::Proxy(found) => ("this proxy setting", vec![proxy(found)]),
+        IgnoreScope::Hosts(line) => ("this line of the hosts file", vec![hosts(line)]),
+        IgnoreScope::Shortcut(found) => ("this shortcut, as it is", shortcut(found)),
     };
     let mut lines = vec![what.to_owned()];
     lines.append(&mut target);

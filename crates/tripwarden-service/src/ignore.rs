@@ -91,7 +91,11 @@ fn responsible_file<'a>(
         | RuleId::DefenderNarrowExclusion
         | RuleId::DefenderWeakened
         | RuleId::RecurringDetection
-        | RuleId::FindingsFlood => return None,
+        | RuleId::FindingsFlood
+        | RuleId::OutsideExtension
+        | RuleId::UnsignedProxy
+        | RuleId::HostsRedirect
+        | RuleId::BrowserShortcut => return None,
     };
     let program = |key: ProcessKey| finding.programs.iter().find(|p| p.process == key);
     match &clue.subject {

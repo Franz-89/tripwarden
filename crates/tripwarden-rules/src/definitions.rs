@@ -286,7 +286,7 @@ impl SystemFolders {
 /// Splits a command line at blanks outside quotes. A double quote opens anywhere; a single quote
 /// only at the start of a token, so that apostrophes in folder names stay literal. An unterminated
 /// quote runs to the end.
-fn tokens(command: &str) -> Vec<String> {
+pub(crate) fn tokens(command: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut token = String::new();
     let mut started = false;

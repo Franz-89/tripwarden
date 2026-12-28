@@ -34,6 +34,10 @@ I confronti ignorano maiuscole e minuscole. `Windows`, `Program Files`, `Users` 
 | `yara-match` | Una corrispondenza in `FileAnalysis`, con il peso indicato lì |
 | `unsigned-unusual-folder` | Si avvia un programma non firmato da una cartella insolita |
 | `recurring-detection` | Terzo `DefenderDetection` con la stessa `threat` in 30 giorni |
+| `outside-extension` | Estensione di Chrome, Edge o Firefox installata da un criterio di gruppo su un PC che nessuna organizzazione gestisce: **media**. Installata da registro o file con un indirizzo di aggiornamento che non è il negozio di quel browser (Edge accetta anche quello di Chrome): **debole**. Se non si sa se il PC è gestito, il criterio non conta |
+| `unsigned-proxy` | Il proxy di Windows, o il suo script di configurazione, è servito da un programma su questo PC non firmato o non esaminato. Che il proxy sia locale lo dice chi raccoglie gli eventi. Un proxy altrove, o di un programma firmato, da solo non è nulla. L'indizio si unisce, senza limite di tempo, agli altri sullo stesso file |
+| `hosts-redirect` | Riga del file `hosts` che riguarda un sito di sicurezza, di aggiornamento o di una banca (il nome o un nome sotto di esso, a etichette intere). Le righe che bloccano (indirizzo di questo PC o nullo) contano solo per sicurezza e aggiornamenti: gli elenchi che bloccano la pubblicità sono comuni. Un indizio solo per ogni sito dell'elenco e per tipo (bloccato o deviato), anche con migliaia di righe. Gli elenchi stanno in `tables.rs` e non sono completi |
+| `browser-shortcut` | Collegamento di un browser (`chrome`, `msedge`, `firefox`, `brave`, `opera`, `vivaldi`, `chromium`, `iexplore` e i loro `_proxy`) con un'opzione pericolosa (estensione caricata da una cartella, difese spente, proxy o nomi deviati, comando a distanza, programmi eseguiti dentro il browser; l'elenco è in `tables.rs`): **media**. Con un indirizzo aggiunto: **debole**. Profilo e modalità applicazione mai. Si giudica tutta la riga, anche se molto lunga |
 | `findings-flood` | La alza il servizio, non il motore: troppe segnalazioni tolgono il posto ad altre. Scatta quando se ne mette da parte una cambiata da meno di 7 giorni, quando se ne mettono da parte 100 in un giorno, o quando una nuova non trova posto. È una sola, sempre `High`, con numero 0 e un posto riservato; si aggiorna al massimo una volta al minuto e cita i programmi che ricorrono di più |
 | `unexamined-program` | Un file che c'è ma non si è potuto esaminare (troppo grande, trattenuto, illeggibile: firma sconosciuta): si avvia da una cartella scrivibile dall'utente, oppure lo esegue un avvio automatico. **Debole** |
 
@@ -56,7 +60,7 @@ Per `document-spawns-interpreter` e `abused-windows-tool` il soggetto dell'indiz
 2. **Separatori:** `explorer`, `services`, `svchost`, `taskhostw`, `wininit`, `winlogon`, `userinit`, `sihost`, `RuntimeBroker`, `WmiPrvSE`, `WindowsTerminal`, `OpenConsole`, `conhost`, `Code`, `devenv`, `idea64`, `phpstorm64`, `webstorm64`, `pycharm64`, `rustrover64`, `claude`, `codex`, `ChatGPT`, `agy`. Valgono solo con firma `Microsoft` o `Trusted`, o se stanno in `Windows`: un falso `explorer.exe` non separa nulla. Chi crea il motore può aggiungerne altri, per percorso completo.
 3. Una shell (`cmd`, `powershell`, `pwsh`, `bash`) è un separatore solo se il suo padre è un separatore o è sconosciuto: è il terminale dell'utente. Se l'ha avviata un altro programma, o se ha un indizio proprio, fa parte della catena: un PowerShell nascosto resta unito a ciò che lancia.
 4. Un indizio entra nel gruppo se dista al massimo 10 minuti dall'ultimo indizio del gruppo. Altrimenti ne inizia uno nuovo.
-5. **File:** un avvio automatico si unisce, senza limite di tempo, al gruppo dei processi con lo stesso percorso. Non uniscono mai i file firmati Microsoft o in `Windows`, altrimenti tutto ciò che usa PowerShell finirebbe insieme. Il legame nasce solo quando la firma è nota.
+5. **File:** un avvio automatico, o un proxy servito da questo PC, si unisce, senza limite di tempo, al gruppo dei processi con lo stesso percorso. Non uniscono mai i file firmati Microsoft o in `Windows`, altrimenti tutto ciò che usa PowerShell finirebbe insieme. Il legame nasce solo quando la firma è nota.
 6. **Sospetti:** un solo processo in `suspects` unisce l'indizio al suo gruppo. Con più sospetti, o se l'unico è un separatore, l'indizio resta da solo. In entrambi i casi compaiono in `programs` con `suspected: true`, salvo che siano citati anche da un altro indizio.
 7. Se un legame unisce due gruppi già segnalati, resta l'`id` più basso e l'altro va in `supersedes`.
 
@@ -65,6 +69,7 @@ Per `document-spawns-interpreter` e `abused-windows-tool` il soggetto dell'indiz
 ## Memoria
 
 - Processi terminati e indizi: dimenticati dopo 10 minuti, se il gruppo non ha prodotto segnalazioni.
+- Impostazioni del proxy in attesa dei fatti sul programma: le ultime 16. Testi letti dalle altre posizioni: identificativo di un'estensione 128 caratteri; indirizzi, valori e opzioni 2.048; indirizzo di una riga di `hosts` 64. Ciò che conta si giudica prima di accorciare.
 - Fatti sui file: gli ultimi 20.000 percorsi. Il servizio li reinvia almeno ogni ora per i programmi che si avviano, e sempre per i file degli avvii automatici.
 - Avvii automatici: 10.000. Rilevamenti di Defender: 30 giorni; all'avvio il servizio reinvia lo storico.
 - Segnalazioni: aggiornabili per 24 ore dall'ultimo indizio. Se più tardi un indizio si collega allo stesso avvio automatico, nasce una segnalazione nuova con entrambi gli indizi e la vecchia va in `supersedes`.
@@ -84,6 +89,7 @@ Solo per `Review` e `High`.
 | `known-malware` | Come sopra, anche se la firma è `Trusted` |
 | Interprete o strumento abusato nel gruppo, ancora attivo | `TerminateProcess` |
 | `recurring-detection`, `findings-flood` | Nessuna |
+| Estensione di un browser, proxy, riga di `hosts`, collegamento | Nessuna: non si sa ancora annullare |
 
 Mai proposte:
 - `Quarantine` con firma `Microsoft` o sconosciuta, impronta sconosciuta, percorso in `Windows` o `lossy`;
@@ -101,5 +107,9 @@ Mai proposte:
 | `autostart-unsigned`, `autostart-hidden-interpreter` | Quell'avvio automatico, con lo stesso comando |
 | `defender-narrow-exclusion`, `defender-weakened` per un'esclusione | Quell'esclusione |
 | `defender-weakened` per Defender spento, `recurring-detection`, `findings-flood` | Niente |
+| `outside-extension` | Quell'estensione, dalla stessa origine e con lo stesso indirizzo |
+| `unsigned-proxy` | Quell'impostazione del proxy, servita dallo stesso programma |
+| `hosts-redirect` | Quella riga: lo stesso nome allo stesso indirizzo |
+| `browser-shortcut` | Quel collegamento, con lo stesso programma e le stesse opzioni |
 
 Una cartella ignorata vale solo per gli indizi deboli e medi.

@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::action::Action;
 use crate::event::{AutostartEntry, Change, Event, ExclusionKind, ProcessKey, Timestamp, WinPath};
 use crate::file::FileFacts;
+use crate::places::{BrowserExtension, BrowserShortcut, HostsEntry, ProxySetting};
 
 /// Strength of a single detection clue (`Weak < Medium < Strong`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -43,6 +44,10 @@ pub enum RuleId {
     /// Raised by the service and not by the rules: findings lose their place to too many others.
     FindingsFlood,
     UnexaminedProgram,
+    OutsideExtension,
+    UnsignedProxy,
+    HostsRedirect,
+    BrowserShortcut,
 }
 
 /// Tagged entity that a [`Clue`] concerns.
@@ -57,6 +62,10 @@ pub enum Subject {
     },
     Autostart(AutostartEntry),
     Defender,
+    Extension(BrowserExtension),
+    Proxy(ProxySetting),
+    Hosts(HostsEntry),
+    Shortcut(BrowserShortcut),
     /// Tripwarden itself, when something is done against it.
     Tripwarden,
 }
@@ -71,7 +80,9 @@ pub struct Clue {
     pub subject: Subject,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
-    /// Set for exclusions and autostart entries; `None` for every other clue.
+    /// Set for what stays configured: exclusions, autostart entries, extensions, proxies,
+    /// lines of the `hosts` file, shortcuts.
+    /// `None` for every other clue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change: Option<Change>,
 }
@@ -149,6 +160,10 @@ mod tests {
             (RuleId::UnexaminedProgram, "\"unexamined-program\""),
             (RuleId::UnsignedUnusualFolder, "\"unsigned-unusual-folder\""),
             (RuleId::RecurringDetection, "\"recurring-detection\""),
+            (RuleId::OutsideExtension, "\"outside-extension\""),
+            (RuleId::UnsignedProxy, "\"unsigned-proxy\""),
+            (RuleId::HostsRedirect, "\"hosts-redirect\""),
+            (RuleId::BrowserShortcut, "\"browser-shortcut\""),
             (RuleId::FindingsFlood, "\"findings-flood\""),
         ];
         for (rule, json) in cases {

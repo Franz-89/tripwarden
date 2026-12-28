@@ -21,7 +21,7 @@ use std::time::{Duration, Instant, SystemTime};
 use serde::{Deserialize, Serialize};
 use tripwarden_core::FileFacts;
 #[cfg(windows)]
-use tripwarden_core::{Event, EventKind};
+use tripwarden_core::{Event, EventKind, Unexamined};
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::FILETIME;
 #[cfg(windows)]
@@ -47,7 +47,7 @@ const MAX_ENTRY_BYTES: usize = 2 * 1024;
 /// Most bytes read of the cache file: a longer one is not ours.
 const MAX_CACHE_BYTES: usize = CACHE_CAPACITY * (MAX_ENTRY_BYTES + 1) + 128;
 /// How the cache file begins; the number is that of its format.
-const CACHE_HEADER: &str = "tripwarden-facts 2";
+const CACHE_HEADER: &str = "tripwarden-facts 3";
 /// A changed cache is written at most this often, and when the worker stops.
 #[cfg(windows)]
 const SAVE_EVERY: Duration = Duration::from_secs(5 * 60);
@@ -76,6 +76,8 @@ pub(crate) enum FactsJob {
     Background(String),
     /// A file whose facts are old: read again even if it has not changed.
     Refresh(String),
+    /// A file that was held, read again; the worker gives it to itself.
+    Retry(String),
     /// Every file of a full check, to be read again when nothing else is waiting.
     Check {
         files: VecDeque<String>,
@@ -422,6 +424,86 @@ const AUTOSTART_EVERY: u32 = 8;
 /// never end.
 const CHECK_ONE_IN: u32 = 8;
 
+/// How long after a file was found held it is tried again. Facts read within two minutes of a
+/// start still count for what was started.
+const RETRY_AFTER: [Duration; 4] = [
+    Duration::from_secs(5),
+    Duration::from_secs(30),
+    Duration::from_secs(90),
+    Duration::from_secs(10 * 60),
+];
+/// Most held files waiting to be tried again.
+const MAX_HELD: usize = 64;
+
+/// A file another program kept from being read.
+struct Held {
+    path: String,
+    since: Instant,
+    tries: usize,
+}
+
+/// The held files to try again. A try can wait long for whoever holds the file, so they are
+/// given out one at a time, with a job of another kind between two of them.
+#[derive(Default)]
+struct Retries {
+    held: Vec<Held>,
+    /// The last turn was a retry.
+    just_tried: bool,
+}
+
+impl Retries {
+    /// Remembers a file found held at `now`; when full, the newest is left out.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn add(&mut self, path: &str, now: Instant) {
+        if self.held.len() < MAX_HELD && self.position(path).is_none() {
+            self.held.push(Held {
+                path: path.to_owned(),
+                since: now,
+                tries: 0,
+            });
+        }
+    }
+
+    fn position(&self, path: &str) -> Option<usize> {
+        self.held
+            .iter()
+            .position(|held| held.path.eq_ignore_ascii_case(path))
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn forget(&mut self, path: &str) {
+        if let Some(at) = self.position(path) {
+            self.held.remove(at);
+        }
+    }
+
+    /// A retry found the file still held: it is forgotten after the last one.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn still_held(&mut self, path: &str) {
+        if let Some(at) = self.position(path) {
+            self.held[at].tries += 1;
+            if self.held[at].tries >= RETRY_AFTER.len() {
+                self.held.remove(at);
+            }
+        }
+    }
+
+    /// The file to try now, if any: never before a started program that waits.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn turn(&mut self, now: Instant, queues: &Queues) -> Option<String> {
+        let others_first =
+            !queues.started.paths.is_empty() || (self.just_tried && !queues.is_empty());
+        let due = |held: &Held| held.since + RETRY_AFTER[held.tries];
+        let next = (!others_first)
+            .then(|| self.held.iter().min_by_key(|held| due(held)))
+            .flatten()
+            .filter(|held| due(held) <= now)
+            .map(|held| held.path.clone());
+        self.just_tried = next.is_some();
+        next
+    }
+}
+
 /// The share of a core the worker takes at most: [`BUDGET`] in each [`WINDOW`].
 const WINDOW: Duration = Duration::from_secs(2);
 const BUDGET: Duration = Duration::from_millis(500);
@@ -519,8 +601,8 @@ impl Queues {
     fn push(&mut self, job: FactsJob) -> Pushed {
         match job {
             FactsJob::Started(path) => self.started.push(path, MAX_STARTED),
-            // Old facts are not asked for through the channel.
-            FactsJob::Background(path) | FactsJob::Refresh(path) => {
+            // Old facts and held files are not asked for through the channel.
+            FactsJob::Background(path) | FactsJob::Refresh(path) | FactsJob::Retry(path) => {
                 self.autostart.push(path, MAX_AUTOSTART)
             }
             // One check at a time: its list is bounded by what was listed for it.
@@ -620,6 +702,7 @@ pub(crate) fn run(
         stopping,
         progress,
         close_by: OnceCell::new(),
+        retries: Retries::default(),
     };
     let mut queues = Queues::default();
     let queue = |queues: &mut Queues, job: FactsJob| {
@@ -681,7 +764,11 @@ pub(crate) fn run(
                 worker.examine(FactsJob::Refresh(path), &mut urgent);
             }
         }
-        match queues.pop() {
+        // A stop drops them: they are not waited for.
+        let retry = (!stopping.load(Ordering::Acquire))
+            .then(|| worker.retries.turn((worker.now)(), &queues))
+            .flatten();
+        match retry.map(FactsJob::Retry).or_else(|| queues.pop()) {
             Some(job) => {
                 // The programs that start while a large target is read do not wait for it.
                 let mut urgent = || {
@@ -736,6 +823,7 @@ struct Worker<'a, N> {
     progress: &'a Progress,
     /// Until when a stopping worker reads for the started programs.
     close_by: OnceCell<Instant>,
+    retries: Retries,
 }
 
 #[cfg(windows)]
@@ -750,10 +838,11 @@ impl<N: Fn() -> Instant> Worker<'_, N> {
     /// gives the started programs waiting, which are done first.
     fn examine(&mut self, job: FactsJob, urgent: &mut dyn FnMut() -> Option<FactsJob>) {
         // The facts of an autostart target are wanted even when they were just sent.
-        let (path, started, refresh) = match job {
-            FactsJob::Started(path) => (path, true, false),
-            FactsJob::Background(path) => (path, false, false),
-            FactsJob::Refresh(path) => (path, false, true),
+        let (path, started, refresh, retry) = match job {
+            FactsJob::Started(path) => (path, true, false, false),
+            FactsJob::Background(path) => (path, false, false, false),
+            FactsJob::Refresh(path) => (path, false, true, false),
+            FactsJob::Retry(path) => (path, false, false, true),
             FactsJob::CheckFile(path, run) => return self.check(path, &run, urgent),
             // The queues give out its files one at a time.
             FactsJob::Check { .. } => return,
@@ -776,6 +865,7 @@ impl<N: Fn() -> Instant> Worker<'_, N> {
 
         // Opening a network path would reach the network, so its facts stay unknown.
         if !is_local(&path) {
+            self.retries.forget(&path);
             send(&FileFacts {
                 path: event_path(path),
                 sha256: None,
@@ -788,7 +878,7 @@ impl<N: Fn() -> Instant> Worker<'_, N> {
             let key = path.to_ascii_lowercase();
             let file = literal(&path);
             let stamp = file_stamp(&file);
-            let mut known = if refresh {
+            let mut known = if refresh || retry {
                 Lookup::Examine
             } else {
                 let now = (self.now)();
@@ -804,6 +894,7 @@ impl<N: Fn() -> Instant> Worker<'_, N> {
             match known {
                 Lookup::Fresh => {}
                 Lookup::Resend(mut facts) => {
+                    self.retries.forget(&path);
                     facts.path = event_path(path);
                     // It also follows from the folder, which the stamp says nothing about.
                     facts.hidden = hidden_now(&file);
@@ -836,11 +927,23 @@ impl<N: Fn() -> Instant> Worker<'_, N> {
                         }
                         return;
                     };
-                    self.progress.examined.fetch_add(1, Ordering::AcqRel);
                     // An unreadable (for example locked) file is retried next time, and old
                     // facts are not replaced by unknown ones.
                     let read = raw.sha256.is_some();
-                    if read || !refresh {
+                    let held = raw.unexamined == Some(Unexamined::Held);
+                    // A retry that changes nothing says nothing.
+                    let wanted = if retry { !held } else { read || !refresh };
+                    if !retry || wanted {
+                        self.progress.examined.fetch_add(1, Ordering::AcqRel);
+                    }
+                    if retry && held {
+                        self.retries.still_held(&path);
+                    } else if !held {
+                        self.retries.forget(&path);
+                    } else if !refresh {
+                        self.retries.add(&path, (self.now)());
+                    }
+                    if wanted {
                         let facts = to_file_facts(event_path(path), raw);
                         if send(&facts)
                             && read
@@ -852,7 +955,7 @@ impl<N: Fn() -> Instant> Worker<'_, N> {
                 }
             }
         }
-        if !started && !refresh {
+        if !started && !refresh && !retry {
             self.progress.done();
         }
     }
@@ -1066,7 +1169,7 @@ mod tests {
 
         let text = String::from_utf8(good.clone()).expect("text");
         let damaged = text.replacen("a.exe", "c.exe", 1);
-        let newer = text.replacen(CACHE_HEADER, "tripwarden-facts 3", 1);
+        let newer = text.replacen(CACHE_HEADER, "tripwarden-facts 4", 1);
         let truncated = &good[..good.len() - 5];
         let second = good.len() - text.lines().last().expect("a line").len() - 1;
         let foreign = b"{\"something\": \"else\"}\n";
@@ -1193,6 +1296,56 @@ mod tests {
         run.cancel();
         assert!(queues.pop().is_none(), "a stopped check leaves no work");
         assert!(queues.is_empty());
+    }
+
+    #[test]
+    fn a_held_file_is_tried_four_times_ever_later() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let none = Queues::default();
+        let mut retries = Retries::default();
+        retries.add("a", start);
+        for (early, due) in [(4, 5), (29, 30), (89, 90), (599, 600)] {
+            assert_eq!(retries.turn(at(early), &none), None, "{early}");
+            assert_eq!(retries.turn(at(due), &none), Some("a".to_owned()));
+            retries.still_held("a");
+        }
+        assert_eq!(retries.turn(at(3600), &none), None);
+        assert!(retries.held.is_empty());
+    }
+
+    #[test]
+    fn the_held_files_are_bounded_and_kept_once() {
+        let start = Instant::now();
+        let mut retries = Retries::default();
+        for n in 0..MAX_HELD + 1 {
+            retries.add(&format!("f{n}"), start);
+        }
+        retries.add("F0", start + Duration::from_secs(1));
+        assert_eq!(retries.held.len(), MAX_HELD);
+        let newest = format!("f{MAX_HELD}");
+        assert!(retries.held.iter().all(|held| held.path != newest));
+        retries.forget("F0");
+        assert_eq!(retries.held.len(), MAX_HELD - 1);
+    }
+
+    #[test]
+    fn a_retry_waits_for_started_programs_and_leaves_room_for_the_rest() {
+        let start = Instant::now();
+        let later = start + RETRY_AFTER[0];
+        let mut retries = Retries::default();
+        retries.add("a", start);
+        retries.add("b", start);
+        let mut queues = Queues::default();
+        queues.push(FactsJob::Started("s".to_owned()));
+        assert_eq!(retries.turn(later, &queues), None);
+        queues.pop();
+        queues.push(FactsJob::Background("c".to_owned()));
+        assert_eq!(retries.turn(later, &queues), Some("a".to_owned()));
+        retries.still_held("a");
+        assert_eq!(retries.turn(later, &queues), None, "another job first");
+        assert_eq!(retries.turn(later, &queues), Some("b".to_owned()));
+        retries.still_held("b");
     }
 
     #[test]
@@ -1497,6 +1650,82 @@ mod tests {
                 2,
                 "a file that was not hashed must be retried"
             );
+        }
+
+        #[test]
+        fn a_held_file_is_read_again_until_it_can_be() {
+            use std::os::windows::fs::OpenOptionsExt;
+
+            let paths = ["held-free", "held-gone"].map(|name| {
+                let path = temp(name);
+                std::fs::write(&path, name).expect("write file");
+                path
+            });
+            let locks = paths.each_ref().map(|path| {
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(0)
+                    .open(path)
+                    .expect("lock file")
+            });
+
+            let (facts_tx, facts_rx) = mpsc::sync_channel(8);
+            let (writer_tx, writer_rx) = mpsc::sync_channel(8);
+            let later = Arc::new(AtomicU64::new(0));
+            let clock = Arc::clone(&later);
+            let progress = Arc::new(Progress::default());
+            let worker_progress = Arc::clone(&progress);
+            let start = Instant::now();
+            let handle = thread::spawn(move || {
+                let now = || start + Duration::from_secs(clock.load(Ordering::SeqCst));
+                let stopping = AtomicBool::new(false);
+                let outbox = Outbox::new(writer_tx);
+                run(facts_rx, &outbox, now, &stopping, None, &worker_progress);
+            });
+            let next = || {
+                let event = writer_rx.recv_timeout(Duration::from_secs(10));
+                facts_of(event.expect("facts"))
+            };
+            let sender = FactsSender {
+                tx: facts_tx,
+                progress: Arc::clone(&progress),
+            };
+            let text = paths.each_ref().map(|p| p.to_string_lossy().into_owned());
+            sender
+                .try_send(FactsJob::Started(text[0].clone()))
+                .expect("send");
+            sender
+                .try_send(FactsJob::Background(text[1].clone()))
+                .expect("send");
+            for _ in 0..2 {
+                assert_eq!(next().unexamined, Some(Unexamined::Held));
+            }
+
+            // Still held at the first retry: nothing new to say.
+            later.store(5, Ordering::SeqCst);
+            assert!(writer_rx.recv_timeout(IDLE_TICK * 2).is_err());
+            assert_eq!(progress.counts().waiting, 0);
+
+            let [free, gone] = locks;
+            drop(free);
+            drop(gone);
+            std::fs::remove_file(&paths[1]).expect("remove");
+            later.store(30, Ordering::SeqCst);
+            let mut sent = [next(), next()];
+            sent.sort_by_key(|facts| facts.sha256.is_none());
+            assert!(sent[0].path.text.ends_with(&text[0]));
+            assert!(sent[0].sha256.is_some());
+            assert_eq!(sent[0].unexamined, None);
+            // Gone meanwhile: the reason no longer stands.
+            assert_eq!((sent[1].sha256, sent[1].unexamined), (None, None));
+
+            // Both are forgotten.
+            later.store(3600, Ordering::SeqCst);
+            assert!(writer_rx.recv_timeout(IDLE_TICK * 2).is_err());
+            drop(sender);
+            handle.join().expect("join");
+            std::fs::remove_file(&paths[0]).expect("remove");
+            assert_eq!(progress.counts().waiting, 0);
         }
 
         #[test]

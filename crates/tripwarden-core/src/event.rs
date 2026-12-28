@@ -5,6 +5,7 @@ use std::hash::{Hash, Hasher};
 use serde::{Deserialize, Serialize};
 
 use crate::file::{FileAnalysis, FileFacts};
+use crate::places::{BrowserExtension, BrowserShortcut, HostsEntry, ProxySetting};
 
 /// Milliseconds since the Unix epoch (1970-01-01T00:00:00Z, UTC).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -233,6 +234,35 @@ pub enum EventKind {
         #[serde(default)]
         suspects: Vec<ProcessKey>,
     },
+    /// Added again with another content when it changes, as for an autostart entry.
+    BrowserExtension {
+        change: Change,
+        extension: BrowserExtension,
+        /// Whether an organisation manages this PC.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        managed: Option<bool>,
+        #[serde(default)]
+        suspects: Vec<ProcessKey>,
+    },
+    Proxy {
+        change: Change,
+        proxy: ProxySetting,
+        #[serde(default)]
+        suspects: Vec<ProcessKey>,
+    },
+    Hosts {
+        change: Change,
+        entry: HostsEntry,
+        #[serde(default)]
+        suspects: Vec<ProcessKey>,
+    },
+    /// Added again with other arguments or another program when it changes.
+    Shortcut {
+        change: Change,
+        shortcut: BrowserShortcut,
+        #[serde(default)]
+        suspects: Vec<ProcessKey>,
+    },
     FileFacts {
         facts: FileFacts,
     },
@@ -329,6 +359,43 @@ mod tests {
                 },
             },
             EventKind::EventsLost { count: 7 },
+            EventKind::BrowserExtension {
+                change: Change::Added,
+                extension: crate::BrowserExtension {
+                    browser: crate::Browser::Edge,
+                    id: "abcdefghijklmnop".into(),
+                    source: crate::ExtensionSource::Policy,
+                    update_url: Some("https://ext.invalid/update".into()),
+                },
+                managed: Some(false),
+                suspects: vec![p],
+            },
+            EventKind::Hosts {
+                change: Change::Removed,
+                entry: crate::HostsEntry {
+                    address: "0.0.0.0".into(),
+                    host: "example.invalid".into(),
+                },
+                suspects: vec![p],
+            },
+            EventKind::Shortcut {
+                change: Change::Added,
+                shortcut: crate::BrowserShortcut {
+                    path: WinPath::new(r"C:\Users\user\a.lnk"),
+                    target: WinPath::new(r"C:\Users\user\app.exe"),
+                    arguments: "--check".into(),
+                },
+                suspects: vec![p],
+            },
+            EventKind::Proxy {
+                change: Change::Present,
+                proxy: crate::ProxySetting {
+                    kind: crate::ProxyKind::Script,
+                    value: "http://127.0.0.1:9/a.pac".into(),
+                    local_program: Some(WinPath::new(r"C:\Users\user\app.exe")),
+                },
+                suspects: vec![p],
+            },
         ];
         for (i, kind) in kinds.into_iter().enumerate() {
             let ev = Event {

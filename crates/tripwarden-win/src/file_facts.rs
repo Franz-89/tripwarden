@@ -9,17 +9,19 @@ use std::ptr;
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
-use tripwarden_core::{FileFacts, Sha256 as CoreSha256, Signature, WinPath};
+use tripwarden_core::{FileFacts, Sha256 as CoreSha256, Signature, Unexamined, WinPath};
 use windows_sys::Win32::Foundation::{
     CERT_E_CHAINING, CERT_E_CRITICAL, CERT_E_EXPIRED, CERT_E_INVALID_NAME, CERT_E_INVALID_POLICY,
     CERT_E_ISSUERCHAINING, CERT_E_MALFORMED, CERT_E_PATHLENCONST, CERT_E_PURPOSE, CERT_E_REVOKED,
     CERT_E_ROLE, CERT_E_UNTRUSTEDCA, CERT_E_UNTRUSTEDROOT, CERT_E_UNTRUSTEDTESTROOT,
-    CERT_E_VALIDITYPERIODNESTING, CERT_E_WRONG_USAGE, CRYPT_E_REVOKED, ERROR_INSUFFICIENT_BUFFER,
-    ERROR_NOT_FOUND, GetLastError, HANDLE, HWND, INVALID_HANDLE_VALUE, NTE_BAD_SIGNATURE,
-    TRUST_E_BAD_DIGEST, TRUST_E_BASIC_CONSTRAINTS, TRUST_E_CERT_SIGNATURE, TRUST_E_COUNTER_SIGNER,
-    TRUST_E_EXPLICIT_DISTRUST, TRUST_E_FINANCIAL_CRITERIA, TRUST_E_NOSIGNATURE,
-    TRUST_E_PROVIDER_UNKNOWN, TRUST_E_SUBJECT_FORM_UNKNOWN, TRUST_E_SUBJECT_NOT_TRUSTED,
-    TRUST_E_TIME_STAMP,
+    CERT_E_VALIDITYPERIODNESTING, CERT_E_WRONG_USAGE, CRYPT_E_REVOKED, ERROR_BAD_PATHNAME,
+    ERROR_DELETE_PENDING, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_NAME, ERROR_LOCK_VIOLATION,
+    ERROR_NOT_FOUND, ERROR_NOT_READY, ERROR_OPERATION_ABORTED, ERROR_SHARING_VIOLATION,
+    GetLastError, HANDLE, HWND, INVALID_HANDLE_VALUE, NTE_BAD_SIGNATURE, NTSTATUS,
+    STATUS_DELETE_PENDING, TRUST_E_BAD_DIGEST, TRUST_E_BASIC_CONSTRAINTS, TRUST_E_CERT_SIGNATURE,
+    TRUST_E_COUNTER_SIGNER, TRUST_E_EXPLICIT_DISTRUST, TRUST_E_FINANCIAL_CRITERIA,
+    TRUST_E_NOSIGNATURE, TRUST_E_PROVIDER_UNKNOWN, TRUST_E_SUBJECT_FORM_UNKNOWN,
+    TRUST_E_SUBJECT_NOT_TRUSTED, TRUST_E_TIME_STAMP,
 };
 use windows_sys::Win32::Security::Cryptography::Catalog::{
     CATALOG_INFO, CryptCATAdminAcquireContext2, CryptCATAdminCalcHashFromFileHandle2,
@@ -37,9 +39,9 @@ use windows_sys::Win32::Security::WinTrust::{
     WTHelperGetProvSignerFromChain, WTHelperProvDataFromStateData, WinVerifyTrust,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_HIDDEN, FILE_BASIC_INFO, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FileBasicInfo, FileIdInfo, GetFileAttributesW, GetFileInformationByHandleEx,
-    GetLongPathNameW, INVALID_FILE_ATTRIBUTES,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_BASIC_INFO, FILE_ID_INFO,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FileBasicInfo, FileIdInfo,
+    GetFileAttributesW, GetFileInformationByHandleEx, GetLongPathNameW, INVALID_FILE_ATTRIBUTES,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::core::GUID;
@@ -63,6 +65,12 @@ const EXAMINE_TIME: Duration = Duration::from_secs(60);
 /// `FSCTL_WRITE_USN_CLOSE_RECORD`, whose module is not among those taken from `windows-sys`.
 const FSCTL_WRITE_USN_CLOSE_RECORD: u32 = 0x000900EF;
 
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    /// The status behind the last error of this thread, which says more than the error does.
+    safe fn RtlGetLastNtStatus() -> NTSTATUS;
+}
+
 /// Facts gathered directly from Windows about a file on disk.
 ///
 /// Any field that could not be determined is `None` (unknown).
@@ -72,6 +80,8 @@ pub struct RawFileFacts {
     pub signature: Option<RawSignature>,
     pub from_internet: Option<bool>,
     pub hidden: Option<bool>,
+    /// Set only for a file that is there and whose signature is not known.
+    pub unexamined: Option<Unexamined>,
 }
 
 /// What Windows says about the signature of a file.
@@ -125,7 +135,7 @@ pub fn to_file_facts(path: WinPath, raw: RawFileFacts) -> FileFacts {
         signature: map_signature(raw.signature),
         from_internet: raw.from_internet,
         hidden: raw.hidden,
-        unexamined: None,
+        unexamined: raw.unexamined,
     }
 }
 
@@ -138,6 +148,7 @@ pub fn file_facts(path: &Path) -> RawFileFacts {
         signature: None,
         from_internet: None,
         hidden: None,
+        unexamined: None,
     };
     // Nothing gives up, so the facts are always complete.
     if let Some(read) = file_facts_unless(path, &mut || false) {
@@ -171,12 +182,26 @@ pub(crate) fn file_facts_unless(
         signature: None,
         from_internet,
         hidden,
+        unexamined: None,
     };
-    if file_attrs.is_some_and(crate::winpath::is_online_only) {
+    // A folder is not a file that could be examined.
+    if file_attrs.is_some_and(|attrs| attrs & FILE_ATTRIBUTE_DIRECTORY != 0) {
         return Some(unread);
     }
-    let Ok(mut file) = patience::bounded(|| File::open(path)) else {
-        return Some(unread);
+    let left_unread = |why: Unexamined| {
+        Some(RawFileFacts {
+            unexamined: Some(why),
+            ..unread.clone()
+        })
+    };
+    // Any program can mark its file so: it must not pass for one that is not there.
+    if file_attrs.is_some_and(crate::winpath::is_online_only) {
+        return left_unread(Unexamined::Unreadable);
+    }
+    let mut file = match patience::bounded(|| open_to_read(path)) {
+        Ok(file) => file,
+        Err(err) if is_gone(&err) => return Some(unread),
+        Err(err) => return left_unread(why_refused(&err)),
     };
 
     // The size first: reading what is over the limit would be time given to whoever made it.
@@ -184,13 +209,14 @@ pub(crate) fn file_facts_unless(
         .metadata()
         .is_ok_and(|metadata| metadata.len() > MAX_EXAMINED_BYTES)
     {
-        return Some(unread);
+        return left_unread(Unexamined::TooLarge);
     }
-    let sha256 = match compute_sha256(&mut file, EXAMINE_TIME, give_up) {
-        Hashed::Done(sha256) => Some(sha256),
-        Hashed::Unreadable => None,
+    let (sha256, refused) = match compute_sha256(&mut file, EXAMINE_TIME, give_up) {
+        Hashed::Done(sha256) => (Some(sha256), None),
+        Hashed::Unreadable(why) => (None, Some(why)),
         // Checking the signature would read it all once more.
-        Hashed::TooMuch => return Some(unread),
+        Hashed::TooLarge => return left_unread(Unexamined::TooLarge),
+        Hashed::TooSlow => return left_unread(Unexamined::Unreadable),
         Hashed::GivenUp => return None,
     };
     if give_up() {
@@ -198,13 +224,51 @@ pub(crate) fn file_facts_unless(
     }
     let _ = file.seek(SeekFrom::Start(0));
     let signature = verify_signature(path, &mut file);
+    let unexamined = map_signature(signature.clone())
+        .is_none()
+        .then(|| refused.unwrap_or(Unexamined::Unreadable));
 
     Some(RawFileFacts {
         sha256,
         signature,
         from_internet,
         hidden,
+        unexamined,
     })
+}
+
+/// [`File::open`], telling a deleted file that others still have open from one that may not be
+/// read: both are refused as denied.
+fn open_to_read(path: &Path) -> io::Result<File> {
+    File::open(path).map_err(|err| {
+        if err.kind() == io::ErrorKind::PermissionDenied
+            && RtlGetLastNtStatus() == STATUS_DELETE_PENDING
+        {
+            io::Error::from_raw_os_error(ERROR_DELETE_PENDING as i32)
+        } else {
+            err
+        }
+    })
+}
+
+/// Whether an open failed because there is no file.
+fn is_gone(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::NotFound
+        || matches!(
+            error.raw_os_error().map(|code| code as u32),
+            Some(ERROR_INVALID_NAME | ERROR_BAD_PATHNAME | ERROR_NOT_READY | ERROR_DELETE_PENDING)
+        )
+}
+
+/// Why a file that is there was not opened or read.
+fn why_refused(error: &io::Error) -> Unexamined {
+    match error.raw_os_error().map(|code| code as u32) {
+        // Aborted: others held it up for all the time there was.
+        Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION | ERROR_OPERATION_ABORTED) => {
+            Unexamined::Held
+        }
+        _ => Unexamined::Unreadable,
+    }
 }
 
 /// Whether the file at `path` or its folder is hidden, without reading it.
@@ -463,9 +527,11 @@ fn parse_zone_identifier(text: &str) -> Option<bool> {
 /// How reading the content of a file for its hash ended.
 enum Hashed {
     Done([u8; 32]),
-    Unreadable,
-    /// It grew beyond [`MAX_EXAMINED_BYTES`], or reading it took longer than allowed.
-    TooMuch,
+    Unreadable(Unexamined),
+    /// It grew beyond [`MAX_EXAMINED_BYTES`].
+    TooLarge,
+    /// Reading it took longer than allowed.
+    TooSlow,
     GivenUp,
 }
 
@@ -487,11 +553,14 @@ fn compute_sha256(file: &mut File, limit: Duration, give_up: &mut dyn FnMut() ->
                 length += n as u64;
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => return Hashed::Unreadable,
+            Err(err) => return Hashed::Unreadable(why_refused(&err)),
         }
         spent += begun.elapsed();
-        if length > MAX_EXAMINED_BYTES || spent > limit {
-            return Hashed::TooMuch;
+        if length > MAX_EXAMINED_BYTES {
+            return Hashed::TooLarge;
+        }
+        if spent > limit {
+            return Hashed::TooSlow;
         }
     }
     Hashed::Done(hasher.finalize().into())
@@ -958,6 +1027,9 @@ pub(crate) fn sparse(path: &Path, len: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+    };
 
     #[test]
     fn reading_one_file_has_a_time_limit() {
@@ -966,7 +1038,7 @@ mod tests {
         let mut file = File::open(&path).expect("open");
         let hashed = compute_sha256(&mut file, Duration::ZERO, &mut || false);
         std::fs::remove_file(&path).expect("remove");
-        assert!(matches!(hashed, Hashed::TooMuch));
+        assert!(matches!(hashed, Hashed::TooSlow));
     }
 
     #[test]
@@ -974,9 +1046,117 @@ mod tests {
         let path = std::env::temp_dir().join(format!("tripwarden-large-{}", std::process::id()));
         sparse(&path, (512 << 20) + 1);
         let facts = file_facts(&path);
+        // As a file that grows while it is read.
+        let mut file = File::open(&path).expect("open");
+        let grown = compute_sha256(&mut file, Duration::from_secs(600), &mut || false);
+        drop(file);
         std::fs::remove_file(&path).expect("remove");
+        assert!(matches!(grown, Hashed::TooLarge));
         assert_eq!((facts.sha256, facts.signature), (None, None));
         assert_eq!(facts.from_internet, Some(false));
+        assert_eq!(facts.unexamined, Some(Unexamined::TooLarge));
+    }
+
+    struct Folder(std::path::PathBuf);
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn scratch(name: &str) -> (Folder, std::path::PathBuf) {
+        let name = format!("tripwarden-{name}-{}", std::process::id());
+        let folder = Folder(std::env::temp_dir().join(name));
+        std::fs::create_dir_all(&folder.0).expect("folder");
+        let file = folder.0.join("sample.bin");
+        std::fs::write(&file, b"a harmless file of a test").expect("write");
+        (folder, file)
+    }
+
+    fn why(path: &Path) -> Option<Unexamined> {
+        let facts = file_facts(path);
+        assert_eq!(facts.signature, None, "{facts:?}");
+        facts.unexamined
+    }
+
+    #[test]
+    fn a_file_another_program_keeps_to_itself_is_held() {
+        let (_folder, file) = scratch("kept");
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&file)
+            .expect("hold");
+        assert_eq!(why(&file), Some(Unexamined::Held));
+        drop(holder);
+        assert_eq!(file_facts(&file).unexamined, None);
+
+        // Opened by others too, but with its bytes locked: the read is refused.
+        let locker = File::open(&file).expect("open");
+        locker.lock().expect("lock");
+        assert_eq!(why(&file), Some(Unexamined::Held));
+    }
+
+    #[test]
+    fn a_file_kept_elsewhere_is_unreadable() {
+        let (_folder, file) = scratch("elsewhere");
+        let marked = std::process::Command::new("attrib")
+            .arg("+O")
+            .arg(&file)
+            .status()
+            .expect("attrib");
+        assert!(marked.success());
+        assert_eq!(why(&file), Some(Unexamined::Unreadable));
+    }
+
+    #[test]
+    fn a_file_that_may_not_be_read_is_unreadable() {
+        let (_folder, file) = scratch("denied");
+        let icacls = |arguments: &[&str]| {
+            let done = std::process::Command::new("icacls")
+                .arg(&file)
+                .args(arguments)
+                .output()
+                .expect("icacls");
+            assert!(done.status.success());
+        };
+        // Everyone, by its identifier: the name depends on the language of Windows.
+        icacls(&["/deny", "*S-1-1-0:(RD)"]);
+        let reason = why(&file);
+        icacls(&["/reset"]);
+        assert_eq!(reason, Some(Unexamined::Unreadable));
+    }
+
+    #[test]
+    fn a_file_that_is_not_there_has_no_reason() {
+        let (folder, file) = scratch("gone");
+        for missing in [
+            folder.0.join("none.exe"),
+            folder.0.join("none").join("a.exe"),
+            folder.0.join("a|b.exe"),
+            folder.0.clone(),
+        ] {
+            assert_eq!(why(&missing), None, "{}", missing.display());
+        }
+
+        // Deleted while another program still has it open: the open is refused as denied.
+        let holder = std::fs::OpenOptions::new()
+            .access_mode(DELETE)
+            .open(&file)
+            .expect("open to delete");
+        let delete = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+        // SAFETY: the handle is open and the structure has the size passed for this class.
+        let marked = unsafe {
+            SetFileInformationByHandle(
+                holder.as_raw_handle(),
+                FileDispositionInfo,
+                (&raw const delete).cast(),
+                size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )
+        };
+        assert_ne!(marked, 0, "{}", io::Error::last_os_error());
+        assert_eq!(why(&file), None);
     }
 
     #[test]
@@ -997,6 +1177,7 @@ mod tests {
         let facts = held(Oplock::file(&file), LIMIT, || file_facts(&file));
         assert_eq!((facts.sha256, facts.signature), (None, None));
         assert_eq!(facts.hidden, Some(false));
+        assert_eq!(facts.unexamined, Some(Unexamined::Held));
 
         let facts = held(Oplock::file(&ads), LIMIT, || file_facts(&file));
         assert_eq!(facts.from_internet, None);

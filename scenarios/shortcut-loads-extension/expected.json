@@ -1,0 +1,7 @@
+{
+  "max_level": "review",
+  "rules": [
+    "browser-shortcut"
+  ],
+  "note": "The browser's shortcut now loads an extension from a folder."
+}

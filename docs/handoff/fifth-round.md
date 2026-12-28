@@ -70,6 +70,30 @@ Tipi in `tripwarden-core` e regole; la lettura da Windows la scrive il primo age
 
 Per ognuno: evento "aggiunto", "cambiato", "rimosso" e "già presente", soggetto stabile per ignorarlo, testo in `tripwarden-explain`, azione proposta solo se si può annullare. Testi che arrivano da Windows sempre limitati in lunghezza. Scenari buoni e cattivi in `tripwarden-replay`.
 
+## S. Correzioni a N e R
+
+N (richiesta 31), O (30) e R (32) sono unite in `initial-development`. La revisione, fatta leggendo il codice, ha trovato questo. Riproduci ogni difetto con un test prima di correggerlo; se uno non è vero, scrivi perché.
+
+Da correggere:
+
+- **La segnalazione dell'ondata non viene mai nominata** durante un'ondata di segnalazioni `High`: in `notify.rs` `tick` nomina la più alta di `held` e `add` nomina l'ultima arrivata, mentre l'ondata ha il numero 0. Quando aspetta, va nominata lei e le altre contate in `more`.
+- **Opzioni dei collegamenti nascoste con le virgolette.** `tokens()` non legge gli argomenti come Windows: `--x=\" --load-extension=C:\evil` e `' --load-extension=C:\evil` non danno nulla. Per i collegamenti serve la divisione di Windows (barra rovesciata e virgolette, nessun apice singolo), poi togliere gli spazi ai lati di ogni argomento.
+- **Mettere in quarantena il programma di un proxy lascia il PC senza web:** l'impostazione resta e punta a una porta chiusa. Finché non c'è un'azione annullabile che toglie il proxy, il testo dell'azione deve dirlo.
+- **Manca l'utente** nei quattro tipi nuovi. Proxy, estensioni e collegamenti sono per utente e il servizio li legge tutti: due utenti con `127.0.0.1:8080` serviti da programmi diversi condividono la chiave, e la rimozione dell'uno cancella l'altro. Serve l'ambito (tutto il PC, oppure un utente con il suo identificativo) nei tipi e nelle chiavi. Il primo agente aspetta questo prima di scrivere la lettura da Windows.
+- **Argomenti confrontati dopo il taglio a 2.048 caratteri:** un'opzione aggiunta oltre il taglio non cambia nulla ed è coperta da ciò che era ignorato. Va confrontata anche un'impronta del testo intero.
+- Un collegamento o un'estensione che torna innocuo con "aggiunto" deve valere come rimosso.
+- Un file `hosts` troppo grande o illeggibile deve potersi dire: altrimenti basta gonfiarlo.
+- Le segnalazioni di R devono potersi ignorare anche nel servizio (`ignore.rs`), e le righe `hosts` dello stesso tipo stare in una segnalazione sola.
+- `show` deve scrivere il programma del proxy e quello del collegamento.
+
+Minori:
+
+- Una segnalazione chiusa come risolta che si riapre per un'azione nuova deve essere notificata (`judge_shared` in `findings.rs`; oggi vale solo per quelle chiuse a mano).
+- Un archivio versione 1 che non si è potuto convertire non deve ricevere voci che la versione 1 non conosce.
+- Un file chiesto da due segnalazioni e uscito dalla coda ricorda solo la seconda: chiusa quella, la prima non lo richiede più.
+- Opzioni pericolose da valutare: `ssl-key-log-file`, `allow-running-insecure-content`, `marionette` per Firefox.
+- "Notificato" si scrive quando la notifica è emessa, non quando qualcuno la riceve: da decidere insieme all'interfaccia, per ora solo un appunto nella richiesta.
+
 ## Consegna
 
 Come i giri precedenti: descrizione con contesto, prove eseguite sul Mac, che cosa va verificato su Windows e che cosa resta aperto. Ripeti le misure del terzo giro dopo N e P e riporta le differenze.

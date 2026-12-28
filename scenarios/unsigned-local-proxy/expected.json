@@ -1,0 +1,7 @@
+{
+  "max_level": "review",
+  "rules": [
+    "unsigned-proxy"
+  ],
+  "note": "The browser goes through an unsigned program on this PC."
+}
