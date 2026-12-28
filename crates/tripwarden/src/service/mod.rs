@@ -12,6 +12,7 @@ mod engine;
 mod folder;
 mod log;
 mod owner;
+mod paths;
 mod pipe;
 mod queue;
 mod requests;
@@ -30,7 +31,7 @@ use tripwarden_win::actions::{Places, WindowsSystem, windows_folder};
 use tripwarden_win::download::RulesDownload;
 use tripwarden_win::rules_compiler::RulesCompiler;
 
-pub(crate) use log::{date, one_line};
+pub(crate) use log::one_line;
 pub(crate) use requests::longest_answer;
 pub(crate) use source::{INSTALLED_SESSION, run_session};
 

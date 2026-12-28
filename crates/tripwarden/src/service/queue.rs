@@ -10,7 +10,7 @@ use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use tripwarden_core::{Event, FileAnalysis, UserScope};
+use tripwarden_core::{Event, FileAnalysis, FileFacts, UserScope};
 use tripwarden_protocol::{Caller, News, Part, Request, Response, UserId};
 use tripwarden_service::{JobResult, Place, Reading};
 use tripwarden_win::CheckReport;
@@ -66,7 +66,8 @@ pub(crate) enum Message {
     Source(FromSource),
     Request(Asked),
     Subscribe(Box<dyn Subscriber>),
-    Analyzed(FileAnalysis, Reading),
+    /// With the facts of the file when something was found in it.
+    Analyzed(FileAnalysis, Reading, Option<Box<FileFacts>>),
     /// The thread of the actions is back from the job with this number; without a result when it
     /// broke down.
     Job {

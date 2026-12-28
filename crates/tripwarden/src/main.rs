@@ -26,6 +26,8 @@ mod commands;
 #[cfg(windows)]
 mod evaluate;
 #[cfg(windows)]
+mod host;
+#[cfg(windows)]
 mod installed;
 #[cfg(windows)]
 mod service;
@@ -45,8 +47,8 @@ mod win_cli {
     use std::time::{Duration, Instant};
 
     use tripwarden_cli::{
-        Around, Exit, Failure, Invocation, Link, LinkError, Parsed, StdTree, SystemClock, Task,
-        UsageError, handles, write_help, write_usage_error,
+        Around, Exit, Failure, Invocation, Link, LinkError, Parsed, SystemClock, Task, UsageError,
+        handles, write_help, write_usage_error,
     };
     use tripwarden_core::{AutostartKind, Event, EventKind, write_event, write_header};
     use tripwarden_win::autostart::{Inventory, inventory};
@@ -56,6 +58,7 @@ mod win_cli {
 
     use crate::client;
     use crate::commands::{self, Session};
+    use crate::host::{self, HostTree};
     use crate::service::{self, Stopper, one_line};
     use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
     use windows_sys::Win32::Security::{
@@ -71,8 +74,6 @@ mod win_cli {
 
     const WRITER_CHANNEL_CAPACITY: usize = 4096;
     const SESSION_NAME: &str = "TripwardenRecord";
-    const SCAN_UNAVAILABLE: &str =
-        "`scan` is not available yet: this version cannot scan files on request.";
 
     #[derive(Debug, PartialEq, Eq)]
     enum Command {
@@ -93,8 +94,6 @@ mod win_cli {
         },
         /// One that asks the service, read by the library.
         Ask(Invocation),
-        /// The service cannot answer it yet.
-        Scan,
         Service,
         Install {
             start: bool,
@@ -131,7 +130,7 @@ mod win_cli {
         match parse_args(&args) {
             Ok(Command::Help(topic)) => {
                 // A reader that goes away has what it wanted.
-                let _ = print_help(topic, &mut io::stdout().lock());
+                let _ = write_help(topic, &mut io::stdout().lock());
                 ExitCode::SUCCESS
             }
             Ok(Command::Record(record_args)) => run_record(&record_args),
@@ -155,10 +154,6 @@ mod win_cli {
                 update_rules,
             }) => run_service(&data, pipe, unsafe_data_folder, update_rules),
             Ok(Command::Ask(invocation)) => run_command(&invocation),
-            Ok(Command::Scan) => {
-                eprintln!("{SCAN_UNAVAILABLE}");
-                ExitCode::from(1)
-            }
             Ok(Command::Service) => {
                 ExitCode::from(said(crate::installed::run().map(|()| Vec::new()), true))
             }
@@ -187,15 +182,6 @@ mod win_cli {
         }
     }
 
-    fn print_help(topic: Option<&str>, out: &mut impl Write) -> io::Result<()> {
-        write_help(topic, out)?;
-        // The library knows `scan`; the service does not answer it yet.
-        if matches!(topic, None | Some("scan")) {
-            writeln!(out, "\n{SCAN_UNAVAILABLE}")?;
-        }
-        Ok(())
-    }
-
     fn wrong_use(error: &UsageError) -> ExitCode {
         let exit = write_usage_error(error, &mut io::stdout().lock());
         if !error.json {
@@ -215,14 +201,6 @@ mod win_cli {
 
     fn parse_args(args: &[OsString]) -> Result<Command, UsageError> {
         let first = args.first().and_then(|arg| arg.to_str());
-        if first == Some("scan") {
-            let help = args.iter().any(|arg| arg == "-h" || arg == "--help");
-            return Ok(if help {
-                Command::Help(Some("scan"))
-            } else {
-                Command::Scan
-            });
-        }
         if matches!(first, Some("help" | "-h" | "--help")) || first.is_some_and(handles) {
             return Ok(match tripwarden_cli::parse(args)? {
                 Parsed::Help(topic) => Command::Help(topic),
@@ -411,7 +389,7 @@ mod win_cli {
         }
     }
 
-    /// Set by Ctrl+C while `check` or `watch` follows the service.
+    /// Set by Ctrl+C while `check`, `watch` or `scan` follows the service.
     static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
     /// The first time the command ends in order, `check` stopping its check; the second time the
@@ -422,13 +400,17 @@ mod win_cli {
 
     fn run_command(invocation: &Invocation) -> ExitCode {
         let checks = matches!(invocation.task, Task::Check { stop: false, .. });
-        if (checks || matches!(invocation.task, Task::Watch(_)))
+        if (checks || matches!(invocation.task, Task::Watch(_) | Task::Scan(_)))
             // SAFETY: the handler is a function of this program and stays valid for its whole
             // life.
             && unsafe { SetConsoleCtrlHandler(Some(on_interrupt), 1) } == 0
             && checks
         {
             eprintln!("Ctrl+C will leave the check running.");
+        }
+        let mut invocation = invocation.clone();
+        if let Task::Scan(scan) = &mut invocation.task {
+            host::real_paths(&mut scan.paths);
         }
         let pipe = invocation.pipe.as_deref().unwrap_or(PIPE_NAME);
         let console = io::stdin().is_terminal();
@@ -439,8 +421,8 @@ mod win_cli {
             interrupted: &INTERRUPTED,
         };
         let ended = dispatch(
-            invocation,
-            || client::connect(pipe),
+            &invocation,
+            || client::connect(pipe).map(|link| client::GivesWay::new(link, &INTERRUPTED)),
             || client::connect_for_text(pipe),
             &mut session,
             &mut io::stdout().lock(),
@@ -468,7 +450,7 @@ mod win_cli {
             elevated: session.elevated,
             clock: &SystemClock,
             interrupted: &|| interrupted.load(Ordering::SeqCst),
-            tree: &StdTree,
+            tree: &HostTree,
         };
         // Without an answer, what it writes is the text of this program.
         tripwarden_cli::run(invocation, scripted, &around, out)
@@ -971,8 +953,6 @@ mod win_cli {
 
     #[cfg(test)]
     mod tests {
-        use tripwarden_win::pipe::ClientError;
-
         use super::*;
         use crate::client::tests::Fake;
 
@@ -1187,13 +1167,6 @@ mod win_cli {
         }
 
         #[test]
-        fn a_pipe_that_is_not_of_the_service_is_said_to_be_so() {
-            let failure = client::text_failure(ClientError::NotTheService);
-            assert_eq!(failure.exit.code(), 4);
-            assert_eq!(failure.message, "the pipe does not belong to the service");
-        }
-
-        #[test]
         fn autostart_lines_stay_on_one_line() {
             assert_eq!(
                 one_line("a\tb\r\nc\u{1b}[2J é \\"),
@@ -1222,23 +1195,15 @@ mod win_cli {
         }
 
         #[test]
-        fn scan_is_never_run_and_help_does_not_promise_it() {
-            for args in [
-                &["scan"][..],
-                &["scan", "a.exe", "--json"],
-                &["scan", "--x"],
+        fn scan_goes_to_the_library_and_after_two_dashes_everything_is_a_file() {
+            for (args, paths) in [
+                (&["scan", "a.exe", "--json"][..], &["a.exe"][..]),
+                (&["scan", "--", "-h", "--help"], &["-h", "--help"]),
             ] {
-                assert_eq!(parse_args(&s(args)), Ok(Command::Scan), "{args:?}");
-            }
-            for (topic, said) in [(None, true), (Some("scan"), true), (Some("check"), false)] {
-                let mut out = Vec::new();
-                print_help(topic, &mut out).unwrap();
-                let out = String::from_utf8(out).unwrap();
-                assert_eq!(
-                    out.ends_with(&format!("{SCAN_UNAVAILABLE}\n")),
-                    said,
-                    "{out}"
-                );
+                match invocation(args).task {
+                    Task::Scan(scan) => assert_eq!(scan.paths, paths),
+                    other => panic!("{args:?}: {other:?}"),
+                }
             }
         }
 

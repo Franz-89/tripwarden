@@ -11,6 +11,7 @@ use tripwarden_win::pipe::{Handler, NewsSender};
 
 use super::actions::extra_time;
 use super::engine::Limits;
+use super::paths;
 use super::queue::{Asked, Message, Queue, Subscriber};
 
 /// Longest wait for room in the queue.
@@ -18,10 +19,14 @@ const ROOM: Duration = Duration::from_secs(5);
 /// Longest wait for the core to take a request, and then for its answer, to which what an action
 /// may take is added.
 pub(crate) const ANSWER: Duration = Duration::from_secs(90);
+/// Longer than the core holds a request for a file: 30 minutes in its queue and then 5 while it
+/// is read. It does not export the two.
+const SCAN: Duration = Duration::from_secs(36 * 60);
 
 /// How long the jobs of a request may take, at the limits of the service; `None` for a request
-/// that changes nothing on the PC. Only one such request is carried out at a time, the others are
-/// refused at once, so no more than one thread of the pipe waits this long.
+/// that is answered at once. Only one request that changes the PC is carried out at a time, the
+/// others are refused at once; requests for files that wait are few, and the pipe has room for
+/// their connections.
 fn time_to_act(request: &Request) -> Option<Duration> {
     let job = Limits::default().action;
     let count = |items: &[u32]| u32::try_from(items.len()).unwrap_or(u32::MAX);
@@ -34,14 +39,15 @@ fn time_to_act(request: &Request) -> Option<Duration> {
         Request::Undo { steps, .. } => large.saturating_mul(count(steps)),
         Request::RestoreQuarantined { .. } => large,
         Request::DeleteQuarantined { .. } => job,
+        Request::ScanFile { .. } => return Some(SCAN),
         _ => return None,
     };
     // Sizes may be being read first.
     Some(jobs.saturating_add(job))
 }
 
-/// The longest the service takes to answer a request that changes something on the PC: who asks
-/// must wait this long. `None` for the others.
+/// The longest the service takes to answer a request that changes the PC or has a file read:
+/// who asks must wait this long. `None` for the others.
 pub(crate) fn longest_answer(request: &Request) -> Option<Duration> {
     let acting = time_to_act(request)?;
     Some(acting.saturating_add(ROOM + ANSWER * 2))
@@ -65,6 +71,14 @@ impl Handler for Requests {
 
     fn handle_for(&self, request: &Request, who: Who) -> Response {
         const BUSY: Response = Response::Error(ErrorCode::Busy);
+        let mut request = request.clone();
+        // Here and not on the core thread, which must not wait for a disk.
+        if let Request::ScanFile { path } = &mut request {
+            match paths::resolve(path) {
+                Ok(real) => *path = real,
+                Err(refused) => return Response::Error(refused),
+            }
+        }
         let (reply, answer) = mpsc::sync_channel(1);
         let claimed = Arc::new(AtomicBool::new(false));
         let asked = Asked {
@@ -84,7 +98,7 @@ impl Handler for Requests {
             Err(RecvTimeoutError::Timeout) if !claimed.swap(true, Ordering::SeqCst) => BUSY,
             // Under way: its outcome is not known, and it is not called a success.
             Err(RecvTimeoutError::Timeout) => {
-                let acting = time_to_act(request).unwrap_or_default();
+                let acting = time_to_act(&request).unwrap_or_default();
                 answer
                     .recv_timeout(self.wait.saturating_add(acting))
                     .unwrap_or(Response::Error(ErrorCode::Internal))

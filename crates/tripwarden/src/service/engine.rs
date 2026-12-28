@@ -1,7 +1,7 @@
 //! The core thread: the only owner of [`Core`]. It takes one message at a time from the queue,
 //! calls `tick` about once a second also under load, and does what the core asks for.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
@@ -23,7 +23,7 @@ use super::source::{Source, follow};
 use super::updates::{Sources, Updates};
 
 /// Subscribers beyond the connections the pipe allows are surely gone ones.
-const SUBSCRIBERS: usize = 16;
+const SUBSCRIBERS: usize = super::pipe::CONNECTIONS;
 /// How often lost events are written in the log at most.
 const LOSSES_EVERY: Duration = Duration::from_secs(10);
 /// Time given to the last news and answers to leave.
@@ -185,7 +185,7 @@ where
         worker,
         rules_expected: updates.is_some(),
         updates,
-        waiting: None,
+        waiting: HashMap::new(),
         settings: None,
         subscribers: Vec::new(),
         log: Arc::clone(log),
@@ -254,6 +254,13 @@ where
     Ok(collector)
 }
 
+/// A request whose answer comes later.
+struct Waiting {
+    reply: SyncSender<Response>,
+    /// The file that was asked for, when it is a scan.
+    file: Option<String>,
+}
+
 struct Engine {
     core: Core,
     actions: Actions,
@@ -261,8 +268,8 @@ struct Engine {
     updates: Option<Updates>,
     /// An update is still to be tried: having no rules is not yet a failure.
     rules_expected: bool,
-    /// Who waits for the end of the actions under way, with the number of the request.
-    waiting: Option<(u64, SyncSender<Response>)>,
+    /// Who waits for the end of actions or for a file to be read, by the number of the request.
+    waiting: HashMap<u64, Waiting>,
     /// The settings last applied.
     settings: Option<Settings>,
     subscribers: Vec<Box<dyn Subscriber>>,
@@ -298,7 +305,15 @@ impl Engine {
             Message::Source(from) => self.heard(from),
             Message::Request(asked) => return self.answer(asked),
             Message::Subscribe(subscriber) => return self.subscribe(subscriber),
-            Message::Analyzed(analysis, reading) => self.core.analyzed(analysis, reading, now()),
+            Message::Analyzed(analysis, reading, facts) => {
+                // Known before the result: what is found then proposes the quarantine.
+                if let Some(facts) = facts {
+                    let kind = EventKind::FileFacts { facts: *facts };
+                    let outputs = self.core.observe(&Event { at: now(), kind }, now());
+                    self.act(outputs);
+                }
+                self.core.analyzed(analysis, reading, now())
+            }
             Message::Job { number, result } => {
                 self.actions.came_back(number);
                 match result {
@@ -504,7 +519,17 @@ impl Engine {
             Reply::Now(response) => {
                 let _ = asked.reply.send(response);
             }
-            Reply::Later(number) => self.waiting = Some((number, asked.reply)),
+            Reply::Later(number) => {
+                let file = match asked.request {
+                    Request::ScanFile { path } => Some(path),
+                    _ => None,
+                };
+                let waiting = Waiting {
+                    reply: asked.reply,
+                    file,
+                };
+                self.waiting.insert(number, waiting);
+            }
         }
         self.act(outputs);
     }
@@ -542,9 +567,9 @@ impl Engine {
                     }
                 }
                 Output::Answer { request, response } => {
-                    if let Some((_, reply)) = self.waiting.take_if(|(number, _)| *number == request)
-                    {
-                        let _ = reply.send(response);
+                    if let Some(waiting) = self.waiting.remove(&request) {
+                        // Whoever asked may be gone.
+                        let _ = waiting.reply.send(response);
                         self.answered_stopping |= self.stopping();
                     }
                 }
@@ -559,7 +584,13 @@ impl Engine {
                 // Once stopping, no new program is started.
                 Output::Analyze { path, reading } => {
                     if !self.stopping() {
-                        self.worker.analyze(path, reading);
+                        // The core does not say which readings were asked for: the path does.
+                        let mut files = self.waiting.values().filter_map(|w| w.file.as_ref());
+                        if files.any(|file| *file == path.text) {
+                            self.worker.read_asked(path, reading);
+                        } else {
+                            self.worker.analyze(path, reading);
+                        }
                     }
                 }
                 Output::StartCheck => self.want_check(true),

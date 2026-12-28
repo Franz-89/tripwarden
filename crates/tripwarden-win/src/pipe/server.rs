@@ -74,6 +74,8 @@ pub struct Limits {
     pub connections: usize,
     /// Connections at once of one user, counted apart for its elevated programs.
     pub per_user: usize,
+    /// How many more than that the elevated programs of one user may have.
+    pub more_for_administrators: usize,
     /// Connections that only administrators may take.
     pub reserved: usize,
     /// To send the greeting.
@@ -92,6 +94,7 @@ impl Default for Limits {
         Self {
             connections: 16,
             per_user: 4,
+            more_for_administrators: 0,
             reserved: 4,
             hello: Duration::from_secs(5),
             message: Duration::from_secs(10),
@@ -189,7 +192,10 @@ fn has_room(places: &[(String, Caller)], account: &(String, Caller), limits: &Li
         .filter(|taken| taken.1 == Caller::User)
         .count();
     let open_to_users = limits.connections.saturating_sub(limits.reserved);
-    of_this < limits.per_user && (account.1 == Caller::Administrator || of_users < open_to_users)
+    match account.1 {
+        Caller::Administrator => of_this < limits.per_user + limits.more_for_administrators,
+        Caller::User => of_this < limits.per_user && of_users < open_to_users,
+    }
 }
 
 impl<'a> Place<'a> {
@@ -697,6 +703,23 @@ mod tests {
             places.push(administrator("d"));
         }
         assert!(!has_room(&places, &administrator("d"), &limits));
+    }
+
+    #[test]
+    fn the_elevated_programs_of_a_user_may_have_more_connections() {
+        let limits = Limits {
+            more_for_administrators: 2,
+            ..Limits::default()
+        };
+        let account = |caller| ("a".to_string(), caller);
+        let places = |caller| vec![account(caller); 4];
+        let (user, administrator) = (Caller::User, Caller::Administrator);
+        assert!(!has_room(&places(user), &account(user), &limits));
+        assert!(has_room(
+            &places(administrator),
+            &account(administrator),
+            &limits
+        ));
     }
 
     #[test]

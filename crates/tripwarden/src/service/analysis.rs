@@ -13,20 +13,26 @@ use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256 as Hasher};
 use tripwarden_core::{
-    AnalysisOutcome, FileAnalysis, KnownMalware, MalwareSource, Sha256, WinPath,
+    AnalysisOutcome, FileAnalysis, FileFacts, KnownMalware, MalwareSource, Sha256, WinPath,
 };
 use tripwarden_intel::{HashIndex, current_rules, open_latest};
 use tripwarden_protocol::{Part, Settings};
 use tripwarden_service::Reading;
+use tripwarden_win::actions::open_unredirected;
 use tripwarden_win::analyzer::{self, Analyzer};
 use tripwarden_win::defender_scan::{DefenderScan, scan_file};
+use tripwarden_win::file_facts::{Identity, file_facts_unless, identity};
 use tripwarden_win::install;
+use windows_sys::Win32::Foundation::ERROR_VIRUS_INFECTED;
 
 use super::log::Log;
+use super::paths;
 use super::queue::{Message, Queue};
 
 /// Larger files are not read to take their digest.
 const MAX_HASHED_BYTES: u64 = 256 << 20;
+/// Longest time given to reading a file for what Windows says of it.
+const FACTS_TIME: Duration = Duration::from_secs(60);
 /// Most files kept to be compared with the rules once the analyzer program is used again.
 const MAX_MISSED: usize = 100;
 
@@ -35,10 +41,15 @@ pub(crate) trait Tools: 'static {
     /// Follows the settings and takes up the rules that are there now; returns the parts that now
     /// work, or do not. While rules are `expected`, having none is not yet a failure.
     fn apply(&mut self, settings: Settings, expected: bool) -> Vec<(Part, bool)>;
-    /// The digest of the content; `None` when it cannot be read.
-    fn hash(&mut self, path: &WinPath) -> Option<Sha256>;
-    /// Whether the digest is in the list of known malware, if there is one.
-    fn listed(&mut self, sha256: &Sha256) -> bool;
+    /// The digest of the content; `None` when it cannot be read. With `exact`, an error when
+    /// what is there is not at this very path: it is not to be read.
+    fn hash(&mut self, path: &WinPath, exact: bool) -> Result<Option<Sha256>, String>;
+    /// Whether the file that `hash` read has been written, moved or replaced since.
+    fn changed(&mut self) -> bool;
+    /// Lets go of what `hash` holds.
+    fn done(&mut self);
+    /// Whether the digest is in the list of known malware; `None` when no list was read.
+    fn listed(&mut self, sha256: &Sha256) -> Option<bool>;
     /// The result of the analyzer program, if it is there and wanted.
     fn yara(&mut self, path: &WinPath) -> Option<FileAnalysis>;
     fn defender(&mut self, path: &WinPath) -> DefenderScan;
@@ -48,6 +59,8 @@ pub(crate) trait Tools: 'static {
     fn paused(&self) -> bool;
     /// Tries the program again while it is broken.
     fn retry(&mut self);
+    /// What Windows says of the file, within a time limit; `None` when it cannot be asked.
+    fn facts(&mut self, path: &WinPath) -> Option<FileFacts>;
 }
 
 fn not_analyzed(path: &WinPath, reason: &str) -> FileAnalysis {
@@ -61,28 +74,52 @@ fn not_analyzed(path: &WinPath, reason: &str) -> FileAnalysis {
     }
 }
 
+/// What was learned of one file.
+pub(crate) struct Inspected {
+    pub analysis: FileAnalysis,
+    /// A list of known malware was read for the digest of the file as analyzed.
+    pub looked_up: bool,
+    /// Why Defender gave no answer, for the log.
+    pub unknown: Option<String>,
+}
+
+fn from_list() -> KnownMalware {
+    KnownMalware {
+        name: None,
+        source: MalwareSource::HashList,
+    }
+}
+
 /// The result for one file. Only the analyzer decides the outcome. A clean or missing answer of
-/// Defender has no place in it, and is only told in the second value, for the log.
-pub(crate) fn inspect(tools: &mut impl Tools, path: &WinPath) -> (FileAnalysis, Option<String>) {
-    let sha256 = tools.hash(path);
-    let listed = sha256.is_some_and(|sha256| tools.listed(&sha256));
+/// Defender has no place in it.
+pub(crate) fn inspect(tools: &mut impl Tools, path: &WinPath, exact: bool) -> Inspected {
+    let done = |analysis, looked_up, unknown| Inspected {
+        analysis,
+        looked_up,
+        unknown,
+    };
+    let sha256 = match tools.hash(path, exact) {
+        Ok(sha256) => sha256,
+        Err(reason) => return done(not_analyzed(path, &reason), false, None),
+    };
+    let listed = sha256.and_then(|sha256| tools.listed(&sha256));
     let mut analysis = tools
         .yara(path)
         .unwrap_or_else(|| not_analyzed(path, "The file was not compared with YARA rules."));
     if let (Some(read), Some(analyzed)) = (sha256, analysis.sha256)
         && read != analyzed
     {
-        let changed = not_analyzed(path, "The file changed while it was analyzed.");
-        return (changed, None);
+        let mut changed = not_analyzed(path, "The file changed while it was analyzed.");
+        // What the list said of the content that was there is not lost.
+        changed.sha256 = Some(read);
+        changed.known = (listed == Some(true)).then(from_list);
+        return done(changed, false, None);
     }
     analysis.path = path.clone();
     analysis.sha256 = analysis.sha256.or(sha256);
     let mut unknown = None;
-    if listed {
-        analysis.known = Some(KnownMalware {
-            name: None,
-            source: MalwareSource::HashList,
-        });
+    if listed == Some(true) {
+        analysis.known = Some(from_list());
     } else {
         // The slowest of the three: asked only when nothing is certain yet.
         match tools.defender(path) {
@@ -96,11 +133,44 @@ pub(crate) fn inspect(tools: &mut impl Tools, path: &WinPath) -> (FileAnalysis, 
             DefenderScan::Unknown { reason } => unknown = Some(reason),
         }
     }
-    (analysis, unknown)
+    done(analysis, listed.is_some(), unknown)
+}
+
+/// The facts of a file with something found in it, when they are still of the same content.
+fn facts_of(tools: &mut impl Tools, analysis: &FileAnalysis) -> Option<FileFacts> {
+    let found = analysis.known.is_some()
+        || matches!(&analysis.outcome, AnalysisOutcome::Completed { yara } if !yara.is_empty());
+    if !found {
+        return None;
+    }
+    // Without a digest they could not be told to be of this content.
+    analysis.sha256?;
+    let facts = tools.facts(&analysis.path)?;
+    (facts.sha256 == analysis.sha256).then_some(facts)
+}
+
+/// [`inspect`] and the facts of what was found. Defender and Windows read the file by its name:
+/// when it is no longer what was read, what they said is dropped.
+fn examine(tools: &mut impl Tools, path: &WinPath, exact: bool) -> (Inspected, Option<FileFacts>) {
+    let mut found = inspect(tools, path, exact);
+    let mut facts = facts_of(tools, &found.analysis);
+    if tools.changed() {
+        let analysis = &mut found.analysis;
+        analysis.outcome = not_analyzed(path, "The file changed while it was analyzed.").outcome;
+        // What the list said is of the content that was read.
+        analysis.known = analysis
+            .known
+            .take()
+            .filter(|known| known.source == MalwareSource::HashList);
+        facts = None;
+    }
+    tools.done();
+    (found, facts)
 }
 
 enum Job {
-    Analyze(WinPath, Reading),
+    /// A file, and whether somebody asked for it: it is then read exactly there, and once.
+    Analyze(WinPath, Reading, bool),
     /// The settings, and whether rules are still expected.
     Apply(Settings, bool),
 }
@@ -158,7 +228,12 @@ impl Worker {
 
     /// The result comes back through the queue: one for every file that was looked at.
     pub fn analyze(&self, path: WinPath, reading: Reading) {
-        self.give(Job::Analyze(path, reading));
+        self.give(Job::Analyze(path, reading, false));
+    }
+
+    /// [`Worker::analyze`] for a file that somebody asked for.
+    pub fn read_asked(&self, path: WinPath, reading: Reading) {
+        self.give(Job::Analyze(path, reading, true));
     }
 
     /// Also after new rules: taken between two files, it never interrupts one.
@@ -209,7 +284,7 @@ fn work<T: Tools>(
                 Ok(job) => Ok(job),
                 Err(TryRecvError::Disconnected) => return,
                 Err(TryRecvError::Empty) => match missed.pop_front() {
-                    Some((path, reading)) => Ok(Job::Analyze(path, reading)),
+                    Some((path, reading)) => Ok(Job::Analyze(path, reading, false)),
                     None => continue,
                 },
             }
@@ -232,10 +307,10 @@ fn work<T: Tools>(
         };
         *since.lock() = Some(Instant::now());
         // Goes back with the result; a job about no file has none.
-        let mut reading = Reading::default();
+        let (mut reading, mut asked) = (Reading::default(), false);
         let path = match &job {
-            Job::Analyze(path, asked) => {
-                reading = *asked;
+            Job::Analyze(path, given, by_somebody) => {
+                (reading, asked) = (*given, *by_somebody);
                 Some(path.clone())
             }
             Job::Apply(new, expected) => {
@@ -253,40 +328,56 @@ fn work<T: Tools>(
             }
             let tools = tools.as_mut()?;
             match &job {
-                Job::Analyze(path, _) => Some(inspect(tools, path)),
+                Job::Analyze(path, _, exact) => Some(examine(tools, path, *exact)),
                 Job::Apply(settings, expected) => {
                     tell(tools.apply(*settings, *expected), queue);
                     None
                 }
             }
         }));
-        let (analysis, unknown) = match done {
+        let (found, facts) = match done {
             Ok(Some(found)) => found,
             Ok(None) => continue,
             Err(_) => {
                 log.line("the analysis failed unexpectedly");
                 tools = None;
                 let Some(path) = &path else { continue };
-                (not_analyzed(path, "The analysis failed."), None)
+                let found = Inspected {
+                    analysis: not_analyzed(path, "The analysis failed."),
+                    looked_up: false,
+                    unknown: None,
+                };
+                (found, None)
             }
         };
+        let Inspected {
+            analysis,
+            looked_up,
+            unknown,
+        } = found;
+        if looked_up {
+            reading = reading.with_hash_lists();
+        }
         if let AnalysisOutcome::NotAnalyzed { reason } = &analysis.outcome {
             log.line(&format!("a file was not analyzed: {reason}"));
         }
         if let Some(reason) = unknown {
             log.line(&format!("Defender gave no answer about a file: {reason}"));
         }
-        if matches!(analysis.outcome, AnalysisOutcome::NotAnalyzed { .. })
+        if !asked
+            && matches!(analysis.outcome, AnalysisOutcome::NotAnalyzed { .. })
             && analysis.known.is_none()
             && tools.as_ref().is_some_and(T::paused)
-            && !missed.iter().any(|(path, _)| *path == analysis.path)
+            && !missed
+                .iter()
+                .any(|(path, _)| path.text == analysis.path.text)
         {
             if missed.len() >= MAX_MISSED {
                 missed.pop_front();
             }
             missed.push_back((analysis.path.clone(), reading));
         }
-        queue.push_result(Message::Analyzed(analysis, reading));
+        queue.push_result(Message::Analyzed(analysis, reading, facts.map(Box::new)));
     }
 }
 
@@ -307,6 +398,10 @@ pub(crate) struct WindowsTools {
     /// The file opened for its digest, kept for the analyzer: opening it twice would let
     /// whoever holds it up do so twice.
     opened: Option<(WinPath, Result<File, String>)>,
+    /// Keeps the name of an asked file leading to it until it is done with.
+    held: Option<File>,
+    /// What was read, on a handle kept open, to tell whether it is still the same.
+    read: Option<(WinPath, File, Identity)>,
     /// The compiled rules in use, when they are wanted and the program is there.
     rules: Option<PathBuf>,
 }
@@ -322,6 +417,8 @@ impl WindowsTools {
             analyzer: None,
             index: None,
             opened: None,
+            held: None,
+            read: None,
             rules: None,
         }
     }
@@ -396,8 +493,16 @@ impl Tools for WindowsTools {
         ]
     }
 
-    fn hash(&mut self, path: &WinPath) -> Option<Sha256> {
+    fn hash(&mut self, path: &WinPath, exact: bool) -> Result<Option<Sha256>, String> {
+        self.done();
+        if exact {
+            self.held = Some(hold(&path.text)?);
+        }
         let mut file = analyzer::open(path);
+        self.read = file.as_ref().ok().and_then(|open| {
+            let kept = open.try_clone().ok()?;
+            Some((path.clone(), kept, identity(open)?))
+        });
         let digest = file.as_ref().ok().and_then(digest);
         // The analyzer reads it from the start.
         if let Ok(open) = &mut file
@@ -406,18 +511,33 @@ impl Tools for WindowsTools {
             file = Err(format!("The file cannot be read: {error}"));
         }
         self.opened = Some((path.clone(), file));
-        digest
+        Ok(digest)
     }
 
-    fn listed(&mut self, sha256: &Sha256) -> bool {
-        let Some(index) = &self.index else {
+    fn changed(&mut self) -> bool {
+        let Some((path, file, before)) = &self.read else {
             return false;
         };
-        index.contains(sha256).unwrap_or_else(|error| {
-            self.log
-                .line(&format!("the hash index cannot be read: {error}"));
-            false
-        })
+        // The handle tells of writes and moves; the name, of a folder swapped for another. A
+        // name that cannot be opened again, as one that Defender now refuses, says nothing.
+        let by_name = || analyzer::open(path).ok().and_then(|now| identity(&now));
+        identity(file) != Some(*before) || by_name().is_some_and(|now| now != *before)
+    }
+
+    fn done(&mut self) {
+        self.opened = None;
+        self.held = None;
+        self.read = None;
+    }
+
+    fn listed(&mut self, sha256: &Sha256) -> Option<bool> {
+        let found = self.index.as_ref()?.contains(sha256);
+        found
+            .inspect_err(|error| {
+                self.log
+                    .line(&format!("the hash index cannot be read: {error}"));
+            })
+            .ok()
     }
 
     fn yara(&mut self, path: &WinPath) -> Option<FileAnalysis> {
@@ -445,12 +565,58 @@ impl Tools for WindowsTools {
         self.analyzer.as_ref().is_some_and(Analyzer::paused)
     }
 
+    fn facts(&mut self, path: &WinPath) -> Option<FileFacts> {
+        // Reading them follows links: nothing on the network is reached through one.
+        if !tripwarden_win::is_local(&path.text) {
+            return None;
+        }
+        let until = Instant::now() + FACTS_TIME;
+        let mut too_long = || Instant::now() >= until;
+        let raw = file_facts_unless(Path::new(&path.text), &mut too_long)?;
+        Some(tripwarden_win::to_file_facts(path.clone(), raw))
+    }
+
     fn retry(&mut self) {
         // The program itself: a file that is surely there, and harmless.
         let program = WinPath::new(self.program.to_string_lossy());
         if let Some(analyzer) = &mut self.analyzer {
             analyzer.analyze(&program);
         }
+    }
+}
+
+/// The file or folder at `path`, held so that its name cannot be made to lead elsewhere: no
+/// folder with something open in it can be renamed or made a junction. Refused when the way to
+/// it holds a link, or it is not at this very path.
+fn hold(path: &str) -> Result<File, String> {
+    let parent = || match path.rsplit_once('\\') {
+        // The root of a drive keeps its backslash.
+        Some((parent, _)) if parent.len() == 2 => &path[..3],
+        Some((parent, _)) => parent,
+        None => path,
+    };
+    // Where reading it is refused, its attributes are enough to hold the folders; where
+    // real-time protection refuses even those, the folder it is in is held.
+    let mut at = path;
+    let held = open_unredirected(path, true)
+        .or_else(|_| open_unredirected(path, false))
+        .or_else(|error| {
+            if error.raw_os_error() != Some(ERROR_VIRUS_INFECTED as i32) {
+                return Err(error);
+            }
+            at = parent();
+            open_unredirected(at, false)
+        });
+    let held = held.map_err(|error| match error.kind() {
+        io::ErrorKind::Unsupported => "The path goes through a junction or a symbolic link.".into(),
+        _ => format!("The file cannot be opened: {error}"),
+    })?;
+    match paths::final_path(&held) {
+        None => Err("Windows does not say where this file really is.".into()),
+        Some(real) if real != at => {
+            Err("The path no longer leads to the file that was named.".into())
+        }
+        Some(_) => Ok(held),
     }
 }
 

@@ -27,14 +27,15 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Security::SECURITY_DESCRIPTOR;
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FileAttributeTagInfo,
-    GetFileInformationByHandleEx, READ_CONTROL, SYNCHRONIZE,
+    FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_READ, FILE_LIST_DIRECTORY,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_TRAVERSE, FileAttributeTagInfo, GetFileInformationByHandleEx, READ_CONTROL, SYNCHRONIZE,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
 use super::{failure, file, win32};
-use crate::winpath::patience::bounded;
+use crate::winpath::is_local;
+use crate::winpath::patience::{self, bounded};
 
 /// The bit of a reparse tag that says its point stands for another path.
 const NAME_SURROGATE: u32 = 0x2000_0000;
@@ -157,6 +158,46 @@ pub(crate) fn redirects(file: &File) -> Result<bool, Failure> {
     }
     Ok(tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
         && tag.ReparseTag & NAME_SURROGATE != 0)
+}
+
+/// Opens what is at `path`, `X:\...` on a disk of this PC, one name at a time inside the folder
+/// before it. A junction or a symbolic link on the way, or at the end, is not followed: it is an
+/// error of kind `Unsupported`. With `read` it is opened to be read and cannot be renamed or
+/// deleted while it is open; without, only its attributes are asked for, which no lock refuses.
+/// Either way no folder that leads to it can be renamed while it is open.
+pub fn open_unredirected(path: &str, read: bool) -> io::Result<File> {
+    if !file::is_drive_path(path) || !is_local(&path[..3]) {
+        return Err(io::Error::other("not on a disk of this PC"));
+    }
+    let (root, rest) = path.split_at(3);
+    let any = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    patience::new_file();
+    let mut opened = bounded(|| {
+        OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(any)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(format!(r"\\?\{root}"))
+    })?;
+    let mut names = rest.split('\\').filter(|name| !name.is_empty()).peekable();
+    while let Some(name) = names.next() {
+        let (access, share) = match names.peek() {
+            None if read => (FILE_GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE),
+            _ => (FILE_READ_ATTRIBUTES, any),
+        };
+        let how = Open {
+            access,
+            share,
+            disposition: FILE_OPEN,
+            options: 0,
+        };
+        opened = open_in(&opened, name, &how)?;
+        if redirects(&opened).map_err(|_| io::Error::other("what it is cannot be told"))? {
+            let link = "a junction or a symbolic link is in the way";
+            return Err(io::Error::new(io::ErrorKind::Unsupported, link));
+        }
+    }
+    Ok(opened)
 }
 
 /// What to do with a folder of a path that is not there.

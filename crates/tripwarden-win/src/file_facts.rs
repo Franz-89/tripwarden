@@ -160,10 +160,7 @@ pub fn file_facts(path: &Path) -> RawFileFacts {
 /// [`file_facts`], or `None` when `give_up` said so while the content was being read. It is
 /// asked between one part of the content and the next, and can do something else meanwhile:
 /// the time it takes is not counted.
-pub(crate) fn file_facts_unless(
-    path: &Path,
-    give_up: &mut dyn FnMut() -> bool,
-) -> Option<RawFileFacts> {
+pub fn file_facts_unless(path: &Path, give_up: &mut dyn FnMut() -> bool) -> Option<RawFileFacts> {
     // One limit for every open of this file that another program may hold up.
     patience::new_file();
     let file_attrs = query_file_attributes(path);
@@ -330,6 +327,16 @@ pub(crate) fn file_stamp(path: &Path) -> Option<FileStamp> {
         .open(path)
         .ok()?;
     stamp_of(&file)
+}
+
+/// Which file an open one is and how it is: a later look that gives another says that it was
+/// written, moved or replaced meanwhile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Identity(FileStamp);
+
+/// The [`Identity`] of the open file.
+pub fn identity(file: &File) -> Option<Identity> {
+    stamp_of(file).map(Identity)
 }
 
 /// [`file_stamp`] of a file that is already open.

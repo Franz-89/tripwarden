@@ -88,7 +88,10 @@ Limiti noti: un file con più nomi (collegamenti fisici) non va in quarantena; c
 - [x] Protocollo: numero e autore del controllo, cinque minuti tra due controlli dello stesso utente, messaggio di fine con esito, elementi non letti e analisi in attesa.
 - [ ] Provare i messaggi del controllo sulla pipe vera, con e senza privilegi, e con due utenti.
 - [x] Collegare `tripwarden-cli` al programma: JSON, codici di uscita, `watch`, aiuto (`docs/handoff/command-line.md`). Usare `Finding::breaks_proxy` al posto della funzione in `commands.rs`.
-- [ ] Collegare `scan`: più risposte in attesa nel motore, tempi più lunghi sulla pipe, dati del file prima del risultato. Solo dopo la sezione A del sesto giro.
+- [x] Collegare `scan`: più risposte in attesa nel motore, tempi più lunghi sulla pipe, dati del file prima del risultato.
+- [ ] Provare `scan` con il servizio installato, nella macchina virtuale: file EICAR, nomi brevi, collegamenti tra cartelle, unità di rete, Ctrl+C durante un'attesa.
+- [ ] Un disco montato in una cartella, senza lettera, non viene esaminato da `scan`: lo dice, ma andrebbe letto.
+- [ ] I file letti senza richiesta si aprono ancora per nome, seguendo i collegamenti tra cartelle: usare `open_unredirected` anche lì, se non toglie file legittimi.
 - [x] Chiamare `places_listed` dopo ogni lettura completa delle nuove posizioni.
 - [ ] Una cartella di collegamenti con più di 4.000 voci non è letta oltre il limite: voci vuote messe prima nascondono quella vera, e lo dice solo lo stato. Leggere a turno, oppure farne una segnalazione.
 - [ ] Provare le nuove posizioni con il servizio come sistema: cartelle e registro degli altri utenti, collegati e scollegati, chiavi negate, disconnessione durante una lettura.

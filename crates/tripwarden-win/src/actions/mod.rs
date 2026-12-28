@@ -42,6 +42,7 @@ use crate::winpath::{canonical, patience};
 use manager::{Manager, Windows};
 
 pub use registry::{Hive, RegistryPlace};
+pub use relative::open_unredirected;
 
 /// Version of the undo data.
 const UNDO_VERSION: u32 = 1;

@@ -146,7 +146,7 @@ pub(crate) fn stays_local(
 
 /// [`stays_local`] on this PC. Links are read without being followed.
 #[cfg(windows)]
-pub(crate) fn is_local(path: &str) -> bool {
+pub fn is_local(path: &str) -> bool {
     use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
     // `DRIVE_UNKNOWN`, `DRIVE_NO_ROOT_DIR` and `DRIVE_REMOTE`.
     const NOT_LOCAL: [u32; 3] = [0, 1, 4];

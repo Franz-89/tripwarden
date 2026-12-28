@@ -9,7 +9,7 @@ Restano valide le regole dei giri precedenti. In più:
 - Una richiesta per argomento, non impilate quando si può: se una si ferma, le altre vanno avanti.
 - Prima di aggiungere funzioni nuove, finisci questa lista.
 
-## A. Scansione su richiesta (41)
+## A. Scansione su richiesta (41) — fatto con la richiesta 44
 
 1. **Alta. Due file diversi condividono una lettura.** L'uguaglianza di `WinPath` ignora maiuscole e altre differenze che per NTFS contano (`ſetup.exe` e `setup.exe`, cartelle che distinguono le maiuscole): il malware riceve la risposta del file pulito. Unire le richieste, e abbinare il risultato, solo quando il testo del percorso è identico. Lo stesso per la tabella con il numero della segnalazione.
 2. Il risultato di una lettura non chiesta (un file riprovato dopo la pausa dell'analizzatore), o di una scaduta, può rispondere a una richiesta successiva. `Output::Analyze` deve dire se la lettura è stata chiesta e portare un numero, che torna con il risultato.
@@ -18,7 +18,7 @@ Restano valide le regole dei giri precedenti. In più:
 5. `hash_lists` è vero solo se una lista c'era ed è stata consultata per quel file. Se il file cambia tra l'impronta e l'analisi, ciò che la lista aveva detto non si perde.
 6. I cinque minuti contano da quando la lettura può cominciare, non dalla richiesta, con un limite più lungo per l'attesa in coda.
 
-## B. Riga di comando (38 e 42)
+## B. Riga di comando (38 e 42) — fatto con la richiesta 46
 
 1. **Alta.** Il tipo di una cartella si controlla quando si elenca il padre, ma si apre molto dopo: ricontrollare subito prima di elencarla.
 2. **Alta.** Il testo di `scan` si può falsificare con molti spazi o caratteri invisibili: usare una sola funzione, quella di `commands.rs` (`shown`), spostata nella libreria.
@@ -32,7 +32,7 @@ Restano valide le regole dei giri precedenti. In più:
 10. Una copia sola nella libreria di `follow`, `sentence`, della riga di una segnalazione e delle date (oggi in tre posti: meglio in `tripwarden-core`), così il primo agente può toglierle dal programma.
 11. La libreria ora è collegata al programma (tranne `scan`), quindi `follow`, `sentence` e `shown` si spostano con il primo agente: tu prepara la versione nella libreria, lui toglie la copia. Dal collegamento restano: `help --help` deve mostrare l'aiuto; `undo` non deve dire "non esiste" quando la cronologia è troncata; una variante di `LinkError` per la pipe che non è del servizio, oggi indistinguibile da un rifiuto; in `watch`, "almeno N" file da analizzare.
 
-## C. Nuove posizioni nel servizio (39 e 40)
+## C. Nuove posizioni nel servizio (39 e 40) — fatto con la richiesta 45
 
 1. **Alta.** L'impronta del contenuto in `findings.rs` non comprende `proxy_programs`: un proxy messo o tolto dopo non arriva alla segnalazione salvata. Comprenderlo, e verificare che accendere e spegnere il proxy non faccia fallire di continuo le azioni dell'utente come "cambiate".
 2. **Alta.** 1.000 righe `hosts` finte riempiono la tabella e quella vera non risulta aggiunta. Per `hosts` serve un limite in byte, e chi non si è più visto lascia il posto.
@@ -61,6 +61,36 @@ Su Windows passa tutto (977 test, velocità e carico in regola). Non è unita pe
 7. `tests/memory.rs` dura un minuto in debug: ridurlo, per esempio con limiti più piccoli passati dal test.
 
 Regola generale per ogni limite: **chi riempie una tabella non deve poter scegliere che cosa esce.** Per ognuno serve una prova con un'inondazione di voci finte e una vera, arrivata prima, durante e dopo.
+
+## F. Dopo le richieste 44, 45 e 46
+
+Unite e provate su Windows. `scan` ora è collegato al programma e la lettura delle nuove posizioni è pubblicata. Restano, nei crate del secondo agente:
+
+1. **Alta, nelle regole.** Un proxy maligno A lascia la porta a un secondo programma B non firmato: `evaluate_proxies` in `engine/configured.rs` chiama `drop_clues` guardando solo l'impostazione, l'indizio di A è sostituito da quello di B e le azioni su A possono sparire dalla segnalazione salvata. Togliere il vecchio indizio solo quando nomina lo stesso programma.
+2. **`Reading::requested()`** in `tripwarden-service`: oggi chi ospita il servizio capisce dal percorso se una lettura è stata chiesta, e può sbagliare.
+3. **Annullare una richiesta** quando chi l'ha fatta non c'è più: dopo otto Ctrl+C durante una lettura lenta, le successive ricevono `Busy` finché la coda non si svuota. Serve una funzione del core; la chiama il primo agente.
+4. **Il percorso letto davvero** nella risposta di `ScanFile`, quando è diverso da quello chiesto.
+5. Esportare `MAX_ASKED`, `READING_PATIENCE` e `QUEUE_PATIENCE`: il programma ne tiene una copia.
+6. `tripwarden-cli/src/scan.rs:495` dice che una fonte "non era attiva", ma il campo ora dice se è stata usata. `watch.rs:385`: oltre 20.000 segnalazioni alte in attesa si perde la più vecchia; tenere le prime.
+
+## G. Seconda revisione della richiesta 43 (3d73fee)
+
+L'ordine nuovo è quello giusto e lo spazio torna indietro: la sezione E è quasi chiusa. **Non è ancora unita** per questi punti, trovati leggendo il codice. Continua sullo stesso ramo; prima un test che fallisce per ciascuno. I percorsi sono in `crates/tripwarden-rules/src`.
+
+Prima di unire:
+
+1. **Alta. Una segnalazione può non nascere.** In `engine.rs:442-450` `sweep()` viene prima di `report()`, e `close_group` toglie l'id da `dirty`. Con 2.000 segnalazioni recenti fatte da programmi, una nuova su un valore `Run` vale `COSTLESS`, esce per prima e non è mai restituita. Non chiudere ciò che è in `dirty`, oppure applicare il numero massimo dopo `report()`.
+2. **Alta. Voci protette senza limite.** `remove_clues` (`engine.rs:1525`) non azzera `slot.group` di voci di avvio e impostazioni quando se ne va il loro ultimo indizio: `is_open` le protegge finché vive la segnalazione. Molti valori che nominano lo stesso programma finiscono in una segnalazione sola, che tiene 100 indizi, ma tutte le voci restano: la memoria cresce senza limite. Provare con 20.000 valori lunghi verso lo stesso file.
+3. **Alta. Le voci in attesa si spingono fuori tra loro.** Circa 1.100 valori `Run` da 7 KB con PowerShell nascosta fanno chiudere la segnalazione vera, poi altri 150 fanno dimenticare la sua voce, che vale quanto le finte ed è la più vecchia. Decisione: una voce in attesa conserva solo ciò che serve a riconoscerla e a unirla (chiave, destinazione, impronta del comando intero, un estratto corto), così i byte non decidono più e resta solo il limite di numero; tra quelle in attesa esce prima il livello più basso. Ciò che resta possibile, cioè migliaia di valori, va scritto con i numeri veri in `docs/rules.md` e nella descrizione: oggi c'è "not with values, however many".
+4. **Media. `memory.rs:445`: "senza costo" guarda solo `chain`.** Un indizio con `suspects` o `members` li perde alla chiusura, e con loro il legame con chi ha scritto il valore e le azioni su di lui. Chiedere che siano vuoti anche quelli.
+5. **Prove.** Le inondazioni di `floods.rs` per le voci di avvio usano solo valori firmati e senza indizi (`floods.rs:403`), e quelle di valori proteggono solo la segnalazione di un programma. Servono finte dello stesso tipo della vera: valori con PowerShell nascosta contro una segnalazione nata da un valore, prima, durante e dopo.
+
+Anche dopo, in una richiesta a parte:
+
+6. Le righe accorciate tengono solo i primi 256 caratteri: molti spazi nascondono la parte pericolosa a chi legge, e il testo corto sostituisce quello intero già salvato dal servizio. Tenere testa e coda.
+7. I processi nella catena di una segnalazione non si tolgono e non sono contati nei suoi byte: contarli.
+8. Collegamenti del browser ed estensioni non richiedono un programma e non sono "senza costo": 2.000 in dieci minuti chiudono segnalazioni vere. Dare un tetto per tipo, o far uscire prima chi arriva a raffica.
+9. `shorten_findings` riconta solo la segnalazione corrente quando un processo è in più di una.
 
 ## Consegna
 
