@@ -197,7 +197,7 @@ pub(crate) fn prepare_index(
 }
 
 /// Files removed on drop, whether the build succeeded or not.
-struct Temporary(Vec<PathBuf>);
+pub(crate) struct Temporary(pub(crate) Vec<PathBuf>);
 
 impl Drop for Temporary {
     fn drop(&mut self) {
@@ -370,11 +370,16 @@ fn free_name(folder: &Path, created: Timestamp) -> io::Result<PathBuf> {
 }
 
 fn file_name(millis: i64) -> String {
+    format!("malware-{}.twidx", stamp(millis))
+}
+
+/// `YYYYMMDD-HHMMSSmmm` in UTC, for the names of dated files.
+pub(crate) fn stamp(millis: i64) -> String {
     const DAY: i64 = 86_400_000;
     let (year, month, day) = civil_date(millis.div_euclid(DAY));
     let time = millis.rem_euclid(DAY);
     format!(
-        "malware-{year:04}{month:02}{day:02}-{:02}{:02}{:02}{:03}.twidx",
+        "{year:04}{month:02}{day:02}-{:02}{:02}{:02}{:03}",
         time / 3_600_000,
         time / 60_000 % 60,
         time / 1000 % 60,

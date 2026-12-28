@@ -1,7 +1,7 @@
 //! Checks the end of a zip before the zip library opens it. The library loads the whole directory,
 //! one allocation for every entry, before it can say how many there are, and it keeps only one of
 //! the entries that share a name. So the only shape accepted is checked here by hand: one end
-//! record, declaring one entry, over a directory that holds exactly that entry.
+//! record, declaring a few entries, over a directory that holds exactly those.
 
 use std::io::{Read, Seek, SeekFrom};
 
@@ -17,6 +17,15 @@ const SEARCHED: u64 = 65_558;
 
 /// Refuses, with memory bounded, a zip whose directory is not a single entry.
 pub(crate) fn check_one_entry(source: &mut (impl Read + Seek)) -> Result<(), ListError> {
+    entry_names(source, 1).map(drop)
+}
+
+/// The names in the directory of a zip that holds between one and `most` entries, repeated names
+/// included, read with memory bounded.
+pub(crate) fn entry_names(
+    source: &mut (impl Read + Seek),
+    most: u64,
+) -> Result<Vec<Vec<u8>>, ListError> {
     let length = source.seek(SeekFrom::End(0)).map_err(stream_error)?;
     let start = length.saturating_sub(SEARCHED);
     source.seek(SeekFrom::Start(start)).map_err(stream_error)?;
@@ -86,20 +95,38 @@ pub(crate) fn check_one_entry(source: &mut (impl Read + Seek)) -> Result<(), Lis
     }
 
     let [disk, directory_disk, on_disk, entries, size, offset] = values;
-    if (disk, directory_disk, on_disk, entries) != (0, 0, 1, 1)
+    if (disk, directory_disk) != (0, 0)
+        || on_disk != entries
+        || !(1..=most).contains(&entries)
         || offset.checked_add(size) != Some(directory_end)
         || size < HEADER_LEN as u64
     {
         return Err(ListError::NotAList);
     }
-    let header: [u8; HEADER_LEN] = read_at(source, offset)?;
-    // The name, the extra field and the comment follow the header.
-    let held =
-        HEADER_LEN as u64 + field(&header, 28, 2) + field(&header, 30, 2) + field(&header, 32, 2);
-    if !header.starts_with(b"PK\x01\x02") || held != size {
+    let mut names = Vec::new();
+    let mut at = offset;
+    for _ in 0..entries {
+        let header: [u8; HEADER_LEN] = read_at(source, at)?;
+        // The name, the extra field and the comment follow the header.
+        let name = field(&header, 28, 2);
+        let next = at
+            .saturating_add(HEADER_LEN as u64 + name)
+            .saturating_add(field(&header, 30, 2) + field(&header, 32, 2));
+        if !header.starts_with(b"PK\x01\x02") || next > directory_end {
+            return Err(ListError::NotAList);
+        }
+        let mut bytes = Vec::new();
+        source
+            .take(name)
+            .read_to_end(&mut bytes)
+            .map_err(stream_error)?;
+        names.push(bytes);
+        at = next;
+    }
+    if at != directory_end {
         return Err(ListError::NotAList);
     }
-    Ok(())
+    Ok(names)
 }
 
 fn read_at<const N: usize>(
