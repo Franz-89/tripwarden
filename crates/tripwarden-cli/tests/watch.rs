@@ -511,3 +511,35 @@ fn a_pipe_that_is_not_of_the_service_is_not_tried_again() {
     );
     assert!(fake.1.passed.get() < Duration::from_secs(5));
 }
+
+#[test]
+fn a_high_finding_that_waits_goes_before_what_is_listed_after_a_reconnection() {
+    let mut news = highs(51);
+    news.push(lost());
+    let fake = watching(&[summary(90, Level::Info, State::Open)], news);
+    fake.0.borrow_mut().answers = [
+        Ok(Response::Done),
+        Ok(Response::Status(status())),
+        Ok(Response::Findings(page(Vec::new()))),
+    ]
+    .into();
+    // Away for longer than a window.
+    let away = (0..4).map(|_| Err(LinkError::NotRunning));
+    fake.0.borrow_mut().connections = std::iter::once(Ok(())).chain(away).collect();
+    let (out, _) = ran("watch --json --for 60", &fake);
+    let ids: Vec<u64> = findings(&out).iter().map(|f| f.0).collect();
+    assert_eq!(ids[50..], [51, 90], "{out}");
+}
+
+#[test]
+fn only_so_many_high_findings_wait() {
+    let fake = watching(&[], highs(25_000));
+    let (out, _) = ran("watch --json --for 60", &fake);
+    let left: u64 = lines(&out)
+        .iter()
+        .filter_map(|line| line["data"]["high"].as_u64())
+        .sum();
+    assert!(left > 0, "nothing was left out");
+    // What does not wait is counted, not forgotten.
+    assert_eq!(findings(&out).len() as u64 + left, 25_000);
+}
