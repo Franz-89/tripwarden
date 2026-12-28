@@ -297,6 +297,7 @@ impl Announcements {
 #[cfg(windows)]
 mod live {
     use std::collections::HashMap;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TrySendError};
     use std::sync::{Arc, Mutex};
@@ -309,13 +310,15 @@ mod live {
     use crate::autostart::process_command_lines;
     use crate::changes::Baseline;
     use crate::event::RawEvent;
-    use crate::facts_worker::{self, FactsJob};
+    use crate::facts_worker::{self, FactsCounts, FactsJob, FactsSender, Progress};
     use crate::file_facts::long_path;
     use crate::monitor::{INBOX_CAPACITY, Message, Monitor, Setup, Shared};
     use crate::process_table::{ProcessTable, running_processes, snapshot_processes};
     use crate::process_trace::{ProcessTrace, TraceError, TraceStats};
 
     const FACTS_CHANNEL_CAPACITY: usize = 4096;
+    /// Where the facts of unchanged files are kept between runs, in the data folder.
+    const FACTS_FILE: &str = "file_facts.cache";
     /// How often a pending loss report is retried when no event arrives.
     const LOSS_REPORT_TICK: Duration = Duration::from_millis(250);
 
@@ -332,6 +335,9 @@ mod live {
         pub facts: bool,
         /// What an earlier run saw, to report what changed since.
         pub previous: Option<Baseline>,
+        /// A folder only administrators can write, where the collector keeps what spares it
+        /// work in the next run; `None` to keep nothing.
+        pub data: Option<PathBuf>,
     }
 
     /// Whether a source is working; `error` is `None` while it is.
@@ -357,9 +363,15 @@ mod live {
         started: AtomicU64,
         without_image: AtomicU64,
         without_command_line: AtomicU64,
+        facts: Arc<Progress>,
     }
 
     impl CollectorCounters {
+        /// What the file facts thread has done.
+        pub fn facts(&self) -> FactsCounts {
+            self.facts.counts()
+        }
+
         /// Events that did not fit in a channel, part of [`CollectorStats::lost`].
         pub fn channel_lost(&self) -> u64 {
             self.outbox.lost()
@@ -380,7 +392,7 @@ mod live {
     }
 
     /// The queue to the facts thread; emptied to let that thread finish.
-    pub(crate) type FactsQueue = Arc<Mutex<Option<SyncSender<FactsJob>>>>;
+    pub(crate) type FactsQueue = Arc<Mutex<Option<FactsSender>>>;
 
     /// A running thread, stopped by dropping the sender it listens to.
     struct Worker<T> {
@@ -409,22 +421,34 @@ mod live {
             events: SyncSender<Event>,
         ) -> Result<Self, TraceError> {
             let outbox = Arc::new(Outbox::new(events));
+            let progress = Arc::new(Progress::default());
             let counters = Arc::new(CollectorCounters {
                 outbox: Arc::clone(&outbox),
                 started: AtomicU64::new(0),
                 without_image: AtomicU64::new(0),
                 without_command_line: AtomicU64::new(0),
+                facts: Arc::clone(&progress),
             });
 
             let facts_stopping = Arc::new(AtomicBool::new(false));
             let (tx, rx) = mpsc::sync_channel(FACTS_CHANNEL_CAPACITY);
             let facts_outbox = Arc::clone(&outbox);
             let stopping = Arc::clone(&facts_stopping);
+            let file = options.data.map(|data| data.join(FACTS_FILE));
+            let worker_progress = Arc::clone(&progress);
             let thread = spawn("tripwarden-facts", move || {
-                facts_worker::run(rx, &facts_outbox, Instant::now, &stopping);
+                facts_worker::run(
+                    rx,
+                    &facts_outbox,
+                    Instant::now,
+                    &stopping,
+                    file.as_deref(),
+                    &worker_progress,
+                );
             })?;
+            let sender = FactsSender { tx, progress };
             let facts = Worker {
-                stop: Arc::new(Mutex::new(Some(tx))),
+                stop: Arc::new(Mutex::new(Some(sender))),
                 thread,
             };
 
@@ -548,6 +572,15 @@ mod live {
             });
             status.extend(self.monitor.status());
             status
+        }
+
+        /// Whether what existed at the start has all been sent, so that it is in the channel
+        /// or was taken from it. Without `previous` it waits until every source has answered,
+        /// since an inventory without one would make its entries look added later;
+        /// [`Collector::status`] tells which has not. With `previous`, a source that failed
+        /// counts as read.
+        pub fn inventory_listed(&self) -> bool {
+            self.monitor.listed()
         }
 
         /// Counters that can still be read after `stop`.
@@ -822,6 +855,7 @@ mod tests {
             session: String::new(),
             facts: false,
             previous: None,
+            data: None,
         };
         let collector = Collector::start(options, tx).expect("start without the trace");
         assert!(collector.trace_error().is_some());

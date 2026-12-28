@@ -94,6 +94,8 @@ pub(crate) enum Message {
 #[derive(Default)]
 pub(crate) struct Shared {
     pub(crate) stop: AtomicBool,
+    /// Every source has been read once and what it listed has been sent.
+    listed: AtomicBool,
     /// A change could not be queued: everything has to be read again.
     overflow: AtomicBool,
     /// Process events that did not fit, so that suspects may be missing.
@@ -158,6 +160,10 @@ impl Monitor {
             });
         }
         status
+    }
+
+    pub(crate) fn listed(&self) -> bool {
+        self.shared.listed.load(Ordering::Acquire)
     }
 
     pub(crate) fn join(mut self) {
@@ -523,6 +529,9 @@ impl State {
                 self.read(item, files, at);
             }
             self.release(Instant::now(), false);
+            if initial.is_empty() && self.has_listed() {
+                self.shared.listed.store(true, Ordering::Release);
+            }
             self.periodic(Instant::now());
         }
         // What was already seen is delivered; a later run finds the rest.
@@ -531,6 +540,26 @@ impl State {
         }
         self.release(Instant::now(), true);
         self.publish();
+    }
+
+    /// Whether all that existed at the start has been sent. Without an earlier inventory, not
+    /// before every source has answered: the inventory made now would otherwise lack one, and
+    /// what it has would look added later.
+    fn has_listed(&self) -> bool {
+        let sources = [
+            &self.registry,
+            &self.folders,
+            &self.tasks,
+            &self.services,
+            &self.wmi,
+        ];
+        let all = sources.iter().all(|known| known.read()) && self.exclusions.read();
+        // What was listed waits behind a change only until that one is sent.
+        (self.baseline || all)
+            && !self
+                .held
+                .iter()
+                .any(|held| held.at.is_none() || is_present(&held.kind))
     }
 
     fn take(&mut self, message: Message) {
@@ -980,6 +1009,43 @@ fn log_error(status: LogStatus) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn state(previous: Option<Baseline>) -> State {
+        let (events, _received) = mpsc::sync_channel(8);
+        let (sender, _inbox) = mpsc::sync_channel(INBOX_CAPACITY);
+        let setup = Setup {
+            outbox: Arc::new(Outbox::new(events)),
+            facts: Arc::default(),
+            table: Arc::new(Mutex::new(ProcessTable::default())),
+            previous,
+            shared: Arc::default(),
+        };
+        State::new(setup, sender)
+    }
+
+    /// Only reads the system.
+    #[test]
+    fn without_an_earlier_inventory_nothing_is_listed_until_every_source_answers() {
+        let answer = |known: &mut Known| {
+            known.update(Vec::new(), &[], |_| true, |_| false);
+        };
+        let mut new = state(None);
+        for known in [
+            &mut new.registry,
+            &mut new.folders,
+            &mut new.tasks,
+            &mut new.services,
+        ] {
+            answer(known);
+        }
+        new.exclusions.update(Vec::new());
+        assert!(!new.has_listed(), "WMI has not answered");
+        answer(&mut new.wmi);
+        assert!(new.has_listed());
+
+        // With an earlier inventory there is nothing to wait for.
+        assert!(state(Some(Baseline::default())).has_listed());
+    }
 
     /// Only reads the system.
     #[test]

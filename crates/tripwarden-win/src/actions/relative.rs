@@ -34,6 +34,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
 use super::{failure, file, win32};
+use crate::winpath::patience::bounded;
 
 /// The bit of a reparse tag that says its point stands for another path.
 const NAME_SURROGATE: u32 = 0x2000_0000;
@@ -105,34 +106,37 @@ fn open_with(
         SecurityDescriptor: descriptor,
         SecurityQualityOfService: ptr::null(),
     };
-    let mut handle: HANDLE = ptr::null_mut();
-    let mut status_block = IO_STATUS_BLOCK::default();
-    // SAFETY: every pointer refers to a value that outlives the call; `descriptor` is null or
-    // a valid descriptor of the caller.
-    let status = unsafe {
-        NtCreateFile(
-            &mut handle,
-            how.access | SYNCHRONIZE,
-            &attributes,
-            &mut status_block,
-            ptr::null(),
-            FILE_ATTRIBUTE_NORMAL,
-            how.share,
-            how.disposition,
-            // With the privileges of a backup, a list that shuts this program out does not.
-            how.options
-                | FILE_OPEN_REPARSE_POINT
-                | FILE_SYNCHRONOUS_IO_NONALERT
-                | FILE_OPEN_FOR_BACKUP_INTENT,
-            ptr::null(),
-            0,
-        )
-    };
-    if status < 0 {
-        return Err(status_error(status));
-    }
-    // SAFETY: a handle just opened, owned by the file from now on.
-    Ok(unsafe { File::from_raw_handle(handle) })
+    // An open that breaks a lock waits for its holder, without end.
+    bounded(|| {
+        let mut handle: HANDLE = ptr::null_mut();
+        let mut status_block = IO_STATUS_BLOCK::default();
+        // SAFETY: every pointer refers to a value that outlives the call; `descriptor` is null
+        // or a valid descriptor of the caller.
+        let status = unsafe {
+            NtCreateFile(
+                &mut handle,
+                how.access | SYNCHRONIZE,
+                &attributes,
+                &mut status_block,
+                ptr::null(),
+                FILE_ATTRIBUTE_NORMAL,
+                how.share,
+                how.disposition,
+                // With the privileges of a backup, a list that shuts this program out does not.
+                how.options
+                    | FILE_OPEN_REPARSE_POINT
+                    | FILE_SYNCHRONOUS_IO_NONALERT
+                    | FILE_OPEN_FOR_BACKUP_INTENT,
+                ptr::null(),
+                0,
+            )
+        };
+        if status < 0 {
+            return Err(status_error(status));
+        }
+        // SAFETY: a handle just opened, owned by the file from now on.
+        Ok(unsafe { File::from_raw_handle(handle) })
+    })
 }
 
 /// Whether the open file or folder is a junction, a symbolic link or anything else that stands
@@ -185,12 +189,14 @@ pub(super) fn folders(path: &str, missing: Missing) -> Result<Folders, Failure> 
     }
     file::enable_backup_privileges();
     let (root, rest) = path.split_at(3);
-    let root = OpenOptions::new()
-        .access_mode(FOLDER_ACCESS)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(format!(r"\\?\{root}"))
-        .map_err(|error| failure(&error))?;
+    let root = bounded(|| {
+        OpenOptions::new()
+            .access_mode(FOLDER_ACCESS)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(format!(r"\\?\{root}"))
+    })
+    .map_err(|error| failure(&error))?;
     let mut held = vec![root];
     let mut names = rest.split('\\').filter(|name| !name.is_empty()).peekable();
     while let Some(name) = names.next() {
@@ -263,21 +269,23 @@ pub(super) fn rename_into(file: &File, folder: &File, name: &str) -> io::Result<
             name.len(),
         );
     }
-    let mut status_block = IO_STATUS_BLOCK::default();
-    // SAFETY: the handle is open and `buffer` holds `size` bytes.
-    let status = unsafe {
-        NtSetInformationFile(
-            file.as_raw_handle(),
-            &mut status_block,
-            buffer.as_ptr().cast(),
-            size as u32,
-            FileRenameInformation,
-        )
-    };
-    if status < 0 {
-        return Err(status_error(status));
-    }
-    Ok(())
+    bounded(|| {
+        let mut status_block = IO_STATUS_BLOCK::default();
+        // SAFETY: the handle is open and `buffer` holds `size` bytes.
+        let status = unsafe {
+            NtSetInformationFile(
+                file.as_raw_handle(),
+                &mut status_block,
+                buffer.as_ptr().cast(),
+                size as u32,
+                FileRenameInformation,
+            )
+        };
+        if status < 0 {
+            return Err(status_error(status));
+        }
+        Ok(())
+    })
 }
 
 /// Removes the file `name` of `folder`, which this program made and left behind.

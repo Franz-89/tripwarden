@@ -6,7 +6,7 @@ use tripwarden_actions::Failure;
 use tripwarden_core::{AutostartEntry, AutostartKind, Signature, WinPath};
 use tripwarden_quarantine::MAX_FILE_BYTES;
 
-use super::file;
+use super::{failure, file};
 use crate::file_facts::signature_of;
 use crate::winpath::{is_local, literal};
 
@@ -49,21 +49,29 @@ pub(super) fn check(entry: &AutostartEntry) -> Result<(), Failure> {
     };
     let name = target.file_name().unwrap_or_default().to_ascii_lowercase();
     let interpreter = trusted.contains(&name.strip_suffix(".exe").unwrap_or(&name));
-    match !interpreter && microsoft_signed(target) {
+    match !interpreter && microsoft_signed(target)? {
         true => Err(Failure::Refused),
         false => Ok(()),
     }
 }
 
 /// `false` also when there is no file to look at, as for what a removed program left behind.
-fn microsoft_signed(target: &WinPath) -> bool {
+/// `Refused` when another holds the file, so that it cannot be judged.
+fn microsoft_signed(target: &WinPath) -> Result<bool, Failure> {
     if target.lossy || !is_local(&target.text) {
-        return false;
+        return Ok(false);
     }
     let path = literal(&target.text);
-    file::open_to_read(&path).is_ok_and(|mut file| {
-        // Checking a signature reads the whole file: nothing of Windows is that large.
-        file::size(&file).is_ok_and(|size| size <= MAX_FILE_BYTES)
-            && signature_of(Path::new(&path), &mut file) == Some(Signature::Microsoft)
-    })
+    let mut file = match file::open_to_read(&path) {
+        Ok(file) => file,
+        Err(error) => {
+            return match failure(&error) {
+                Failure::Refused => Err(Failure::Refused),
+                _ => Ok(false),
+            };
+        }
+    };
+    // Checking a signature reads the whole file: nothing of Windows is that large.
+    Ok(file::size(&file).is_ok_and(|size| size <= MAX_FILE_BYTES)
+        && signature_of(Path::new(&path), &mut file) == Some(Signature::Microsoft))
 }

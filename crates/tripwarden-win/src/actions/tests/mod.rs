@@ -4,6 +4,8 @@
 
 mod attacks;
 mod autostart;
+mod held;
+mod locks;
 mod machine;
 mod managed;
 mod process;

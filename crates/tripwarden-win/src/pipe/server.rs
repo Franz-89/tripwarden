@@ -7,13 +7,15 @@
 use std::collections::VecDeque;
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use tripwarden_protocol::{
-    Call, Caller, ErrorCode, FrameError, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, News, Request,
-    Response, ServerMessage, authorize, read_frame, read_hello, write_frame, write_hello,
+    Call, Caller, ClosingReason, ErrorCode, FrameError, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
+    News, Request, Response, ServerMessage, authorize, read_frame, read_hello, write_frame,
+    write_hello,
 };
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
@@ -28,7 +30,7 @@ use windows_sys::Win32::System::Pipes::{
     PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 
-use super::io::{Arrived, Event, Pipe, cancel_io, result, told_to_stop, wait};
+use super::io::{Arrived, Event, PARTING, Pipe, cancel_io, result, told_to_stop, wait};
 use super::security::{Descriptor, client_account, client_role};
 use super::wide_name;
 
@@ -36,8 +38,6 @@ use super::wide_name;
 const NEWS_WAITING: usize = 64;
 /// What Windows is asked to hold for each direction of each instance.
 const BUFFER: u32 = 4 * 1024;
-/// Time given to a caller of another version to read ours before the connection is cut.
-const PARTING: Duration = Duration::from_secs(1);
 
 /// What answers the requests.
 ///
@@ -100,7 +100,7 @@ struct Outbox {
     /// `None` once the connection is over.
     waiting: Mutex<Option<VecDeque<News>>>,
     wake: Event,
-    /// Set when too much was waiting: it also interrupts a write under way.
+    /// Set when too much was waiting: it also ends the connection.
     overflow: Event,
 }
 
@@ -135,6 +135,8 @@ struct Shared {
     stop: Event,
     /// The user and role of each connection being served.
     places: Mutex<Vec<(String, Caller)>>,
+    /// A refused caller is being told why.
+    refusing: AtomicBool,
 }
 
 /// A connection counted against the limits, until dropped.
@@ -174,6 +176,28 @@ impl Drop for Place<'_> {
     }
 }
 
+/// The turn to tell a refused caller why, until dropped.
+///
+/// Refused callers cannot keep an administrator out. Only one at a time is greeted, briefly,
+/// and only while another instance is left listening; all the others are cut as soon
+/// as they are accepted. So however many connect and whatever they do, they hold one instance,
+/// and of the reserved ones the rest stay free.
+struct Refusal<'a>(&'a Shared);
+
+impl<'a> Refusal<'a> {
+    fn take(shared: &'a Shared) -> Option<Self> {
+        // The instance of this caller and at least one more.
+        let spare = lock(&shared.places).len() + 2 <= shared.limits.connections;
+        (spare && !shared.refusing.swap(true, Ordering::SeqCst)).then(|| Self(shared))
+    }
+}
+
+impl Drop for Refusal<'_> {
+    fn drop(&mut self) {
+        self.0.refusing.store(false, Ordering::SeqCst);
+    }
+}
+
 /// The pipe of the service, serving until stopped or dropped.
 pub struct Server {
     shared: Arc<Shared>,
@@ -196,6 +220,7 @@ impl Server {
                 limits,
                 stop: Event::manual()?,
                 places: Mutex::default(),
+                refusing: AtomicBool::new(false),
             }),
             threads: Vec::new(),
         };
@@ -210,7 +235,8 @@ impl Server {
         Ok(server)
     }
 
-    /// Closes every connection and ends the threads. A request still in the handler is left to
+    /// Closes every connection, saying why to those that are reading, and ends the threads, in
+    /// about a second at most. A request still in the handler is left to
     /// finish on its own, and its answer is lost.
     pub fn stop(&mut self) {
         self.shared.stop.set();
@@ -282,9 +308,11 @@ fn listen(shared: &Shared, instance: &Arc<OwnedHandle>) {
                 // A caller whose process cannot be examined shares the places of its kind.
                 let account =
                     client_account(handle).unwrap_or_else(|_| (String::new(), Caller::User));
+                // Why a connection ended is nothing the service needs: it is closed.
                 if let Some(_place) = Place::take(shared, account) {
-                    // Why a connection ended is nothing the service needs: it is closed.
                     let _ = serve(shared, instance);
+                } else if let Some(_turn) = Refusal::take(shared) {
+                    let _ = refuse(shared, instance);
                 }
             }
             Ok(false) => return,
@@ -336,6 +364,8 @@ struct Connection<'a> {
     pipe: Pipe,
     outbox: Arc<Outbox>,
     subscribed: bool,
+    /// Nothing more is sent: the reason was said, or a message was cut halfway.
+    mute: bool,
 }
 
 impl Drop for Connection<'_> {
@@ -345,42 +375,113 @@ impl Drop for Connection<'_> {
 }
 
 fn serve(shared: &Shared, instance: &Arc<OwnedHandle>) -> Result<(), FrameError> {
-    let mut connection = Connection {
-        shared,
-        pipe: Pipe::new(Arc::clone(instance))?,
-        outbox: Arc::new(Outbox {
-            waiting: Mutex::new(Some(VecDeque::new())),
-            wake: Event::auto()?,
-            overflow: Event::manual()?,
-        }),
-        subscribed: false,
-    };
-    connection.run()
+    Connection::new(shared, instance)?.run()
 }
 
-impl Connection<'_> {
-    fn run(&mut self) -> Result<(), FrameError> {
-        let limits = self.shared.limits;
-        let outbox = Arc::clone(&self.outbox);
-        let stop = [self.shared.stop.raw(), outbox.overflow.raw()];
+/// Greets a caller for whom there is no place, and tells it so.
+fn refuse(shared: &Shared, instance: &Arc<OwnedHandle>) -> Result<(), FrameError> {
+    let deadline = Instant::now() + PARTING;
+    let mut connection = Connection::new(shared, instance)?;
+    connection.greet(deadline, PARTING)?;
+    connection.part(ClosingReason::TooManyConnections, deadline);
+    Ok(())
+}
 
-        let hello = read_hello(&mut self.pipe.within(&stop, Instant::now() + limits.hello));
+impl<'a> Connection<'a> {
+    fn new(shared: &'a Shared, instance: &Arc<OwnedHandle>) -> Result<Self, FrameError> {
+        Ok(Self {
+            shared,
+            pipe: Pipe::new(Arc::clone(instance))?,
+            outbox: Arc::new(Outbox {
+                waiting: Mutex::new(Some(VecDeque::new())),
+                wake: Event::auto()?,
+                overflow: Event::manual()?,
+            }),
+            subscribed: false,
+            mute: false,
+        })
+    }
+
+    /// Exchanges the greetings: the caller's by `hello_by`, then ours within `reply`.
+    fn greet(&mut self, hello_by: Instant, reply: Duration) -> Result<(), FrameError> {
+        let stop = [self.shared.stop.raw()];
+        let hello = read_hello(&mut self.pipe.within(&stop, hello_by));
         if !matches!(hello, Ok(()) | Err(FrameError::Version { .. })) {
             return hello;
         }
         // Also to another version, so that it can say which two met.
-        write_hello(&mut self.pipe.within(&stop, Instant::now() + limits.message))?;
+        write_hello(&mut self.pipe.within(&stop, Instant::now() + reply))?;
         if hello.is_err() {
             // Cutting now would throw away the greeting just written: wait for it to be read.
             let parting = Instant::now() + PARTING;
             self.pipe.receive(&stop, None, Some(parting))?;
-            return hello;
         }
+        hello
+    }
+
+    fn run(&mut self) -> Result<(), FrameError> {
+        let limits = self.shared.limits;
+        self.greet(Instant::now() + limits.hello, limits.message)?;
+        let served = self.converse();
+        if let Some(reason) = self.ending() {
+            self.part(reason, self.parting_by());
+        }
+        served
+    }
+
+    /// Why the service itself is closing this connection, if it is.
+    fn ending(&self) -> Option<ClosingReason> {
+        if self.shared.stop.is_set() {
+            Some(ClosingReason::ServiceStopping)
+        } else if lock(&self.outbox.waiting).is_none() {
+            Some(ClosingReason::TooMuchNews)
+        } else {
+            None
+        }
+    }
+
+    /// When a connection that is closing must be gone: one limit, begun by a message that had to
+    /// be finished first.
+    fn parting_by(&self) -> Instant {
+        self.pipe
+            .parting()
+            .unwrap_or_else(|| Instant::now() + PARTING)
+    }
+
+    /// Says why the connection closes, as the last message, and waits for it to be read; ends by
+    /// `deadline`.
+    fn part(&mut self, reason: ClosingReason, deadline: Instant) {
+        if std::mem::replace(&mut self.mute, true) {
+            return;
+        }
+        let last = ServerMessage::News(News::Closing(reason));
+        let mut within = self.pipe.within(&[], deadline);
+        if write_frame(&mut within, &last, MAX_RESPONSE_BYTES).is_err() {
+            return;
+        }
+        // Disconnecting now could throw the message away: the caller closes once it has it, and
+        // what it sends meanwhile is not looked at.
+        while Instant::now() < deadline {
+            match self.pipe.receive(&[], None, Some(deadline)) {
+                Ok(Arrived::Data) => self.pipe.discard(),
+                _ => return,
+            }
+        }
+    }
+
+    fn converse(&mut self) -> Result<(), FrameError> {
+        let limits = self.shared.limits;
+        let outbox = Arc::clone(&self.outbox);
+        let stop = [self.shared.stop.raw(), outbox.overflow.raw()];
         let mut caller = client_role(self.pipe.raw())?;
 
         let mut idle_since = Instant::now();
         loop {
             self.send_news()?;
+            // Also with requests already read and waiting.
+            if self.ending().is_some() {
+                return Ok(());
+            }
             let deadline = (!self.subscribed).then(|| idle_since + limits.idle);
             match self
                 .pipe
@@ -410,13 +511,19 @@ impl Connection<'_> {
     }
 
     fn send(&mut self, message: &ServerMessage) -> Result<(), FrameError> {
-        let stop = [self.shared.stop.raw(), self.outbox.overflow.raw()];
+        // Neither cuts the message being written at once: the reason can follow it.
+        let hurry = [self.shared.stop.raw(), self.outbox.overflow.raw()];
         let deadline = Instant::now() + self.shared.limits.message;
-        write_frame(
-            &mut self.pipe.within(&stop, deadline),
+        let sent = write_frame(
+            &mut self.pipe.finishing(&hurry, deadline),
             message,
             MAX_RESPONSE_BYTES,
-        )
+        );
+        // Of one too large nothing has left.
+        if !matches!(sent, Ok(()) | Err(FrameError::TooLarge)) {
+            self.mute = true;
+        }
+        sent
     }
 
     fn reply(&mut self, id: u64, response: Response) -> Result<(), FrameError> {
@@ -431,7 +538,8 @@ impl Connection<'_> {
     }
 
     fn send_news(&mut self) -> Result<(), FrameError> {
-        loop {
+        // News still waiting when the service stops is not sent.
+        while !self.shared.stop.is_set() {
             let news = lock(&self.outbox.waiting)
                 .as_mut()
                 .and_then(VecDeque::pop_front);
@@ -440,6 +548,7 @@ impl Connection<'_> {
             };
             self.send(&ServerMessage::News(news))?;
         }
+        Ok(())
     }
 
     /// Runs the handler on a thread of its own, so that news still flows while it works and a
@@ -472,7 +581,10 @@ impl Connection<'_> {
             match wait(&handles, None)? {
                 Some(0) | None => return Err(told_to_stop().into()),
                 Some(1) => break,
-                Some(2) => sent = Err(FrameError::Io(io::ErrorKind::WouldBlock.into())),
+                Some(2) => {
+                    self.part(ClosingReason::TooMuchNews, self.parting_by());
+                    sent = Err(FrameError::Io(io::ErrorKind::WouldBlock.into()));
+                }
                 Some(_) => sent = self.send_news(),
             }
             if sent.is_err() {
@@ -521,5 +633,28 @@ mod tests {
             places.push(administrator("d"));
         }
         assert!(!has_room(&places, &administrator("d"), &limits));
+    }
+
+    #[test]
+    fn refused_callers_are_told_why_one_at_a_time_and_only_with_an_instance_to_spare() {
+        let limits = Limits {
+            connections: 4,
+            ..Limits::default()
+        };
+        let shared = Shared {
+            handler: Arc::new(|_: &Request, _: Caller| Response::Done),
+            limits,
+            stop: Event::manual().unwrap(),
+            places: Mutex::default(),
+            refusing: AtomicBool::new(false),
+        };
+        let turn = Refusal::take(&shared);
+        assert!(turn.is_some());
+        assert!(Refusal::take(&shared).is_none(), "a second one");
+        drop(turn);
+        assert!(Refusal::take(&shared).is_some());
+        // With three served, this caller has the last instance.
+        lock(&shared.places).extend(vec![(String::new(), Caller::User); 3]);
+        assert!(Refusal::take(&shared).is_none(), "no instance to spare");
     }
 }

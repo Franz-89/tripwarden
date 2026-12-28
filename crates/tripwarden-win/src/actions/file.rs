@@ -38,6 +38,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 use super::{failure, win32};
+use crate::winpath::patience::{PATIENCE, bounded, within};
 
 /// Owner, group, permissions and integrity label: what can be read and written back without
 /// the privilege for audit settings.
@@ -61,11 +62,13 @@ fn last_error() -> Failure {
 
 /// Opens a file or an alternate stream to read it while this program may delete it.
 pub(super) fn open_to_read(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)
+    bounded(|| {
+        OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+    })
 }
 
 pub(super) fn information(file: &File) -> Result<BY_HANDLE_FILE_INFORMATION, Failure> {
@@ -263,11 +266,14 @@ pub(super) fn set_security(file: &File, descriptor: &[u8]) -> Result<(), Failure
         0 => SECURITY & !LABEL_SECURITY_INFORMATION,
         _ => SECURITY,
     };
-    // SAFETY: the handle is open and the descriptor is valid.
-    if unsafe { SetKernelObjectSecurity(file.as_raw_handle(), parts, pointer) } == 0 {
-        return Err(last_error());
-    }
-    Ok(())
+    bounded(|| {
+        // SAFETY: the handle is open and the descriptor is valid.
+        match unsafe { SetKernelObjectSecurity(file.as_raw_handle(), parts, pointer) } {
+            0 => Err(io::Error::last_os_error()),
+            _ => Ok(()),
+        }
+    })
+    .map_err(|error| failure(&error))
 }
 
 /// Turns on what lets this process open what a list shuts it out of, and give a file back to
@@ -336,19 +342,22 @@ pub(super) fn set_basic(
         ChangeTime: 0,
         FileAttributes: attributes,
     };
-    // SAFETY: the handle is open and the structure has the size of this class.
-    let done = unsafe {
-        SetFileInformationByHandle(
-            file.as_raw_handle(),
-            FileBasicInfo,
-            (&raw const basic).cast(),
-            size_of::<FILE_BASIC_INFO>() as u32,
-        )
-    };
-    if done == 0 {
-        return Err(last_error());
-    }
-    Ok(())
+    bounded(|| {
+        // SAFETY: the handle is open and the structure has the size of this class.
+        let done = unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FileBasicInfo,
+                (&raw const basic).cast(),
+                size_of::<FILE_BASIC_INFO>() as u32,
+            )
+        };
+        match done {
+            0 => Err(io::Error::last_os_error()),
+            _ => Ok(()),
+        }
+    })
+    .map_err(|error| failure(&error))
 }
 
 /// Deletes the file through its handle, opened with the right to delete: the name goes when
@@ -360,19 +369,22 @@ pub(super) fn delete(file: &File) -> io::Result<()> {
             | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE
             | FILE_DISPOSITION_FLAG_FORCE_IMAGE_SECTION_CHECK,
     };
-    // SAFETY: the handle is open and the structure has the size of this class.
-    let done = unsafe {
-        SetFileInformationByHandle(
-            file.as_raw_handle(),
-            FileDispositionInfoEx,
-            (&raw const disposition).cast(),
-            size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
-        )
-    };
-    if done == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+    // Waits for a holder of a lock on the handle, as one of others that only read may have.
+    bounded(|| {
+        // SAFETY: the handle is open and the structure has the size of this class.
+        let done = unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FileDispositionInfoEx,
+                (&raw const disposition).cast(),
+                size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+            )
+        };
+        match done {
+            0 => Err(io::Error::last_os_error()),
+            _ => Ok(()),
+        }
+    })
 }
 
 /// The size of an open file.
@@ -393,7 +405,8 @@ pub(super) fn digest(file: &mut File) -> Result<(Sha256, u64), Failure> {
     let mut block = vec![0; 64 * 1024];
     let mut size = 0;
     loop {
-        match file.read(&mut block) {
+        // Each read on its own: a large file takes long to read with nobody in the way.
+        match within(PATIENCE, || file.read(&mut block)) {
             Ok(0) => return Ok((Sha256(hasher.finalize().into()), size)),
             Ok(read) => {
                 hasher.update(&block[..read]);

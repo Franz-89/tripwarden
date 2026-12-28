@@ -4,7 +4,7 @@ use std::io::{self, Read, Write};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
     ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_OPERATION_ABORTED,
@@ -18,6 +18,8 @@ use windows_sys::Win32::System::Threading::{
 
 /// How much is read at a time.
 const CHUNK: usize = 4 * 1024;
+/// The most that is waited for the other side once a connection is to be closed.
+pub(super) const PARTING: Duration = Duration::from_secs(1);
 
 pub(super) struct Event(OwnedHandle);
 
@@ -49,6 +51,11 @@ impl Event {
 
     pub(super) fn raw(&self) -> HANDLE {
         self.0.as_raw_handle()
+    }
+
+    /// Of a manual event: a wait on an automatic one would reset it.
+    pub(super) fn is_set(&self) -> bool {
+        matches!(wait(&[self.raw()], Some(Instant::now())), Ok(Some(0)))
     }
 }
 
@@ -150,6 +157,8 @@ pub(super) struct Pipe {
     start: usize,
     end: usize,
     pending: bool,
+    /// Set when a write was first told to hurry: no write goes on after it.
+    parting: Option<Instant>,
     read: Event,
     write: Event,
     handle: Arc<OwnedHandle>,
@@ -167,6 +176,7 @@ impl Pipe {
             start: 0,
             end: 0,
             pending: false,
+            parting: None,
             read: Event::manual()?,
             write: Event::manual()?,
             handle,
@@ -175,6 +185,15 @@ impl Pipe {
 
     pub(super) fn raw(&self) -> HANDLE {
         self.handle.as_raw_handle()
+    }
+
+    pub(super) fn parting(&self) -> Option<Instant> {
+        self.parting
+    }
+
+    /// Throws away what was read and not yet taken.
+    pub(super) fn discard(&mut self) {
+        self.start = self.end;
     }
 
     /// Waits for bytes. An error of kind `TimedOut` leaves the connection usable; one of kind
@@ -234,7 +253,15 @@ impl Pipe {
         }
     }
 
-    fn send(&mut self, bytes: &[u8], stop: &[HANDLE], deadline: Instant) -> io::Result<usize> {
+    /// One of `stop` cancels the write at once; the first of `hurry` to be set leaves it at
+    /// most [`PARTING`] more, so that a message being read is not cut halfway.
+    fn send(
+        &mut self,
+        bytes: &[u8],
+        stop: &[HANDLE],
+        hurry: &[HANDLE],
+        deadline: Instant,
+    ) -> io::Result<usize> {
         let mut overlapped = OVERLAPPED {
             hEvent: self.write.raw(),
             ..OVERLAPPED::default()
@@ -252,9 +279,22 @@ impl Pipe {
             )
         };
         started(done)?;
+        let deadline = self
+            .parting
+            .map_or(deadline, |parting| parting.min(deadline));
         let mut handles = stop.to_vec();
         handles.push(self.write.raw());
-        let waited = wait(&handles, Some(deadline));
+        // After the write itself: one that has ended is not told to hurry.
+        if self.parting.is_none() {
+            handles.extend(hurry);
+        }
+        let mut waited = wait(&handles, Some(deadline));
+        if matches!(waited, Ok(Some(index)) if index > stop.len()) {
+            let parting = Instant::now() + PARTING;
+            self.parting = Some(parting);
+            handles.truncate(stop.len() + 1);
+            waited = wait(&handles, Some(deadline.min(parting)));
+        }
         if matches!(waited, Ok(Some(index)) if index == stop.len()) {
             // SAFETY: the write on this handle has ended.
             return unsafe { result(self.raw(), &overlapped) };
@@ -273,6 +313,21 @@ impl Pipe {
         Within {
             pipe: self,
             stop,
+            hurry: &[],
+            deadline,
+        }
+    }
+
+    /// Writing that ends by `deadline`, or soon after one of `hurry` is set.
+    pub(super) fn finishing<'a>(
+        &'a mut self,
+        hurry: &'a [HANDLE],
+        deadline: Instant,
+    ) -> Within<'a> {
+        Within {
+            pipe: self,
+            stop: &[],
+            hurry,
             deadline,
         }
     }
@@ -290,6 +345,7 @@ impl Drop for Pipe {
 pub(super) struct Within<'a> {
     pipe: &'a mut Pipe,
     stop: &'a [HANDLE],
+    hurry: &'a [HANDLE],
     deadline: Instant,
 }
 
@@ -314,7 +370,7 @@ impl Read for Within<'_> {
 
 impl Write for Within<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.pipe.send(buf, self.stop, self.deadline)
+        self.pipe.send(buf, self.stop, self.hurry, self.deadline)
     }
 
     /// Nothing is kept here. `FlushFileBuffers` would wait for the other side without limit.

@@ -30,15 +30,15 @@ use tripwarden_actions::{Failure, System};
 use tripwarden_core::{
     Action, AutostartEntry, AutostartKind, ExclusionKind, ProcessKey, Sha256, WinPath,
 };
-use tripwarden_protocol::QuarantinedItem;
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_OWNER, ERROR_INVALID_STATE,
-    ERROR_PATH_NOT_FOUND, ERROR_PRIVILEGE_NOT_HELD, ERROR_UNKNOWN_REVISION,
+    ERROR_OPERATION_ABORTED, ERROR_PATH_NOT_FOUND, ERROR_PRIVILEGE_NOT_HELD,
+    ERROR_UNKNOWN_REVISION,
 };
 use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 
 use crate::autostart;
-use crate::winpath::canonical;
+use crate::winpath::{canonical, patience};
 use manager::{Manager, Windows};
 
 pub use registry::{Hive, RegistryPlace};
@@ -131,6 +131,8 @@ fn win32(code: u32) -> Failure {
     match code {
         ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Failure::AlreadyGone,
         ERROR_ACCESS_DENIED | ERROR_PRIVILEGE_NOT_HELD | ERROR_INVALID_OWNER => Failure::NotAllowed,
+        // Given up: another holds the file or folder.
+        ERROR_OPERATION_ABORTED => Failure::Refused,
         code => Failure::Other(code as i32),
     }
 }
@@ -245,21 +247,6 @@ impl WindowsSystem {
         self.finding = finding;
     }
 
-    /// The files in quarantine, oldest first. Containers that cannot be read are left out.
-    pub fn quarantined(&self) -> Result<Vec<QuarantinedItem>, Failure> {
-        quarantine::list(&self.places)
-    }
-
-    /// Puts one quarantined file back where it was.
-    pub fn restore_quarantined(&mut self, item: u64) -> Result<(), Failure> {
-        quarantine::restore(&self.places, &self.hook, item, None)
-    }
-
-    /// Deletes one quarantined file for good.
-    pub fn delete_quarantined(&mut self, item: u64) -> Result<(), Failure> {
-        quarantine::delete(&self.places, item)
-    }
-
     /// Takes what `prepare` read for `action`; without it nothing could be taken back.
     fn prepared(&mut self, action: &Action) -> Result<Undo, Failure> {
         self.pending
@@ -314,6 +301,8 @@ impl WindowsSystem {
 impl System for WindowsSystem {
     fn prepare(&mut self, action: &Action) -> Result<Option<Vec<u8>>, Failure> {
         self.pending = None;
+        // What follows for this action spends from the same time.
+        patience::new_file();
         let Some(undo) = self.read_for(action)? else {
             return Ok(None);
         };
@@ -385,10 +374,11 @@ impl System for WindowsSystem {
     }
 
     fn undo(&mut self, undo: &[u8]) -> Result<(), Failure> {
+        patience::new_file();
         let places = &self.places;
         match decode(undo)? {
             Undo::Quarantine { item, path, sha256 } => {
-                quarantine::restore(places, &self.hook, item, Some((&path, sha256)))
+                quarantine::restore(places, &self.hook, item, &path, sha256)
             }
             Undo::RunKey {
                 location,
@@ -408,6 +398,26 @@ impl System for WindowsSystem {
                 defender::undo(places, &mut *self.manager, exclusion, &value)
             }
         }
+    }
+
+    /// The size of the container of a file.
+    fn held_size(&mut self, undo: &[u8]) -> Result<u64, Failure> {
+        patience::new_file();
+        quarantine::held_size(&self.places, container_of(undo)?)
+    }
+
+    fn discard(&mut self, undo: &[u8]) -> Result<(), Failure> {
+        patience::new_file();
+        quarantine::discard(&self.places, container_of(undo)?)
+    }
+}
+
+/// The number of the container that `undo` names. The other kinds of undo data carry all they
+/// restore: nothing is kept for them anywhere else.
+fn container_of(undo: &[u8]) -> Result<u64, Failure> {
+    match decode(undo)? {
+        Undo::Quarantine { item, .. } => Ok(item),
+        _ => Err(Failure::AlreadyGone),
     }
 }
 

@@ -14,6 +14,7 @@ use super::{Places, Undo, failure, file, protected, quarantine};
 use crate::autostart::com::Com;
 use crate::autostart::folders::read_folder;
 use crate::autostart::{Inventory, users, variables};
+use crate::winpath::patience::{bounded, exhausted};
 use crate::winpath::{canonical, literal};
 
 /// The path of the entry, which must be a file of a startup folder and still what the user saw.
@@ -44,7 +45,16 @@ pub(super) fn matches(places: &Places, entry: &AutostartEntry) -> Result<String,
     let mut found = Inventory::default();
     {
         let _com = Com::start();
-        read_folder(Path::new(&entry.location), &env, &mut found);
+        // It opens the files of the folder itself. What it could not read it leaves out, which
+        // must not be taken for a change.
+        bounded(|| {
+            read_folder(Path::new(&entry.location), &env, &mut found);
+            Ok(())
+        })
+        .map_err(|error| failure(&error))?;
+        if exhausted() {
+            return Err(Failure::Refused);
+        }
     }
     if !found.entries.contains(entry) {
         return Err(match std::fs::symlink_metadata(literal(&path)) {

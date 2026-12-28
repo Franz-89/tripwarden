@@ -12,7 +12,11 @@ fn main() -> ExitCode {
 }
 
 #[cfg(windows)]
+mod client;
+#[cfg(windows)]
 mod evaluate;
+#[cfg(windows)]
+mod service;
 
 #[cfg(windows)]
 mod win_cli {
@@ -23,17 +27,22 @@ mod win_cli {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::path::{Path, PathBuf};
     use std::process::ExitCode;
-    use std::sync::mpsc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{OnceLock, mpsc};
     use std::thread;
     use std::time::{Duration, Instant};
 
     use tripwarden_core::{AutostartKind, Event, EventKind, write_event, write_header};
     use tripwarden_win::autostart::{Inventory, inventory};
+    use tripwarden_win::pipe::PIPE_NAME;
     use tripwarden_win::{Collector, CollectorOptions};
+
+    use crate::service::{self, Stopper, one_line};
     use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
     use windows_sys::Win32::Security::{
         GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
     };
+    use windows_sys::Win32::System::Console::{CTRL_CLOSE_EVENT, SetConsoleCtrlHandler};
     use windows_sys::Win32::System::ProcessStatus::{
         K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
     };
@@ -46,7 +55,10 @@ mod win_cli {
     const USAGE: &str = "usage: tripwarden record --out <file> [--seconds <n>] \
         [--until-stdin-closes] [--facts]\n--seconds is required without --until-stdin-closes\n       \
         tripwarden autostarts [--count]\n       \
-        tripwarden evaluate <recording> [--details]";
+        tripwarden evaluate <recording> [--details]\n       \
+        tripwarden run --data <folder> [--pipe <name>]\n       \
+        tripwarden status [--pipe <name>]\n       \
+        tripwarden findings [--pipe <name>]";
 
     #[derive(Debug, PartialEq, Eq)]
     enum Command {
@@ -54,6 +66,9 @@ mod win_cli {
         Record(RecordArgs),
         Autostarts { count_only: bool },
         Evaluate { recording: PathBuf, details: bool },
+        Run { data: PathBuf, pipe: String },
+        Status { pipe: String },
+        Findings { pipe: String },
     }
 
     #[derive(Debug, PartialEq, Eq)]
@@ -99,6 +114,9 @@ mod win_cli {
                     }
                 }
             }
+            Ok(Command::Run { data, pipe }) => run_service(&data, pipe),
+            Ok(Command::Status { pipe }) => ask_service(&pipe, crate::client::status),
+            Ok(Command::Findings { pipe }) => ask_service(&pipe, crate::client::findings),
             Err(msg) => {
                 eprintln!("error: {msg}");
                 eprintln!("{USAGE}");
@@ -130,6 +148,10 @@ mod win_cli {
 
         if subcommand == "evaluate" {
             return parse_evaluate(&args[1..]);
+        }
+
+        if subcommand == "run" || subcommand == "status" || subcommand == "findings" {
+            return parse_service(subcommand, &args[1..]);
         }
 
         if subcommand != "record" {
@@ -195,17 +217,101 @@ mod win_cli {
         Ok(Command::Autostarts { count_only })
     }
 
-    /// Escapes control characters, so that no value can break or repaint the output.
-    fn one_line(text: &str) -> String {
-        let mut line = String::with_capacity(text.len());
-        for c in text.chars() {
-            if c.is_control() {
-                line.extend(c.escape_default());
+    fn parse_service(subcommand: &OsStr, args: &[OsString]) -> Result<Command, String> {
+        let mut data = None;
+        let mut pipe = PIPE_NAME.to_owned();
+        let mut rest = args.iter();
+        while let Some(arg) = rest.next() {
+            if arg == "-h" || arg == "--help" {
+                return Ok(Command::Help);
+            } else if arg == "--pipe" {
+                pipe = rest
+                    .next()
+                    .and_then(|value| value.to_str())
+                    .ok_or_else(|| "missing or invalid value for --pipe".to_owned())?
+                    .to_owned();
+            } else if arg == "--data" && subcommand == "run" {
+                let value = rest
+                    .next()
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| "missing value for --data".to_owned())?;
+                data = Some(PathBuf::from(value));
             } else {
-                line.push(c);
+                return Err(format!("unknown argument '{}'", arg.display()));
             }
         }
-        line
+        if subcommand == "status" {
+            return Ok(Command::Status { pipe });
+        }
+        if subcommand == "findings" {
+            return Ok(Command::Findings { pipe });
+        }
+        let data = data.ok_or_else(|| "missing required option --data".to_owned())?;
+        Ok(Command::Run { data, pipe })
+    }
+
+    fn ask_service(
+        pipe: &str,
+        ask: impl FnOnce(&str, &mut io::StdoutLock<'static>) -> Result<(), String>,
+    ) -> ExitCode {
+        match ask(pipe, &mut io::stdout().lock()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(message) => {
+                eprintln!("{message}");
+                ExitCode::from(1)
+            }
+        }
+    }
+
+    /// What Ctrl+C stops.
+    static STOPPER: OnceLock<Stopper> = OnceLock::new();
+    static STOP_ASKED: AtomicBool = AtomicBool::new(false);
+
+    /// Runs on a thread that Windows makes. The first time it stops the service in order; the
+    /// second time it leaves the signal to Windows, which ends the program at once.
+    unsafe extern "system" fn on_console_signal(signal: u32) -> i32 {
+        if STOP_ASKED.swap(true, Ordering::SeqCst) {
+            return 0;
+        }
+        let Some(stopper) = STOPPER.get() else {
+            return 0;
+        };
+        stopper.stop();
+        if signal == CTRL_CLOSE_EVENT {
+            // Returning would end the program now: it ends by itself once stopped.
+            thread::sleep(Duration::from_secs(20));
+        }
+        1
+    }
+
+    fn run_service(data: &Path, pipe: String) -> ExitCode {
+        if !is_elevated() {
+            eprintln!("Run this command as administrator.");
+            return ExitCode::from(2);
+        }
+        let data = match std::path::absolute(data) {
+            Ok(data) => data,
+            Err(err) => {
+                eprintln!("error: the data folder: {err}");
+                return ExitCode::from(1);
+            }
+        };
+        let stopper = STOPPER.get_or_init(Stopper::default);
+        // SAFETY: the handler is a function of this program and stays valid for its whole life.
+        if unsafe { SetConsoleCtrlHandler(Some(on_console_signal), 1) } == 0 {
+            eprintln!("Ctrl+C will end the service without stopping it in order.");
+        }
+        println!("running; Ctrl+C stops");
+        match service::run(&service::Options { data, pipe }, stopper) {
+            Ok(()) => {
+                println!("stopped");
+                ExitCode::SUCCESS
+            }
+            Err(message) => {
+                eprintln!("{}", one_line(&message));
+                ExitCode::from(1)
+            }
+        }
     }
 
     fn run_autostarts(count_only: bool) -> ExitCode {
@@ -377,6 +483,7 @@ mod win_cli {
             session: SESSION_NAME.to_owned(),
             facts: args.facts,
             previous: None,
+            data: None,
         };
         let window_start = Instant::now();
         let cpu_at_start = process_cpu_seconds();
@@ -468,6 +575,7 @@ mod win_cli {
         println!("cpu_percent_core: {cpu_percent_core:.2}%");
         println!("cpu_seconds_total: {cpu_total:.4}");
         println!("peak_private_mb: {peak_private_mb:.2}");
+        println!("facts_waiting: {}", counters.facts().waiting);
         // After the lines above, which `xtask` reads.
         for (name, count) in written {
             println!("events_{name}: {count}");
@@ -708,6 +816,26 @@ mod win_cli {
         }
 
         #[test]
+        fn parses_the_service_commands() {
+            let pipe = PIPE_NAME.to_owned();
+            assert_eq!(
+                parse_args(&s(&["status"])),
+                Ok(Command::Status { pipe: pipe.clone() })
+            );
+            assert_eq!(
+                parse_args(&s(&["findings", "--pipe", "x"])),
+                Ok(Command::Findings { pipe: "x".into() })
+            );
+            assert_eq!(
+                parse_args(&s(&["run", "--data", "d"])),
+                Ok(Command::Run {
+                    data: "d".into(),
+                    pipe
+                })
+            );
+        }
+
+        #[test]
         fn autostart_lines_stay_on_one_line() {
             assert_eq!(
                 one_line("a\tb\r\nc\u{1b}[2J é \\"),
@@ -718,7 +846,9 @@ mod win_cli {
         #[test]
         fn rejects_invalid_args() {
             assert!(parse_args(&s(&[])).is_err());
-            assert!(parse_args(&s(&["status"])).is_err());
+            assert!(parse_args(&s(&["run"])).is_err());
+            assert!(parse_args(&s(&["run", "--data"])).is_err());
+            assert!(parse_args(&s(&["status", "--data", "a"])).is_err());
             assert!(parse_args(&s(&["record", "--seconds", "0", "--out", "a.jsonl"])).is_err());
             assert!(parse_args(&s(&["record", "--seconds", "5"])).is_err());
             assert!(parse_args(&s(&["record", "--out", "a.jsonl"])).is_err());

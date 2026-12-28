@@ -32,13 +32,13 @@ use windows_sys::Win32::System::Registry::{
 use super::super::manager::limited;
 use super::super::{Stage, file, own_startup, registry};
 use super::autostart::{RUN, WINLOGON, create_link, delete_link, entry, run_entry, wide_delete};
-use super::quarantine::{CONTENT, elevated, quarantine, set_permissions, sha256};
-use super::{Sandbox, act, utf16, win_path};
+use super::quarantine::{CONTENT, elevated, quarantine, set_permissions};
+use super::{Sandbox, act, utf16};
 use crate::autostart::registry::wide;
 
 /// Makes the empty folder `folder` a junction to `target`, as anyone who may write its
 /// attributes can, also while another holds it open. Fails on a folder that is not empty.
-fn make_junction(folder: &Path, target: &Path) -> bool {
+pub(super) fn make_junction(folder: &Path, target: &Path) -> bool {
     let Ok(handle) = fs::OpenOptions::new()
         .access_mode(FILE_WRITE_ATTRIBUTES)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
@@ -438,7 +438,7 @@ fn a_link_made_while_a_key_is_made_is_not_followed() {
 }
 
 #[test]
-fn a_restore_from_the_view_keeps_the_container_beside_an_identical_file() {
+fn a_restore_keeps_the_container_beside_a_file_with_the_same_content_only() {
     let sandbox = Sandbox::new();
     if !elevated(&sandbox) {
         return;
@@ -446,14 +446,7 @@ fn a_restore_from_the_view_keeps_the_container_beside_an_identical_file() {
     let mut system = sandbox.system();
     let (path, _, undo) = quarantined(&sandbox);
     fs::write(&path, CONTENT).expect("the same content, without the stream");
-    let item = system
-        .quarantined()
-        .expect("list")
-        .into_iter()
-        .find(|item| item.path == win_path(&path))
-        .expect("listed");
-    assert_eq!(item.sha256, sha256(CONTENT));
-    assert_eq!(system.restore_quarantined(item.item), Err(Failure::Changed));
+    assert_eq!(system.undo(&undo), Err(Failure::Changed));
     fs::remove_file(&path).expect("free the place");
     system.undo(&undo).expect("the container was kept");
     let stream = format!("{}:note", path.display());
@@ -492,10 +485,12 @@ fn a_quarantine_folder_in_a_folder_of_others_is_refused() {
     let mut system = sandbox.system();
     let data = sandbox.folder.join("data");
     let path = sandbox.file("kept.bin", CONTENT);
+    let asked = system.prepare(&quarantine(&path, CONTENT));
+    let asked = asked.expect("prepare").expect("data");
     let mut refused = |why: &str| {
         let done = act(&mut system, &quarantine(&path, CONTENT));
         assert_eq!(done.map(|_| ()), Err(Failure::Refused), "{why}");
-        assert_eq!(system.quarantined(), Err(Failure::Refused), "{why}");
+        assert_eq!(system.held_size(&asked), Err(Failure::Refused), "{why}");
         assert!(path.exists());
     };
     let owned = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";

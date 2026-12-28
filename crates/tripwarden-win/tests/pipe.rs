@@ -4,7 +4,9 @@
 
 mod pipe_support;
 
-use std::io::Write;
+use std::fs::File;
+use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -12,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use pipe_support::*;
 use tripwarden_protocol::{
-    Call, Caller, ErrorCode, MAX_REQUEST_BYTES, News, PageLimit, Request, Response, ServerMessage,
-    UndoResult, read_frame, read_hello, write_frame, write_hello,
+    Call, Caller, ClosingReason, ErrorCode, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, News, PageLimit,
+    Request, Response, ServerMessage, UndoResult, read_frame, read_hello, write_frame, write_hello,
 };
 use tripwarden_win::pipe::{Client, ClientError, Handler, Limits, NewsSender, Server};
 
@@ -141,16 +143,16 @@ fn an_interactive_user_cannot_add_an_instance() {
 fn a_silent_client_is_closed_and_holds_no_one() {
     let name = unique("silent");
     let limits = Limits {
-        hello: Duration::from_millis(1500),
+        hello: Duration::from_secs(3),
         ..Limits::default()
     };
     let _server = Server::start(&name, done, limits).unwrap();
     let begun = Instant::now();
     let mut silent = open(&name, CLIENT_ACCESS).unwrap();
     client(&name).call(Request::Status, WAIT).unwrap();
-    assert!(begun.elapsed() < Duration::from_millis(1400));
+    assert!(begun.elapsed() < Duration::from_millis(2900));
     assert!(ended(&mut silent));
-    assert!(begun.elapsed() >= Duration::from_millis(1400));
+    assert!(begun.elapsed() >= Duration::from_millis(2900));
     assert!(begun.elapsed() < WAIT);
 }
 
@@ -205,12 +207,11 @@ fn a_disconnection_in_the_middle_frees_the_place() {
     };
     let _server = Server::start(&name, done, limits).unwrap();
     for sent in [&[][..], &[9][..], &[20, 0, 0, 0, b'{'][..]] {
-        let mut pipe = retry(|| try_greeted(&name));
+        // Greeted also when refused: a request answered shows that the place is its own.
+        let mut pipe = retry(|| try_answered(&name));
         pipe.write_all(sent).unwrap();
         drop(pipe);
-        retry(|| try_client(&name))
-            .call(Request::Status, WAIT)
-            .unwrap();
+        retry(|| served(&name));
     }
 }
 
@@ -234,12 +235,9 @@ fn a_client_that_never_reads_is_closed() {
     let _server = Server::start(&name, big, limits).unwrap();
     let mut pipe = greeted(&name);
     write_frame(&mut pipe, &status_call(), MAX_REQUEST_BYTES).unwrap();
-    assert!(try_client(&name).is_err(), "the only place is taken");
-    let mut next = retry(|| try_client(&name));
-    assert!(matches!(
-        next.call(Request::Status, WAIT).unwrap(),
-        Response::Undone(steps) if steps.len() == 50_000
-    ));
+    assert!(served(&name).is_err(), "the only place is taken");
+    let answer = retry(|| served(&name));
+    assert!(matches!(answer, Response::Undone(steps) if steps.len() == 50_000));
 }
 
 #[test]
@@ -247,9 +245,9 @@ fn one_user_has_a_limited_number_of_places() {
     let name = unique("per-user");
     let _server = Server::start(&name, done, Limits::default()).unwrap();
     let held: Vec<Client> = (0..4).map(|_| client(&name)).collect();
-    assert!(try_client(&name).is_err(), "a fifth connection");
+    refused(&name);
     drop(held);
-    retry(|| try_client(&name));
+    retry(|| served(&name));
 }
 
 #[test]
@@ -264,7 +262,8 @@ fn places_are_kept_for_administrators() {
     let _server = Server::start(&name, done, limits).unwrap();
     let _held = [client(&name), client(&name)];
     // The third place is for an administrator.
-    assert_eq!(try_client(&name).is_ok(), administrator());
+    // With no other instance left to listen, a refused caller is told nothing.
+    assert_eq!(served(&name).is_ok(), administrator());
 }
 
 #[test]
@@ -410,9 +409,10 @@ fn news_arrives_in_order_and_too_much_of_it_closes() {
             Err(error) => break error,
         }
     };
-    assert!(matches!(error, ClientError::Closed), "{error:?}");
+    assert!(closing(&error, ClosingReason::TooMuchNews), "{error:?}");
+    assert!(matches!(client.news(WAIT), Err(ClientError::Closed)));
     // It starts over.
-    retry(|| try_client(&name));
+    retry(|| served(&name));
 }
 
 #[test]
@@ -564,6 +564,305 @@ fn replies_carry_the_number_of_their_request() {
     }
     write_hello(&mut pipe).unwrap();
     assert!(ended(&mut pipe), "a greeting is not a request");
+}
+
+fn closing(error: &ClientError, expected: ClosingReason) -> bool {
+    matches!(error, ClientError::Closing(reason) if *reason == expected)
+}
+
+/// The answer to a request on a new connection, which shows that it was not refused.
+fn served(name: &str) -> Result<Response, ClientError> {
+    try_client(name)?.call(Request::Status, WAIT)
+}
+
+/// A raw connection that has had one answer: it holds a place.
+fn try_answered(name: &str) -> Result<File, String> {
+    let mut pipe = try_greeted(name)?;
+    write_frame(&mut pipe, &status_call(), MAX_REQUEST_BYTES).map_err(|e| e.to_string())?;
+    match next(&mut pipe) {
+        Some(ServerMessage::Reply { .. }) => Ok(pipe),
+        other => Err(format!("{other:?}")),
+    }
+}
+
+fn next(pipe: &mut File) -> Option<ServerMessage> {
+    read_frame(pipe, MAX_RESPONSE_BYTES).ok().flatten()
+}
+
+fn told(reason: ClosingReason) -> Option<ServerMessage> {
+    Some(ServerMessage::News(News::Closing(reason)))
+}
+
+/// A new connection that is refused, and told why.
+fn refused(name: &str) {
+    let error = served(name).expect_err("refused");
+    assert!(
+        closing(&error, ClosingReason::TooManyConnections),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn a_refused_connection_is_greeted_and_told_why() {
+    let name = unique("too-many");
+    let limits = Limits {
+        per_user: 1,
+        ..Limits::default()
+    };
+    let (handler, seen) = Recorder::new();
+    let _server = Server::start(&name, handler, limits).unwrap();
+    let _held = client(&name);
+
+    let mut client = client(&name);
+    let error = client.call(Request::StartCheck, WAIT).unwrap_err();
+    assert!(
+        closing(&error, ClosingReason::TooManyConnections),
+        "{error:?}"
+    );
+    assert!(
+        error.to_string().contains("too many connections"),
+        "{error}"
+    );
+    assert!(matches!(
+        client.call(Request::Status, WAIT),
+        Err(ClientError::Closed)
+    ));
+    // Also to one that only listens, once the other has had its turn.
+    let error = retry(|| match try_client(&name)?.news(WAIT) {
+        Err(error @ ClientError::Closing(_)) => Ok(error),
+        other => Err(other.map(drop).err().unwrap_or(ClientError::Closed)),
+    });
+    assert!(
+        closing(&error, ClosingReason::TooManyConnections),
+        "{error:?}"
+    );
+    assert!(seen.try_recv().is_err(), "a refused request arrived");
+}
+
+#[test]
+fn a_refused_caller_that_stays_silent_is_soon_left() {
+    let name = unique("refused-silent");
+    let limits = Limits {
+        per_user: 1,
+        ..Limits::default()
+    };
+    let _server = Server::start(&name, done, limits).unwrap();
+    let _held = client(&name);
+    let begun = Instant::now();
+    let mut silent = open(&name, CLIENT_ACCESS).unwrap();
+    thread::sleep(Duration::from_millis(100));
+    // Only one refused caller is talked to at a time: the others are cut at once.
+    let mut other = open(&name, CLIENT_ACCESS).unwrap();
+    assert!(ended(&mut other));
+    assert!(begun.elapsed() < Duration::from_millis(800));
+    assert!(ended(&mut silent));
+    let waited = begun.elapsed();
+    assert!(
+        waited >= Duration::from_millis(900) && waited < Duration::from_secs(3),
+        "{waited:?}"
+    );
+
+    // One that greets and then never reads is left too.
+    let mut deaf = retry(|| try_greeted(&name));
+    thread::sleep(Duration::from_millis(1500));
+    assert!(ended(&mut deaf));
+    retry(|| match served(&name) {
+        Err(error @ ClientError::Closing(_)) => Ok(error),
+        other => Err(format!("{other:?}")),
+    });
+}
+
+// All the clients of this process are one account: what is checked is that an instance is left
+// listening for another one, however many refused callers there are.
+#[test]
+fn many_refused_callers_leave_instances_listening() {
+    let name = unique("crowd");
+    let limits = Limits {
+        connections: 4,
+        per_user: 2,
+        reserved: 2,
+        ..Limits::default()
+    };
+    let _server = Server::start(&name, done, limits).unwrap();
+    let _held = [client(&name), client(&name)];
+    let over = Arc::new(AtomicBool::new(false));
+    let crowd: Vec<_> = (0..8)
+        .map(|_| {
+            let (name, over) = (name.clone(), Arc::clone(&over));
+            thread::spawn(move || {
+                while !over.load(Ordering::SeqCst) {
+                    // Connects, says nothing and waits to be thrown out.
+                    if let Ok(mut pipe) = open(&name, CLIENT_ACCESS) {
+                        ended(&mut pipe);
+                    }
+                }
+            })
+        })
+        .collect();
+    thread::sleep(Duration::from_millis(300));
+    let mut slowest = Duration::ZERO;
+    for _ in 0..30 {
+        let begun = Instant::now();
+        drop(open(&name, CLIENT_ACCESS).unwrap());
+        slowest = slowest.max(begun.elapsed());
+        thread::sleep(Duration::from_millis(50));
+    }
+    over.store(true, Ordering::SeqCst);
+    for attacker in crowd {
+        attacker.join().unwrap();
+    }
+    assert!(slowest < Duration::from_millis(500), "{slowest:?}");
+}
+
+#[test]
+fn too_much_news_during_a_request_is_told_to_the_waiting_call() {
+    let name = unique("news-while-asking");
+    let (begun, has_begun) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let senders: Arc<Mutex<Vec<NewsSender>>> = Arc::default();
+    let handler = Slow {
+        begun,
+        release: Mutex::new(released),
+        senders: Arc::clone(&senders),
+    };
+    let _server = Server::start(&name, handler, Limits::default()).unwrap();
+    let mut client = client(&name);
+    client.call(Request::Subscribe, WAIT).unwrap();
+    let asking = thread::spawn(move || client.call(Request::StartCheck, 2 * WAIT));
+    has_begun.recv_timeout(WAIT).unwrap();
+    let sender = senders.lock().unwrap()[0].clone();
+    let sent = (0..1_000_000)
+        .take_while(|&i| sender.send(progress(i)))
+        .count();
+    assert!(sent < 1_000_000);
+    let error = asking.join().unwrap().unwrap_err();
+    assert!(closing(&error, ClosingReason::TooMuchNews), "{error:?}");
+    release.send(()).unwrap();
+}
+
+#[test]
+fn a_subscriber_that_never_reads_is_not_waited_for() {
+    let name = unique("deaf-news");
+    let limits = Limits {
+        per_user: 1,
+        ..Limits::default()
+    };
+    let (handler, _seen) = Recorder::new();
+    let senders = Arc::clone(&handler.senders);
+    let _server = Server::start(&name, handler, limits).unwrap();
+    let mut deaf = greeted(&name);
+    let subscribe = Call {
+        id: 1,
+        request: Request::Subscribe,
+    };
+    write_frame(&mut deaf, &subscribe, MAX_REQUEST_BYTES).unwrap();
+    let sender = retry(|| senders.lock().unwrap().first().cloned().ok_or("none yet"));
+    let begun = Instant::now();
+    let sent = (0..1_000_000)
+        .take_while(|&i| sender.send(progress(i)))
+        .count();
+    assert!(sent < 1_000_000);
+    retry(|| served(&name));
+    // Far less than the 10 s that a message may take.
+    assert!(begun.elapsed() < Duration::from_secs(3));
+}
+
+/// An answer far larger than what the pipe holds.
+fn large(_: &Request, _: Caller) -> Response {
+    Response::Undone(vec![
+        UndoResult {
+            step: 1,
+            failed: None
+        };
+        50_000
+    ])
+}
+
+#[test]
+fn a_message_being_read_when_the_service_stops_is_finished_first() {
+    let name = unique("finish");
+    let mut server = Server::start(&name, large, Limits::default()).unwrap();
+    let mut pipe = greeted(&name);
+    write_frame(&mut pipe, &status_call(), MAX_REQUEST_BYTES).unwrap();
+    sending(&pipe);
+    let stopping = thread::spawn(move || server.stop());
+    thread::sleep(Duration::from_millis(100));
+    assert!(matches!(next(&mut pipe), Some(ServerMessage::Reply { .. })));
+    assert_eq!(next(&mut pipe), told(ClosingReason::ServiceStopping));
+    drop(pipe);
+    stopping.join().unwrap();
+}
+
+#[test]
+fn nothing_follows_a_message_cut_halfway() {
+    let name = unique("cut");
+    let limits = Limits {
+        message: Duration::from_millis(500),
+        ..Limits::default()
+    };
+    let mut server = Server::start(&name, large, limits).unwrap();
+    let mut pipe = greeted(&name);
+    write_frame(&mut pipe, &status_call(), MAX_REQUEST_BYTES).unwrap();
+    sending(&pipe);
+    // Stops while the answer is being written, which its own limit then cuts.
+    let stopping = thread::spawn(move || server.stop());
+    thread::sleep(Duration::from_millis(700));
+    let mut bytes = Vec::new();
+    let mut buffer = [0; 4096];
+    while let Ok(read @ 1..) = pipe.read(&mut buffer) {
+        bytes.extend_from_slice(&buffer[..read]);
+    }
+    stopping.join().unwrap();
+    assert!(!String::from_utf8_lossy(&bytes).contains("closing"));
+}
+
+#[test]
+fn every_caller_is_told_that_the_service_stops() {
+    let name = unique("stopping");
+    let limits = Limits {
+        per_user: 8,
+        reserved: 0,
+        ..Limits::default()
+    };
+    let (begun, has_begun) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let handler = Slow {
+        begun,
+        release: Mutex::new(released),
+        senders: Arc::default(),
+    };
+    let mut server = Server::start(&name, handler, limits).unwrap();
+    let listening: Vec<_> = (0..3)
+        .map(|_| {
+            let mut client = client(&name);
+            client.call(Request::Subscribe, WAIT).unwrap();
+            thread::spawn(move || client.news(2 * WAIT).unwrap_err())
+        })
+        .collect();
+    let mut asking = client(&name);
+    let asking = thread::spawn(move || asking.call(Request::StartCheck, 2 * WAIT).unwrap_err());
+    // Has a read under way and is busy elsewhere: it learns why at its next call.
+    let mut away = client(&name);
+    away.call(Request::Subscribe, WAIT).unwrap();
+    assert_eq!(away.news(Duration::from_millis(50)).unwrap(), None);
+    let mut silent = open(&name, CLIENT_ACCESS).unwrap();
+    let mut deaf = greeted(&name);
+    has_begun.recv_timeout(WAIT).unwrap();
+    thread::sleep(Duration::from_millis(200));
+
+    let stopped = Instant::now();
+    server.stop();
+    let took = stopped.elapsed();
+    assert!(took < Duration::from_secs(2), "{took:?}");
+    for told in listening.into_iter().chain([asking]) {
+        let error = told.join().unwrap();
+        assert!(closing(&error, ClosingReason::ServiceStopping), "{error:?}");
+    }
+    let error = away.call(Request::Status, WAIT).unwrap_err();
+    assert!(closing(&error, ClosingReason::ServiceStopping), "{error:?}");
+    assert!(ended(&mut silent));
+    assert!(ended(&mut deaf));
+    drop(release);
 }
 
 fn status_call() -> Call {

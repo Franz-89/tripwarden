@@ -7,6 +7,7 @@ use std::process::{Command, Stdio};
 use sha2::{Digest, Sha256 as Hasher};
 use tripwarden_actions::{Failure, System};
 use tripwarden_core::{Action, Sha256, WinPath};
+use tripwarden_quarantine::read_metadata;
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
@@ -14,6 +15,7 @@ use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, SetFileSecurityW};
 use windows_sys::Win32::Storage::FileSystem::FILE_WRITE_ATTRIBUTES;
 
 use super::super::{Stage, file};
+use super::held::kept_at;
 use super::{Fault, Sandbox, act, win_path};
 use crate::autostart::registry::wide;
 
@@ -22,11 +24,8 @@ const ZONE: &[u8] = b"[ZoneTransfer]\r\nZoneId=3\r\n";
 
 /// Whether this account can use a folder that only administrators can enter.
 pub(super) fn elevated(sandbox: &Sandbox) -> bool {
-    let done = sandbox.system().quarantined().map(|_| ()).and_then(|()| {
-        let path = sandbox.file("probe", b"probe");
-        let mut system = sandbox.system();
-        act(&mut system, &quarantine(&path, b"probe")).map(|_| ())
-    });
+    let path = sandbox.file("probe", b"probe");
+    let done = act(&mut sandbox.system(), &quarantine(&path, b"probe")).map(|_| ());
     if done == Err(Failure::NotAllowed) {
         println!("not an administrator: not tested");
         return false;
@@ -80,19 +79,23 @@ fn snapshot(path: &Path) -> Snapshot {
         streams,
     };
     // Reading moved the time of the last access: it is put back.
+    put_times(path, &snapshot);
+    snapshot
+}
+
+fn put_times(path: &Path, snapshot: &Snapshot) {
     let handle = fs::OpenOptions::new()
         .access_mode(FILE_WRITE_ATTRIBUTES)
         .open(path)
         .expect("open");
     file::set_basic(
         &handle,
-        basic.CreationTime as u64,
-        basic.LastWriteTime as u64,
-        basic.LastAccessTime as u64,
-        basic.FileAttributes,
+        snapshot.created as u64,
+        snapshot.modified as u64,
+        snapshot.accessed as u64,
+        snapshot.attributes,
     )
     .expect("put the times back");
-    snapshot
 }
 
 /// What a file that never left looks like: reading it for the checks moves the time of the
@@ -183,18 +186,30 @@ fn a_restored_file_is_the_file_that_was_taken() {
     for path in [marked(&sandbox, "marked.bin"), plain] {
         let before = snapshot(&path);
         let mut system = sandbox.system();
-        let undo = act(&mut system, &quarantine(&path, CONTENT)).expect("quarantine");
-        assert!(!path.exists());
-        let listed = system.quarantined().expect("list");
-        let item = listed
-            .iter()
-            .find(|item| item.path == win_path(&path))
-            .expect("listed");
-        assert_eq!((item.finding, item.size), (7, CONTENT.len() as u64));
-        assert_eq!(item.sha256, sha256(CONTENT));
+        // Another program of this PC, as an indexer or Defender, may read the file at any
+        // moment and move the time of the last access. Only that may differ, and in one of a
+        // few rounds nothing does: a restore that did not give the time back would in none.
+        let mut round = 1;
+        let undo = loop {
+            let undo = act(&mut system, &quarantine(&path, CONTENT)).expect("quarantine");
+            assert!(!path.exists());
+            let container = fs::File::open(kept_at(&sandbox, &undo, "twq")).expect("container");
+            let kept = read_metadata(container).expect("metadata").metadata;
+            assert_eq!(kept.path, win_path(&path));
+            assert_eq!((kept.finding, kept.size), (7, CONTENT.len() as u64));
+            assert_eq!(kept.sha256, sha256(CONTENT));
 
-        system.undo(&undo).expect("restore");
-        assert_eq!(snapshot(&path), before);
+            system.undo(&undo).expect("restore");
+            let after = snapshot(&path);
+            if after == before {
+                break undo;
+            }
+            let accessed = before.accessed;
+            assert_eq!(Snapshot { accessed, ..after }, before);
+            assert!(round < 5, "the time of the last access is not given back");
+            round += 1;
+            put_times(&path, &before);
+        };
         system.undo(&undo).expect("restore again");
         untouched(&path, &before);
         assert!(
@@ -203,37 +218,6 @@ fn a_restored_file_is_the_file_that_was_taken() {
                 .any(|n| n.ends_with(".tmp"))
         );
     }
-}
-
-#[test]
-fn the_view_lists_restores_and_deletes() {
-    let sandbox = Sandbox::new();
-    if !elevated(&sandbox) {
-        return;
-    }
-    let mut system = sandbox.system();
-    let first = system.quarantined().expect("list").len();
-    let kept = sandbox.file("kept.bin", CONTENT);
-    let gone = sandbox.file("gone.bin", CONTENT);
-    let undo = act(&mut system, &quarantine(&gone, CONTENT)).expect("quarantine");
-    act(&mut system, &quarantine(&kept, CONTENT)).expect("quarantine");
-    let item = |system: &super::super::WindowsSystem, path: &Path| {
-        let listed = system.quarantined().expect("list");
-        listed.into_iter().find(|item| item.path == win_path(path))
-    };
-    let back = item(&system, &kept).expect("listed").item;
-    system.restore_quarantined(back).expect("restore");
-    assert_eq!(fs::read(&kept).expect("read"), CONTENT);
-    assert_eq!(system.restore_quarantined(back), Err(Failure::AlreadyGone));
-    let deleted = item(&system, &gone).expect("listed").item;
-    system.delete_quarantined(deleted).expect("delete");
-    assert_eq!(
-        system.delete_quarantined(deleted),
-        Err(Failure::AlreadyGone)
-    );
-    assert_eq!(system.quarantined().expect("list").len(), first);
-    // Deleted for good: there is nothing to take back.
-    assert_eq!(system.undo(&undo), Err(Failure::AlreadyGone));
 }
 
 #[test]
@@ -338,23 +322,13 @@ fn a_running_program_stays() {
         .spawn()
         .expect("start the copy");
     let mut system = sandbox.system();
+    let kept = leftovers(&sandbox, &program);
     let done = act(&mut system, &quarantine(&program, &content));
     let _ = child.kill();
     let _ = child.wait();
     assert_eq!(done, Err(Failure::Refused));
     assert_eq!(fs::read(&program).expect("read"), content);
-    assert!(
-        leftovers(&sandbox, &program)
-            .iter()
-            .all(|n| n == "probe" || n.ends_with(".twq"))
-    );
-    assert!(
-        system
-            .quarantined()
-            .expect("list")
-            .iter()
-            .all(|i| i.path != win_path(&program))
-    );
+    assert_eq!(leftovers(&sandbox, &program), kept);
 }
 
 #[test]
@@ -482,17 +456,9 @@ fn a_damaged_container_restores_nothing() {
         return;
     }
     let mut system = sandbox.system();
-    let before = system.quarantined().expect("list");
     let path = sandbox.file("damaged.bin", CONTENT);
     let undo = act(&mut system, &quarantine(&path, CONTENT)).expect("quarantine");
-    let item = system
-        .quarantined()
-        .expect("list")
-        .into_iter()
-        .find(|item| !before.contains(item))
-        .expect("the new item")
-        .item;
-    let container = sandbox.quarantine().join(format!("{item:016x}.twq"));
+    let container = kept_at(&sandbox, &undo, "twq");
     let good = fs::read(&container).expect("read");
     // In the header, in the metadata, in the content and in the last check.
     for at in [1, 60, good.len() - 40, good.len() - 1] {
@@ -659,7 +625,9 @@ fn a_quarantine_folder_that_others_can_enter_is_refused() {
         &folder,
         "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;BU)",
     );
-    assert_eq!(system.quarantined(), Err(Failure::Refused));
+    let asked = system.prepare(&quarantine(&path, CONTENT));
+    let asked = asked.expect("prepare").expect("data");
+    assert_eq!(system.held_size(&asked), Err(Failure::Refused));
     assert_eq!(
         act(&mut system, &quarantine(&path, CONTENT)),
         Err(Failure::Refused)

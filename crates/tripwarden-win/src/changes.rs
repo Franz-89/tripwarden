@@ -22,14 +22,19 @@ pub(crate) struct Known {
     read: bool,
     /// `entries` started from an earlier run.
     baseline: bool,
+    /// Those of them that this run has not found yet: they are told as present when it does.
+    untold: Vec<AutostartEntry>,
 }
 
 impl Known {
     /// Starts from what an earlier run saw, if there was one.
     pub(crate) fn new(earlier: Option<Vec<AutostartEntry>>) -> Self {
+        let baseline = earlier.is_some();
+        let entries = earlier.unwrap_or_default();
         Self {
-            baseline: earlier.is_some(),
-            entries: earlier.unwrap_or_default(),
+            baseline,
+            untold: entries.clone(),
+            entries,
             read: false,
         }
     }
@@ -85,33 +90,45 @@ impl Known {
             )
             .cloned()
             .collect();
-        let changes = if self.read {
+        // The first reading of a source that no earlier run saw compares with nothing.
+        let mut changes = if self.read || self.baseline {
             diff(&self.entries, &next)
         } else {
-            // The first reading: what was found is present, unless an earlier run shows that
-            // it was added or removed since.
-            let mut changes = if self.baseline {
-                diff(&self.entries, &next)
-            } else {
-                Vec::new()
-            };
-            let added: Vec<AutostartEntry> = changes
-                .iter()
-                .filter(|(change, _)| *change == Change::Added)
-                .map(|(_, entry)| entry.clone())
-                .collect();
-            changes.extend(
-                diff(&added, &fresh)
-                    .into_iter()
-                    .filter(|(change, _)| *change == Change::Added)
-                    .map(|(_, entry)| (Change::Present, entry)),
-            );
-            changes
+            Vec::new()
         };
+        // What was there already is told once: at the first reading, or, for what an earlier
+        // run saw and could not be read then, when it first can.
+        let new = if self.read {
+            without(&fresh, &self.untold)
+        } else {
+            let added = changes
+                .iter()
+                .filter(|(change, _)| *change == Change::Added);
+            added.map(|(_, entry)| entry.clone()).collect()
+        };
+        let present = without(&fresh, &new);
+        let gone = changes
+            .iter()
+            .filter(|(change, _)| *change == Change::Removed);
+        let heard: Vec<AutostartEntry> = gone
+            .map(|(_, entry)| entry.clone())
+            .chain(present.iter().cloned())
+            .collect();
+        self.untold = without(&self.untold, &heard);
+        changes.extend(present.into_iter().map(|entry| (Change::Present, entry)));
         self.read |= answered;
         self.entries = next;
         changes
     }
+}
+
+/// The entries of `from` that `those` lack, each as many times as it is missing.
+fn without(from: &[AutostartEntry], those: &[AutostartEntry]) -> Vec<AutostartEntry> {
+    diff(those, from)
+        .into_iter()
+        .filter(|(change, _)| *change == Change::Added)
+        .map(|(_, entry)| entry)
+        .collect()
 }
 
 /// Whether `location` is `folder` or lies inside it; case is ignored.
@@ -140,6 +157,12 @@ impl KnownExclusions {
             entries: earlier.unwrap_or_default(),
             read: false,
         }
+    }
+
+    /// Read at least once.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn read(&self) -> bool {
+        self.read
     }
 
     /// Takes a complete reading; a failed one is not passed here.
@@ -271,6 +294,35 @@ mod tests {
         );
         // Once it can be read again nothing was lost and nothing is new.
         assert_eq!(update(&mut known, &[a, b], &[]), []);
+    }
+
+    #[test]
+    fn what_an_earlier_run_saw_is_told_present_when_it_can_first_be_read() {
+        let (loaded, unloaded) = (entry(r"HKLM\Run", "a"), entry(r"HKU\S-1\Run", "b"));
+        let mut known = Known::new(Some(vec![loaded.clone(), unloaded.clone()]));
+        // The user is not logged on: the hive is not read and the entry is kept.
+        let changes = known.update(
+            vec![loaded.clone()],
+            &[],
+            |_| true,
+            |e| e.location.starts_with("HKU"),
+        );
+        assert_eq!(changes, [(Change::Present, loaded.clone())]);
+        // The user logs on: the rules have not heard of the entry yet.
+        let both = [loaded.clone(), unloaded.clone()];
+        assert_eq!(
+            update(&mut known, &both, &[]),
+            [(Change::Present, unloaded)]
+        );
+        assert_eq!(update(&mut known, &both, &[]), []);
+
+        // The same when a whole source could not be read at the start.
+        let mut known = Known::new(Some(vec![loaded.clone()]));
+        assert_eq!(update(&mut known, &[], &failed("HKLM")), []);
+        assert_eq!(
+            update(&mut known, std::slice::from_ref(&loaded), &[]),
+            [(Change::Present, loaded)]
+        );
     }
 
     #[test]

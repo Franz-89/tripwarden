@@ -36,14 +36,18 @@ use windows_sys::Win32::Security::WinTrust::{
     WTHelperGetProvSignerFromChain, WTHelperProvDataFromStateData, WinVerifyTrust,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_HIDDEN, FILE_BASIC_INFO, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FileBasicInfo,
-    FileIdInfo, GetFileAttributesW, GetFileInformationByHandleEx, GetLongPathNameW,
-    INVALID_FILE_ATTRIBUTES,
+    FILE_ATTRIBUTE_HIDDEN, FILE_BASIC_INFO, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FileBasicInfo, FileIdInfo, GetFileAttributesW, GetFileInformationByHandleEx,
+    GetLongPathNameW, INVALID_FILE_ATTRIBUTES,
 };
+use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::core::GUID;
 
 use crate::facts_worker::FileStamp;
 use crate::winpath::is_local;
+
+/// `FSCTL_READ_FILE_USN_DATA`, whose module is not among those taken from `windows-sys`.
+const FSCTL_READ_FILE_USN_DATA: u32 = 0x000900EB;
 
 /// Maximum bytes read from a `:Zone.Identifier` alternate data stream.
 const MAX_ZONE_IDENTIFIER_BYTES: u64 = 8 * 1024;
@@ -120,6 +124,21 @@ pub fn to_file_facts(path: WinPath, raw: RawFileFacts) -> FileFacts {
 ///
 /// Missing or unreadable properties are returned as `None` rather than guessed.
 pub fn file_facts(path: &Path) -> RawFileFacts {
+    let mut facts = RawFileFacts {
+        sha256: None,
+        signature: None,
+        from_internet: None,
+        hidden: None,
+    };
+    // Nothing gives up, so the facts are always complete.
+    if let Some(read) = file_facts_unless(path, &|| false) {
+        facts = read;
+    }
+    facts
+}
+
+/// [`file_facts`], or `None` when `give_up` said so while the content was being read.
+pub(crate) fn file_facts_unless(path: &Path, give_up: &dyn Fn() -> bool) -> Option<RawFileFacts> {
     let file_attrs = query_file_attributes(path);
     let hidden = match file_attrs {
         Some(attrs) => check_hidden(path, attrs),
@@ -138,22 +157,40 @@ pub fn file_facts(path: &Path) -> RawFileFacts {
         hidden,
     };
     if file_attrs.is_some_and(crate::winpath::is_online_only) {
-        return unread;
+        return Some(unread);
     }
     let Ok(mut file) = File::open(path) else {
-        return unread;
+        return Some(unread);
     };
 
-    let sha256 = compute_sha256(&mut file);
+    let sha256 = compute_sha256(&mut file, give_up);
+    if give_up() {
+        return None;
+    }
     let _ = file.seek(SeekFrom::Start(0));
     let signature = verify_signature(path, &mut file);
 
-    RawFileFacts {
+    Some(RawFileFacts {
         sha256,
         signature,
         from_internet,
         hidden,
-    }
+    })
+}
+
+/// Whether the file at `path` or its folder is hidden, without reading it.
+pub(crate) fn hidden_now(path: &Path) -> Option<bool> {
+    check_hidden(path, query_file_attributes(path)?)
+}
+
+/// Whether nothing has the file open for writing: a later write then leaves a new record in the
+/// change journal.
+pub(crate) fn no_writer(path: &Path) -> bool {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+        .open(path)
+        .is_ok()
 }
 
 /// What the signature of an open file says; `path` is its path, which catalog checks need.
@@ -202,7 +239,43 @@ pub(crate) fn stamp_of(file: &File) -> Option<FileStamp> {
         modified: meta.modified().ok(),
         id: id_read.then_some((id.VolumeSerialNumber, id.FileId.Identifier)),
         changed: basic_read.then_some(basic.ChangeTime),
+        usn: journal_number(file),
     })
+}
+
+/// The number of the last record about `file` in the change journal of its disk, which no
+/// program can set; `None` where there is no journal. It does not need administrator rights.
+fn journal_number(file: &File) -> Option<i64> {
+    // The oldest and newest record versions understood here.
+    let versions: [u16; 2] = [2, 3];
+    let mut record = [0u8; 1024];
+    let mut len = 0u32;
+    // SAFETY: the handle is open, both buffers have the sizes passed, and the call is
+    // synchronous.
+    let done = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            FSCTL_READ_FILE_USN_DATA,
+            versions.as_ptr().cast(),
+            size_of_val(&versions) as u32,
+            record.as_mut_ptr().cast(),
+            record.len() as u32,
+            &raw mut len,
+            ptr::null_mut(),
+        )
+    } != 0;
+    let record = record.get(..len as usize).filter(|_| done)?;
+    // `USN_RECORD_V2` and `_V3`: the major version at byte 4, then the number after the two
+    // file identifiers, of 8 or 16 bytes each.
+    let version = u16::from_le_bytes(record.get(4..6)?.try_into().ok()?);
+    let at = match version {
+        2 => 24,
+        3 => 40,
+        _ => return None,
+    };
+    let number = i64::from_le_bytes(record.get(at..at + 8)?.try_into().ok()?);
+    // Zero: no record was ever written about it.
+    (number > 0).then_some(number)
 }
 
 fn to_wide_null(s: &OsStr) -> Vec<u16> {
@@ -329,10 +402,14 @@ fn parse_zone_identifier(text: &str) -> Option<bool> {
     None
 }
 
-fn compute_sha256(file: &mut File) -> Option<[u8; 32]> {
+/// `None` also when `give_up` says so.
+fn compute_sha256(file: &mut File, give_up: &dyn Fn() -> bool) -> Option<[u8; 32]> {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; HASH_BUFFER_SIZE];
     loop {
+        if give_up() {
+            return None;
+        }
         match file.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => hasher.update(&buf[..n]),
@@ -845,6 +922,17 @@ mod tests {
         assert_eq!(unverified_catalog_verdict(true, false, true), Some(Invalid));
         assert_eq!(unverified_catalog_verdict(false, false, true), Some(Absent));
         assert_eq!(unverified_catalog_verdict(false, false, false), None);
+    }
+
+    #[test]
+    fn the_journal_number_of_a_file_grows_when_it_is_written() {
+        let path = std::env::temp_dir().join(format!("tripwarden-usn-{}", std::process::id()));
+        std::fs::write(&path, b"one").expect("write file");
+        let first = file_stamp(&path).and_then(|stamp| stamp.usn);
+        std::fs::write(&path, b"two").expect("rewrite file");
+        let second = file_stamp(&path).and_then(|stamp| stamp.usn);
+        let _ = std::fs::remove_file(&path);
+        assert!(first.is_some() && second > first, "{first:?} {second:?}");
     }
 
     #[test]

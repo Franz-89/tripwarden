@@ -1,6 +1,6 @@
 // Reading the inventory needs Windows; parsing and comparing run everywhere.
 #[cfg(windows)]
-mod access;
+pub mod access;
 #[cfg(windows)]
 pub mod actions;
 #[cfg(windows)]
@@ -50,10 +50,19 @@ pub mod sandbox;
 #[cfg(windows)]
 pub mod secret_key;
 
+/// Opens a file to read its content as the service may: only one on a disk of this PC, not
+/// through a link at its end, and not one whose content is elsewhere. `None` otherwise.
+#[cfg(windows)]
+pub fn open_local_file(path: &tripwarden_core::WinPath) -> Option<std::fs::File> {
+    winpath::open_local_file(path).ok()
+}
+
 #[cfg(windows)]
 pub use changes::Baseline;
 #[cfg(windows)]
 pub use collector::{Collector, CollectorCounters, CollectorOptions, CollectorStats, SourceStatus};
+#[cfg(windows)]
+pub use facts_worker::FactsCounts;
 #[cfg(windows)]
 pub use file_facts::{RawFileFacts, RawSignature, file_facts, map_signature, to_file_facts};
 #[cfg(windows)]

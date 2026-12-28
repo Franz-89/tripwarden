@@ -14,7 +14,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use tripwarden_actions::Failure;
 use tripwarden_core::{Sha256, Signature, Timestamp, WinPath};
-use tripwarden_protocol::QuarantinedItem;
 use tripwarden_quarantine::{
     MAX_FILE_BYTES, MAX_STREAMS, MAX_STREAMS_BYTES, Metadata, OpenError, SealError, Stream, open,
     read_metadata, seal,
@@ -38,6 +37,7 @@ use super::relative::{self, Folders, Missing, Open};
 use super::{Hook, Places, Stage, failure, file, win32};
 use crate::access::{self, Descriptor};
 use crate::file_facts::signature_of;
+use crate::winpath::patience::{PATIENCE, bounded, within};
 use crate::winpath::{canonical, is_local, is_online_only, literal};
 
 /// Only the system and administrators, for the folder and all that is put in it; nothing is
@@ -101,8 +101,12 @@ struct Folder {
 
 impl Folder {
     fn file(&self, item: u64, extension: &str) -> PathBuf {
-        self.path.join(format!("{item:016x}.{extension}"))
+        self.path.join(name_of(item, extension))
     }
+}
+
+fn name_of(item: u64, extension: &str) -> String {
+    format!("{item:016x}.{extension}")
 }
 
 /// Opens the quarantine folder, making it and the folder it is in first when `create`; `None`
@@ -133,11 +137,13 @@ fn folder(places: &Places, create: bool) -> Result<Option<Folder>, Failure> {
         Err(failure) => return Err(failure),
     };
     // Without the right asked for only to make it, the owner is read on a handle of its own.
-    let reading = OpenOptions::new()
-        .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(literal(parent))
-        .map_err(|error| failure(&error))?;
+    let reading = bounded(|| {
+        OpenOptions::new()
+            .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(literal(parent))
+    })
+    .map_err(|error| failure(&error))?;
     let forbidden = FILE_DELETE_CHILD | DELETE | WRITE_DAC | WRITE_OWNER | GENERIC_ALL;
     if !access::trusted(&reading, forbidden).map_err(|error| failure(&error))? {
         return Err(Failure::Refused);
@@ -217,8 +223,11 @@ fn read_streams(file: &File) -> Result<(Vec<Stream>, Vec<File>), Failure> {
         let mut stream = relative::open_in(file, &format!(":{name}:$DATA"), &how)
             .map_err(|error| failure(&error))?;
         let mut content = Vec::new();
-        io::Read::read_to_end(&mut io::Read::take(&mut stream, left + 1), &mut content)
-            .map_err(|error| failure(&error))?;
+        // At most 1 MiB in all, so one limit covers it.
+        within(PATIENCE, || {
+            io::Read::read_to_end(&mut io::Read::take(&mut stream, left + 1), &mut content)
+        })
+        .map_err(|error| failure(&error))?;
         left = left
             .checked_sub(content.len() as u64)
             .ok_or(Failure::Refused)?;
@@ -415,40 +424,34 @@ fn move_new(from: &Path, to: &Path) -> Result<(), Failure> {
 
 /// Puts the file of `item` back where it was, never over another file.
 ///
-/// `expected` is the path and content asked for when an action is undone, which may never have
-/// happened: then the file is still in its place and there is nothing to do but to remove what
-/// was left of the attempt.
+/// `path` and `sha256` are what was asked to be quarantined, which may never have happened: then
+/// the file is still in its place and there is nothing to do but to remove what was left of the
+/// attempt. A file already in its place stands for the kept one, whose container goes, only when
+/// it has its content, alternate streams and permissions.
 pub(super) fn restore(
     places: &Places,
     hook: &Hook,
     item: u64,
-    expected: Option<(&str, Sha256)>,
+    path: &str,
+    sha256: Sha256,
 ) -> Result<(), Failure> {
     let folder = folder(places, false)?;
-    let container = folder
-        .as_ref()
-        .map(|folder| (folder, folder.file(item, CONTAINER)));
+    let mut container = None;
     if let Some(folder) = &folder {
-        relative::remove_leftover(&folder.held, &format!("{item:016x}.{PARTIAL}"))?;
-    }
-    let present = |path: &Path| match fs::symlink_metadata(path) {
-        Ok(_) => Ok(true),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(failure(&error)),
-    };
-    let container = match &container {
-        Some((_, path)) if present(path)? => path,
-        // No container: the file never left, or was already restored.
-        _ => {
-            let (path, sha256) = expected.ok_or(Failure::AlreadyGone)?;
-            let path = accepted(&WinPath::new(path))?;
-            let (above, name) = relative::parent_of(&path, Missing::Fail)?;
-            return match holds(above.last(), name, sha256, None)? {
-                Some(true) => Ok(()),
-                Some(false) => Err(Failure::Changed),
-                None => Err(Failure::AlreadyGone),
-            };
+        relative::remove_leftover(&folder.held, &name_of(item, PARTIAL))?;
+        if kept(folder, &name_of(item, CONTAINER), 0)?.is_some() {
+            container = Some(folder.file(item, CONTAINER));
         }
+    }
+    // No container: the file never left, or was already restored.
+    let Some(container) = &container else {
+        let path = accepted(&WinPath::new(path))?;
+        let (above, name) = relative::parent_of(&path, Missing::Fail)?;
+        return match holds(above.last(), name, sha256, None)? {
+            Some(true) => Ok(()),
+            Some(false) => Err(Failure::Changed),
+            None => Err(Failure::AlreadyGone),
+        };
     };
     let listing = File::open(container)
         .map_err(|error| failure(&error))
@@ -480,11 +483,9 @@ pub(super) fn restore(
     relative::remove_leftover(folder_of_file, &temporary).map_err(changed)?;
 
     match holds(folder_of_file, name, metadata.sha256, Some(metadata.size)).map_err(changed)? {
-        // Asked from the view, the file there may lack the streams and permissions of the one
-        // in quarantine: that one is kept.
-        Some(true) if expected.is_none() => return Err(Failure::Changed),
-        Some(true) => {}
-        Some(false) => return Err(Failure::Changed),
+        // With the same content only, it may be a copy that lacks what the kept one has.
+        Some(true) if as_kept(folder_of_file, name, container)? => {}
+        Some(_) => return Err(Failure::Changed),
         None => {
             let how = Open {
                 access: GENERIC_READ | GENERIC_WRITE | DELETE | WRITE_DAC | WRITE_OWNER,
@@ -557,6 +558,24 @@ fn holds(
     Ok(Some(file::digest(&mut file)?.0 == sha256))
 }
 
+/// Whether the file `name` of `folder` has the alternate streams and the permissions that
+/// `container` keeps.
+fn as_kept(folder: &File, name: &str, container: &Path) -> Result<bool, Failure> {
+    let how = Open {
+        access: GENERIC_READ,
+        share: FILE_SHARE_READ | FILE_SHARE_DELETE,
+        disposition: FILE_OPEN,
+        options: 0,
+    };
+    let file = relative::open_in(folder, name, &how).map_err(|error| failure(&error))?;
+    let container = File::open(container).map_err(|error| failure(&error))?;
+    let mut kept = open(container, io::sink()).map_err(|error| damaged(&error))?;
+    let (mut streams, _held) = read_streams(&file)?;
+    streams.sort_by(|one, other| one.name.cmp(&other.name));
+    kept.streams.sort_by(|one, other| one.name.cmp(&other.name));
+    Ok(streams == kept.streams && file::security(&file)? == kept.metadata.security)
+}
+
 /// Writes the content of `container` to `output`, a new file of `folder`, and gives it its
 /// streams, security, times and attributes.
 fn write_back(
@@ -607,38 +626,50 @@ fn write_back(
     )
 }
 
-/// The quarantined files, oldest first.
-pub(super) fn list(places: &Places) -> Result<Vec<QuarantinedItem>, Failure> {
-    let Some(folder) = folder(places, false)? else {
-        return Ok(Vec::new());
+/// The file `name` of the quarantine folder, opened itself and never what a link of that name
+/// leads to; `None` when there is nothing. A link or a folder there was not put by this program:
+/// it is `Changed`, and left as it is.
+fn kept(folder: &Folder, name: &str, access: u32) -> Result<Option<File>, Failure> {
+    let how = Open {
+        access: access | FILE_READ_ATTRIBUTES,
+        share: FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        disposition: FILE_OPEN,
+        options: 0,
     };
-    let mut items = Vec::new();
-    for entry in fs::read_dir(&folder.path).map_err(|error| failure(&error))? {
-        let path = entry.map_err(|error| failure(&error))?.path();
-        let item = path
-            .extension()
-            .filter(|extension| *extension == CONTAINER)
-            .and_then(|_| path.file_stem()?.to_str())
-            .and_then(|stem| u64::from_str_radix(stem, 16).ok());
-        let listing = item.and_then(|_| read_metadata(File::open(&path).ok()?).ok());
-        let (Some(item), Some(listing)) = (item, listing) else {
-            continue;
-        };
-        let metadata = listing.metadata;
-        items.push(QuarantinedItem {
-            item,
-            at: metadata.quarantined_at,
-            finding: metadata.finding,
-            path: metadata.path,
-            sha256: metadata.sha256,
-            size: metadata.size,
-        });
+    let found = match relative::open_in(&folder.held, name, &how) {
+        Ok(found) => found,
+        Err(error) => {
+            return match failure(&error) {
+                Failure::AlreadyGone => Ok(None),
+                other => Err(other),
+            };
+        }
+    };
+    if file::information(&found)?.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0
+        || relative::redirects(&found)?
+    {
+        return Err(Failure::Changed);
     }
-    items.sort_by_key(|item| (item.at, item.item));
-    Ok(items)
+    Ok(Some(found))
 }
 
-pub(super) fn delete(places: &Places, item: u64) -> Result<(), Failure> {
+/// The size of the container of `item`, which is not read: a damaged one is kept too.
+pub(super) fn held_size(places: &Places, item: u64) -> Result<u64, Failure> {
     let folder = folder(places, false)?.ok_or(Failure::AlreadyGone)?;
-    fs::remove_file(folder.file(item, CONTAINER)).map_err(|error| failure(&error))
+    let container = kept(&folder, &name_of(item, CONTAINER), 0)?;
+    file::size(&container.ok_or(Failure::AlreadyGone)?)
+}
+
+/// Deletes for good the container of `item`, and what an interrupted quarantine left of it.
+/// `AlreadyGone` when there is no container. The file the container was made from is not touched.
+pub(super) fn discard(places: &Places, item: u64) -> Result<(), Failure> {
+    let folder = folder(places, false)?.ok_or(Failure::AlreadyGone)?;
+    match kept(&folder, &name_of(item, PARTIAL), DELETE) {
+        Ok(Some(partial)) => file::delete(&partial).map_err(|error| failure(&error))?,
+        // Something else in its place does not keep the container from going.
+        Ok(None) | Err(Failure::Changed) => {}
+        Err(failure) => return Err(failure),
+    }
+    let container = kept(&folder, &name_of(item, CONTAINER), DELETE)?;
+    file::delete(&container.ok_or(Failure::AlreadyGone)?).map_err(|error| failure(&error))
 }

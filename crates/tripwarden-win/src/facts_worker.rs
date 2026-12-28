@@ -1,15 +1,24 @@
 //! File facts for started programs and autostart targets, computed on a background thread and
-//! resent hourly.
+//! resent hourly. Those of files that have not changed are kept in one file between runs.
 
+#[cfg(windows)]
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::path::Path;
+use std::sync::Arc;
 #[cfg(windows)]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(windows)]
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::mpsc::{SyncSender, TrySendError};
 #[cfg(windows)]
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
+use serde::{Deserialize, Serialize};
 use tripwarden_core::FileFacts;
 #[cfg(windows)]
 use tripwarden_core::{Event, EventKind};
@@ -24,17 +33,34 @@ use windows_sys::Win32::System::Threading::{
 #[cfg(windows)]
 use crate::collector::{Outbox, event_path, now_timestamp};
 #[cfg(windows)]
-use crate::file_facts::{file_facts, file_stamp, to_file_facts};
+use crate::file_facts::{file_facts_unless, file_stamp, hidden_now, no_writer, to_file_facts};
 #[cfg(windows)]
 use crate::winpath::{is_local, literal};
 
-/// Most files remembered as already examined; beyond it the memory starts over.
+/// Most files remembered as already examined; beyond it the least recently used leave.
 const CACHE_CAPACITY: usize = 4096;
+/// Most bytes of one file in the cache file; a longer entry is not kept.
+const MAX_ENTRY_BYTES: usize = 2 * 1024;
+/// Most bytes read of the cache file: a longer one is not ours.
+const MAX_CACHE_BYTES: usize = CACHE_CAPACITY * (MAX_ENTRY_BYTES + 1) + 128;
+/// How the cache file begins; the number is that of its format.
+const CACHE_HEADER: &str = "tripwarden-facts 1";
+/// A changed cache is written at most this often, and when the worker stops.
+#[cfg(windows)]
+const SAVE_EVERY: Duration = Duration::from_secs(5 * 60);
+/// Facts read this long ago are read again: a certificate can be revoked meanwhile.
+const STALE_AFTER_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+/// Old facts are read again one file at a time, this far apart.
+#[cfg(windows)]
+const REFRESH_EVERY: Duration = Duration::from_secs(10);
+/// How long an idle worker waits before looking at what is due.
+#[cfg(windows)]
+const IDLE_TICK: Duration = Duration::from_secs(1);
 /// Facts of a program that starts are sent again after this long.
 const RESEND_AFTER: Duration = Duration::from_secs(60 * 60);
-/// How long a stopping worker still works on what is queued.
+/// How long a stopping worker still works on the programs that have started.
 #[cfg(windows)]
-const CLOSE_LIMIT: Duration = Duration::from_secs(3);
+const CLOSE_LIMIT: Duration = Duration::from_secs(1);
 
 /// A file to examine.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -45,18 +71,90 @@ pub(crate) enum FactsJob {
     /// The target of an autostart, or a program already running at the start: done when no
     /// started program is waiting, or one time in eight, and sent even if just sent.
     Background(String),
+    /// A file whose facts are old: read again even if it has not changed.
+    Refresh(String),
 }
 
-/// What tells a file apart from what it was. Any program can set the size and the time of
-/// modification back; the identity of the file and its time of change it cannot.
+/// How far the worker has come.
+#[derive(Debug, Default)]
+pub(crate) struct Progress {
+    examined: AtomicU64,
+    cached: AtomicU64,
+    /// Background jobs sent and not done.
+    waiting: AtomicU64,
+}
+
+/// What the file facts thread has done since it started.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FactsCounts {
+    /// Files whose content was read.
+    pub examined: u64,
+    /// Facts sent again without reading the file.
+    pub cached: u64,
+    /// Autostart targets, and programs running at the start, not done: after a stop they are
+    /// left for the next run.
+    pub waiting: u64,
+}
+
+impl Progress {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn counts(&self) -> FactsCounts {
+        FactsCounts {
+            examined: self.examined.load(Ordering::Acquire),
+            cached: self.cached.load(Ordering::Acquire),
+            waiting: self.waiting.load(Ordering::Acquire),
+        }
+    }
+
+    /// A background job is done, or was not queued after all.
+    fn done(&self) {
+        let less = |waiting: u64| Some(waiting.saturating_sub(1));
+        let _ = self
+            .waiting
+            .try_update(Ordering::AcqRel, Ordering::Acquire, less);
+    }
+}
+
+/// The sending end of the jobs.
+pub(crate) struct FactsSender {
+    pub tx: SyncSender<FactsJob>,
+    pub progress: Arc<Progress>,
+}
+
+impl FactsSender {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn try_send(&self, job: FactsJob) -> Result<(), TrySendError<FactsJob>> {
+        let background = matches!(job, FactsJob::Background(_));
+        if background {
+            self.progress.waiting.fetch_add(1, Ordering::AcqRel);
+        }
+        let sent = self.tx.try_send(job);
+        if background && sent.is_err() {
+            self.progress.done();
+        }
+        sent
+    }
+}
+
+/// What tells a file apart from what it was. Any program can set the size and the times of a
+/// file back; its identity and its number in the change journal of the disk it cannot.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct FileStamp {
     pub size: u64,
     pub modified: Option<SystemTime>,
     /// Volume and file identifier; `None` where the file system has none.
     pub id: Option<(u64, [u8; 16])>,
-    /// When the file or its attributes last changed.
+    /// When the file or its attributes last changed; a program can set it.
     pub changed: Option<i64>,
+    /// The last record about the file in the change journal (USN); `None` without a journal.
+    pub usn: Option<i64>,
+}
+
+impl FileStamp {
+    /// Whether an equal stamp still means the same content in a later run.
+    fn lasts(&self) -> bool {
+        self.id.is_some() && self.modified.is_some() && self.changed.is_some() && self.usn.is_some()
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -72,13 +170,35 @@ pub(crate) enum Lookup {
 struct Sent {
     stamp: FileStamp,
     facts: FileFacts,
-    at: Instant,
+    /// When they were sent in this run.
+    at: Option<Instant>,
+    /// When they were read from the content, in Unix milliseconds.
+    read: i64,
+    /// The higher, the more recently used.
+    used: u64,
+    /// Whether they are written to the cache file.
+    keep: bool,
+    /// Already given out to be read again.
+    refreshed: bool,
+}
+
+/// One line of the cache file.
+#[derive(Serialize, Deserialize)]
+struct Stored {
+    stamp: FileStamp,
+    facts: FileFacts,
+    read: i64,
 }
 
 /// The facts last sent for each file, by lowercase path.
 #[derive(Default)]
 pub(crate) struct FactsCache {
     files: HashMap<String, Sent>,
+    uses: u64,
+    /// `uses` when the cache was loaded: what is above was used in this run.
+    loaded: u64,
+    /// The cache file no longer says what is here.
+    changed: bool,
 }
 
 impl FactsCache {
@@ -93,7 +213,10 @@ impl FactsCache {
     ) -> Lookup {
         match self.files.get(key) {
             Some(sent) if stamp == Some(sent.stamp) => {
-                if !always && now.saturating_duration_since(sent.at) < RESEND_AFTER {
+                let just = sent
+                    .at
+                    .is_some_and(|at| now.saturating_duration_since(at) < RESEND_AFTER);
+                if !always && just {
                     Lookup::Fresh
                 } else {
                     Lookup::Resend(sent.facts.clone())
@@ -103,18 +226,178 @@ impl FactsCache {
         }
     }
 
-    /// Remembers facts that have been queued for the caller.
-    pub(crate) fn sent(&mut self, key: String, stamp: FileStamp, facts: FileFacts, now: Instant) {
+    /// Remembers facts read at `read` and queued for the caller.
+    pub(crate) fn examined(
+        &mut self,
+        key: String,
+        stamp: FileStamp,
+        facts: FileFacts,
+        now: Instant,
+        read: i64,
+        keep: bool,
+    ) {
         if self.files.len() >= CACHE_CAPACITY && !self.files.contains_key(&key) {
-            self.files.clear();
+            let oldest = self.files.iter().min_by_key(|(_, sent)| sent.used);
+            if let Some(oldest) = oldest.map(|(key, _)| key.clone()) {
+                self.files.remove(&oldest);
+            }
         }
+        self.uses += 1;
         let sent = Sent {
             stamp,
             facts,
-            at: now,
+            at: Some(now),
+            read,
+            used: self.uses,
+            keep,
+            refreshed: false,
         };
+        self.changed = true;
         self.files.insert(key, sent);
     }
+
+    /// Facts that were remembered have been queued again, as they are now.
+    pub(crate) fn resent(&mut self, key: &str, facts: FileFacts, now: Instant) {
+        if let Some(sent) = self.files.get_mut(key) {
+            self.uses += 1;
+            sent.used = self.uses;
+            sent.at = Some(now);
+            sent.facts = facts;
+            // The order of use is written too.
+            self.changed = true;
+        }
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn forget(&mut self, key: &str) {
+        self.changed |= self.files.remove(key).is_some();
+    }
+
+    /// The path of the oldest file used in this run whose facts are too old at `wall`; each is
+    /// given out once.
+    pub(crate) fn stale(&mut self, wall: i64) -> Option<String> {
+        let old = |read: i64| {
+            let age = wall.saturating_sub(read);
+            // A time far ahead means that the clock was wrong then.
+            !(-STALE_AFTER_MS..STALE_AFTER_MS).contains(&age)
+        };
+        let due = self
+            .files
+            .values_mut()
+            .filter(|sent| sent.used > self.loaded && !sent.refreshed && old(sent.read))
+            .min_by_key(|sent| sent.read)?;
+        due.refreshed = true;
+        Some(due.facts.path.text.clone())
+    }
+
+    /// The content of the cache file, least recently used first.
+    fn to_bytes(&self) -> Vec<u8> {
+        let mut kept: Vec<&Sent> = self.files.values().filter(|sent| sent.keep).collect();
+        kept.sort_by_key(|sent| sent.used);
+        let mut body = Vec::new();
+        let mut count = 0;
+        for sent in kept {
+            let stored = Stored {
+                stamp: sent.stamp,
+                facts: sent.facts.clone(),
+                read: sent.read,
+            };
+            if let Ok(line) = serde_json::to_vec(&stored)
+                && line.len() <= MAX_ENTRY_BYTES
+            {
+                body.extend(line);
+                body.push(b'\n');
+                count += 1;
+            }
+        }
+        let mut bytes = format!("{CACHE_HEADER} {count} {:016x}\n", checksum(&body)).into_bytes();
+        bytes.extend(body);
+        bytes
+    }
+
+    /// The cache that `bytes` hold; empty when anything about them is wrong.
+    fn from_bytes(bytes: &[u8]) -> Self {
+        Self::parse(bytes).unwrap_or_default()
+    }
+
+    fn parse(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() > MAX_CACHE_BYTES {
+            return None;
+        }
+        let end = bytes.iter().position(|&byte| byte == b'\n')?;
+        let header = std::str::from_utf8(bytes.get(..end)?).ok()?;
+        let body = bytes.get(end + 1..)?;
+        let (count, sum) = header
+            .strip_prefix(CACHE_HEADER)?
+            .strip_prefix(' ')?
+            .split_once(' ')?;
+        let count: usize = count.parse().ok()?;
+        if count > CACHE_CAPACITY || u64::from_str_radix(sum, 16).ok()? != checksum(body) {
+            return None;
+        }
+        let mut cache = Self::default();
+        for line in body.split_inclusive(|&byte| byte == b'\n') {
+            let line = line.strip_suffix(b"\n")?;
+            if line.len() > MAX_ENTRY_BYTES {
+                return None;
+            }
+            let stored: Stored = serde_json::from_slice(line).ok()?;
+            if !stored.stamp.lasts() {
+                return None;
+            }
+            cache.uses += 1;
+            let key = stored.facts.path.text.to_ascii_lowercase();
+            let sent = Sent {
+                stamp: stored.stamp,
+                facts: stored.facts,
+                at: None,
+                read: stored.read,
+                used: cache.uses,
+                keep: true,
+                refreshed: false,
+            };
+            cache.files.insert(key, sent);
+        }
+        cache.loaded = cache.uses;
+        (cache.uses == count as u64).then_some(cache)
+    }
+
+    /// The cache kept in `file`; a missing or unusable one is empty.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn load(file: &Path) -> Self {
+        let mut bytes = Vec::new();
+        let read = File::open(file).and_then(|file| {
+            file.take(MAX_CACHE_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+        });
+        match read {
+            Ok(_) => Self::from_bytes(&bytes),
+            Err(_) => Self::default(),
+        }
+    }
+
+    /// Writes `file` anew if something changed, all of it or nothing.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn save(&mut self, file: &Path) -> io::Result<()> {
+        if !self.changed {
+            return Ok(());
+        }
+        let new = file.with_extension("new");
+        let mut out = File::create(&new)?;
+        out.write_all(&self.to_bytes())?;
+        out.sync_all()?;
+        drop(out);
+        std::fs::rename(&new, file)?;
+        self.changed = false;
+        Ok(())
+    }
+}
+
+/// FNV-1a, against damage only: whoever can write the file can write any facts.
+fn checksum(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |sum, &byte| {
+        (sum ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
 }
 
 /// Most started programs and autostart targets waiting.
@@ -156,6 +439,15 @@ impl Pace {
     }
 }
 
+/// What became of a job given to a queue.
+#[derive(Debug, PartialEq, Eq)]
+enum Pushed {
+    Queued,
+    /// Its path was waiting already.
+    Waiting,
+    Full,
+}
+
 /// The paths of one kind waiting, each once.
 #[derive(Default)]
 struct Queue {
@@ -165,17 +457,17 @@ struct Queue {
 }
 
 impl Queue {
-    fn push(&mut self, path: String, limit: usize) -> bool {
+    fn push(&mut self, path: String, limit: usize) -> Pushed {
         let key = path.to_ascii_lowercase();
         if self.queued.contains(&key) {
-            return true;
+            return Pushed::Waiting;
         }
         if self.paths.len() >= limit {
-            return false;
+            return Pushed::Full;
         }
         self.queued.insert(key);
         self.paths.push_back(path);
-        true
+        Pushed::Queued
     }
 
     fn pop(&mut self) -> Option<String> {
@@ -202,13 +494,21 @@ struct Queues {
 }
 
 impl Queues {
-    /// Queues `job`; `false` when it has to be dropped.
+    /// Queues `job`.
     #[cfg_attr(not(windows), allow(dead_code))]
-    fn push(&mut self, job: FactsJob) -> bool {
+    fn push(&mut self, job: FactsJob) -> Pushed {
         match job {
             FactsJob::Started(path) => self.started.push(path, MAX_STARTED),
-            FactsJob::Background(path) => self.autostart.push(path, MAX_AUTOSTART),
+            // Old facts are not asked for through the channel.
+            FactsJob::Background(path) | FactsJob::Refresh(path) => {
+                self.autostart.push(path, MAX_AUTOSTART)
+            }
         }
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn is_empty(&self) -> bool {
+        self.started.paths.is_empty() && self.autostart.paths.is_empty()
     }
 
     /// Started programs first, without ever starving the autostart targets.
@@ -226,15 +526,17 @@ impl Queues {
 }
 
 /// Sends the facts of each file received until the queue closes, using at most a quarter of
-/// a core. `now` is the clock. Once
-/// `stopping`, the autostart targets still waiting, and the started programs that cannot be
-/// done within [`CLOSE_LIMIT`], are counted as lost.
+/// a core. `now` is the clock and `file` where the facts are kept between runs. Once
+/// `stopping`, the background jobs still waiting are left for the next run, and the started
+/// programs that cannot be done within [`CLOSE_LIMIT`] are counted as lost.
 #[cfg(windows)]
 pub(crate) fn run(
     rx: Receiver<FactsJob>,
     outbox: &Outbox,
     now: impl Fn() -> Instant,
     stopping: &AtomicBool,
+    file: Option<&Path>,
+    progress: &Progress,
 ) {
     // SAFETY: enables background I/O and CPU scheduling priority for this worker thread.
     let mut background =
@@ -249,14 +551,32 @@ pub(crate) fn run(
         }
     };
 
-    let mut cache = FactsCache::default();
+    let mut worker = Worker {
+        cache: file.map_or_else(FactsCache::default, FactsCache::load),
+        outbox,
+        now,
+        stopping,
+        progress,
+        close_by: OnceCell::new(),
+    };
     let mut queues = Queues::default();
-    let queue = |queues: &mut Queues, job| {
-        if !queues.push(job) {
+    let queue = |queues: &mut Queues, job: FactsJob| {
+        let background = matches!(job, FactsJob::Background(_));
+        let pushed = queues.push(job);
+        if pushed == Pushed::Full {
             outbox.lose();
         }
+        if background && pushed != Pushed::Queued {
+            progress.done();
+        }
     };
-    let mut deadline = None;
+    // A cache that cannot be written only costs reading the files again.
+    let save = |cache: &mut FactsCache| {
+        if let Some(file) = file {
+            let _ = cache.save(file);
+        }
+    };
+    let (mut saved, mut refreshed) = ((worker.now)(), (worker.now)());
     let mut pace = Pace::default();
     loop {
         // Not for ever: a busy sender must not hold back the work.
@@ -265,35 +585,44 @@ pub(crate) fn run(
         }
         if stopping.load(Ordering::Acquire) {
             foreground();
-            // Hundreds of files can be waiting, far more than a stop may take.
-            for _ in 0..queues.autostart.drop_all() {
-                outbox.lose();
-            }
-            let deadline = *deadline.get_or_insert_with(|| Instant::now() + CLOSE_LIMIT);
-            if Instant::now() >= deadline {
+            // They stay counted as waiting.
+            queues.autostart.drop_all();
+            if worker.is_late() {
                 for _ in 0..queues.started.drop_all() {
                     outbox.lose();
                 }
-                break;
             }
-        }
-        // In short sleeps: a stop is not held back and what comes is still queued by kind.
-        if !stopping.load(Ordering::Acquire) {
+        } else {
+            if (worker.now)().saturating_duration_since(saved) >= SAVE_EVERY {
+                saved = (worker.now)();
+                save(&mut worker.cache);
+            }
+            // In short sleeps: a stop is not held back and what comes is still queued by
+            // kind.
             let pause = pace.pause(Instant::now(), thread_cpu());
             if !pause.is_zero() {
                 thread::sleep(pause.min(Duration::from_millis(50)));
                 continue;
             }
+            if queues.is_empty()
+                && (worker.now)().saturating_duration_since(refreshed) >= REFRESH_EVERY
+                && let Some(path) = worker.cache.stale(now_timestamp().0)
+            {
+                refreshed = (worker.now)();
+                worker.examine(FactsJob::Refresh(path));
+            }
         }
         match queues.pop() {
-            Some(job) => examine(job, &mut cache, outbox, &now),
-            None => match rx.recv() {
+            Some(job) => worker.examine(job),
+            None => match rx.recv_timeout(IDLE_TICK) {
                 Ok(job) => queue(&mut queues, job),
-                Err(_) => break,
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
             },
         }
     }
     foreground();
+    save(&mut worker.cache);
 }
 
 /// The CPU time this thread has used.
@@ -321,54 +650,119 @@ fn thread_cpu() -> Duration {
 }
 
 #[cfg(windows)]
-fn examine(job: FactsJob, cache: &mut FactsCache, outbox: &Outbox, now: &impl Fn() -> Instant) {
-    // The facts of an autostart target are wanted even when they were just sent.
-    let (path, always) = match job {
-        FactsJob::Started(path) => (path, false),
-        FactsJob::Background(path) => (path, true),
-    };
-    // What to remember once the facts are queued.
-    let mut remember = None;
-    // Opening a network path would reach the network, so its facts stay unknown.
-    let facts = if !is_local(&path) {
-        FileFacts {
-            path: event_path(path),
-            sha256: None,
-            signature: None,
-            from_internet: None,
-            hidden: None,
-        }
-    } else {
-        let key = path.to_ascii_lowercase();
-        let file = literal(&path);
-        let stamp = file_stamp(&file);
-        match cache.lookup(&key, stamp, now(), always) {
-            Lookup::Fresh => return,
-            Lookup::Resend(facts) => {
-                remember = stamp.map(|stamp| (key, stamp));
-                facts
-            }
-            Lookup::Examine => {
-                let raw = file_facts(&file);
-                // An unreadable (for example locked) file is retried next time.
-                if raw.sha256.is_some() {
-                    remember = stamp.map(|stamp| (key, stamp));
-                }
-                to_file_facts(event_path(path), raw)
-            }
-        }
-    };
+struct Worker<'a, N> {
+    cache: FactsCache,
+    outbox: &'a Outbox,
+    now: N,
+    stopping: &'a AtomicBool,
+    progress: &'a Progress,
+    /// Until when a stopping worker reads for the started programs.
+    close_by: OnceCell<Instant>,
+}
 
-    let event = Event {
-        at: now_timestamp(),
-        kind: EventKind::FileFacts {
-            facts: facts.clone(),
-        },
-    };
-    if outbox.send(event)
-        && let Some((key, stamp)) = remember
-    {
-        cache.sent(key, stamp, facts, now());
+#[cfg(windows)]
+impl<N: Fn() -> Instant> Worker<'_, N> {
+    /// Whether the worker is stopping and its time for started programs is over.
+    fn is_late(&self) -> bool {
+        self.stopping.load(Ordering::Acquire)
+            && Instant::now() >= *self.close_by.get_or_init(|| Instant::now() + CLOSE_LIMIT)
+    }
+
+    fn examine(&mut self, job: FactsJob) {
+        // The facts of an autostart target are wanted even when they were just sent.
+        let (path, started, refresh) = match job {
+            FactsJob::Started(path) => (path, true, false),
+            FactsJob::Background(path) => (path, false, false),
+            FactsJob::Refresh(path) => (path, false, true),
+        };
+        // Whether a read that takes long is to be left.
+        let give_up = || {
+            if started {
+                self.is_late()
+            } else {
+                self.stopping.load(Ordering::Acquire)
+            }
+        };
+        let event = |facts: &FileFacts| Event {
+            at: now_timestamp(),
+            kind: EventKind::FileFacts {
+                facts: facts.clone(),
+            },
+        };
+        // What is not urgent can wait for room.
+        let send = |facts: &FileFacts| {
+            if started {
+                self.outbox.send(event(facts))
+            } else {
+                self.outbox.send_waiting(event(facts), self.stopping)
+            }
+        };
+
+        // Opening a network path would reach the network, so its facts stay unknown.
+        if !is_local(&path) {
+            send(&FileFacts {
+                path: event_path(path),
+                sha256: None,
+                signature: None,
+                from_internet: None,
+                hidden: None,
+            });
+        } else {
+            let key = path.to_ascii_lowercase();
+            let file = literal(&path);
+            let stamp = file_stamp(&file);
+            let known = if refresh {
+                Lookup::Examine
+            } else {
+                let now = (self.now)();
+                self.cache.lookup(&key, stamp, now, !started)
+            };
+            match known {
+                Lookup::Fresh => {}
+                Lookup::Resend(mut facts) => {
+                    facts.path = event_path(path);
+                    // It also follows from the folder, which the stamp says nothing about.
+                    facts.hidden = hidden_now(&file);
+                    self.progress.cached.fetch_add(1, Ordering::AcqRel);
+                    if send(&facts) {
+                        self.cache.resent(&key, facts, (self.now)());
+                    }
+                }
+                Lookup::Examine if refresh && stamp.is_none() => self.cache.forget(&key),
+                Lookup::Examine => {
+                    let Some(raw) = file_facts_unless(&file, &give_up) else {
+                        // Left for the next run; a started program will not be seen again.
+                        if started {
+                            self.outbox.lose();
+                        }
+                        return;
+                    };
+                    self.progress.examined.fetch_add(1, Ordering::AcqRel);
+                    // An unreadable (for example locked) file is retried next time, and old
+                    // facts are not replaced by unknown ones.
+                    let read = raw.sha256.is_some();
+                    if read || !refresh {
+                        let facts = to_file_facts(event_path(path), raw);
+                        if send(&facts)
+                            && read
+                            && let Some(stamp) = stamp
+                        {
+                            // Not for the next run if it changed meanwhile, or can still be
+                            // written to without a new record in the journal.
+                            let keep = stamp.lasts()
+                                && file_stamp(&file) == Some(stamp)
+                                && no_writer(&file);
+                            let now = (self.now)();
+                            let wall = now_timestamp().0;
+                            self.cache.examined(key, stamp, facts, now, wall, keep);
+                        }
+                    }
+                }
+            }
+        }
+        if !started && !refresh {
+            self.progress.done();
+        }
     }
 }
 
@@ -401,7 +795,7 @@ mod tests {
             cache.lookup("a", Some(stamp), start, false),
             Lookup::Examine
         );
-        cache.sent("a".to_owned(), stamp, facts(), start);
+        cache.examined("a".to_owned(), stamp, facts(), start, 0, true);
 
         let almost = start + Duration::from_secs(3599);
         assert_eq!(cache.lookup("a", Some(stamp), almost, false), Lookup::Fresh);
@@ -416,8 +810,138 @@ mod tests {
             cache.lookup("a", Some(stamp), hour, false),
             Lookup::Resend(facts())
         );
-        cache.sent("a".to_owned(), stamp, facts(), hour);
+        cache.resent("a", facts(), hour);
         assert_eq!(cache.lookup("a", Some(stamp), hour, false), Lookup::Fresh);
+    }
+
+    fn lasting(size: u64) -> FileStamp {
+        FileStamp {
+            size,
+            modified: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(size)),
+            id: Some((1, [2; 16])),
+            changed: Some(3),
+            usn: Some(4),
+        }
+    }
+
+    fn of(path: &str) -> FileFacts {
+        FileFacts {
+            path: WinPath::new(path),
+            ..facts()
+        }
+    }
+
+    fn put(cache: &mut FactsCache, path: &str, read: i64, keep: bool) {
+        let key = path.to_ascii_lowercase();
+        cache.examined(key, lasting(1), of(path), Instant::now(), read, keep);
+    }
+
+    fn known(cache: &FactsCache, path: &str) -> bool {
+        let key = path.to_ascii_lowercase();
+        cache.lookup(&key, Some(lasting(1)), Instant::now(), true) != Lookup::Examine
+    }
+
+    #[test]
+    fn the_cache_file_brings_back_what_lasts() {
+        let mut cache = FactsCache::default();
+        put(&mut cache, r"C:\Kept.exe", 7, true);
+        put(&mut cache, r"C:\passing.exe", 7, false);
+        let long = format!(r"C:\{}.exe", "x".repeat(MAX_ENTRY_BYTES));
+        put(&mut cache, &long, 7, true);
+
+        let dir = std::env::temp_dir().join(format!("tripwarden-cache-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("folder");
+        let file = dir.join("facts.cache");
+        cache.save(&file).expect("save");
+        let back = FactsCache::load(&file);
+        assert!(known(&back, r"C:\kept.exe"));
+        assert!(!known(&back, r"C:\passing.exe"));
+        assert!(!known(&back, &long));
+        // Sent in no run yet: even a started program gets them.
+        let key = r"c:\kept.exe";
+        assert_eq!(
+            back.lookup(key, Some(lasting(1)), Instant::now(), false),
+            Lookup::Resend(of(r"C:\Kept.exe"))
+        );
+        // A later journal number is another file.
+        let written = FileStamp {
+            usn: Some(5),
+            ..lasting(1)
+        };
+        assert_eq!(
+            back.lookup(key, Some(written), Instant::now(), false),
+            Lookup::Examine
+        );
+
+        // Nothing changed: the file is left alone.
+        std::fs::remove_file(&file).expect("remove");
+        FactsCache::default().save(&file).expect("nothing to save");
+        assert!(!file.exists());
+        std::fs::remove_dir_all(&dir).expect("remove folder");
+    }
+
+    #[test]
+    fn a_wrong_cache_file_is_ignored_as_a_whole() {
+        let mut cache = FactsCache::default();
+        put(&mut cache, r"C:\a.exe", 7, true);
+        put(&mut cache, r"C:\b.exe", 7, true);
+        let good = cache.to_bytes();
+        assert_eq!(FactsCache::from_bytes(&good).files.len(), 2);
+
+        let text = String::from_utf8(good.clone()).expect("text");
+        let damaged = text.replacen("a.exe", "c.exe", 1);
+        let newer = text.replacen(CACHE_HEADER, "tripwarden-facts 2", 1);
+        let truncated = &good[..good.len() - 5];
+        let second = good.len() - text.lines().last().expect("a line").len() - 1;
+        let foreign = b"{\"something\": \"else\"}\n";
+        let huge = vec![b'x'; MAX_CACHE_BYTES + 1];
+        for wrong in [
+            damaged.as_bytes(),
+            newer.as_bytes(),
+            truncated,
+            &good[..second],
+            foreign,
+            &huge,
+            b"",
+        ] {
+            assert_eq!(FactsCache::from_bytes(wrong).files.len(), 0);
+        }
+    }
+
+    #[test]
+    fn the_least_recently_used_leave_first() {
+        let mut cache = FactsCache::default();
+        for n in 0..CACHE_CAPACITY {
+            put(&mut cache, &n.to_string(), 0, true);
+        }
+        cache.resent("0", of("0"), Instant::now());
+        put(&mut cache, "more", 0, true);
+        assert_eq!(cache.files.len(), CACHE_CAPACITY);
+        assert!(known(&cache, "0") && known(&cache, "more") && known(&cache, "2"));
+        assert!(!known(&cache, "1"));
+    }
+
+    #[test]
+    fn old_facts_that_are_still_used_are_given_out_once() {
+        let day = 24 * 60 * 60 * 1000;
+        let wall = 100 * day;
+        let mut earlier = FactsCache::default();
+        for (path, read) in [
+            ("unused", 0),
+            ("old", wall - 40 * day),
+            ("older", wall - 50 * day),
+            ("recent", wall - 29 * day),
+            ("ahead", wall + 40 * day),
+        ] {
+            put(&mut earlier, path, read, true);
+        }
+        let mut cache = FactsCache::from_bytes(&earlier.to_bytes());
+        assert_eq!(cache.stale(wall), None, "nothing was used yet");
+        for path in ["old", "older", "recent", "ahead"] {
+            cache.resent(path, of(path), Instant::now());
+        }
+        let due: Vec<String> = std::iter::from_fn(|| cache.stale(wall)).collect();
+        assert_eq!(due, ["older", "old", "ahead"]);
     }
 
     #[test]
@@ -426,19 +950,21 @@ mod tests {
         let autostart = |n: usize| FactsJob::Background(format!(r"C:\{n}.exe"));
         let mut queues = Queues::default();
         for n in 0..MAX_STARTED {
-            assert!(queues.push(started(n)));
+            assert_eq!(queues.push(started(n)), Pushed::Queued);
         }
         for n in 0..MAX_AUTOSTART {
-            assert!(queues.push(autostart(n)));
+            assert_eq!(queues.push(autostart(n)), Pushed::Queued);
         }
-        assert!(!queues.push(started(MAX_STARTED)));
-        assert!(!queues.push(autostart(MAX_AUTOSTART)));
+        assert_eq!(queues.push(started(MAX_STARTED)), Pushed::Full);
+        assert_eq!(queues.push(autostart(MAX_AUTOSTART)), Pushed::Full);
         // Already waiting: nothing is added and nothing is lost.
-        assert!(queues.push(started(0)));
-        assert!(queues.push(FactsJob::Background(r"c:\0.EXE".to_owned())));
+        assert_eq!(queues.push(started(0)), Pushed::Waiting);
+        let same = FactsJob::Background(r"c:\0.EXE".to_owned());
+        assert_eq!(queues.push(same), Pushed::Waiting);
         let count = std::iter::from_fn(|| queues.pop()).count();
         assert_eq!(count, MAX_STARTED + MAX_AUTOSTART);
-        assert!(queues.push(started(0)), "once taken it can be queued again");
+        let again = queues.push(started(0));
+        assert_eq!(again, Pushed::Queued, "once taken it can be queued again");
         assert!(queues.pop().is_some());
     }
 
@@ -498,6 +1024,12 @@ mod tests {
             }
         }
 
+        fn work(rx: Receiver<FactsJob>, outbox: &Outbox, stopping: bool) {
+            let stopping = AtomicBool::new(stopping);
+            let progress = Progress::default();
+            run(rx, outbox, Instant::now, &stopping, None, &progress);
+        }
+
         fn facts_events(paths: &[String]) -> Vec<Event> {
             let (facts_tx, facts_rx) = mpsc::sync_channel(8);
             let (writer_tx, writer_rx) = mpsc::sync_channel(8);
@@ -508,7 +1040,7 @@ mod tests {
             }
             drop(facts_tx);
             let outbox = Outbox::new(writer_tx);
-            run(facts_rx, &outbox, Instant::now, &AtomicBool::new(false));
+            work(facts_rx, &outbox, false);
             drop(outbox);
             writer_rx.iter().collect()
         }
@@ -531,7 +1063,9 @@ mod tests {
             let start = Instant::now();
             let handle = thread::spawn(move || {
                 let now = || start + Duration::from_secs(clock.load(Ordering::SeqCst));
-                run(facts_rx, &worker_outbox, now, &AtomicBool::new(false));
+                let progress = Progress::default();
+                let stopping = AtomicBool::new(false);
+                run(facts_rx, &worker_outbox, now, &stopping, None, &progress);
             });
             let send = |path: &String| {
                 facts_tx
@@ -599,12 +1133,7 @@ mod tests {
                 facts_tx.send(job).expect("queue path");
             }
             drop(facts_tx);
-            run(
-                facts_rx,
-                &Outbox::new(writer_tx),
-                Instant::now,
-                &AtomicBool::new(false),
-            );
+            work(facts_rx, &Outbox::new(writer_tx), false);
             let events: Vec<Event> = writer_rx.iter().collect();
 
             drop(lock);
@@ -637,7 +1166,7 @@ mod tests {
             }
             drop(facts_tx);
             let outbox = Outbox::new(writer_tx);
-            run(facts_rx, &outbox, Instant::now, &AtomicBool::new(false));
+            work(facts_rx, &outbox, false);
             for path in paths {
                 let _ = std::fs::remove_file(path);
             }
@@ -656,12 +1185,7 @@ mod tests {
                 facts_tx.send(job).expect("queue path");
             }
             drop(facts_tx);
-            run(
-                facts_rx,
-                &Outbox::new(writer_tx),
-                Instant::now,
-                &AtomicBool::new(false),
-            );
+            work(facts_rx, &Outbox::new(writer_tx), false);
             let _ = std::fs::remove_file(path);
             assert_eq!(writer_rx.iter().count(), 2);
         }
@@ -680,12 +1204,7 @@ mod tests {
                 facts_tx.send(job).expect("queue path");
             }
             drop(facts_tx);
-            run(
-                facts_rx,
-                &Outbox::new(writer_tx),
-                Instant::now,
-                &AtomicBool::new(false),
-            );
+            work(facts_rx, &Outbox::new(writer_tx), false);
             let first = facts_of(writer_rx.recv().expect("receive FileFacts"));
             for path in paths {
                 let _ = std::fs::remove_file(path);
@@ -694,23 +1213,206 @@ mod tests {
         }
 
         #[test]
-        fn a_stop_leaves_the_autostart_targets_and_counts_them() {
+        fn a_stop_leaves_the_autostart_targets_for_the_next_run() {
             let (facts_tx, facts_rx) = mpsc::sync_channel(8);
             let (writer_tx, writer_rx) = mpsc::sync_channel(8);
+            let progress = Arc::new(Progress::default());
+            let sender = FactsSender {
+                tx: facts_tx,
+                progress: Arc::clone(&progress),
+            };
             for path in [r"C:\a.exe", r"C:\b.exe"] {
+                sender
+                    .try_send(FactsJob::Background(path.to_owned()))
+                    .expect("queue path");
+            }
+            drop(sender);
+            let outbox = Outbox::new(writer_tx);
+            let stopping = AtomicBool::new(true);
+            run(facts_rx, &outbox, Instant::now, &stopping, None, &progress);
+            assert_eq!(outbox.lost(), 0);
+            assert_eq!(progress.counts().waiting, 2);
+            outbox.close(0);
+            assert_eq!(writer_rx.iter().count(), 0);
+        }
+
+        #[test]
+        fn a_target_waiting_twice_is_waited_for_once() {
+            let (facts_tx, facts_rx) = mpsc::sync_channel(8);
+            let (writer_tx, _writer_rx) = mpsc::sync_channel(8);
+            let progress = Arc::new(Progress::default());
+            let sender = FactsSender {
+                tx: facts_tx,
+                progress: Arc::clone(&progress),
+            };
+            for _ in 0..2 {
+                let job = FactsJob::Background(r"\\server\a.exe".to_owned());
+                sender.try_send(job).expect("queue path");
+            }
+            assert_eq!(progress.counts().waiting, 2);
+            drop(sender);
+            let outbox = Outbox::new(writer_tx);
+            let stopping = AtomicBool::new(false);
+            run(facts_rx, &outbox, Instant::now, &stopping, None, &progress);
+            assert_eq!(progress.counts().waiting, 0);
+        }
+
+        /// The facts and counts of one run over `paths` with the cache in `file`.
+        fn run_with(file: &std::path::Path, paths: &[&String]) -> (Vec<FileFacts>, FactsCounts) {
+            let (facts_tx, facts_rx) = mpsc::sync_channel(8);
+            let (writer_tx, writer_rx) = mpsc::sync_channel(8);
+            for path in paths {
                 facts_tx
-                    .send(FactsJob::Background(path.to_owned()))
+                    .send(FactsJob::Background((*path).clone()))
                     .expect("queue path");
             }
             drop(facts_tx);
+            let progress = Progress::default();
+            let stopping = AtomicBool::new(false);
             let outbox = Outbox::new(writer_tx);
-            run(facts_rx, &outbox, Instant::now, &AtomicBool::new(true));
-            assert_eq!(outbox.lost(), 2);
-            outbox.close(0);
-            assert!(matches!(
-                writer_rx.iter().map(|e| e.kind).collect::<Vec<_>>()[..],
-                [EventKind::EventsLost { count: 2 }]
-            ));
+            run(
+                facts_rx,
+                &outbox,
+                Instant::now,
+                &stopping,
+                Some(file),
+                &progress,
+            );
+            drop(outbox);
+            (writer_rx.iter().map(facts_of).collect(), progress.counts())
+        }
+
+        #[test]
+        fn a_later_run_reads_only_the_files_that_changed() {
+            let path = temp("later-run");
+            let cache = temp("later-run-cache");
+            let _ = std::fs::remove_file(&cache);
+            std::fs::write(&path, b"first version").expect("write file");
+            let text = path.to_string_lossy().into_owned();
+
+            let (first, counts) = run_with(&cache, &[&text]);
+            assert_eq!((counts.examined, counts.cached), (1, 0));
+            let (second, counts) = run_with(&cache, &[&text]);
+            assert_eq!((counts.examined, counts.cached), (0, 1));
+            assert_eq!(second, first);
+
+            // Same size and date; only the journal knows.
+            let modified = std::fs::metadata(&path)
+                .and_then(|meta| meta.modified())
+                .expect("modification time");
+            std::fs::write(&path, b"other version").expect("rewrite file");
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .and_then(|file| file.set_modified(modified))
+                .expect("restore modification time");
+            let (third, counts) = run_with(&cache, &[&text]);
+            assert_eq!((counts.examined, counts.cached), (1, 0));
+            assert_ne!(third[0].sha256, first[0].sha256);
+
+            // A file that someone can still write to is not kept.
+            let writer = std::fs::File::options()
+                .append(true)
+                .open(&path)
+                .expect("open to write");
+            std::fs::remove_file(&cache).expect("remove cache");
+            run_with(&cache, &[&text]);
+            drop(writer);
+            let (_, counts) = run_with(&cache, &[&text]);
+            assert_eq!(counts.examined, 1);
+
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(&cache);
+        }
+
+        #[test]
+        fn old_facts_are_sent_from_the_cache_and_then_read_again() {
+            let path = temp("refresh");
+            let cache = temp("refresh-cache");
+            let _ = std::fs::remove_file(&cache);
+            std::fs::write(&path, b"content").expect("write file");
+            let text = path.to_string_lossy().into_owned();
+            run_with(&cache, &[&text]);
+            // As if it had been read long ago.
+            let mut old = FactsCache::load(&cache);
+            for sent in old.files.values_mut() {
+                sent.read = 0;
+            }
+            old.changed = true;
+            old.save(&cache).expect("save");
+
+            let (facts_tx, facts_rx) = mpsc::sync_channel(8);
+            let (writer_tx, writer_rx) = mpsc::sync_channel(8);
+            let later = Arc::new(AtomicU64::new(0));
+            let clock = Arc::clone(&later);
+            let file = cache.clone();
+            let handle = thread::spawn(move || {
+                let start = Instant::now();
+                let now = || start + Duration::from_secs(clock.load(Ordering::SeqCst));
+                let progress = Progress::default();
+                let stopping = AtomicBool::new(false);
+                let outbox = Outbox::new(writer_tx);
+                run(facts_rx, &outbox, now, &stopping, Some(&file), &progress);
+                progress.counts()
+            });
+            facts_tx
+                .send(FactsJob::Background(text))
+                .expect("queue path");
+            let first = facts_of(writer_rx.recv().expect("facts from the cache"));
+            later.store(60, Ordering::SeqCst);
+            let again = facts_of(
+                writer_rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("facts read again"),
+            );
+            assert_eq!(again, first);
+            drop(facts_tx);
+            let counts = handle.join().expect("join");
+            assert_eq!((counts.examined, counts.cached), (1, 1));
+            let read = FactsCache::load(&cache)
+                .files
+                .values()
+                .map(|sent| sent.read)
+                .next();
+            assert!(read > Some(0));
+
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(&cache);
+        }
+
+        #[test]
+        fn a_stop_leaves_the_file_being_read() {
+            let path = temp("big");
+            let file = std::fs::File::create(&path).expect("create");
+            file.set_len(1 << 30).expect("a large sparse file");
+            drop(file);
+            let (facts_tx, facts_rx) = mpsc::sync_channel(8);
+            let (writer_tx, writer_rx) = mpsc::sync_channel(8);
+            let progress = Arc::new(Progress::default());
+            let sender = FactsSender {
+                tx: facts_tx,
+                progress: Arc::clone(&progress),
+            };
+            sender
+                .try_send(FactsJob::Background(path.to_string_lossy().into_owned()))
+                .expect("queue path");
+            let stopping = Arc::new(AtomicBool::new(false));
+            let (stop, counts) = (Arc::clone(&stopping), Arc::clone(&progress));
+            let handle = thread::spawn(move || {
+                let outbox = Outbox::new(writer_tx);
+                run(facts_rx, &outbox, Instant::now, &stop, None, &counts);
+                outbox.lost()
+            });
+            thread::sleep(Duration::from_millis(500));
+            let asked = Instant::now();
+            stopping.store(true, Ordering::Release);
+            drop(sender);
+            assert_eq!(handle.join().expect("join"), 0);
+            let took = asked.elapsed();
+            let _ = std::fs::remove_file(path);
+            assert!(took < Duration::from_secs(2), "{took:?}");
+            assert_eq!(progress.counts().waiting, 1);
+            assert_eq!(writer_rx.iter().count(), 0);
         }
 
         #[test]

@@ -19,10 +19,10 @@ use windows_sys::Win32::Security::{
 };
 
 /// A security descriptor made from text, freed when dropped.
-pub(crate) struct Descriptor(*mut c_void);
+pub struct Descriptor(*mut c_void);
 
 impl Descriptor {
-    pub(crate) fn new(sddl: &str) -> io::Result<Self> {
+    pub fn new(sddl: &str) -> io::Result<Self> {
         let sddl: Vec<u16> = sddl.encode_utf16().chain([0]).collect();
         let mut descriptor = ptr::null_mut();
         // SAFETY: a NUL-terminated string; `descriptor` receives memory freed on drop.
@@ -41,7 +41,7 @@ impl Descriptor {
     }
 
     /// Valid as long as `self`.
-    pub(crate) fn as_ptr(&self) -> *mut c_void {
+    pub fn as_ptr(&self) -> *mut c_void {
         self.0
     }
 }
@@ -56,7 +56,7 @@ impl Drop for Descriptor {
 /// Whether the file or folder, opened with `READ_CONTROL`, belongs to the system or to
 /// administrators and grants to others none of the rights in `forbidden`. With `u32::MAX` no
 /// entry may grant anything to others.
-pub(crate) fn trusted(object: &File, forbidden: u32) -> io::Result<bool> {
+pub fn trusted(object: &File, forbidden: u32) -> io::Result<bool> {
     let mut owner: PSID = ptr::null_mut();
     let mut dacl: *mut ACL = ptr::null_mut();
     let mut descriptor = ptr::null_mut();

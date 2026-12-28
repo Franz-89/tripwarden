@@ -72,11 +72,20 @@ fn scan(path: &WinPath) -> Result<DefenderScan, String> {
     }
     let program = program().ok_or("Defender's scan program was not found.")?;
 
-    let mut child = Command::new(program)
-        .args(["-Scan", "-ScanType", "3", "-File"])
+    let mut scan = Command::new(program);
+    scan.args(["-Scan", "-ScanType", "3", "-File"])
         // Always quoted; `accepted` leaves no character that could end the quotation early.
         .raw_arg(format!("\"{}\"", path.text))
-        .arg("-DisableRemediation")
+        .arg("-DisableRemediation");
+    let (code, output) = run(&mut scan, LIMIT)?;
+    Ok(verdict(code, &String::from_utf8_lossy(&output)))
+}
+
+/// The exit code and output of `command`, which is killed when it has not ended after `limit`,
+/// as when it waits for a file that another holds.
+#[cfg(windows)]
+fn run(command: &mut Command, limit: Duration) -> Result<(Option<i32>, Vec<u8>), String> {
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -99,14 +108,14 @@ fn scan(path: &WinPath) -> Result<DefenderScan, String> {
         let _ = sender.send(kept);
     });
     // The end of the output says that the program has finished.
-    let output = reader.ok().and_then(|_| received.recv_timeout(LIMIT).ok());
+    let output = reader.ok().and_then(|_| received.recv_timeout(limit).ok());
     // Ends it on every path; a program that has finished keeps its exit code.
     if output.is_none() {
         let _ = child.kill();
     }
     let status = child.wait().map_err(|error| error.to_string())?;
     let output = output.ok_or("Defender took too long.")?;
-    Ok(verdict(status.code(), &String::from_utf8_lossy(&output)))
+    Ok((status.code(), output))
 }
 
 /// The newest `MpCmdRun.exe` with a valid Microsoft signature.
@@ -278,6 +287,28 @@ mod tests {
             text: r"C:\a.exe".into(),
             lossy: true,
         }));
+    }
+
+    /// `cmd` stands in for the scan program: it waits in the same way for a held file.
+    #[cfg(windows)]
+    #[test]
+    fn a_program_that_waits_for_a_held_file_is_killed_at_the_limit() {
+        use crate::winpath::oplock::{Oplock, held};
+
+        let name = format!("tripwarden-scan-{}.txt", std::process::id());
+        let file = std::env::temp_dir().join(name);
+        std::fs::write(&file, "a harmless file of a test").expect("write");
+        let mut command = Command::new("cmd");
+        command
+            .raw_arg(format!("/d /c type \"{}\"", file.display()))
+            .creation_flags(CREATE_NO_WINDOW);
+        let begun = std::time::Instant::now();
+        let done = held(Oplock::file(&file), Duration::from_secs(15), || {
+            run(&mut command, Duration::from_secs(2))
+        });
+        std::fs::remove_file(&file).expect("remove");
+        assert_eq!(done, Err("Defender took too long.".into()));
+        assert!(begun.elapsed() >= Duration::from_secs(2));
     }
 
     #[test]

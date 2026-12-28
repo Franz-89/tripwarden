@@ -50,6 +50,7 @@ fn collect(previous: Option<Baseline>, seconds: u64) -> (Vec<Event>, Vec<String>
         session: "TripwardenCollectorTest".to_owned(),
         facts: false,
         previous,
+        data: None,
     };
     let collector = Collector::start(options, sender).expect("start the collector");
     thread::sleep(Duration::from_secs(seconds));

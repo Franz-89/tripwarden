@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tripwarden_protocol::{
-    Call, FrameError, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, News, Request, Response,
-    ServerMessage, read_frame, read_hello, write_frame, write_hello,
+    Call, ClosingReason, FrameError, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, News, Request,
+    Response, ServerMessage, read_frame, read_hello, write_frame, write_hello,
 };
 use windows_sys::Win32::Foundation::{
     ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_NOT_CONNECTED, ERROR_SEM_TIMEOUT,
@@ -43,6 +43,8 @@ pub enum ClientError {
     TimedOut,
     /// The service closed the connection: connect again.
     Closed,
+    /// The service said why it was closing the connection: connect again.
+    Closing(ClosingReason),
 }
 
 impl fmt::Display for ClientError {
@@ -53,6 +55,14 @@ impl fmt::Display for ClientError {
             Self::NotTheService => f.write_str("the pipe does not belong to the service"),
             Self::TimedOut => f.write_str("the service did not answer in time"),
             Self::Closed => f.write_str("the service closed the connection"),
+            Self::Closing(reason) => {
+                let why = match reason {
+                    ClosingReason::TooManyConnections => "there are too many connections",
+                    ClosingReason::TooMuchNews => "too much news was waiting to be read",
+                    ClosingReason::ServiceStopping => "it is stopping",
+                };
+                write!(f, "the service closed the connection because {why}")
+            }
         }
     }
 }
@@ -140,10 +150,13 @@ impl Client {
         let sent = write_frame(&mut pipe.within(&[], deadline), &call, MAX_REQUEST_BYTES);
         if let Err(error) = sent {
             // A request over the limit has not left.
-            if !matches!(error, FrameError::TooLarge) {
-                self.pipe = None;
+            if matches!(error, FrameError::TooLarge) {
+                return Err(error.into());
             }
-            return Err(error.into());
+            // The service may have said why before it closed.
+            let why = self.closing_reason();
+            self.pipe = None;
+            return Err(why.map_or_else(|| error.into(), ClientError::Closing));
         }
         loop {
             match self.receive(deadline)?.ok_or(ClientError::TimedOut)? {
@@ -176,7 +189,21 @@ impl Client {
         }
     }
 
-    /// `None` when nothing began to arrive by `deadline`.
+    /// The reason among what has already arrived, keeping the news before it.
+    fn closing_reason(&mut self) -> Option<ClosingReason> {
+        while self.news.len() < NEWS_KEPT {
+            match self.receive(Instant::now()) {
+                Ok(Some(ServerMessage::News(news))) => self.news.push_back(news),
+                Ok(Some(ServerMessage::Reply { .. })) => {}
+                Err(ClientError::Closing(reason)) => return Some(reason),
+                Ok(None) | Err(_) => return None,
+            }
+        }
+        None
+    }
+
+    /// `None` when nothing began to arrive by `deadline`. [`News::Closing`] is given as the
+    /// error that it announces.
     fn receive(&mut self, deadline: Instant) -> Result<Option<ServerMessage>, ClientError> {
         let pipe = self.pipe.as_mut().ok_or(ClientError::Closed)?;
         let message = match pipe.receive(&[], None, Some(deadline)) {
@@ -187,7 +214,13 @@ impl Client {
                 let finish = deadline.max(Instant::now() + MESSAGE);
                 read_frame(&mut pipe.within(&[], finish), MAX_RESPONSE_BYTES)
                     .map_err(ClientError::from)
-                    .and_then(|message| message.ok_or(ClientError::Closed))
+                    .and_then(|message| match message {
+                        Some(ServerMessage::News(News::Closing(reason))) => {
+                            Err(ClientError::Closing(reason))
+                        }
+                        Some(message) => Ok(message),
+                        None => Err(ClientError::Closed),
+                    })
             }
         };
         if message.is_err() {

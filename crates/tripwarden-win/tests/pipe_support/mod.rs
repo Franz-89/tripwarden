@@ -31,7 +31,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
     SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
 };
-use windows_sys::Win32::System::Pipes::{ConnectNamedPipe, CreateNamedPipeW};
+use windows_sys::Win32::System::Pipes::{ConnectNamedPipe, CreateNamedPipeW, PeekNamedPipe};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 pub const WAIT: Duration = Duration::from_secs(5);
@@ -98,6 +98,29 @@ pub fn retry<T, E: std::fmt::Debug>(mut attempt: impl FnMut() -> Result<T, E>) -
             Err(_) => thread::sleep(Duration::from_millis(20)),
         }
     }
+}
+
+/// Waits until the server has begun to send something that is not read yet.
+pub fn sending(pipe: &File) {
+    retry(|| {
+        let mut available = 0;
+        // SAFETY: the handle is open and only the number of waiting bytes is asked for.
+        let done = unsafe {
+            PeekNamedPipe(
+                pipe.as_raw_handle(),
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+                &mut available,
+                ptr::null_mut(),
+            )
+        };
+        if done != 0 && available > 0 {
+            Ok(())
+        } else {
+            Err("nothing sent yet")
+        }
+    });
 }
 
 fn wide(text: &str) -> Vec<u16> {

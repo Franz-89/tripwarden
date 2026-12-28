@@ -78,7 +78,7 @@ fn report(findings: &[Finding], details: bool, out: &mut impl Write) -> io::Resu
 }
 
 /// The system folders of this PC, taken from the environment.
-fn folders(variable: impl Fn(&str) -> Option<String>) -> SystemFolders {
+pub(crate) fn folders(variable: impl Fn(&str) -> Option<String>) -> SystemFolders {
     let usual = SystemFolders::default();
     let mut program_files: Vec<String> = ["ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"]
         .into_iter()
