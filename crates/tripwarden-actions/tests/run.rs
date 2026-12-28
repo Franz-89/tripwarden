@@ -219,6 +219,7 @@ fn full_plan() -> Plan {
         signature: Some(Signature::Unsigned),
         from_internet: None,
         hidden: None,
+        unexamined: None,
     };
     let finding = Finding {
         id: 9,

@@ -81,7 +81,8 @@ fn responsible_file<'a>(
         RuleId::UnsignedUnusualFolder
         | RuleId::YaraMatch
         | RuleId::SystemNameImitation
-        | RuleId::KnownMalware => false,
+        | RuleId::KnownMalware
+        | RuleId::UnexaminedProgram => false,
         RuleId::AbusedWindowsTool
         | RuleId::SuspiciousPowershell
         | RuleId::DocumentSpawnsInterpreter => true,

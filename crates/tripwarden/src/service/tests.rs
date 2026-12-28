@@ -411,6 +411,7 @@ fn suspect(running: &Running, number: u8) {
             signature: Some(Signature::Unsigned),
             from_internet: Some(true),
             hidden: Some(true),
+            unexamined: None,
         },
     });
     running.send(EventKind::Autostart {

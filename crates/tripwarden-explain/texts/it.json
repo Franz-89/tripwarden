@@ -54,7 +54,10 @@
     "suspicious_powershell_from": "“{parent}” ha avviato PowerShell, e un comando di PowerShell chiede di nascondere la finestra, è scritto in forma codificata oppure chiede di scaricare ed eseguire qualcosa",
     "yara_match": "il contenuto di “{program}” corrisponde a una regola che descrive programmi sospetti",
     "unsigned_unusual_folder": "“{program}”, che non è firmato, è partito da una cartella da cui di solito non partono programmi",
-    "recurring_detection": "Defender ha rilevato “{detail}” almeno tre volte in 30 giorni: qualcosa potrebbe farlo tornare"
+    "recurring_detection": "Defender ha rilevato “{detail}” almeno tre volte in 30 giorni: qualcosa potrebbe farlo tornare",
+    "unexamined_program": "non è stato possibile controllare “{program}”, perché è troppo grande o non si riesce a leggere: non si sa se è firmato",
+    "unexamined_autostart_added": "è stato creato un avvio automatico, “{name}”, per “{program}”, che non è stato possibile controllare",
+    "unexamined_autostart_present": "c'è un avvio automatico, “{name}”, per “{program}”, che non è stato possibile controllare"
   },
   "actions": {
     "terminate": "Chiude “{program}” (processo {pid}). Non si può annullare: eventuale lavoro non salvato in quel programma va perso.",

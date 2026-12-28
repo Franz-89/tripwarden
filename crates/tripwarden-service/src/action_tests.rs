@@ -544,6 +544,7 @@ fn made_up(actions: Vec<Action>) -> Finding {
         signature: Some(Signature::Unsigned),
         from_internet: None,
         hidden: None,
+        unexamined: None,
     };
     Finding {
         id: 1,

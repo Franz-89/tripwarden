@@ -6,8 +6,8 @@ use std::io::{BufRead, Write};
 
 use tripwarden_core::{
     Action, AutostartEntry, AutostartKind, Change, Clue, ExclusionKind, FileFacts, Finding,
-    IgnoreScope, Level, ProcessKey, Program, RuleId, Sha256, Signature, Subject, Timestamp, Weight,
-    WinPath,
+    IgnoreScope, Level, ProcessKey, Program, RuleId, Sha256, Signature, Subject, Timestamp,
+    Unexamined, Weight, WinPath,
 };
 use tripwarden_explain::{Context, Language, explain};
 use tripwarden_protocol::{
@@ -589,7 +589,7 @@ fn program(finding: &Finding, key: ProcessKey) -> Option<&Program> {
         .find(|program| program.process == key)
 }
 
-fn facts(facts: Option<&FileFacts>) -> [String; 4] {
+fn facts(facts: Option<&FileFacts>) -> Vec<String> {
     let unknown = || "unknown".to_owned();
     let yes_no = |known: Option<bool>| match known {
         Some(true) => "yes",
@@ -606,7 +606,15 @@ fn facts(facts: Option<&FileFacts>) -> [String; 4] {
         Some(Signature::Unsigned) => "not signed".to_owned(),
         None => unknown(),
     };
-    [
+    let unexamined = facts.and_then(|facts| facts.unexamined).map(|why| {
+        let why = match why {
+            Unexamined::TooLarge => "it is too large",
+            Unexamined::Held => "another program kept it open",
+            Unexamined::Unreadable => "it could not be read",
+        };
+        format!("not examined: {why}")
+    });
+    let mut lines = vec![
         format!(
             "sha256: {}",
             digest.map_or_else(unknown, |digest| digest.to_string())
@@ -617,7 +625,9 @@ fn facts(facts: Option<&FileFacts>) -> [String; 4] {
             yes_no(facts.and_then(|facts| facts.from_internet))
         ),
         format!("hidden: {}", yes_no(facts.and_then(|facts| facts.hidden))),
-    ]
+    ];
+    lines.extend(unexamined);
+    lines
 }
 
 fn path(path: &WinPath) -> String {
@@ -1168,7 +1178,8 @@ fn responsible_file<'a>(
         RuleId::UnsignedUnusualFolder
         | RuleId::YaraMatch
         | RuleId::SystemNameImitation
-        | RuleId::KnownMalware => false,
+        | RuleId::KnownMalware
+        | RuleId::UnexaminedProgram => false,
         RuleId::AbusedWindowsTool
         | RuleId::SuspiciousPowershell
         | RuleId::DocumentSpawnsInterpreter => true,
@@ -1403,6 +1414,7 @@ mod tests {
             signature: Some(Signature::Unsigned),
             from_internet: Some(true),
             hidden: None,
+            unexamined: Some(Unexamined::TooLarge),
         };
         let finding = Finding {
             id: 3,

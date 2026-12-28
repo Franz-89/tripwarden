@@ -295,6 +295,7 @@ mod tests {
             signature: Some(Signature::Unsigned),
             from_internet: None,
             hidden: None,
+            unexamined: None,
         }
     }
 

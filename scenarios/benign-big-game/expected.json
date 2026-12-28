@@ -1,0 +1,4 @@
+{
+  "max_level": "info",
+  "rules": ["unexamined-program"]
+}

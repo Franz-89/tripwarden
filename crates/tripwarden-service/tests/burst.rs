@@ -82,6 +82,7 @@ fn facts(at: i64, image: &str, signature: Signature, content: u64) -> Event {
                 signature: Some(signature),
                 from_internet: Some(false),
                 hidden: Some(false),
+                unexamined: None,
             },
         },
     )

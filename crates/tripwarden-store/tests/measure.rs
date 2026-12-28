@@ -31,6 +31,7 @@ fn finding(id: u64) -> Finding {
         signature: Some(Signature::Unsigned),
         from_internet: Some(true),
         hidden: Some(false),
+        unexamined: None,
     };
     let program = Program {
         process,

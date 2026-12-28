@@ -16,6 +16,7 @@ pub(crate) const RULES: &[(RuleId, Weight)] = &[
     (RuleId::YaraMatch, Weight::Medium),
     (RuleId::UnsignedUnusualFolder, Weight::Weak),
     (RuleId::RecurringDetection, Weight::Strong),
+    (RuleId::UnexaminedProgram, Weight::Weak),
 ];
 
 /// `suspicious-powershell` when encoding is all there is to say and the program that started
@@ -182,7 +183,7 @@ mod tests {
             assert!(RULES[index + 1..].iter().all(|(other, _)| other != rule));
             assert_eq!(weight(*rule), *expected);
         }
-        assert_eq!(RULES.len(), 12);
+        assert_eq!(RULES.len(), 13);
         assert_eq!(weight(RuleId::DefenderNarrowExclusion), Weight::Weak);
         assert_eq!(weight(RuleId::YaraMatch), Weight::Medium);
         assert_eq!(weight(RuleId::RecurringDetection), Weight::Strong);

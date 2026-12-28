@@ -239,6 +239,7 @@ fn hostile_values_stay_inside_their_line() {
                 }),
                 from_internet: None,
                 hidden: None,
+                unexamined: None,
             });
             let mut named = clue(RuleId::KnownMalware, Subject::Process(key(1)));
             named.detail = Some(hostile.into());

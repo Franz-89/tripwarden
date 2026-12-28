@@ -1,0 +1,3 @@
+{"tripwarden_events":1}
+{"at":1700000001000,"kind":{"type":"file_facts","facts":{"path":{"text":"C:\\Users\\user\\AppData\\Roaming\\Sync\\sync.exe"},"unexamined":"too_large"}}}
+{"at":1700000001200,"kind":{"type":"autostart","change":"added","entry":{"kind":"run_key","location":"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run","name":"Sync","command":"\"C:\\Users\\user\\AppData\\Roaming\\Sync\\sync.exe\"","target":{"text":"C:\\Users\\user\\AppData\\Roaming\\Sync\\sync.exe"}},"suspects":[]}}

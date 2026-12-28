@@ -45,6 +45,7 @@ fn finding(id: u64, level: Level) -> Finding {
             signature: Some(Signature::Unsigned),
             from_internet: None,
             hidden: None,
+            unexamined: None,
         }],
         actions,
         supersedes: Vec::new(),

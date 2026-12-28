@@ -1,0 +1,6 @@
+{"tripwarden_events":1}
+{"at":1700000000000,"kind":{"type":"file_facts","facts":{"path":{"text":"C:\\Windows\\explorer.exe"},"sha256":"1111111111111111111111111111111111111111111111111111111111111111","signature":"microsoft","from_internet":true,"hidden":false}}}
+{"at":1700000000010,"kind":{"type":"process_started","process":{"pid":100,"started":1700000000010},"image":{"text":"C:\\Windows\\explorer.exe"},"command_line":"explorer.exe"}}
+{"at":1700000001000,"kind":{"type":"process_started","process":{"pid":500,"started":1700000001000},"image":{"text":"C:\\Users\\user\\AppData\\Local\\Editor\\editor.exe"},"command_line":"editor.exe","parent":{"pid":100,"started":1700000000010}}}
+{"at":1700000001200,"kind":{"type":"file_facts","facts":{"path":{"text":"C:\\Users\\user\\AppData\\Local\\Editor\\editor.exe"},"unexamined":"held"}}}
+{"at":1700000002500,"kind":{"type":"file_facts","facts":{"path":{"text":"C:\\Users\\user\\AppData\\Local\\Editor\\editor.exe"},"sha256":"4444444444444444444444444444444444444444444444444444444444444444","signature":{"trusted":{"signer":"Example Editor"}},"from_internet":true,"hidden":false}}}

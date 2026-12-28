@@ -1,0 +1,5 @@
+{"tripwarden_events":1}
+{"at":1700000000000,"kind":{"type":"file_facts","facts":{"path":{"text":"C:\\Windows\\explorer.exe"},"sha256":"1111111111111111111111111111111111111111111111111111111111111111","signature":"microsoft","from_internet":true,"hidden":false}}}
+{"at":1700000000010,"kind":{"type":"process_started","process":{"pid":100,"started":1700000000010},"image":{"text":"C:\\Windows\\explorer.exe"},"command_line":"explorer.exe"}}
+{"at":1700000001000,"kind":{"type":"process_started","process":{"pid":200,"started":1700000001000},"image":{"text":"D:\\Games\\Orbit\\orbit.exe"},"command_line":"orbit.exe","parent":{"pid":100,"started":1700000000010}}}
+{"at":1700000001200,"kind":{"type":"file_facts","facts":{"path":{"text":"D:\\Games\\Orbit\\orbit.exe"},"unexamined":"too_large"}}}

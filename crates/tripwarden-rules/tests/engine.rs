@@ -207,6 +207,7 @@ mod bench {
                 signature,
                 from_internet: None,
                 hidden,
+                unexamined: None,
             },
         }
     }
@@ -273,7 +274,14 @@ mod bench {
 
     /// The level the design document gives to a set of clues.
     pub fn expected_level(finding: &Finding) -> Level {
-        let rules: BTreeSet<RuleId> = finding.clues.iter().map(|c| c.rule).collect();
+        let rules: BTreeSet<RuleId> = finding
+            .clues
+            .iter()
+            .map(|c| match c.rule {
+                UnexaminedProgram => UnsignedUnusualFolder,
+                rule => rule,
+            })
+            .collect();
         let top = finding.clues.iter().map(|c| c.weight).max().unwrap();
         match top {
             Weight::Strong => High,
@@ -1639,6 +1647,7 @@ fn signed(path: &str, signature: Signature, sha256: u8) -> EventKind {
             signature: Some(signature),
             from_internet: None,
             hidden: None,
+            unexamined: None,
         },
     }
 }
@@ -1835,4 +1844,340 @@ fn the_program_that_started_powershell_stays_listed_after_it_ends() {
     bench.send(T0 + 12 * MIN, script(Some(shell), FETCH));
     assert_eq!(bench.live.len(), 2);
     assert!(bench.live.values().all(listed));
+}
+
+// ------------------------------------------------------------------- programs not examined
+
+mod unexamined {
+    use super::*;
+    use tripwarden_core::{Action, IgnoreEntry, IgnoreScope, Unexamined};
+
+    const GAME: &str = r"D:\Games\big\game.exe";
+    const SETUP: &str = r"C:\Users\u\Downloads\setup.exe";
+    const AGENT: &str = r"C:\Users\u\AppData\Local\Agent\agent.exe";
+    const INSTALLED: &str = r"C:\Program Files\Big\big.exe";
+    const TOOL: &str = r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\InstallUtil.exe";
+
+    fn unread(path: &str, why: Unexamined) -> EventKind {
+        EventKind::FileFacts {
+            facts: FileFacts {
+                path: WinPath::new(path),
+                sha256: None,
+                signature: None,
+                from_internet: None,
+                hidden: None,
+                unexamined: Some(why),
+            },
+        }
+    }
+
+    fn read(path: &str, signature: Signature) -> EventKind {
+        EventKind::FileFacts {
+            facts: FileFacts {
+                path: WinPath::new(path),
+                sha256: Some(Sha256([7; 32])),
+                signature: Some(signature),
+                from_internet: Some(true),
+                hidden: Some(false),
+                unexamined: None,
+            },
+        }
+    }
+
+    /// The start of a program and, just after it, what was found about its file.
+    fn run_unread(bench: &mut Bench, at: i64, pid: u32, path: &str, why: Unexamined) -> ProcessKey {
+        let process = bench.start(at, pid, None, path, "");
+        bench.send(at + 1, unread(path, why));
+        process
+    }
+
+    #[test]
+    fn a_program_not_examined_in_a_folder_of_the_user_is_only_worth_knowing() {
+        for why in [
+            Unexamined::TooLarge,
+            Unexamined::Held,
+            Unexamined::Unreadable,
+        ] {
+            for path in [GAME, SETUP, AGENT] {
+                let mut bench = Bench::new();
+                run_unread(&mut bench, T0, 1, path, why);
+                assert_eq!(bench.rules(), vec![vec![UnexaminedProgram]], "{path}");
+                assert_eq!(bench.only().level, Info);
+                assert!(bench.only().actions.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn repeating_it_any_number_of_times_never_raises_the_level() {
+        let mut bench = Bench::new();
+        let parent = run_unread(&mut bench, T0, 1, SETUP, Unexamined::TooLarge);
+        for n in 0..50 {
+            let child = format!(r"C:\Users\u\AppData\Local\Temp\part{n}.exe");
+            bench.send(T0 + 10, unread(&child, Unexamined::TooLarge));
+            bench.start(T0 + 20 + i64::from(n), 100 + n, Some(parent), &child, "");
+        }
+        assert_eq!(bench.only().level, Info);
+        assert!(bench.count(UnexaminedProgram) > 1);
+        assert!(
+            bench
+                .only()
+                .clues
+                .iter()
+                .all(|c| c.rule == UnexaminedProgram)
+        );
+    }
+
+    #[test]
+    fn the_folder_can_be_ignored_since_the_file_has_no_fingerprint() {
+        let mut bench = Bench::with(Config {
+            ignored: vec![IgnoreEntry {
+                rule: UnexaminedProgram,
+                scope: IgnoreScope::Folder(WinPath::new(r"D:\Games")),
+            }],
+            ..Config::default()
+        });
+        run_unread(&mut bench, T0, 1, GAME, Unexamined::TooLarge);
+        assert!(bench.live.is_empty(), "{:#?}", bench.live);
+    }
+
+    #[test]
+    fn a_program_the_user_cannot_replace_or_that_was_only_not_found_raises_nothing() {
+        let mut bench = Bench::new();
+        run_unread(&mut bench, T0, 1, INSTALLED, Unexamined::TooLarge);
+        // Gone before it was read: nothing is known and no reason is given.
+        bench.start(T0 + 10, 2, None, AGENT, "");
+        bench.facts(T0 + 11, AGENT, None);
+        assert!(bench.live.is_empty(), "{:#?}", bench.live);
+    }
+
+    #[test]
+    fn a_running_program_that_starts_by_itself_counts_wherever_it_lies() {
+        let mut bench = Bench::new();
+        bench.autostart(T0, Change::Added, &entry("a", INSTALLED, INSTALLED));
+        let parent = run_unread(&mut bench, T0 + 1, 1, INSTALLED, Unexamined::TooLarge);
+        bench.start(T0 + 3, 2, Some(parent), TOOL, "");
+        assert_eq!(bench.count(AbusedWindowsTool), 1);
+    }
+
+    #[test]
+    fn a_signature_that_was_read_settles_it_whatever_else_failed() {
+        let mut bench = Bench::new();
+        bench.start(T0, 1, None, AGENT, "");
+        bench.send(
+            T0 + 1,
+            EventKind::FileFacts {
+                facts: FileFacts {
+                    path: WinPath::new(AGENT),
+                    sha256: None,
+                    signature: Some(trusted()),
+                    from_internet: None,
+                    hidden: None,
+                    unexamined: Some(Unexamined::Unreadable),
+                },
+            },
+        );
+        assert!(bench.live.is_empty(), "{:#?}", bench.live);
+    }
+
+    #[test]
+    fn with_unsigned_programs_it_is_one_and_the_same_kind_of_clue() {
+        let helper = r"C:\Users\u\AppData\Local\Temp\is-1\helper.exe";
+        let mut bench = Bench::new();
+        let parent = run_unread(&mut bench, T0, 1, SETUP, Unexamined::TooLarge);
+        bench.run(T0 + SEC, 2, Some(parent), helper, Unsigned);
+        assert_eq!(
+            bench.rules(),
+            vec![vec![UnsignedUnusualFolder, UnexaminedProgram]]
+        );
+        assert_eq!(bench.only().level, Info);
+        assert!(bench.only().actions.is_empty());
+
+        // And with a third kind it adds up as two unsigned programs would.
+        bench.exclusion(
+            T0 + 2 * SEC,
+            Change::Added,
+            ExclusionKind::Path,
+            r"C:\Users\u\Downloads\x",
+            vec![parent],
+        );
+        assert_eq!(bench.only().level, Review);
+    }
+
+    #[test]
+    fn with_a_clue_of_another_kind_it_adds_up() {
+        let mut bench = Bench::new();
+        let dropper = run_unread(&mut bench, T0, 1, SETUP, Unexamined::TooLarge);
+        bench.exclusion(
+            T0 + SEC,
+            Change::Added,
+            ExclusionKind::Path,
+            r"C:\Users\u\Downloads\x",
+            vec![dropper],
+        );
+        assert_eq!(
+            bench.rules(),
+            vec![vec![DefenderNarrowExclusion, UnexaminedProgram]]
+        );
+        assert_eq!(bench.only().level, Review);
+    }
+
+    #[test]
+    fn an_autostart_entry_that_runs_it_is_enough_wherever_it_lies() {
+        for path in [AGENT, INSTALLED] {
+            let mut bench = Bench::new();
+            bench.send(T0, unread(path, Unexamined::TooLarge));
+            bench.autostart(T0 + 1, Change::Added, &entry("a", path, path));
+            assert_eq!(bench.rules(), vec![vec![UnexaminedProgram]], "{path}");
+            assert_eq!(bench.only().level, Info);
+        }
+        // The facts may come after the entry.
+        let mut bench = Bench::new();
+        bench.autostart(T0, Change::Added, &entry("a", AGENT, AGENT));
+        bench.send(T0 + 1, unread(AGENT, Unexamined::Held));
+        assert_eq!(bench.rules(), vec![vec![UnexaminedProgram]]);
+    }
+
+    #[test]
+    fn an_entry_and_its_program_join_and_can_be_removed_but_the_file_is_never_moved() {
+        let mut bench = Bench::new();
+        let item = entry("a", AGENT, AGENT);
+        bench.send(T0, unread(AGENT, Unexamined::TooLarge));
+        bench.autostart(T0 + 1, Change::Added, &item);
+        let process = bench.start(T0 + HOUR, 1, None, AGENT, "");
+        bench.exclusion(
+            T0 + HOUR + 1,
+            Change::Added,
+            ExclusionKind::Path,
+            r"C:\Users\u\x",
+            vec![process],
+        );
+        let finding = bench.only();
+        assert_eq!(finding.level, Review);
+        assert_eq!(finding.actions, vec![Action::RemoveAutostart(item)]);
+    }
+
+    #[test]
+    fn it_counts_as_unsigned_for_the_tool_it_starts() {
+        let mut bench = Bench::new();
+        let parent = run_unread(&mut bench, T0, 1, AGENT, Unexamined::TooLarge);
+        bench.facts(T0 + 2, TOOL, Some(Microsoft));
+        let child = bench.start(T0 + 3, 2, Some(parent), TOOL, "");
+        assert_eq!(
+            bench.rules(),
+            vec![vec![AbusedWindowsTool, UnexaminedProgram]]
+        );
+        let finding = bench.only();
+        assert_eq!(finding.level, High);
+        // As for a program of which nothing is known: the tool is closed, the file stays.
+        assert_eq!(finding.actions, vec![Action::TerminateProcess(child)]);
+
+        // The same when the facts of the parent come after the start of the tool.
+        let mut bench = Bench::new();
+        let parent = bench.start(T0, 1, None, AGENT, "");
+        bench.start(T0 + 1, 2, Some(parent), TOOL, "");
+        bench.send(T0 + 2, unread(AGENT, Unexamined::Held));
+        assert_eq!(
+            bench.rules(),
+            vec![vec![AbusedWindowsTool, UnexaminedProgram]]
+        );
+
+        // A large program that the user cannot replace does not.
+        let mut bench = Bench::new();
+        let parent = run_unread(&mut bench, T0, 1, INSTALLED, Unexamined::TooLarge);
+        bench.start(T0 + 3, 2, Some(parent), TOOL, "");
+        assert!(bench.live.is_empty(), "{:#?}", bench.live);
+    }
+
+    #[test]
+    fn held_for_a_moment_then_read_as_signed_leaves_nothing_to_worry_about() {
+        for signature in [Microsoft, trusted()] {
+            let mut bench = Bench::new();
+            let parent = run_unread(&mut bench, T0, 1, AGENT, Unexamined::Held);
+            bench.start(T0 + 3, 2, Some(parent), TOOL, "");
+            assert_eq!(bench.only().level, High);
+            bench.send(T0 + SEC, read(AGENT, signature));
+            let finding = bench.only();
+            assert_eq!(finding.level, Info, "{finding:#?}");
+            assert!(finding.actions.is_empty());
+            let program = finding.programs.iter().find(|p| p.process == parent);
+            assert_eq!(program.unwrap().facts.as_ref().unwrap().unexamined, None);
+        }
+    }
+
+    #[test]
+    fn what_stays_true_once_read_is_all_that_is_said() {
+        let mut bench = Bench::new();
+        let dropper = run_unread(&mut bench, T0, 1, SETUP, Unexamined::Held);
+        bench.exclusion(
+            T0 + SEC,
+            Change::Added,
+            ExclusionKind::Path,
+            r"C:\Users\u\Downloads\x",
+            vec![dropper],
+        );
+        bench.send(T0 + 2 * SEC, read(SETUP, trusted()));
+        assert_eq!(bench.rules(), vec![vec![DefenderNarrowExclusion]]);
+        assert_eq!(bench.only().level, Info);
+    }
+
+    #[test]
+    fn read_as_unsigned_it_is_reported_as_unsigned_however_late() {
+        for late in [SEC, HOUR] {
+            let mut bench = Bench::new();
+            run_unread(&mut bench, T0, 1, SETUP, Unexamined::Held);
+            bench.send(T0 + late, read(SETUP, Unsigned));
+            assert_eq!(bench.rules(), vec![vec![UnsignedUnusualFolder]], "{late}");
+        }
+    }
+
+    #[test]
+    fn a_signed_file_put_in_its_place_later_does_not_clear_it() {
+        // Too large to read: a signed file that can be read is another file.
+        for (why, late) in [(Unexamined::TooLarge, SEC), (Unexamined::Held, HOUR)] {
+            let mut bench = Bench::new();
+            run_unread(&mut bench, T0, 1, AGENT, why);
+            bench.send(T0 + late, read(AGENT, trusted()));
+            bench.exclusion(
+                T0 + late + 1,
+                Change::Added,
+                ExclusionKind::Path,
+                r"C:\Users\u\x",
+                vec![key(1, T0)],
+            );
+            assert_eq!(bench.count(UnexaminedProgram), 1, "{why:?}");
+        }
+    }
+
+    #[test]
+    fn what_was_read_at_an_earlier_start_does_not_vouch_for_a_file_that_cannot_be_read_now() {
+        let mut bench = Bench::new();
+        bench.send(T0, read(AGENT, trusted()));
+        let parent = bench.start(T0 + HOUR, 1, None, AGENT, "");
+        bench.send(T0 + HOUR + 1, unread(AGENT, Unexamined::TooLarge));
+        bench.start(T0 + HOUR + 2, 2, Some(parent), TOOL, "");
+        assert_eq!(
+            bench.rules(),
+            vec![vec![AbusedWindowsTool, UnexaminedProgram]]
+        );
+    }
+
+    #[test]
+    fn an_entry_whose_program_is_read_as_signed_is_cleared_until_it_grows_again() {
+        let mut bench = Bench::new();
+        bench.send(T0, unread(AGENT, Unexamined::TooLarge));
+        let item = entry("a", AGENT, AGENT);
+        bench.autostart(T0 + 1, Change::Added, &item);
+        bench.exclusion(
+            T0 + 2,
+            Change::Added,
+            ExclusionKind::Path,
+            r"C:\Users\u\x",
+            vec![],
+        );
+        bench.send(T0 + SEC, read(AGENT, trusted()));
+        assert!(bench.live.values().all(|f| f.level == Info));
+        bench.send(T0 + 2 * SEC, unread(AGENT, Unexamined::TooLarge));
+        assert_eq!(bench.count(UnexaminedProgram), 1);
+    }
 }

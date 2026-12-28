@@ -13,7 +13,7 @@ pub use event::{
 };
 pub use file::{
     AnalysisOutcome, FileAnalysis, FileFacts, HashLookup, KnownMalware, MalwareSource, Sha256,
-    Signature, YaraMatch,
+    Signature, Unexamined, YaraMatch,
 };
 pub use finding::{Clue, Engine, Finding, Level, Program, RuleId, Subject, Weight};
 pub use log::{FORMAT_VERSION, LogError, MAX_LINE_BYTES, read_events, write_event, write_header};
