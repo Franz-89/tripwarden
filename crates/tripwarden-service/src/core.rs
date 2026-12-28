@@ -371,6 +371,13 @@ impl Core {
         if !self.analyses.has_room() {
             return;
         }
+        if self.analyses.take_lost_shared() {
+            for state in [State::Open, State::SetAside] {
+                for id in self.findings.in_state(state) {
+                    self.analyses.read_again(id);
+                }
+            }
+        }
         let mut waiting = Vec::new();
         let mut closed = Vec::new();
         for (id, order) in self.analyses.left_out() {
