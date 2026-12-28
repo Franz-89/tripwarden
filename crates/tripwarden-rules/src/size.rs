@@ -1,0 +1,170 @@
+//! How long a finding is once written as JSON, counted without writing it. Never less than the
+//! truth: names and punctuation are counted generously.
+
+use tripwarden_core::{
+    Action, AutostartEntry, Clue, FileFacts, Finding, Program, Signature, Subject, WinPath,
+};
+
+/// More than any item takes besides its text.
+const ITEM: usize = 300;
+/// An id with its comma.
+const ID: usize = 21;
+
+pub(crate) fn finding(finding: &Finding) -> usize {
+    let Finding {
+        id: _,
+        level: _,
+        clues,
+        programs,
+        files,
+        actions,
+        supersedes,
+    } = finding;
+    ITEM + clues.iter().map(clue).sum::<usize>()
+        + programs.iter().map(program).sum::<usize>()
+        + files.iter().map(file).sum::<usize>()
+        + actions.iter().map(action).sum::<usize>()
+        + supersedes.len() * ID
+}
+
+pub(crate) fn clue(clue: &Clue) -> usize {
+    let subject = match &clue.subject {
+        Subject::Process(_) | Subject::Defender => 0,
+        Subject::File(path) => text(&path.text),
+        Subject::Exclusion { value, .. } => text(value),
+        Subject::Autostart(entry) => autostart(entry),
+    };
+    ITEM + subject + clue.detail.as_deref().map_or(0, text)
+}
+
+pub(crate) fn program(program: &Program) -> usize {
+    ITEM + path(program.image.as_ref())
+        + program.command_line.as_deref().map_or(0, text)
+        + program.facts.as_ref().map_or(0, file)
+}
+
+pub(crate) fn file(facts: &FileFacts) -> usize {
+    let signer = match &facts.signature {
+        Some(Signature::Trusted { signer }) => text(signer),
+        _ => 0,
+    };
+    ITEM + text(&facts.path.text) + signer
+}
+
+pub(crate) fn action(action: &Action) -> usize {
+    ITEM + match action {
+        Action::TerminateProcess(_) | Action::EnableDefender => 0,
+        Action::Quarantine { path, .. } => text(&path.text),
+        Action::RemoveAutostart(entry) => autostart(entry),
+        Action::RemoveExclusion { value, .. } => text(value),
+    }
+}
+
+fn autostart(entry: &AutostartEntry) -> usize {
+    text(&entry.location) + text(&entry.name) + text(&entry.command) + path(entry.target.as_ref())
+}
+
+fn path(path: Option<&WinPath>) -> usize {
+    path.map_or(0, |path| text(&path.text))
+}
+
+fn text(text: &str) -> usize {
+    let written = |byte| match byte {
+        b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0c => 2,
+        0..0x20 => 6,
+        _ => 1,
+    };
+    text.bytes().map(written).sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use tripwarden_core::{
+        AutostartKind, Change, ExclusionKind, Level, ProcessKey, RuleId, Sha256, Timestamp, Weight,
+    };
+
+    use super::*;
+
+    #[test]
+    fn the_count_is_never_below_the_truth_nor_far_above_it() {
+        let every_byte: String = (0..=0x7f).map(char::from).collect();
+        for sample in ["", "plain", "\u{1}", "è€😀\u{2028}\u{7f}", &every_byte] {
+            for times in [1, 1_000] {
+                let long = sample.repeat(times);
+                let path = WinPath {
+                    text: long.clone(),
+                    lossy: true,
+                };
+                let process = ProcessKey {
+                    pid: u32::MAX,
+                    started: Timestamp(i64::MIN),
+                };
+                let entry = AutostartEntry {
+                    kind: AutostartKind::WmiSubscription,
+                    location: long.clone(),
+                    name: long.clone(),
+                    command: long.clone(),
+                    target: Some(path.clone()),
+                };
+                let facts = FileFacts {
+                    path: path.clone(),
+                    sha256: Some(Sha256([255; 32])),
+                    signature: Some(Signature::Trusted {
+                        signer: long.clone(),
+                    }),
+                    from_internet: Some(false),
+                    hidden: Some(false),
+                };
+                let kind = ExclusionKind::Extension;
+                let subjects = [
+                    Subject::Process(process),
+                    Subject::File(path.clone()),
+                    Subject::Exclusion {
+                        kind,
+                        value: long.clone(),
+                    },
+                    Subject::Autostart(entry.clone()),
+                    Subject::Defender,
+                ];
+                let clues = subjects.map(|subject| Clue {
+                    rule: RuleId::DocumentSpawnsInterpreter,
+                    weight: Weight::Medium,
+                    at: Timestamp(i64::MIN),
+                    subject,
+                    detail: Some(long.clone()),
+                    change: Some(Change::Present),
+                });
+                let program = Program {
+                    process,
+                    parent: Some(process),
+                    image: Some(path.clone()),
+                    command_line: Some(long.clone()),
+                    facts: Some(facts.clone()),
+                    suspected: false,
+                };
+                let finding = Finding {
+                    id: u64::MAX,
+                    level: Level::Review,
+                    clues: clues.to_vec(),
+                    programs: vec![program],
+                    files: vec![facts],
+                    actions: vec![
+                        Action::TerminateProcess(process),
+                        Action::Quarantine {
+                            path,
+                            sha256: Sha256([255; 32]),
+                        },
+                        Action::RemoveAutostart(entry),
+                        Action::RemoveExclusion { kind, value: long },
+                        Action::EnableDefender,
+                    ],
+                    supersedes: vec![u64::MAX; 1_000],
+                };
+                let truth = serde_json::to_vec(&finding).unwrap().len();
+                let counted = super::finding(&finding);
+                assert!(counted >= truth, "{counted} for {truth}");
+                assert!(counted <= truth + 20 * ITEM, "{counted} for {truth}");
+            }
+        }
+    }
+}

@@ -1,14 +1,14 @@
 //! A store with no room left, and findings that cannot be saved.
 
 use tripwarden_core::{
-    Action, Clue, FileFacts, Finding, Level, ProcessKey, RuleId, Sha256, Signature, Subject,
-    Weight, WinPath,
+    Action, AutostartEntry, AutostartKind, Change, Clue, EventKind, FileFacts, Finding, Level,
+    ProcessKey, RuleId, Sha256, Signature, Subject, Weight, WinPath,
 };
 use tripwarden_protocol::{Part, Request, Response};
 use tripwarden_store::{MAX_FINDINGS, State};
 
 use crate::archive::MAX_UNSAVED;
-use crate::tests::{at, ids_in, news, notified, open, stored};
+use crate::tests::{at, ids_in, news, notified, open, see, stored, unsigned};
 use crate::{Core, Output};
 
 /// A finding about a process of its own, with an action.
@@ -251,4 +251,40 @@ fn the_user_can_still_decide_about_a_finding_set_aside() {
     let (response, _) = core.handle(&request, caller, system, at(3));
     assert_eq!(response, Response::Done);
     assert_eq!(core.findings.state(1), Some(State::Resolved));
+}
+
+#[test]
+fn a_finding_with_very_long_text_is_saved_and_can_be_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    let path = WinPath::new(r"C:\Users\user\AppData\Local\Temp\a.exe");
+    let [_, facts] = unsigned(1, "a.exe", 1);
+    see(&mut core, at(1), facts);
+    for number in 0..40 {
+        // Written in JSON, each of these characters is six times as long.
+        let command = format!("{} {}", path.text, "\u{1}".repeat(32_000));
+        let entry = AutostartEntry {
+            kind: AutostartKind::RunKey,
+            location: r"HKU\S-1-5-21-1\Run".into(),
+            name: format!("Demo{number}"),
+            command,
+            target: Some(path.clone()),
+        };
+        let kind = EventKind::Autostart {
+            change: Change::Added,
+            entry,
+            suspects: Vec::new(),
+        };
+        see(&mut core, at(1), kind);
+        assert!(!core.archive.is_unsaved(1), "{number}");
+    }
+    assert_eq!(shown(&mut core, 1), tripwarden_protocol::State::Open);
+    let request = Request::Finding { id: 1 };
+    let caller = tripwarden_protocol::Caller::User;
+    let system = &mut crate::action_tests::Pc::default();
+    let (response, _) = core.handle(&request, caller, system, at(2));
+    let message = tripwarden_protocol::ServerMessage::Reply { id: 1, response };
+    let limit = tripwarden_protocol::MAX_RESPONSE_BYTES;
+    tripwarden_protocol::write_frame(&mut Vec::new(), &message, limit).unwrap();
+    assert!(core.close(at(3)));
 }

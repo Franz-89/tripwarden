@@ -6,6 +6,7 @@
 mod actions;
 mod definitions;
 mod engine;
+mod size;
 mod tables;
 
 pub use definitions::SystemFolders;
