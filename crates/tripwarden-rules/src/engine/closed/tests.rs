@@ -507,7 +507,7 @@ fn a_clue_is_about_the_file_behind_the_link_it_names() {
                 path: WinPath::new(real),
                 sha256: Sha256([1; 32]),
             },
-            &finding,
+            &links(&finding),
         )
     };
     assert!(engine.is_about(clue, &quarantine(FIRST)));

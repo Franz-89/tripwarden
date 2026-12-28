@@ -2,7 +2,7 @@
 //! follows it takes its place only when nothing of that is lost, because whoever keeps the
 //! findings closes the one whose place is taken, and its actions with it.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use tripwarden_core::{Action, Change, Finding, ProcessKey, Sha256, Subject, WinPath};
 
@@ -12,6 +12,17 @@ use super::{AutostartKey, Entry, RulesEngine, Setting, command_digest, named_fil
 /// superseded: it stays with all that it offers.
 const MAX_OFFERS: usize = 100;
 const MAX_PATH: usize = 1_000;
+
+/// For the files of a finding that are behind a link, the path of the events by the real one.
+/// Made once: a finding can have a thousand files, and an action for each.
+type Links<'a> = HashMap<&'a WinPath, &'a WinPath>;
+
+fn links(finding: &Finding) -> Links<'_> {
+    let facts = finding.facts();
+    facts
+        .filter_map(|facts| Some((facts.real_path.as_ref()?, &facts.path)))
+        .collect()
+}
 
 /// An action, without the texts that it compares.
 enum Offer {
@@ -28,18 +39,17 @@ enum Offer {
 }
 
 impl Offer {
-    fn of(action: &Action, finding: &Finding) -> Self {
+    fn of(action: &Action, links: &Links) -> Self {
         match action {
             Action::TerminateProcess(key) => Self::Terminate(*key),
             Action::Quarantine { path, sha256 } => {
-                let mut facts = finding.facts();
-                let behind = facts.find(|facts| facts.real_path.as_ref() == Some(path));
+                let seen = links.get(path);
                 Self::Quarantine {
                     path: path.clone(),
                     content: *sha256,
-                    seen: behind
-                        .map(|facts| facts.path.clone())
-                        .filter(|seen| seen.text.len() <= MAX_PATH),
+                    seen: seen
+                        .filter(|seen| seen.text.len() <= MAX_PATH)
+                        .map(|&seen| seen.clone()),
                 }
             }
             Action::RemoveAutostart(entry) => {
@@ -113,9 +123,8 @@ impl RulesEngine {
         }
         let finding = self.finding(id);
         let actions = finding.as_ref().map_or(&[][..], |finding| &finding.actions);
-        let offers = finding
-            .iter()
-            .flat_map(|finding| actions.iter().map(|action| Offer::of(action, finding)));
+        let links = finding.as_ref().map_or_else(Links::new, links);
+        let offers = actions.iter().map(|action| Offer::of(action, &links));
         let long = |action: &Action| matches!(action, Action::Quarantine { path, .. } if path.text.len() > MAX_PATH);
         let too_much = actions.len() > MAX_OFFERS || actions.iter().any(long);
         let mut closed = Closed {
@@ -154,7 +163,10 @@ impl RulesEngine {
             return Vec::new();
         };
         let actions = finding.actions.iter();
-        let offered: Vec<Offer> = actions.map(|action| Offer::of(action, finding)).collect();
+        // Compared by where the files are.
+        let offered: Vec<Offer> = actions
+            .map(|action| Offer::of(action, &Links::new()))
+            .collect();
         let settled = |offer: &Offer| {
             offered.iter().any(|offered| offered.does(offer))
                 || !self.is_possible(offer)
