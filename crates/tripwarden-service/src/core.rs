@@ -84,6 +84,21 @@ pub struct Reading {
     pub(crate) number: u64,
     /// Somebody asked for this file: what has nothing in it then stays out of the rules.
     pub(crate) requested: bool,
+    /// The file was looked up in a list of known malware.
+    pub(crate) hash_lists: bool,
+}
+
+impl Reading {
+    /// Says that a list of known malware was there and this file was looked up in it. Without
+    /// this the answer does not claim that the lists were consulted: no list may have arrived
+    /// yet, or the file may not have been read for its digest.
+    #[must_use]
+    pub fn with_hash_lists(self) -> Self {
+        Self {
+            hash_lists: true,
+            ..self
+        }
+    }
 }
 
 /// Something to be done outside the core.
@@ -374,9 +389,13 @@ impl Core {
     ) -> Vec<Output> {
         let mut out = Vec::new();
         match self.scans.take(reading, &analysis.path) {
-            Some(requests) => self.take_requested(requests, analysis, now, &mut out),
+            Some(requests) => {
+                self.take_requested(requests, analysis, reading.hash_lists, now, &mut out);
+            }
             // Late, or read once more: nobody waits, but what is found is still true.
-            None if reading.requested => self.take_requested(Vec::new(), analysis, now, &mut out),
+            None if reading.requested => {
+                self.take_requested(Vec::new(), analysis, reading.hash_lists, now, &mut out);
+            }
             None => self.take_analysis(now, analysis, now, &mut out),
         }
         self.ask_for_analysis(now, &mut out);
@@ -488,7 +507,11 @@ impl Core {
             path
         };
         if let Some(path) = path {
-            let reading = Reading { number, requested };
+            let reading = Reading {
+                number,
+                requested,
+                hash_lists: false,
+            };
             out.push(Output::Analyze { path, reading });
         }
     }

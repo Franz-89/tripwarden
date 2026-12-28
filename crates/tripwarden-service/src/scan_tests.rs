@@ -670,3 +670,72 @@ fn nothing_found_in_a_requested_file_never_reaches_the_rules() {
         assert_eq!(core.analyses.remembered(), 0, "{why}");
     }
 }
+
+#[test]
+fn the_answer_claims_only_the_sources_consulted_for_that_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    let path = r"C:\S\a";
+    let not_compared = FileAnalysis {
+        outcome: AnalysisOutcome::NotAnalyzed {
+            reason: "The file was not compared with YARA rules.".into(),
+        },
+        ..read(path)
+    };
+    let listed = FileAnalysis {
+        known: Some(KnownMalware {
+            name: None,
+            source: MalwareSource::HashList,
+        }),
+        ..not_compared.clone()
+    };
+    // What the host says, what it found, and the two sources of the answer.
+    let cases = [
+        (false, read(path), (false, true)),
+        (true, read(path), (true, true)),
+        (false, not_compared.clone(), (false, false)),
+        (true, not_compared, (true, false)),
+        (false, listed, (true, false)),
+    ];
+    for (with_lists, analysis, expected) in cases {
+        let (_, outputs) = later(&mut core, 1, path);
+        let mut reading = readings(&outputs)[0];
+        if with_lists {
+            reading = reading.with_hash_lists();
+        }
+        let outputs = core.analyzed(analysis.clone(), reading, at(2));
+        let report = reports(&outputs)[0].1;
+        let sources = (report.hash_lists, report.yara_rules);
+        assert_eq!(sources, expected, "{with_lists} {analysis:?}");
+    }
+    later(&mut core, 1, path);
+    let outputs = core.part_failed(Part::Analyzer, true);
+    let report = reports(&outputs)[0].1;
+    assert_eq!((report.hash_lists, report.yara_rules), (false, false));
+}
+
+#[test]
+fn what_the_list_said_of_a_file_that_then_changed_is_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    let path = r"C:\S\a";
+    let (_, outputs) = later(&mut core, 1, path);
+    let changed = FileAnalysis {
+        outcome: AnalysisOutcome::NotAnalyzed {
+            reason: "The file changed while it was analyzed.".into(),
+        },
+        known: Some(KnownMalware {
+            name: None,
+            source: MalwareSource::HashList,
+        }),
+        // Of the content that was hashed.
+        ..read(path)
+    };
+    let reading = readings(&outputs)[0].with_hash_lists();
+    let outputs = core.analyzed(changed.clone(), reading, at(2));
+    let report = reports(&outputs)[0].1;
+    assert_eq!(report.sha256, changed.sha256);
+    assert_eq!(report.known, changed.known);
+    assert!(report.not_examined.is_some());
+    assert!(report.finding.is_some());
+}

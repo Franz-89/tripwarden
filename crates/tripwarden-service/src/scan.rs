@@ -4,9 +4,10 @@ use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
 
 use tripwarden_core::{
-    AnalysisOutcome, FileAnalysis, Finding, RuleId, Signature, Subject, Timestamp, WinPath,
+    AnalysisOutcome, FileAnalysis, Finding, MalwareSource, RuleId, Signature, Subject, Timestamp,
+    WinPath,
 };
-use tripwarden_protocol::{ErrorCode, NotExamined, Part, Response, ScanReport};
+use tripwarden_protocol::{ErrorCode, NotExamined, Response, ScanReport};
 
 use crate::analysis::is_on_a_disk;
 use crate::clock::Timer;
@@ -196,7 +197,7 @@ impl Core {
             return Err(ErrorCode::Busy);
         }
         if self.analyses.stopped {
-            let report = self.not_examined(NotExamined::AnalyzerStopped);
+            let report = unread(NotExamined::AnalyzerStopped);
             return Ok(Reply::Now(scanned(report)));
         }
         if self.scans.asked.len() >= MAX_ASKED {
@@ -215,10 +216,12 @@ impl Core {
 
     /// Takes the result of a reading made for these requests. Only what has something in it goes
     /// to the rules: a walk through a folder must not fill what they remember of files.
+    /// `hash_lists` when this reading looked the file up in a list.
     pub(crate) fn take_requested(
         &mut self,
         requests: Vec<u64>,
         analysis: FileAnalysis,
+        hash_lists: bool,
         now: Timestamp,
         out: &mut Vec<Output>,
     ) {
@@ -242,13 +245,21 @@ impl Core {
             .flatten()
             .map(|id| self.findings.current(id))
             .filter(|&id| self.findings.has(id));
+        let listed = analysis
+            .known
+            .as_ref()
+            .is_some_and(|known| known.source == MalwareSource::HashList);
+        // Only a comparison that was made to the end has the rules in it.
+        let compared = matches!(analysis.outcome, AnalysisOutcome::Completed { .. });
         let report = ScanReport {
             sha256: analysis.sha256,
             signature: finding.and_then(|id| self.signature(id, &analysis)),
             known: analysis.known,
             yara,
             finding,
-            ..self.report(not_examined)
+            not_examined,
+            hash_lists: hash_lists || listed,
+            yara_rules: compared,
         };
         answer(requests, &report, out);
     }
@@ -271,32 +282,26 @@ impl Core {
 
     /// Answers these requests without a result.
     pub(crate) fn give_up(&self, requests: Vec<u64>, why: NotExamined, out: &mut Vec<Output>) {
-        answer(requests, &self.not_examined(why), out);
+        answer(requests, &unread(why), out);
     }
 
     pub(crate) fn give_up_all(&mut self, why: NotExamined, out: &mut Vec<Output>) {
         let requests = self.scans.take_all();
         self.give_up(requests, why, out);
     }
+}
 
-    fn not_examined(&self, why: NotExamined) -> ScanReport {
-        self.report(Some(why))
-    }
-
-    /// A report that says which sources were on, and nothing about the file.
-    fn report(&self, not_examined: Option<NotExamined>) -> ScanReport {
-        let status = self.status();
-        let works = |part: Part| !status.failed_parts.contains(&part);
-        ScanReport {
-            sha256: None,
-            signature: None,
-            known: None,
-            yara: Vec::new(),
-            not_examined,
-            hash_lists: status.settings.hash_lists && works(Part::HashLists),
-            yara_rules: status.settings.yara_rules && works(Part::YaraRules),
-            finding: None,
-        }
+/// A report about a file that was not read: no source was consulted for it.
+fn unread(why: NotExamined) -> ScanReport {
+    ScanReport {
+        sha256: None,
+        signature: None,
+        known: None,
+        yara: Vec::new(),
+        not_examined: Some(why),
+        hash_lists: false,
+        yara_rules: false,
+        finding: None,
     }
 }
 
@@ -322,6 +327,7 @@ impl Core {
         let reading = asked.map_or_else(Reading::default, |&(_, number, _)| Reading {
             number,
             requested: true,
+            hash_lists: false,
         });
         self.analyzed(analysis, reading, now)
     }
