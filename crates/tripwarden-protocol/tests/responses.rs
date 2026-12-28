@@ -159,7 +159,7 @@ fn every_message_of_the_service_is_read_back() {
         reply(Response::Ran(run)),
         reply(Response::Undone(vec![UndoResult {
             step: 0,
-            failed: Some(Failure::Changed),
+            failed: Some(Failure::Redirected),
         }])),
         reply(Response::Done),
         reply(Response::SetAside(9)),

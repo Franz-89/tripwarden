@@ -675,6 +675,7 @@ pub(crate) fn why(failure: protocol::Failure) -> Why {
         Failure::AlreadyGone => ("already_gone", None),
         Failure::Changed => ("changed", None),
         Failure::Refused => ("refused", None),
+        Failure::Redirected => ("redirected", None),
         Failure::Managed => ("managed", None),
         Failure::NotAllowed => ("not_allowed", None),
         Failure::Other(code) => ("windows_error", Some(code)),

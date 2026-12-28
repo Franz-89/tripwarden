@@ -2,7 +2,7 @@ mod common;
 
 use common::*;
 use serde_json::{Value, json};
-use tripwarden_cli::{Exit, LinkError};
+use tripwarden_cli::{Exit, LinkError, failure_words};
 use tripwarden_core::{
     Action, Clue, Level, ProxyKind, ProxySetting, RuleId, Subject, Timestamp, UserScope, Weight,
 };
@@ -439,6 +439,28 @@ fn the_other_changes_send_what_was_asked_and_say_it_is_done() {
         json!({"item": 2, "restored": false, "failure": {"reason": "changed"}})
     );
     assert_eq!(exit, Exit::Failed);
+}
+
+#[test]
+fn every_reason_for_a_failure_has_a_word_and_a_sentence() {
+    let mut seen = std::collections::HashSet::new();
+    for (failure, word) in [
+        (Why::AlreadyGone, "already_gone"),
+        (Why::Changed, "changed"),
+        (Why::Refused, "refused"),
+        (Why::Redirected, "redirected"),
+        (Why::Managed, "managed"),
+        (Why::NotAllowed, "not_allowed"),
+        (Why::Other(5), "windows_error"),
+    ] {
+        let failed = Response::Undone(vec![UndoResult {
+            step: 0,
+            failed: Some(failure),
+        }]);
+        let (out, _) = ran("restore 2 --yes --json", &Fake::answering([failed]));
+        assert_eq!(document(&out)["data"]["failure"]["reason"], word);
+        assert!(seen.insert(failure_words(failure)), "{word}");
+    }
 }
 
 #[test]

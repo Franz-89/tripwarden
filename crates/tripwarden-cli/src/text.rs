@@ -1,6 +1,6 @@
 //! The words for a person, one copy for this library and for `tripwarden`.
 
-use tripwarden_protocol::{ErrorCode, FindingSummary};
+use tripwarden_protocol::{ErrorCode, Failure, FindingSummary};
 
 /// The most characters shown of a name or a path, and of a command line.
 pub const NAME_CHARS: usize = 400;
@@ -59,6 +59,21 @@ fn invisible(c: char) -> bool {
     matches!(c,
         '\u{34f}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
         | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{ffa0}' | '\u{e0100}'..='\u{e01ef}')
+}
+
+/// Why an action, or its undoing, did not happen, in words that follow "failed, ".
+pub fn failure_words(failure: Failure) -> String {
+    match failure {
+        Failure::AlreadyGone => "it was already gone".to_owned(),
+        Failure::Changed => "what it was about has changed since it was seen".to_owned(),
+        Failure::Refused => "refused as not safe to do".to_owned(),
+        Failure::Redirected => "a folder in its path is a link, which is not followed: once the \
+                                file is read again, the finding names the place where it is"
+            .to_owned(),
+        Failure::Managed => "it is managed by the organisation of this PC".to_owned(),
+        Failure::NotAllowed => "Windows did not allow it".to_owned(),
+        Failure::Other(code) => format!("Windows error {code}"),
+    }
 }
 
 /// `text`, which comes from the PC and may try to fake lines or repaint the terminal, on one

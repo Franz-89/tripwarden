@@ -545,6 +545,24 @@ fn a_finding_stays_open_until_every_action_is_done() {
 }
 
 #[test]
+fn a_file_behind_a_link_that_was_not_followed_is_said_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut core, mut pc) = infected(dir.path());
+    pc.failing.insert("quarantine", Failure::Redirected);
+    let failed = Some(Outcome::Failed(tripwarden_protocol::Failure::Redirected));
+    let run = ran(run_all(&mut core, &mut pc, at(10)).0);
+    let steps = run.steps.iter().zip(outcomes(&run));
+    let moves = steps.filter(|(step, _)| matches!(step.action, Action::Quarantine { .. }));
+    let moves: Vec<_> = moves.map(|(_, outcome)| outcome).collect();
+    assert_eq!(moves, [failed]);
+    assert_eq!(state(&mut core, 1), State::Open);
+    // Also in the history, read again from the disk.
+    assert!(core.close(at(11)));
+    let mut core = open(dir.path(), at(12));
+    assert!(outcomes(&history(&mut core)[0]).contains(&failed));
+}
+
+#[test]
 fn what_was_done_before_a_new_clue_does_not_count() {
     let dir = tempfile::tempdir().unwrap();
     let (mut core, mut pc) = infected(dir.path());

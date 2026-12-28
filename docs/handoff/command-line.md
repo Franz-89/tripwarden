@@ -25,6 +25,7 @@ Per chi lavora su `crates/tripwarden` e `crates/tripwarden-cli`. La libreria è 
 Pronto nei crate del Mac; `crates/tripwarden` e `crates/tripwarden-win` compilano ma non lo usano ancora.
 
 - `FileFacts::real_path`: in `tripwarden-win/src/file_facts.rs` (`to_file_facts`), il percorso finale dell'handle da cui si leggono impronta e firma, senza `\\?\` davanti alla lettera del disco, solo se è diverso da quello dell'evento (maiuscole a parte). Un volume senza lettera resta `\\?\Volume{...}`: la quarantena non viene proposta. Finché il campo è vuoto tutto resta come prima.
+- `Failure::Redirected`: in `tripwarden-win/src/actions/quarantine.rs`, `prepare`, dove `open_unredirected` dice `Unsupported` (oggi `Refused`); lo stesso dove la mossa trova un link tra le cartelle. Le parole sono in `tripwarden_cli::failure_words`: la copia in `commands.rs` si può togliere.
 
 ## Da provare su Windows
 
