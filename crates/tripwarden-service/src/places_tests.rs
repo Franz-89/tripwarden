@@ -3,12 +3,14 @@
 use std::path::Path;
 
 use tripwarden_core::{
-    AutostartEntry, AutostartKind, Browser, BrowserExtension, BrowserShortcut, Change, EventKind,
-    ExtensionSource, HostsEntry, ProxyKind, ProxySetting, Unexamined, UserScope, WinPath,
+    AutostartEntry, AutostartKind, Browser, BrowserExtension, BrowserShortcut, Change, Event,
+    EventKind, ExtensionSource, HostsEntry, ProxyKind, ProxySetting, Timestamp, Unexamined,
+    UserScope, WinPath,
 };
-use tripwarden_store::Store;
+use tripwarden_store::{State, Store};
 
-use crate::tests::{at, open, see};
+use crate::inventory::Inventory;
+use crate::tests::{at, notified, open, see, unsigned};
 use crate::{Core, Place};
 
 fn user(number: u32) -> UserScope {
@@ -67,13 +69,9 @@ fn hosts(change: Change, host: &str) -> EventKind {
     }
 }
 
-/// How the core takes something found at start: with which change its findings tell it.
-fn told(core: &mut Core, kind: EventKind) -> Option<Change> {
-    core.inventory.observe(&tripwarden_core::Event {
-        at: at(0),
-        kind: kind.clone(),
-    })?;
-    Some(Change::Added)
+/// When something found was added, if the core takes it as added since the last run.
+fn told(core: &mut Core, now: Timestamp, kind: EventKind) -> Option<Timestamp> {
+    Some(core.inventory.observe(&Event { at: now, kind })?.at)
 }
 
 /// One of each, all present.
@@ -105,7 +103,7 @@ fn run(dir: &Path, listed: &[(Place, UserScope)], events: Vec<EventKind>) -> Vec
     core.inventory_read();
     let added = events
         .into_iter()
-        .map(|kind| told(&mut core, kind).is_some())
+        .map(|kind| told(&mut core, at(0), kind).is_some())
         .collect();
     for (place, scope) in listed {
         core.places_listed(*place, scope);
@@ -273,4 +271,251 @@ fn the_places_never_keep_the_autostart_entries_from_being_saved() {
     let inventory = store.inventory().unwrap().expect("an inventory");
     assert_eq!(inventory.autostarts.len(), 1_000);
     assert_eq!(inventory.places, []);
+}
+
+const HOSTS: &[(Place, UserScope)] = &[(Place::Hosts, UserScope::Machine)];
+
+#[test]
+fn a_flood_of_lines_does_not_hide_another_one() {
+    let present = |host: &str| hosts(Change::Present, host);
+    let flood = || (0..5_000).map(|number| present(&format!("{number}.paypal.com")));
+    // The real one is about another site, or about the same one.
+    for real in ["www.kaspersky.com", "www.paypal.com"] {
+        let dir = tempfile::tempdir().unwrap();
+        run(dir.path(), HOSTS, flood().collect());
+        let events = flood().chain([present(real)]).collect();
+        assert_eq!(run(dir.path(), HOSTS, events).last(), Some(&true), "{real}");
+    }
+}
+
+#[test]
+fn a_flood_of_lines_about_a_site_takes_nothing_from_the_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let present = |host: &str| hosts(Change::Present, host);
+    let flood = (0..5_000).map(|number| present(&format!("{number}.paypal.com")));
+    let events = [present("www.kaspersky.com")].into_iter().chain(flood);
+    run(dir.path(), HOSTS, events.collect());
+
+    let store = Store::open(dir.path(), at(2)).unwrap().0;
+    let inventory = store.inventory().unwrap().expect("an inventory");
+    assert_eq!(inventory.places[0].items.len(), 257);
+    drop(store);
+    let known = vec![present("www.kaspersky.com")];
+    assert_eq!(run(dir.path(), HOSTS, known), [false]);
+}
+
+#[test]
+fn what_is_no_longer_there_leaves_its_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let shortcuts = [(Place::Shortcuts, user(1))];
+    let line = |number: u32| hosts(Change::Present, &format!("{number}.paypal.com"));
+    let link = |number: u32| {
+        let name = number.to_string();
+        shortcut(Change::Present, user(1), &name, "http://one.invalid")
+    };
+    run(dir.path(), HOSTS, (0..5_000).map(line).collect());
+    run(dir.path(), &shortcuts, (0..5_000).map(link).collect());
+    for (listed, new) in [(HOSTS, line(9_999)), (&shortcuts[..], link(9_999))] {
+        assert_eq!(run(dir.path(), listed, vec![new.clone()]), [true]);
+        assert_eq!(run(dir.path(), listed, vec![new]), [false]);
+    }
+}
+
+#[test]
+fn a_second_listing_of_the_same_run_forgets_what_is_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (listed, events) = everything();
+    let mut core = open(dir.path(), at(0));
+    core.inventory_read();
+    let list = |core: &mut Core, events: &[EventKind]| {
+        for kind in events {
+            assert_eq!(told(core, at(1), kind.clone()), None);
+        }
+        for (place, scope) in &listed {
+            core.places_listed(*place, scope);
+        }
+    };
+    list(&mut core, &events);
+    list(&mut core, &events);
+    // Still there after a third one, which holds only the first of them.
+    list(&mut core, &events[..1]);
+    assert!(core.close(at(2)));
+    assert_eq!(run(dir.path(), &listed, events), [false, true, true, true]);
+}
+
+#[test]
+fn what_was_added_stays_so_for_the_whole_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let (listed, events) = everything();
+    run(dir.path(), &listed, Vec::new());
+    let mut core = open(dir.path(), at(0));
+    core.inventory_read();
+    for kind in &events {
+        // Whenever it is seen again, it was added when it was found.
+        for seconds in [1, 5_000, 100_000] {
+            assert_eq!(told(&mut core, at(seconds), kind.clone()), Some(at(1)));
+        }
+    }
+    // Also what the collector itself has seen being added.
+    let live = shortcut(Change::Added, user(1), "live", "http://one.invalid");
+    assert_eq!(told(&mut core, at(7), live), None);
+    let again = shortcut(Change::Present, user(1), "live", "http://one.invalid");
+    assert_eq!(told(&mut core, at(9), again), Some(at(7)));
+    for (place, scope) in &listed {
+        core.places_listed(*place, scope);
+    }
+    assert!(core.close(at(100_001)));
+    assert_eq!(run(dir.path(), &listed, events), [false; 4]);
+
+    // One that was known, taken away unseen and put back.
+    let known = |change| shortcut(change, user(1), "a", "http://one.invalid");
+    let mut core = open(dir.path(), at(0));
+    assert_eq!(told(&mut core, at(1), known(Change::Present)), None);
+    assert_eq!(told(&mut core, at(2), known(Change::Added)), None);
+    let again = told(&mut core, at(3), known(Change::Present));
+    assert_eq!(again, Some(at(2)));
+}
+
+#[test]
+fn a_proxy_back_while_stopped_is_told_when_its_program_starts_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let listed = [(Place::Proxies, user(1))];
+    let present = proxy(Change::Present, "127.0.0.1:8080");
+    let [_, facts] = unsigned(1, "p.exe", 7);
+    let mut core = open(dir.path(), at(0));
+    core.inventory_read();
+    for kind in [facts.clone(), present.clone()] {
+        see(&mut core, at(1), kind);
+    }
+    let known = core.findings.in_state(State::Open);
+    assert_eq!(known.len(), 1);
+    core.set_state(known[0], State::Dismissed, at(2), &mut Vec::new())
+        .unwrap();
+    core.places_listed(Place::Proxies, &user(1));
+    assert!(core.close(at(3)));
+    // It is taken away, then it is back; nobody listens there at first.
+    run(dir.path(), &listed, Vec::new());
+    let mut core = open(dir.path(), at(100));
+    core.inventory_read();
+    let mut unserved = present.clone();
+    if let EventKind::Proxy { proxy, .. } = &mut unserved {
+        proxy.local_program = None;
+    }
+    see(&mut core, at(101), unserved);
+    core.places_listed(Place::Proxies, &user(1));
+    let mut outputs = Vec::new();
+    for kind in [facts, present] {
+        outputs.extend(see(&mut core, at(4_000), kind));
+    }
+    outputs.extend(core.tick(at(4_100)));
+    assert_eq!(notified(&outputs).len(), 1);
+}
+
+#[test]
+fn the_user_seen_least_recently_makes_room_for_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let link = |number| {
+        shortcut(
+            Change::Present,
+            user(number),
+            "a",
+            &format!("http://{number}.invalid"),
+        )
+    };
+    let whole_pc = hosts(Change::Present, "www.paypal.com");
+    run(dir.path(), HOSTS, vec![whole_pc.clone()]);
+    let knows = |users: &[u32]| {
+        let listed: Vec<_> = users
+            .iter()
+            .map(|&number| (Place::Shortcuts, user(number)))
+            .collect();
+        run(
+            dir.path(),
+            &listed,
+            users.iter().map(|&n| link(n)).collect(),
+        )
+    };
+    // Sixty-three fit besides the whole PC; the first is seen again before the others come.
+    let first: Vec<u32> = (0..63).collect();
+    assert!(!knows(&first).contains(&true));
+    assert_eq!(knows(&[0]), [false]);
+    assert_eq!(knows(&[100, 101]), [false, false]);
+    let changed = |number| {
+        let listed = [(Place::Shortcuts, user(number))];
+        let other = shortcut(Change::Present, user(number), "b", "http://b.invalid");
+        run(dir.path(), &listed, vec![other]) == [true]
+    };
+    // Known users: what appears was added. The two seen least recently are as if new.
+    for (number, known) in [(100, true), (101, true), (0, true), (62, true)] {
+        assert_eq!(changed(number), known, "{number}");
+    }
+    for number in [1, 2] {
+        assert!(!changed(number), "{number}");
+    }
+    // What is of the whole PC stays, although it was seen before all of them.
+    let events = vec![whole_pc, hosts(Change::Present, "www.kaspersky.com")];
+    assert_eq!(run(dir.path(), HOSTS, events), [false, true]);
+}
+
+#[test]
+fn an_extension_in_two_profiles_is_not_added_at_every_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let listed = [(Place::Extensions, user(1))];
+    let one = |change| extension(change, "https://one.invalid/u");
+    let two = |change| extension(change, "https://two.invalid/u");
+    let present = Change::Present;
+    run(dir.path(), &listed, vec![one(present), two(present)]);
+    for events in [[one(present), two(present)], [two(present), one(present)]] {
+        assert_eq!(run(dir.path(), &listed, events.to_vec()), [false; 2]);
+    }
+    // One of them goes away, and is back later.
+    assert_eq!(run(dir.path(), &listed, vec![one(present)]), [false]);
+    let both = vec![one(present), two(present)];
+    assert_eq!(run(dir.path(), &listed, both), [false, true]);
+    // Seen being changed, the address of before is not kept.
+    run(dir.path(), &listed, vec![one(present)]);
+    run(dir.path(), &[], vec![one(present), two(Change::Added)]);
+    assert_eq!(run(dir.path(), &listed, vec![one(present)]), [true]);
+}
+
+#[test]
+fn what_was_added_and_dismissed_is_not_told_again_days_later() {
+    let dir = tempfile::tempdir().unwrap();
+    run(dir.path(), &[(Place::Shortcuts, user(1))], Vec::new());
+    let mut core = open(dir.path(), at(0));
+    core.inventory_read();
+    let found = shortcut(Change::Present, user(1), "a", "--load-extension=C:\\x");
+    see(&mut core, at(1), found.clone());
+    let known = core.findings.in_state(State::Open);
+    assert_eq!(known.len(), 1);
+    core.set_state(known[0], State::Dismissed, at(2), &mut Vec::new())
+        .unwrap();
+    // The rules have closed their finding by then, and start another.
+    let later = 3 * 86_400;
+    for seconds in (1..100).map(|n| later + 60 * n) {
+        let other = shortcut(Change::Present, user(1), &seconds.to_string(), "");
+        see(&mut core, at(seconds), other);
+    }
+    let mut outputs = see(&mut core, at(later + 6_000), found);
+    outputs.extend(core.tick(at(later + 6_100)));
+    assert_eq!(notified(&outputs), []);
+    assert!(core.findings.in_state(State::Open).is_empty());
+    assert_eq!(core.findings.in_state(State::Dismissed).len(), 1);
+}
+
+#[test]
+fn a_store_that_comes_back_does_not_bring_back_what_was_replaced() {
+    let event = |change, arguments| Event {
+        at: at(1),
+        kind: shortcut(change, user(1), "a", arguments),
+    };
+    let mut earlier = Inventory::default();
+    earlier.is_whole();
+    earlier.observe(&event(Change::Present, "http://one.invalid"));
+    earlier.places_listed(Place::Shortcuts, &user(1));
+    let mut inventory = Inventory::default();
+    inventory.observe(&event(Change::Added, "http://two.invalid"));
+    inventory.load(earlier.content());
+    let back = event(Change::Present, "http://one.invalid");
+    assert!(inventory.observe(&back).is_some());
 }

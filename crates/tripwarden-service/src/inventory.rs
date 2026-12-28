@@ -114,10 +114,12 @@ impl Inventory {
                 })
             }
             kind => {
-                let seen = self.places.observe(kind)?;
-                self.changed |= seen.different;
-                seen.added.then(|| Event {
-                    at: event.at,
+                let seen = self.places.observe(event)?;
+                self.changed |= seen.changed;
+                // It is told with the time of the first time, whenever it is seen again: the
+                // same fact, and not one more.
+                Some(Event {
+                    at: seen.added?,
                     kind: added(kind),
                 })
             }

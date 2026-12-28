@@ -57,6 +57,12 @@ pub fn hosts_entry_matters(entry: &HostsEntry) -> bool {
     hosts_site(entry).is_some()
 }
 
+/// The site, among those a line of the `hosts` file is judged by, that this one is about; `None`
+/// when it does not [matter](hosts_entry_matters). Lines about the same site make one clue.
+pub fn hosts_entry_site(entry: &HostsEntry) -> Option<&'static str> {
+    hosts_site(entry).map(|(site, _)| site)
+}
+
 /// The listed site a line is about, and whether it only blocks it. Lists that block
 /// advertisements and trackers are common, so blocking counts for security and update sites only.
 pub(crate) fn hosts_site(entry: &HostsEntry) -> Option<(&'static str, bool)> {
