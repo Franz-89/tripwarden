@@ -26,7 +26,7 @@ use crate::definitions::{
 };
 use crate::places::hosts_site;
 use crate::size;
-use crate::tables::{ENCODED_FROM_TRUSTED, weight};
+use crate::tables::{ENCODED_FROM_TRUSTED, TEST_THREATS, weight};
 
 const MINUTE: i64 = 60_000;
 const DAY: i64 = 24 * 60 * MINUTE;
@@ -809,6 +809,9 @@ impl RulesEngine {
         }
         let mut entry = Entry::new(RuleId::RecurringDetection, last, Subject::Defender);
         entry.clue.detail = Some(threat);
+        if TEST_THREATS.contains(&name.as_str()) {
+            entry.clue.weight = Weight::Weak;
+        }
         self.raise_for_setting(Setting::Threat(name), Change::Added, entry);
     }
 
