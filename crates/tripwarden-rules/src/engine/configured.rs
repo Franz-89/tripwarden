@@ -3,11 +3,11 @@
 
 use sha2::Digest;
 use tripwarden_core::{
-    BrowserExtension, BrowserShortcut, Change, HostsEntry, ProcessKey, ProxySetting, RuleId,
-    Sha256, Subject, UserScope, WinPath,
+    BrowserExtension, BrowserShortcut, Change, ExtensionSource, HostsEntry, ProcessKey,
+    ProxySetting, RuleId, Sha256, Subject, UserScope, WinPath,
 };
 
-use super::{Entry, RulesEngine, Setting, is_unexamined, is_unsigned, shorten_to};
+use super::{Entry, RulesEngine, Setting, is_unexamined, is_unsigned, shorten_to, signature};
 use crate::places::{extension_weight, hosts_site, normal_host, shortcut_reason};
 
 /// Longest identifier of an extension. Those of the stores are 32 to about 80 characters.
@@ -59,6 +59,12 @@ impl RulesEngine {
             return;
         }
         let Some(weight) = weight else {
+            // It changed into something the rules do not mind, which a policy on a PC not known
+            // to be managed or not is not.
+            let unknown = extension.source == ExtensionSource::Policy && managed.is_none();
+            if change == Change::Added && !unknown {
+                self.setting_removed(&setting);
+            }
             return;
         };
         let subject = Subject::Extension(extension);
@@ -89,6 +95,9 @@ impl RulesEngine {
         }
         // Elsewhere, a proxy says nothing by itself.
         let Some(program) = proxy.local_program.clone() else {
+            if change == Change::Added {
+                self.setting_removed(&setting);
+            }
             return;
         };
         let same_user = |known: &&Proxy| known.setting.scope == proxy.scope;
@@ -150,6 +159,9 @@ impl RulesEngine {
         }
         // Judged on all the arguments, so that padding cannot push an option out of sight.
         let Some((weight, reason)) = shortcut_reason(&shortcut) else {
+            if change == Change::Added {
+                self.setting_removed(&setting);
+            }
             return;
         };
         let shortcut = BrowserShortcut {
@@ -179,7 +191,21 @@ impl RulesEngine {
         }
         let facts = self.facts_of(program);
         let unexamined = is_unexamined(facts);
-        if !is_unsigned(facts) && !unexamined {
+        let unsigned = is_unsigned(facts);
+        // A setting changed to be served by a signed program is as good as removed.
+        if signature(facts).is_some() && !unsigned {
+            let gone: Vec<Setting> = self
+                .proxies
+                .iter()
+                .filter(|known| known.change == Change::Added)
+                .filter(|known| known.setting.local_program.as_ref() == Some(program))
+                .map(|known| Setting::proxy(&known.setting))
+                .collect();
+            for setting in gone {
+                self.setting_removed(&setting);
+            }
+        }
+        if !unsigned && !unexamined {
             return;
         }
         let served: Vec<(i64, Change, ProxySetting, Vec<ProcessKey>)> = self

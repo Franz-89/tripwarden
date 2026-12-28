@@ -849,3 +849,69 @@ fn quoting_tricks_do_not_hide_an_option_of_a_shortcut() {
         assert_eq!(reason(CHROME, arguments), None, "{arguments:?}");
     }
 }
+
+#[test]
+fn what_becomes_harmless_counts_as_removed() {
+    let weak_extension = |url| {
+        let found = extension(Browser::Chrome, ExtensionSource::Registry, Some(url));
+        installed(found, Change::Added, None)
+    };
+    let served = |program| {
+        set(
+            proxy(ProxyKind::Server, "127.0.0.1:8080", program),
+            Change::Added,
+        )
+    };
+    let started = |arguments| saved(shortcut(CHROME, arguments), Change::Added);
+    let good = r"C:\Program Files\Filter\filter.exe";
+    let cases = [
+        (
+            weak_extension("https://ext.invalid/u"),
+            weak_extension(CHROME_STORE),
+        ),
+        // Nobody serves it any more, or a signed program does.
+        (served(Some(TOOL)), served(None)),
+        (served(Some(TOOL)), served(Some(good))),
+        (
+            started("--no-sandbox"),
+            started("--profile-directory=Default"),
+        ),
+    ];
+    for (bad, harmless) in cases {
+        let mut bench = Bench::new();
+        bench.send(unsigned(TOOL));
+        bench.send(signed(good));
+        assert!(!bench.send(bad.clone()).is_empty(), "{bad:?}");
+        bench.send(harmless);
+        assert!(!bench.send(bad.clone()).is_empty(), "back: {bad:?}");
+    }
+}
+
+#[test]
+fn a_signature_read_later_also_makes_a_proxy_harmless() {
+    let good = r"C:\Program Files\Filter\filter.exe";
+    let served = |program| {
+        set(
+            proxy(ProxyKind::Server, "h:1", Some(program)),
+            Change::Added,
+        )
+    };
+    let mut bench = Bench::new();
+    bench.send(unsigned(TOOL));
+    assert!(!bench.send(served(TOOL)).is_empty());
+    bench.send(served(good));
+    bench.send(signed(good));
+    assert!(!bench.send(served(TOOL)).is_empty());
+}
+
+#[test]
+fn a_policy_on_a_pc_that_may_be_managed_is_not_a_removal() {
+    let forced = |managed| {
+        let found = extension(Browser::Edge, ExtensionSource::Policy, None);
+        installed(found, Change::Added, managed)
+    };
+    let mut bench = Bench::new();
+    assert!(!bench.send(forced(Some(false))).is_empty());
+    assert!(bench.send(forced(None)).is_empty());
+    assert!(bench.send(forced(Some(false))).is_empty());
+}
