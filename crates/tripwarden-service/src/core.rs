@@ -195,6 +195,7 @@ impl Core {
         };
         core.load();
         core.resume();
+        core.recover_undos(now, &mut Vec::new());
         core.told = core.status();
         let outputs = vec![Output::SettingsChanged(core.settings)];
         Ok((core, outputs))
@@ -488,6 +489,10 @@ impl Core {
                 let before = self.settings;
                 self.load();
                 self.write_known_states(now);
+                // Not while one is under way: that one is not half done yet.
+                if self.jobs.work.is_none() {
+                    self.recover_undos(now, &mut out);
+                }
                 self.inventory.save_again();
                 if self.settings != before {
                     out.push(Output::SettingsChanged(self.settings));

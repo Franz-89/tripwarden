@@ -642,15 +642,11 @@ fn a_job_that_was_out_when_the_service_ended_is_recognised_at_the_next_start() {
                 drop(core);
             }
             let name = format!("{number} {happened} {closed}");
-            // An undo that was cut off before anything was restored leaves the finding closed.
-            if number == RUN_JOBS {
+            // Whether or not the undo got that far, what it was restoring may be back.
+            if number >= RUN_JOBS {
                 let mut core = open(dir.path(), at(31));
-                assert_eq!(state(&mut core, 1), State::Resolved);
-                assert!(history(&mut core)[0].steps[3].can_undo, "{name}");
-                undo_all(&mut core, &mut pc);
-                assert_eq!(state(&mut core, 1), State::Open);
-                assert_eq!(pc.things.files, before.files);
-                continue;
+                assert_eq!(state(&mut core, 1), State::Open, "{name}");
+                assert!(core.close(at(32)));
             }
             recognise(dir.path(), &before, pc.things, &name);
         }
@@ -873,4 +869,65 @@ fn undoing_reopens_the_finding_that_took_the_place_of_the_one_of_the_run() {
             "{during_the_run} {restarted}"
         );
     }
+}
+
+// --- An undo whose outcome nobody knows ---------------------------------------------------------
+
+/// A finding resolved by running everything, and the undo of the step at `position` begun.
+fn undo_begun(dir: &Path, position: u32) -> (Core, Pc, Job) {
+    let (mut core, mut pc) = infected(dir);
+    let run = ran(run_all(&mut core, &mut pc, at(10)).0).run;
+    assert_eq!(state(&mut core, 1), State::Resolved);
+    let request = Request::Undo {
+        run,
+        steps: vec![position],
+    };
+    let (_, job) = begin(&mut core, at(20), &request);
+    (core, pc, job)
+}
+
+#[test]
+fn an_undo_that_may_have_happened_opens_the_finding_again() {
+    for timed_out in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut core, mut pc, job) = undo_begun(dir.path(), 1);
+        let outputs = if timed_out {
+            pc.failing.insert("undo", Failure::Other(1359));
+            core.job_done(job.run(&mut pc), at(21))
+        } else {
+            job.run(&mut pc);
+            core.job_lost(job.number(), at(21))
+        };
+        assert_eq!(news(&outputs)[0].state, State::Open, "{timed_out}");
+        act(&mut core, &mut pc, at(21), outputs);
+        assert_eq!(state(&mut core, 1), State::Open);
+        // On the disk already.
+        let store = tripwarden_store::Store::open(dir.path(), at(22)).unwrap().0;
+        let saved = store.findings(None, 10);
+        assert_eq!(saved[0].state, tripwarden_store::State::Open);
+        // Dealt with again, it stays so also after the next start.
+        pc.failing.clear();
+        ran(run_all(&mut core, &mut pc, at(30)).0);
+        assert_eq!(state(&mut core, 1), State::Resolved);
+        assert!(core.close(at(31)));
+        let mut core = open(dir.path(), at(40));
+        assert_eq!(state(&mut core, 1), State::Resolved, "{timed_out}");
+    }
+}
+
+#[test]
+fn an_undo_left_half_done_opens_the_finding_at_the_next_start_and_only_then() {
+    let dir = tempfile::tempdir().unwrap();
+    let (core, mut pc, job) = undo_begun(dir.path(), 1);
+    job.run(&mut pc);
+    // The service is cut off before the result comes.
+    drop(core);
+    let mut core = open(dir.path(), at(5));
+    assert_eq!(state(&mut core, 1), State::Open);
+    // Dealt with again, it stays so.
+    ran(run_all(&mut core, &mut pc, at(30)).0);
+    assert_eq!(state(&mut core, 1), State::Resolved);
+    assert!(core.close(at(31)));
+    let mut core = open(dir.path(), at(40));
+    assert_eq!(state(&mut core, 1), State::Resolved);
 }

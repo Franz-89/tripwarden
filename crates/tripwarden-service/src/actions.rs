@@ -403,14 +403,18 @@ impl Core {
                 next
             }
             Doing::Undo { undoing, .. } => {
-                let restored = answer == Answer::Ended(Ok(()));
+                let unknown = matches!(answer, Answer::Ended(Err(f)) if f.is_unknown());
+                let may_be_back = unknown || answer == Answer::Ended(Ok(()));
+                let step = undoing
+                    .current()
+                    .map(|(step, action)| (step, action.clone()));
                 undoing.take(answer, |record| log.record(&mut self.archive, now, record));
-                // Before going on: an interruption must not leave closed what is back.
-                if restored
-                    && self.findings.state(finding) == Some(State::Resolved)
-                    && self.set_state(finding, State::Open, now, out).is_ok()
-                {
-                    let _ = self.archive.sync();
+                // Before going on: an interruption must not leave closed what may be back.
+                if may_be_back && self.reopen(finding, now, out) && unknown {
+                    // The finding says it now: the next start has nothing left to say.
+                    if let Some((step, action)) = step {
+                        self.settle_undo(run, step, log.finding, action, now);
+                    }
                 }
                 None
             }
@@ -444,6 +448,49 @@ impl Core {
                     _ => {}
                 }
                 None
+            }
+        }
+    }
+
+    /// Opens a resolved finding again, and puts that on the disk. `false` when that cannot be.
+    fn reopen(&mut self, id: u64, now: Timestamp, out: &mut Vec<Output>) -> bool {
+        if self.findings.state(id) != Some(State::Resolved) {
+            return true;
+        }
+        self.set_state(id, State::Open, now, out).is_ok() && self.archive.sync().is_ok()
+    }
+
+    /// Records that nobody will know how an undo ended.
+    fn settle_undo(&mut self, run: u64, step: u32, finding: u64, action: Action, now: Timestamp) {
+        let _ = self.archive.record_action(ActionEntry {
+            run,
+            step,
+            finding,
+            action,
+            at: now,
+            event: history::to_store(&StepEvent::UndoFinished(Err(actions::Failure::Other(258)))),
+        });
+    }
+
+    /// Opens the findings of the undos that an earlier end of the service left half done: what
+    /// they were restoring may be back. A deletion cut off half way looks the same in the
+    /// history, and opens its finding too.
+    pub(crate) fn recover_undos(&mut self, now: Timestamp, out: &mut Vec<Output>) {
+        let Some(store) = self.archive.store() else {
+            return;
+        };
+        let steps = store.steps(None, usize::MAX).into_iter();
+        for entry in steps.filter(|entry| entry.half_undone).collect::<Vec<_>>() {
+            let past = self
+                .archive
+                .store()
+                .map(|s| history::step(s, entry.run, entry.step));
+            let Some(Ok(Some(past))) = past else {
+                continue;
+            };
+            let finding = self.findings.current(entry.finding);
+            if self.reopen(finding, now, out) {
+                self.settle_undo(entry.run, entry.step, entry.finding, past.action, now);
             }
         }
     }
