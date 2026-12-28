@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use tripwarden_core::{Event, EventKind};
 use tripwarden_protocol::{
-    Caller, ClosingReason, ErrorCode, News, Part, Request, Response, Settings,
+    Caller, ClosingReason, ErrorCode, News, Part, Request, Response, Settings, Who,
 };
 use tripwarden_service::{CheckProgress, Core, CoreConfig, Output, Reply};
 use tripwarden_win::{Baseline, CheckEnd, CheckReport};
@@ -395,7 +395,7 @@ impl<A: Actor> Engine<A> {
             FromSource::Done => {
                 self.collected = true;
                 let mut outputs = if std::mem::take(&mut self.checking) {
-                    self.core.check(CheckProgress::Stopped)
+                    self.core.check(self.cut_off())
                 } else {
                     Vec::new()
                 };
@@ -424,7 +424,7 @@ impl<A: Actor> Engine<A> {
         self.checking = false;
         let (how, progress) = match end {
             CheckEnd::Complete => ("complete", CheckProgress::Complete),
-            CheckEnd::Stopped => ("stopped", CheckProgress::Stopped),
+            CheckEnd::Stopped => ("stopped", self.cut_off()),
         };
         outputs.extend(self.core.check(progress));
         self.log.line(&format!(
@@ -439,6 +439,15 @@ impl<A: Actor> Engine<A> {
             counts.places_unread
         ));
         outputs
+    }
+
+    /// How a check that did not read everything ended.
+    fn cut_off(&self) -> CheckProgress {
+        if self.stopping() {
+            CheckProgress::ServiceStopping
+        } else {
+            CheckProgress::Stopped
+        }
     }
 
     fn sources(&mut self, status: Vec<(&'static str, Option<String>)>) -> Vec<Output> {
@@ -480,7 +489,11 @@ impl<A: Actor> Engine<A> {
             let _ = asked.reply.send(Response::Error(ErrorCode::Busy));
             return;
         }
-        let (reply, outputs) = self.core.handle(&asked.request, asked.caller, now());
+        let who = Who {
+            caller: asked.caller,
+            user: asked.user,
+        };
+        let (reply, outputs) = self.core.handle(&asked.request, who, now());
         match reply {
             Reply::Now(response) => {
                 let _ = asked.reply.send(response);
@@ -582,6 +595,11 @@ impl<A: Actor> Engine<A> {
     }
 
     fn close(mut self) {
+        // The collector never said how the check ended.
+        if std::mem::take(&mut self.checking) {
+            let outputs = self.core.check(CheckProgress::ServiceStopping);
+            self.act(outputs);
+        }
         if self.lost > self.lost_told {
             self.tell_losses();
         }

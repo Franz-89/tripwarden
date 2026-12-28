@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use tripwarden_protocol::{
-    ErrorCode, FindingSummary, News, PageLimit, Request, Response, State, Status,
+    CheckOutcome, CheckResult, FindingSummary, News, PageLimit, Request, Response, State, Status,
+    StoppedBy,
 };
 use tripwarden_win::pipe::{Client, ClientError};
 
@@ -76,19 +77,22 @@ fn follow(
     let written = |error: std::io::Error| error.to_string();
     accepted(client.ask(Request::Subscribe)?)?;
     // Only the command that started a check stops it on Ctrl+C.
-    let own = match client.ask(Request::StartCheck)? {
+    let (own, number) = match client.ask(Request::StartCheck)? {
+        Response::CheckStarted { number } => (true, number),
         // One is under way already: it is followed instead.
-        Response::Error(ErrorCode::Busy) if running(client)? => {
+        Response::CheckRunning { number, .. } => {
             writeln!(out, "a check is running already").map_err(written)?;
-            false
+            (false, number)
         }
-        response => {
-            accepted(response)?;
-            true
+        Response::CheckTooSoon { seconds } => {
+            return Err(format!(
+                "a check was asked for too recently: try again in {seconds} seconds"
+            ));
         }
+        other => return Err(refused(&other)),
     };
 
-    let (mut done, mut total) = (0, 0);
+    let mut total = 0;
     let mut asked_to_stop = false;
     let mut look = Instant::now();
     // Set once the check is over: until when to listen.
@@ -96,8 +100,8 @@ fn follow(
     loop {
         let news = client.news(NEWS_WAIT)?;
         let quiet = news.is_none();
-        if let Some(News::CheckProgress { done: d, total: t }) = news {
-            (done, total) = (d, t);
+        if let Some(News::CheckProgress { done, total: t }) = news {
+            total = t;
             if total > 0 {
                 write!(out, "\rchecking: {done} of {total}")
                     .and_then(|()| out.flush())
@@ -138,7 +142,12 @@ fn follow(
     if total > 0 {
         writeln!(out).map_err(written)?;
     }
-    write_outcome(done, total, asked_to_stop, out).map_err(written)?;
+    let ended = match client.ask(Request::LastCheck)? {
+        // Another may have ended meanwhile.
+        Response::LastCheck { check, .. } => check.filter(|check| check.number == number),
+        other => return Err(refused(&other)),
+    };
+    write_outcome(ended, out).map_err(written)?;
     // A Ctrl+C from here on cuts the list short.
     let before = interrupted.load(Ordering::SeqCst);
     let left = || !before && interrupted.load(Ordering::SeqCst);
@@ -173,29 +182,35 @@ fn accepted(response: Response) -> Result<(), String> {
 
 /// The service tells how many of the items it examined, not why the others were not: what is
 /// left is never called clean.
-fn write_outcome(
-    done: u32,
-    total: u32,
-    stopped: bool,
-    out: &mut impl Write,
-) -> std::io::Result<()> {
-    let left = total.saturating_sub(done);
-    match (total, stopped) {
-        (0, true) => writeln!(out, "check stopped before anything was examined")?,
-        (0, false) => writeln!(
+fn write_outcome(check: Option<CheckResult>, out: &mut impl Write) -> std::io::Result<()> {
+    let Some(check) = check else {
+        return writeln!(
             out,
-            "the check ended without telling what it examined: see the log of the service"
-        )?,
-        (_, true) => writeln!(out, "check stopped: {done} of {total} items examined")?,
-        (_, false) => writeln!(
+            "the check ended without telling how: see the log of the service"
+        );
+    };
+    let how = match check.outcome {
+        CheckOutcome::Complete => "check ended",
+        CheckOutcome::Stopped(StoppedBy::Author) => "check stopped",
+        CheckOutcome::Stopped(StoppedBy::Administrator) => "check stopped by an administrator",
+        CheckOutcome::Incomplete => "check ended early",
+        CheckOutcome::ServiceStopping => "check cut off because the service stopped",
+    };
+    let (read, left) = (check.items_read, check.items_not_read);
+    let total = read.saturating_add(left);
+    if total == 0 {
+        writeln!(out, "{how} before anything was examined")?;
+    } else {
+        writeln!(
             out,
-            "check ended: {done} of {total} items examined, \
+            "{how}: {read} of {total} items examined, \
              {left} could not be examined or were not reached"
-        )?,
+        )?;
     }
     writeln!(
         out,
-        "files with clues are analyzed afterwards: a finding can still appear or rise"
+        "files still to be analyzed: {}; a finding can still appear or rise",
+        check.analyses_waiting
     )
 }
 
@@ -311,24 +326,39 @@ pub(crate) mod tests {
     use std::collections::VecDeque;
     use std::sync::Arc;
 
-    use tripwarden_protocol::{Page, Settings};
+    use tripwarden_protocol::{Page, Settings, Starter};
 
     use super::*;
 
-    fn outcome(done: u32, total: u32, stopped: bool) -> String {
+    fn ended(outcome: CheckOutcome, items_read: u32, items_not_read: u32) -> CheckResult {
+        CheckResult {
+            number: 1,
+            by: Starter::User,
+            outcome,
+            items_read,
+            items_not_read,
+            analyses_waiting: 2,
+        }
+    }
+
+    fn said(check: Option<CheckResult>) -> String {
         let mut out = Vec::new();
-        write_outcome(done, total, stopped, &mut out).unwrap();
+        write_outcome(check, &mut out).unwrap();
         String::from_utf8(out).unwrap()
     }
 
     #[test]
     fn what_was_not_examined_is_said_and_nothing_is_called_clean() {
-        let ended = outcome(7, 10, false);
-        assert!(ended.starts_with("check ended: 7 of 10 items examined, 3 could not"));
-        assert!(outcome(7, 10, true).starts_with("check stopped: 7 of 10"));
-        assert!(outcome(0, 0, true).starts_with("check stopped before"));
-        assert!(!outcome(0, 0, false).contains("examined,"));
-        assert!(!ended.contains("clean"));
+        let complete = said(Some(ended(CheckOutcome::Complete, 7, 3)));
+        assert!(complete.starts_with("check ended: 7 of 10 items examined, 3 could not"));
+        assert!(complete.contains("analyzed: 2"), "{complete}");
+        assert!(!complete.contains("clean"));
+        let stopped = CheckOutcome::Stopped(StoppedBy::Administrator);
+        let stopped = said(Some(ended(stopped, 7, 3)));
+        assert!(stopped.starts_with("check stopped by an administrator: 7 of 10"));
+        let nothing = said(Some(ended(CheckOutcome::Incomplete, 0, 0)));
+        assert!(nothing.starts_with("check ended early before anything"));
+        assert!(said(None).contains("without telling how"));
     }
 
     /// A service that is scripted. Its news never stop, as when findings keep changing.
@@ -353,7 +383,16 @@ pub(crate) mod tests {
                 return scripted;
             }
             let response = match &request {
-                Request::StartCheck if self.busy => Response::Error(ErrorCode::Busy),
+                Request::StartCheck if self.busy => Response::CheckRunning {
+                    number: 1,
+                    by: Starter::User,
+                    yours: false,
+                },
+                Request::StartCheck => Response::CheckStarted { number: 1 },
+                Request::LastCheck => Response::LastCheck {
+                    check: None,
+                    yours: false,
+                },
                 Request::Status => {
                     let running = self.running_for > 0;
                     self.running_for = self.running_for.saturating_sub(1);

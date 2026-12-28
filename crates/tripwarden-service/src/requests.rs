@@ -4,8 +4,8 @@ use std::io::ErrorKind;
 
 use tripwarden_core::Timestamp;
 use tripwarden_protocol::{
-    Caller, ErrorCode, FindingView, FrameError, IgnoreTarget, IgnoredItem, Page, PageLimit,
-    Request, Response, Setting, authorize,
+    ErrorCode, FindingView, FrameError, IgnoreTarget, IgnoredItem, Page, PageLimit, Request,
+    Response, Setting, Who, authorize,
 };
 use tripwarden_store::{Error, State};
 
@@ -21,15 +21,16 @@ impl Core {
     pub fn handle(
         &mut self,
         request: &Request,
-        caller: Caller,
+        who: impl Into<Who>,
         now: Timestamp,
     ) -> (Reply, Vec<Output>) {
-        if let Err(refused) = authorize(request, caller) {
+        let who = who.into();
+        if let Err(refused) = authorize(request, who.caller) {
             return (Reply::Now(Response::Error(refused.into())), Vec::new());
         }
         let mut out = Vec::new();
         let reply = self
-            .answer(request, now, &mut out)
+            .answer(request, &who, now, &mut out)
             .unwrap_or_else(|code| Reply::Now(Response::Error(code)));
         self.tell_status(&mut out);
         self.hand_out(false, &mut out);
@@ -65,6 +66,7 @@ impl Core {
     fn answer(
         &mut self,
         request: &Request,
+        who: &Who,
         now: Timestamp,
         out: &mut Vec<Output>,
     ) -> Result<Reply, ErrorCode> {
@@ -90,16 +92,17 @@ impl Core {
                 Response::Done
             }
             Request::Subscribe => Response::Done,
-            Request::StartCheck => {
-                if self.is_checking() {
-                    return Err(ErrorCode::Busy);
+            Request::LastCheck => self.checks.last(who),
+            Request::StartCheck => match self.checks.ask(who, now) {
+                Ok(number) => {
+                    self.note_check_start();
+                    out.push(Output::StartCheck);
+                    Response::CheckStarted { number }
                 }
-                self.begin_check();
-                out.push(Output::StartCheck);
-                Response::Done
-            }
+                Err(why_not) => why_not,
+            },
             Request::StopCheck => {
-                if self.is_checking() {
+                if self.checks.stop(who).map_err(|()| ErrorCode::OthersCheck)? {
                     out.push(Output::StopCheck);
                 }
                 Response::Done

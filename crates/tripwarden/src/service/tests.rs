@@ -920,6 +920,7 @@ fn asked(caller: Caller) -> Message {
     Message::Request(Asked {
         request: Request::Status,
         caller,
+        user: None,
         reply,
         claimed: Arc::new(AtomicBool::new(false)),
     })

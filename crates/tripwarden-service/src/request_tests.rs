@@ -9,7 +9,7 @@ use tripwarden_core::{
 };
 use tripwarden_protocol::{
     Caller, ErrorCode, FindingView, IgnoreTarget, IgnoredItem, News, PageLimit, Part, Request,
-    Response, Setting, State,
+    Response, Setting, Starter, State,
 };
 use tripwarden_store::Store;
 
@@ -700,12 +700,19 @@ fn a_check_is_started_followed_and_stopped() {
     core.lost(5);
     core.tick(at(1));
     let (response, outputs) = ask(&mut core, at(2), Request::StartCheck);
-    assert_eq!(response, Response::Done);
+    assert_eq!(response, Response::CheckStarted { number: 1 });
     assert_eq!(outputs[0], Output::StartCheck);
     assert!(statuses(&outputs)[0].check_running);
     assert_eq!(
         ask(&mut core, at(3), Request::StartCheck),
-        (Response::Error(ErrorCode::Busy), Vec::new())
+        (
+            Response::CheckRunning {
+                number: 1,
+                by: Starter::Administrator,
+                yours: false
+            },
+            Vec::new()
+        )
     );
     // Lost after it began: what the check has read already may lack it.
     core.lost(2);

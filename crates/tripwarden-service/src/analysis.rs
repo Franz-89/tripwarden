@@ -384,6 +384,12 @@ impl Analyses {
         all.map(|(&id, left)| (id, (left.autostart, Reverse(left.order))))
     }
 
+    /// How many files are in the queue, the one being analyzed among them.
+    pub fn queued(&self) -> u32 {
+        let all = self.waiting.len() + usize::from(self.running.is_some());
+        u32::try_from(all).unwrap_or(u32::MAX)
+    }
+
     /// Nobody waits for the files of a finding any more.
     pub fn forget(&mut self, finding: u64) {
         self.left_out.remove(&finding);

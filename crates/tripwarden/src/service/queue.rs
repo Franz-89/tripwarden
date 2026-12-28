@@ -11,7 +11,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use tripwarden_core::{Event, FileAnalysis};
-use tripwarden_protocol::{Caller, News, Part, Request, Response};
+use tripwarden_protocol::{Caller, News, Part, Request, Response, UserId};
 use tripwarden_win::CheckReport;
 
 /// Events that may wait for the core.
@@ -52,6 +52,8 @@ pub(crate) enum FromSource {
 pub(crate) struct Asked {
     pub request: Request,
     pub caller: Caller,
+    /// Which user asks, when the system says.
+    pub user: Option<UserId>,
     pub reply: SyncSender<Response>,
     /// Set by whoever comes first: the core that takes the request, or the caller that gives up.
     pub claimed: Arc<AtomicBool>,

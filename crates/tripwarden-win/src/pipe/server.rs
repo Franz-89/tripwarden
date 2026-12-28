@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use tripwarden_protocol::{
     Call, Caller, ClosingReason, ErrorCode, FrameError, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
-    News, Request, Response, ServerMessage, authorize, read_frame, read_hello, write_frame,
+    News, Request, Response, ServerMessage, Who, authorize, read_frame, read_hello, write_frame,
     write_hello,
 };
 use windows_sys::Win32::Foundation::{
@@ -45,6 +45,12 @@ const BUFFER: u32 = 4 * 1024;
 /// caller is allowed to make arrive here.
 pub trait Handler: Send + Sync + 'static {
     fn handle(&self, request: &Request, caller: Caller) -> Response;
+
+    /// [`Handler::handle`], told also which user asks, when the system says. A handler whose
+    /// answer depends on the user overrides this one.
+    fn handle_for(&self, request: &Request, who: Who) -> Response {
+        self.handle(request, who.caller)
+    }
 
     /// A connection asked for news and was not answered with an error.
     fn subscribed(&self, news: NewsSender) {
@@ -503,7 +509,7 @@ impl<'a> Connection<'a> {
         let limits = self.shared.limits;
         let outbox = Arc::clone(&self.outbox);
         let stop = [self.shared.stop.raw(), outbox.overflow.raw()];
-        let mut caller = client_role(self.pipe.raw())?;
+        let mut who = client_role(self.pipe.raw())?;
 
         let mut idle_since = Instant::now();
         let mut pace = Pace::new(limits.user_requests, idle_since);
@@ -528,7 +534,7 @@ impl<'a> Connection<'a> {
             else {
                 return Ok(());
             };
-            if caller == Caller::User {
+            if who.caller == Caller::User {
                 let turn = pace.take(limits.user_requests, Instant::now());
                 // Only the stop ends the wait before its time; it is seen below.
                 if !turn.is_zero() {
@@ -537,10 +543,10 @@ impl<'a> Connection<'a> {
             }
             // Read again, and not remembered from the start, for what needs an administrator.
             if call.request.needs_administrator() {
-                caller = client_role(self.pipe.raw())?;
+                who = client_role(self.pipe.raw())?;
             }
-            let response = match authorize(&call.request, caller) {
-                Ok(()) => self.ask(call.request, caller)?,
+            let response = match authorize(&call.request, who.caller) {
+                Ok(()) => self.ask(call.request, who.clone())?,
                 Err(refused) => Response::Error(refused.into()),
             };
             self.reply(call.id, response)?;
@@ -591,14 +597,14 @@ impl<'a> Connection<'a> {
 
     /// Runs the handler on a thread of its own, so that news still flows while it works and a
     /// stop does not wait for it. The connection keeps its place until the handler is done.
-    fn ask(&mut self, request: Request, caller: Caller) -> Result<Response, FrameError> {
+    fn ask(&mut self, request: Request, who: Who) -> Result<Response, FrameError> {
         let subscribes = request == Request::Subscribe && !self.subscribed;
         let handler = Arc::clone(&self.shared.handler);
         let sender = subscribes.then(|| NewsSender(Arc::clone(&self.outbox)));
         let working = thread::Builder::new()
             .name("tripwarden-request".into())
             .spawn(move || {
-                let response = handler.handle(&request, caller);
+                let response = handler.handle_for(&request, who);
                 if let Some(sender) = sender
                     && !matches!(response, Response::Error(_))
                 {

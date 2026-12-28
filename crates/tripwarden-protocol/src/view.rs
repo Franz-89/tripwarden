@@ -130,6 +130,57 @@ pub enum Part {
     Store,
 }
 
+/// Who asked for a check, as far as a client is told: never which user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Starter {
+    User,
+    Administrator,
+    /// The service began it by itself.
+    Service,
+}
+
+/// Who ended a check before its time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StoppedBy {
+    /// The user who had asked for it.
+    Author,
+    /// An administrator who is not that user.
+    Administrator,
+}
+
+/// How a check ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckOutcome {
+    /// Everything was listed and every file tried; some may still not have been read, as
+    /// [`CheckResult::items_not_read`] tells.
+    Complete,
+    Stopped(StoppedBy),
+    /// It ended by itself without reading everything: a part of the PC could not be listed, or
+    /// the service could not go on with it.
+    Incomplete,
+    /// The service stopped while it was under way.
+    ServiceStopping,
+}
+
+/// A check that ended. It says nothing about the PC being clean: the findings do that.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckResult {
+    /// Unique until the service restarts.
+    pub number: u64,
+    pub by: Starter,
+    pub outcome: CheckOutcome,
+    pub items_read: u32,
+    /// Of the items found, those that could not be read or were not reached. When the check
+    /// ended before listing everything, both counts are 0.
+    pub items_not_read: u32,
+    /// Files in the queue of the analyzer when it ended, whatever had asked for them: while there
+    /// are some, a finding can still appear or rise.
+    pub analyses_waiting: u32,
+}
+
 /// The state of the service.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {

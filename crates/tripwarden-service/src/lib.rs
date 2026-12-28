@@ -61,6 +61,9 @@
 mod actions;
 mod analysis;
 mod archive;
+mod check;
+#[cfg(test)]
+mod check_tests;
 mod clock;
 mod core;
 mod facts;

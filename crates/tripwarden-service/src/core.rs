@@ -13,6 +13,7 @@ use tripwarden_store::{Error, FindingEntry, Inventory, Problem, State};
 
 use crate::analysis::Analyses;
 use crate::archive::Archive;
+use crate::check::Checks;
 use crate::findings::Findings;
 use crate::flood::{FLOOD, Flood};
 use crate::inventory;
@@ -113,6 +114,8 @@ pub enum CheckProgress {
     Complete,
     /// It ended before reading everything.
     Stopped,
+    /// The service is stopping and leaves it.
+    ServiceStopping,
 }
 
 /// Joins rules, store and messages. It has no clock, thread or network of its own: the time
@@ -136,8 +139,7 @@ pub struct Core {
     lost: u64,
     /// Of the lost events, those that the reading under way makes up for.
     lost_before: u64,
-    /// The check under way.
-    check: Option<(u32, u32)>,
+    pub(crate) checks: Checks,
     /// The status last told.
     told: Status,
 }
@@ -180,7 +182,7 @@ impl Core {
             failed: Vec::new(),
             lost: 0,
             lost_before: 0,
-            check: None,
+            checks: Checks::default(),
             told: Status {
                 protecting: true,
                 check_running: false,
@@ -440,34 +442,26 @@ impl Core {
     /// Follows a full check of the PC.
     pub fn check(&mut self, progress: CheckProgress) -> Vec<Output> {
         let mut out = Vec::new();
-        match progress {
-            CheckProgress::Running { done, total } => {
-                if self.check.is_none() {
-                    self.begin_check();
-                }
-                if self.check != Some((done, total)) {
-                    self.check = Some((done, total));
-                    out.push(Output::News(News::CheckProgress { done, total }));
-                }
+        if let CheckProgress::Running { done, total } = progress {
+            if self.checks.found_running() {
+                self.note_check_start();
             }
-            CheckProgress::Complete => {
-                // What was lost while it read may be about what it had read already.
-                if self.check.take().is_some() {
-                    self.lost = self.lost.saturating_sub(self.lost_before);
-                }
+            if self.checks.advance(done, total) {
+                out.push(Output::News(News::CheckProgress { done, total }));
             }
-            CheckProgress::Stopped => self.check = None,
+        } else if let Some(result) = self.checks.end(progress, self.analyses.queued()) {
+            // What was lost while it read may be about what it had read already.
+            if progress == CheckProgress::Complete {
+                self.lost = self.lost.saturating_sub(self.lost_before);
+            }
+            out.push(Output::News(News::CheckEnded(result)));
         }
         self.tell_status(&mut out);
         out
     }
 
-    pub(crate) fn is_checking(&self) -> bool {
-        self.check.is_some()
-    }
-
-    pub(crate) fn begin_check(&mut self) {
-        self.check = Some((0, 0));
+    /// The events lost so far are made up for if the check that begins now reads everything.
+    pub(crate) fn note_check_start(&mut self) {
         self.lost_before = self.lost;
     }
 
@@ -536,7 +530,7 @@ impl Core {
         let (open_review, open_high) = self.findings.open();
         Status {
             protecting: !self.stopping && !self.failed.contains(&Part::Collector),
-            check_running: self.check.is_some(),
+            check_running: self.checks.is_running(),
             open_review,
             open_high,
             lost_events: self.lost,
