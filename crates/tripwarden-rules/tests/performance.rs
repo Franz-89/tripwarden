@@ -81,7 +81,7 @@ fn facts(at: i64, image: &str, signature: Signature, content: u64) -> Event {
 
 /// Three events for the `index`-th process: start, facts, end. One process in `suspicious_every`
 /// is a new unsigned program in a temporary folder that runs a hidden PowerShell.
-fn process(index: u64, suspicious_every: u64, events: &mut Vec<Event>) {
+fn process(index: u64, suspicious_every: u64, long: bool, events: &mut Vec<Event>) {
     let at = EXPLORER.started.0 + index as i64 * 3;
     let key = ProcessKey {
         pid: 5_000 + (index % 40_000) as u32 * 4,
@@ -104,7 +104,11 @@ fn process(index: u64, suspicious_every: u64, events: &mut Vec<Event>) {
         ));
     } else {
         let image = format!(r"C:\Program Files\Toolchain\bin\tool{}.exe", index % 50);
-        let command = format!("tool.exe --crate-name unit{index} --edition 2024 src/lib.rs");
+        let mut command = format!("tool.exe --crate-name unit{index} --edition 2024 src/lib.rs");
+        if long {
+            // As long as the engine keeps one, like the command lines of a linker.
+            command.push_str(&" --extern dependency".repeat(100));
+        }
         events.push(start(at, key, EXPLORER, &image, command));
         let signature = Signature::Trusted {
             signer: "Example Tools".into(),
@@ -179,7 +183,7 @@ fn run_late_facts(instances: u32) {
     assert!(taken < Duration::from_secs(1), "too slow");
 }
 
-fn run(name: &str, processes: u64, suspicious_every: u64) {
+fn run(name: &str, processes: u64, suspicious_every: u64, long: bool) {
     let before = IN_USE.load(Ordering::Relaxed);
     let mut engine = RulesEngine::new(Config::default());
     engine.observe(&event(
@@ -200,7 +204,7 @@ fn run(name: &str, processes: u64, suspicious_every: u64) {
         let without_events = IN_USE.load(Ordering::Relaxed);
         peak = peak.max(without_events - before);
         for index in 0..BATCH {
-            process(batch * BATCH + index, suspicious_every, &mut events);
+            process(batch * BATCH + index, suspicious_every, long, &mut events);
         }
         let started = Instant::now();
         for event in &events {
@@ -223,8 +227,9 @@ fn run(name: &str, processes: u64, suspicious_every: u64) {
 #[test]
 #[ignore = "speed test: run it in release mode"]
 fn speed_and_memory_stay_within_limits() {
-    run("ordinary build", 1_000_000, 10_000);
-    run("one suspicious program in ten", 1_000_000, 10);
+    run("ordinary build", 1_000_000, 10_000, false);
+    run("one suspicious program in ten", 1_000_000, 10, false);
+    run("long command lines", 300_000, 10_000, true);
     run_copies(100_000);
     run_late_facts(10_000);
 }

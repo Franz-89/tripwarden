@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 mod configured;
+mod memory;
 
 use tripwarden_core::{
     Action, AnalysisOutcome, AutostartEntry, AutostartKind, Browser, Change, Clue, Engine, Event,
@@ -44,6 +45,7 @@ const MAX_PROCESSES: usize = 20_000;
 const MAX_FILES: usize = 20_000;
 const MAX_CHANGES: usize = 10_000;
 const MAX_THREATS: usize = 10_000;
+const MAX_THREAT_CHARS: usize = 200;
 const MAX_FINDINGS: usize = 2_000;
 const MAX_CLUES: usize = 100;
 /// Processes one finding keeps in memory, those above its clues included.
@@ -111,6 +113,7 @@ pub struct RulesEngine {
     /// Failed readings of the `hosts` file since it was last read, and when the last one counted
     /// was made.
     hosts_held: Option<(u32, i64)>,
+    memory: memory::Memory,
     groups: BTreeMap<u64, Group>,
     /// For each program file, the findings with processes running it and how many.
     member_files: HashMap<WinPath, BTreeMap<u64, u32>>,
@@ -340,6 +343,8 @@ struct Group {
     reported: Option<u64>,
     /// The level it had before clues were given up because of their length.
     level: Option<Level>,
+    /// The length of the finding as last returned or not.
+    bytes: usize,
 }
 
 /// What a clue is about, for telling repetitions apart: a file, whichever process ran it.
@@ -440,7 +445,9 @@ impl Engine for RulesEngine {
         {
             self.sweep();
         }
-        self.report()
+        let findings = self.report();
+        self.keep_within_bytes();
+        findings
     }
 }
 
@@ -465,6 +472,7 @@ impl RulesEngine {
             threats: HashMap::new(),
             proxies: Vec::new(),
             hosts_held: None,
+            memory: memory::Memory::default(),
             groups: BTreeMap::new(),
             member_files: HashMap::new(),
             file_groups: HashMap::new(),
@@ -536,6 +544,7 @@ impl RulesEngine {
         let command = command_line.filter(|_| is_powershell(name));
         let encoded = command.is_some_and(only_encoded);
         let process = self.mention(key);
+        let before = process.size();
         process.known = true;
         process.at = at;
         process.parent = parent;
@@ -544,10 +553,12 @@ impl RulesEngine {
         process.facts = cached;
         process.only_encoded = encoded;
         process.alive = newest && !process.end_seen;
+        let after = process.size();
         let joined: Vec<u64> = process.groups.iter().copied().collect();
         if process.alive {
             self.running.insert(key.pid, key);
         }
+        self.memory.processes.change(before, after);
         if let Some(path) = image {
             self.by_image.entry(path.clone()).or_default().push(key);
             for id in joined {
@@ -616,6 +627,8 @@ impl RulesEngine {
     }
 
     fn defender_detection(&mut self, at: i64, threat: &str) {
+        // Names are short: one that is not would be kept as long as it came.
+        let threat = shorten_to(threat, MAX_THREAT_CHARS);
         let name = threat.to_lowercase();
         let times = self.threats.entry(name.clone()).or_default();
         if times.contains(&at) {
@@ -631,7 +644,7 @@ impl RulesEngine {
             return;
         }
         let mut entry = Entry::new(RuleId::RecurringDetection, last, Subject::Defender);
-        entry.clue.detail = Some(threat.to_owned());
+        entry.clue.detail = Some(threat);
         self.raise_for_setting(Setting::Threat(name), Change::Added, entry);
     }
 
@@ -690,11 +703,13 @@ impl RulesEngine {
         let key = AutostartKey::new(entry);
         let now = self.stamp;
         if change == Change::Removed {
+            let before = self.autostart_bytes(&key);
             if let Some(known) = self.autostarts.get_mut(&key) {
                 known.slot.change = Some(change);
                 known.slot.seen = now;
                 known.dormant.clear();
                 self.dirty.extend(known.slot.group);
+                self.count_autostart(&key, before);
             }
             return;
         }
@@ -738,6 +753,7 @@ impl RulesEngine {
                 slot,
             },
         );
+        self.count_autostart(&key, 0);
         self.evaluate_autostart(&key);
         if let Some(target) = &entry.target {
             self.evaluate_file(target, at);
@@ -747,6 +763,7 @@ impl RulesEngine {
     fn file_facts(&mut self, at: i64, facts: &FileFacts) {
         let path = &facts.path;
         let record = self.files.entry(path.clone()).or_default();
+        let before = record.counted(path);
         record.used = self.stamp;
         let previous_read = record.facts.is_some().then_some(record.read_at);
         record.read_at = record.read_at.max(at);
@@ -759,15 +776,20 @@ impl RulesEngine {
             record.analysis = None;
         }
         record.facts = Some(facts.clone());
+        let after = record.counted(path);
+        self.memory.files.change(before, after);
 
         let mut changed = BTreeSet::new();
         for key in self.by_image.get(path).cloned().unwrap_or_default() {
             let Some(process) = self.processes.get_mut(&key) else {
                 continue;
             };
+            let before = process.size();
             let read_since_start = previous_read.is_some_and(|read| read >= process.at);
             let recent = at.saturating_sub(process.at) <= FACTS_DELAY;
             if process.learn(facts, !read_since_start && recent, recent) {
+                let after = process.size();
+                self.memory.processes.change(before, after);
                 self.reconsider_process(key);
                 self.evaluate_process(key);
                 self.evaluate_watched(key);
@@ -807,8 +829,11 @@ impl RulesEngine {
     fn file_analysis(&mut self, at: i64, analysis: &FileAnalysis) {
         let path = &analysis.path;
         let record = self.files.entry(path.clone()).or_default();
+        let before = record.counted(path);
         record.used = self.stamp;
         record.analysis = Some(analysis.clone());
+        let after = record.counted(path);
+        self.memory.files.change(before, after);
 
         // Every instance that still runs or is already in a finding, else the latest one.
         let same_file: Vec<ProcessKey> = self
@@ -1138,6 +1163,7 @@ impl RulesEngine {
             return;
         }
         let now = self.stamp;
+        self.count_new_setting(&setting);
         let slot = self.settings.entry(setting.clone()).or_default();
         slot.seen = now;
         let (home, renewed) = (slot.group, slot.is_renewed_by(change));
@@ -1867,6 +1893,7 @@ impl RulesEngine {
             return first;
         };
         self.dirty.remove(&gone);
+        self.memory.findings.change(old.bytes, 0);
         for path in &old.files {
             self.forget_file_group(path, gone);
         }
@@ -1889,11 +1916,13 @@ impl RulesEngine {
 
     /// Brings the clues of an autostart entry, whose finding is closed, into a new finding.
     fn revive(&mut self, id: u64, key: &AutostartKey) {
+        let before = self.autostart_bytes(key);
         let Some(known) = self.autostarts.get_mut(key) else {
             return;
         };
         let clues = std::mem::take(&mut known.dormant);
         let expired = known.slot.expired.take();
+        self.count_autostart(key, before);
         for entry in clues {
             self.add_entry(id, entry);
         }
@@ -1926,10 +1955,13 @@ impl RulesEngine {
             let Some(mut finding) = self.finding(id) else {
                 continue;
             };
-            if size::finding(&finding) > MAX_FINDING_BYTES {
+            let mut length = size::finding(&finding);
+            if length > MAX_FINDING_BYTES {
                 self.cut(id, finding.level);
                 finding = self.finding(id).unwrap_or(finding);
+                length = size::finding(&finding);
             }
+            self.count_finding(id, length);
             let digest = digest(&finding);
             if let Some(group) = self.groups.get_mut(&id) {
                 for entry in &mut group.entries {
@@ -2084,9 +2116,12 @@ impl RulesEngine {
     /// The record of a process, created when an event names it for the first time.
     fn mention(&mut self, key: ProcessKey) -> &mut Process {
         let now = self.stamp;
-        self.processes
-            .entry(key)
-            .or_insert_with(|| Process::mentioned(now))
+        let held = &mut self.memory.processes;
+        self.processes.entry(key).or_insert_with(|| {
+            let process = Process::mentioned(now);
+            held.change(0, process.size());
+            process
+        })
     }
 
     fn mention_all(&mut self, keys: &[ProcessKey]) -> Vec<ProcessKey> {
@@ -2158,10 +2193,11 @@ impl RulesEngine {
     }
 
     fn forget_autostart(&mut self, key: &AutostartKey) {
-        if let Some(target) = self
-            .autostarts
-            .remove(key)
-            .and_then(|known| known.entry.target)
+        let Some(known) = self.autostarts.remove(key) else {
+            return;
+        };
+        self.memory.autostarts.change(known.size(), 0);
+        if let Some(target) = known.entry.target
             && let Some(keys) = self.by_target.get_mut(&target)
         {
             keys.retain(|other| other != key);
@@ -2188,6 +2224,7 @@ impl RulesEngine {
     fn sweep(&mut self) {
         self.last_sweep = self.now;
         self.events_since_sweep = 0;
+        self.memory.look_again();
         let now = self.now;
 
         let mut closed: Vec<u64> = self
@@ -2233,21 +2270,14 @@ impl RulesEngine {
         let removable = self
             .files
             .iter()
-            .filter(|(path, _)| {
-                !self.by_target.contains_key(path)
-                    && !self.file_groups.contains_key(path)
-                    && !self
-                        .proxies
-                        .iter()
-                        .any(|known| known.setting.local_program.as_ref() == Some(*path))
-            })
+            .filter(|(path, _)| !self.is_needed(path))
             .map(|(path, record)| (path, record.used));
         let unused: Vec<WinPath> = oldest(removable, self.files.len(), MAX_FILES)
             .into_iter()
             .cloned()
             .collect();
         for path in unused {
-            self.files.remove(&path);
+            self.forget_file(&path);
         }
 
         let gone: Vec<AutostartKey> = self
@@ -2274,7 +2304,7 @@ impl RulesEngine {
             .filter(|(_, slot)| !self.is_open(slot.group))
             .map(|(setting, slot)| (setting.clone(), slot.seen));
         for setting in oldest(removable, self.settings.len(), MAX_CHANGES) {
-            self.settings.remove(&setting);
+            self.forget_setting(&setting);
         }
 
         self.threats.retain(|_, times| {
@@ -2291,12 +2321,23 @@ impl RulesEngine {
         }
     }
 
+    /// Whether something lasting is about the file, so that its record stays.
+    fn is_needed(&self, path: &WinPath) -> bool {
+        self.by_target.contains_key(path)
+            || self.file_groups.contains_key(path)
+            || self
+                .proxies
+                .iter()
+                .any(|known| known.setting.local_program.as_ref() == Some(path))
+    }
+
     fn forget_processes(&mut self, keys: &[ProcessKey]) {
         let mut images = BTreeMap::new();
         for key in keys {
             let Some(process) = self.processes.remove(key) else {
                 continue;
             };
+            self.memory.processes.change(process.size(), 0);
             if self.running.get(&key.pid) == Some(key) {
                 self.running.remove(&key.pid);
             }
@@ -2329,6 +2370,7 @@ impl RulesEngine {
             return;
         };
         self.dirty.remove(&id);
+        self.memory.findings.change(group.bytes, 0);
         for path in &group.files {
             self.forget_file_group(path, id);
         }
@@ -2345,7 +2387,12 @@ impl RulesEngine {
                         entry.chain.clear();
                         entry.members.clear();
                         entry.suspects.clear();
-                        known.dormant.push(entry);
+                        let key = AutostartKey::new(&known.entry);
+                        let before = self.autostart_bytes(&key);
+                        if let Some(known) = self.autostarts.get_mut(&key) {
+                            known.dormant.push(entry);
+                        }
+                        self.count_autostart(&key, before);
                     }
                 }
             } else if let Some(slot) =

@@ -81,6 +81,13 @@ Per `document-spawns-interpreter` e `abused-windows-tool` il soggetto dell'indiz
 - Avvii automatici: 10.000. Rilevamenti di Defender: 30 giorni; all'avvio il servizio reinvia lo storico.
 - Segnalazioni: aggiornabili per 24 ore dall'ultimo indizio. Se più tardi un indizio si collega allo stesso avvio automatico, nasce una segnalazione nuova con entrambi gli indizi e la vecchia va in `supersedes`.
 
+**Limiti in byte**, perché quelli sul numero non limitano i testi. Si contano quando un record entra, cambia o esce; superato il limite si libera un quarto, e in ogni tabella se ne vanno prima i record lunghi, così una massa di testi lunghi spinge fuori se stessa.
+
+- Processi: 16 MB. Quelli citati da una segnalazione restano sempre, e agli altri restano comunque almeno 4 MB. Prima si accorciano a 256 caratteri le righe di comando dei processi non citati (le regole hanno già giudicato la riga intera all'avvio); poi si dimenticano i terminati, poi i terminati da cui discende un processo vivo, e solo alla fine i vivi, i cui eventi e figli successivi non si collegano più a ciò che hanno fatto.
+- Segnalazioni aperte: 16 MB, contate come si scrivono. Si chiudono prima quelle oltre 16 KB, dalla più vecchia: non ricevono più aggiornamenti.
+- Fatti sui file 16 MB, avvii automatici 8 MB, esclusioni e altre impostazioni 8 MB. Ciò che ha una segnalazione aperta resta. Un'impostazione o un avvio automatico dimenticato, rivisto, conta come nuovo.
+- Nome di una minaccia di Defender: 200 caratteri.
+
 **Limiti di un gruppo:** 100 indizi e 1.000 processi. Oltre il limite si scarta prima ciò che si ripete, cioè stessa regola e stesso file, e poi il più vecchio tra gli indizi più deboli. Un file mai visto nel gruppo entra sempre, così molte copie innocue non nascondono quella vera.
 
 ## Azioni proposte
