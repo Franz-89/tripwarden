@@ -105,9 +105,10 @@ pub struct FileFacts {
     /// The path the file was seen by: in an event, or in what starts it.
     pub path: WinPath,
     /// Where the file is, when it is not at `path`: a folder on the way is a link to another.
-    /// `None` also when that is not known. Read it with [`on_disk`](Self::on_disk).
+    /// `None` also when that is not known. Read it with [`on_disk`](Self::on_disk). In a box,
+    /// because few files have one and the rules remember tens of thousands of files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub real_path: Option<WinPath>,
+    pub real_path: Option<Box<WinPath>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<Sha256>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -126,7 +127,7 @@ impl FileFacts {
     /// Where the file is, as far as is known. Whatever is done to the file is done there: a link
     /// may lead elsewhere by then.
     pub fn on_disk(&self) -> &WinPath {
-        self.real_path.as_ref().unwrap_or(&self.path)
+        self.real_path.as_deref().unwrap_or(&self.path)
     }
 }
 
@@ -234,7 +235,7 @@ mod tests {
         let mut facts: FileFacts = serde_json::from_str(old).unwrap();
         assert_eq!((&facts.real_path, facts.on_disk()), (&None, &facts.path));
         assert_eq!(serde_json::to_string(&facts).unwrap(), old);
-        facts.real_path = Some(WinPath::new(r"D:\s\a.exe"));
+        facts.real_path = Some(Box::new(WinPath::new(r"D:\s\a.exe")));
         assert_eq!(facts.on_disk().text, r"D:\s\a.exe");
         let new = serde_json::to_string(&facts).unwrap();
         assert_eq!(serde_json::from_str::<FileFacts>(&new).unwrap(), facts);

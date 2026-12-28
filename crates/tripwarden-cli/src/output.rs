@@ -533,7 +533,7 @@ fn facts(facts: core::FileFacts) -> Facts {
     } = facts;
     Facts {
         path: path(file),
-        real_path: real_path.map(path),
+        real_path: real_path.map(|real| path(*real)),
         sha256: sha256.map(|digest| digest.to_string()),
         signature: signed.map(signature),
         from_internet,

@@ -600,7 +600,7 @@ impl Writer<'_> {
 
     /// Where a file behind a link is: an action takes it from there.
     fn real_path_line(&self, facts: Option<&FileFacts>) -> Option<Line> {
-        let real = facts?.real_path.as_ref()?;
+        let real = facts?.real_path.as_deref()?;
         Some(Self::line(&self.texts.details.real_path, self.path(real)))
     }
 

@@ -77,7 +77,7 @@ fn terminate(finding: &Finding, process: ProcessKey, windows: &str) -> Option<Re
     let runs_one_of = |names: &[&str]| {
         entries()
             .flat_map(|program| {
-                let real = program.facts.as_ref().and_then(|f| f.real_path.as_ref());
+                let real = program.facts.as_ref().and_then(|f| f.real_path.as_deref());
                 program.image.iter().chain(real)
             })
             .any(|image| is_windows_program(image, names, windows))

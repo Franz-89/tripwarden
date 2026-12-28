@@ -1420,7 +1420,7 @@ fn an_action_on_a_file_behind_a_link_warns_of_the_proxy_it_serves() {
     let behind = |path: &str, real: &str| {
         let mut read = signed(path);
         if let EventKind::FileFacts { facts } = &mut read {
-            facts.real_path = Some(WinPath::new(real));
+            facts.real_path = Some(Box::new(WinPath::new(real)));
         }
         read
     };

@@ -782,7 +782,7 @@ fn names_of_the_user_and_the_computer_never_appear() {
                 vec![full.clone(), program(2, None, dirty)],
             );
             one.files = vec![facts(dirty, Signature::Invalid)];
-            one.files[0].real_path = Some(WinPath::new(dirty));
+            one.files[0].real_path = Some(Box::new(WinPath::new(dirty)));
             one.actions = vec![
                 Action::TerminateProcess(key(1)),
                 Action::Quarantine {
@@ -989,7 +989,7 @@ fn the_place_of_a_file_behind_a_link_is_said() {
                 .iter_mut()
                 .chain(one.programs.iter_mut().filter_map(|p| p.facts.as_mut()))
             {
-                facts.real_path = real.map(WinPath::new);
+                facts.real_path = real.map(|real| Box::new(WinPath::new(real)));
             }
             let explained = explain(&one, &context(language));
             let lines = explained.details.iter().flat_map(|section| &section.lines);

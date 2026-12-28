@@ -759,7 +759,7 @@ fn a_file_quarantined_behind_a_link_is_news_when_it_is_back() {
     let behind = |id, rule, seconds| {
         let mut finding = by_rule(id, rule, seconds);
         let sha256 = finding.files[0].sha256.unwrap();
-        finding.files[0].real_path = Some(WinPath::new(REAL));
+        finding.files[0].real_path = Some(Box::new(WinPath::new(REAL)));
         finding.actions = vec![Action::Quarantine {
             path: WinPath::new(REAL),
             sha256,

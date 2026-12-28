@@ -1322,7 +1322,7 @@ const LINKED: &str = r"C:\Users\u\Links\a.exe";
 fn behind(link: WinPath, real: WinPath, content: Sha256) -> EventKind {
     let mut read = facts(link, Some(content), Some(Unsigned));
     if let EventKind::FileFacts { facts } = &mut read {
-        facts.real_path = Some(real);
+        facts.real_path = Some(Box::new(real));
     }
     read
 }
@@ -1341,7 +1341,7 @@ fn a_file_behind_a_link_is_quarantined_where_it_is() {
     );
     // Both are said before the user confirms.
     assert_eq!(found.files[0].path, path(LINKED));
-    assert_eq!(found.files[0].real_path, Some(path(real)));
+    assert_eq!(found.files[0].real_path, Some(Box::new(path(real))));
 }
 
 #[test]

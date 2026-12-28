@@ -561,7 +561,7 @@ fn a_refused_action_does_not_stop_the_others() {
 fn a_file_behind_a_link_is_judged_by_both_its_paths() {
     const REAL: &str = r"D:\Store\tool.exe";
     let behind = |path: &str, real: &str| FileFacts {
-        real_path: Some(WinPath::new(real)),
+        real_path: Some(Box::new(WinPath::new(real))),
         ..unsigned(path)
     };
     // What the event saw, where the file is, and the clue that names it.
@@ -616,7 +616,7 @@ fn a_critical_process_run_through_a_link_is_not_terminated() {
         let link = r"C:\Users\user\Links\lsass.exe";
         let mut run = program(100, Some(link));
         run.facts = Some(FileFacts {
-            real_path: Some(WinPath::new(real)),
+            real_path: Some(Box::new(WinPath::new(real))),
             ..unsigned(link)
         });
         let mut finding = finding(vec![Action::TerminateProcess(key(100))]);

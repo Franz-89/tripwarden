@@ -252,7 +252,7 @@ pub fn view() -> FindingView {
     // Behind a folder that is a link to another.
     let real = path(r"D:\Store\a.exe");
     let facts = FileFacts {
-        real_path: Some(real.clone()),
+        real_path: Some(Box::new(real.clone())),
         path: file.clone(),
         sha256: Some(Sha256([0xab; 32])),
         signature: Some(Signature::Unsigned),

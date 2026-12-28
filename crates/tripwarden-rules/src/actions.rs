@@ -32,7 +32,7 @@ impl RulesEngine {
                 continue;
             };
             let facts = program.facts.as_ref();
-            let real = facts.and_then(|facts| facts.real_path.as_ref());
+            let real = facts.and_then(|facts| facts.real_path.as_deref());
             if self.separates(program.process)
                 || real.is_some_and(|real| self.config.separators.contains(real))
             {
@@ -125,7 +125,7 @@ impl RulesEngine {
         let allowed = *signature != Signature::Microsoft
             && free(&facts.path)
             // A volume with no letter has no path to take the file from.
-            && facts.real_path.as_ref().is_none_or(|real| is_on_drive(real) && free(real));
+            && facts.real_path.as_deref().is_none_or(|real| is_on_drive(real) && free(real));
         allowed.then_some(Action::Quarantine {
             path: facts.on_disk().clone(),
             sha256: facts.sha256?,

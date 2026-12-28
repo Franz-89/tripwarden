@@ -147,7 +147,7 @@ mod tests {
                     target: Some(path.clone()),
                 };
                 let facts = FileFacts {
-                    real_path: Some(path.clone()),
+                    real_path: Some(Box::new(path.clone())),
                     path: path.clone(),
                     sha256: Some(Sha256([255; 32])),
                     signature: Some(Signature::Trusted {

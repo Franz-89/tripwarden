@@ -211,8 +211,8 @@ fn the_real_path_of_a_file_is_counted() {
         unreachable!()
     };
     let before = facts_bytes(facts);
-    facts.real_path = Some(WinPath::new(r"D:\Store\tool.exe"));
-    assert_eq!(facts_bytes(facts) - before, 17);
+    facts.real_path = Some(Box::new(WinPath::new(r"D:\Store\tool.exe")));
+    assert_eq!(facts_bytes(facts) - before, size_of::<WinPath>() + 17);
 }
 
 #[test]

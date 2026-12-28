@@ -178,7 +178,7 @@ fn was_moved(fact: &Fact, finding: u64, revision: u64, moved: &[MovedFile]) -> b
 fn on_disk<'a>(finding: &'a Finding, path: &'a WinPath) -> &'a WinPath {
     let mut facts = finding.facts().filter(|facts| facts.path == *path);
     facts
-        .find_map(|facts| facts.real_path.as_ref())
+        .find_map(|facts| facts.real_path.as_deref())
         .unwrap_or(path)
 }
 

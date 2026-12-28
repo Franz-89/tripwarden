@@ -20,7 +20,7 @@ type Links<'a> = HashMap<&'a WinPath, &'a WinPath>;
 fn links(finding: &Finding) -> Links<'_> {
     let facts = finding.facts();
     facts
-        .filter_map(|facts| Some((facts.real_path.as_ref()?, &facts.path)))
+        .filter_map(|facts| Some((facts.real_path.as_deref()?, &facts.path)))
         .collect()
 }
 

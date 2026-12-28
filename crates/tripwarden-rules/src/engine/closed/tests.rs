@@ -456,7 +456,7 @@ fn closed_behind_a_link(bench: &mut Bench) -> (Finding, Finding) {
 fn behind(path: &str, digest: u8, real: &str) -> EventKind {
     let mut read = content(path, digest);
     if let EventKind::FileFacts { facts } = &mut read {
-        facts.real_path = Some(WinPath::new(real));
+        facts.real_path = Some(Box::new(WinPath::new(real)));
     }
     read
 }
