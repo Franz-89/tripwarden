@@ -294,6 +294,56 @@ fn a_flood_is_cut_counted_and_does_not_hide_higher_findings() {
     );
 }
 
+/// How many of each level the `left_out` lines say, one line after the other.
+fn left_out(out: &str) -> Vec<[u64; 3]> {
+    let count = |line: &serde_json::Value| {
+        ["high", "review", "info"].map(|level| line["data"][level].as_u64().unwrap())
+    };
+    let said = lines(out);
+    let left = said
+        .iter()
+        .filter(|line| line["data"]["event"] == "left_out");
+    left.map(count).collect()
+}
+
+#[test]
+fn a_finding_that_changes_often_is_left_out_once() {
+    let review = |id| summary(id, Level::Review, State::Open);
+    let fill = |from: u64| (from..from + 50).map(move |id| told(review(id)));
+    // Over the share of the window, then in the next one, where others come first.
+    let mut news: Vec<Told> = fill(100).collect();
+    news.extend((1..=20).map(|revision| told(newer(review(7), revision))));
+    news.extend(a_while());
+    news.extend(fill(200));
+    news.extend((21..=40).map(|revision| told(newer(review(7), revision))));
+    news.push(told(review(8)));
+    news.extend(a_while());
+    // Written at last: leaving it out after that is something else to say.
+    news.push(told(newer(review(7), 41)));
+    news.extend(fill(300));
+    news.push(told(newer(review(7), 42)));
+    let fake = watching(&[], news);
+    let (out, _) = ran("watch --json --for 60", &fake);
+    // The last window is one short of room for its fifty, because of the one written.
+    assert_eq!(left_out(&out), [[0, 1, 0], [0, 1, 0], [0, 2, 0]], "{out}");
+}
+
+#[test]
+fn a_finding_left_out_that_gets_worse_is_counted_at_its_level() {
+    // The twenty thousand places for high findings that wait are taken.
+    let mut news = highs(20_300);
+    let at = |level, revision| told(newer(summary(90_000, level, State::Open), revision));
+    news.extend((30_000..30_050).map(|id| told(summary(id, Level::Info, State::Open))));
+    news.extend([at(Level::Info, 1), at(Level::Info, 2), at(Level::High, 3)]);
+    news.extend([at(Level::High, 4), at(Level::Info, 5)]);
+    let fake = watching(&[], news);
+    let (out, _) = ran("watch --json --for 25", &fake);
+    let sum = |level: usize| -> u64 { left_out(&out).iter().map(|left| left[level]).sum() };
+    let highs = findings(&out).iter().filter(|f| f.0 <= 20_300).count() as u64;
+    assert_eq!(sum(2), 1, "{:?}", left_out(&out));
+    assert_eq!(highs + sum(0), 20_301);
+}
+
 #[test]
 fn a_reader_that_went_away_and_ctrl_c_end_it() {
     use tripwarden_cli::{Around, Parsed, parse, run};
@@ -546,4 +596,17 @@ fn only_so_many_high_findings_wait() {
     assert!(ids.len() >= 20_000 && left > 0, "{} told", ids.len());
     // What does not wait is counted, not forgotten.
     assert_eq!(ids.len() as u64 + left, 25_000);
+}
+
+#[test]
+fn only_so_many_findings_left_out_are_remembered() {
+    let info = |id| summary(id, Level::Info, State::Open);
+    // Beyond the limit a change counts again: too many are said, never too few.
+    let mut news: Vec<Told> = (0..20_500).map(|id| told(info(id))).collect();
+    news.push(told(newer(info(50), 2)));
+    news.push(told(newer(info(20_499), 2)));
+    let fake = watching(&[], news);
+    let (out, _) = ran("watch --json --for 25", &fake);
+    let left: u64 = left_out(&out).iter().map(|left| left[2]).sum();
+    assert_eq!(findings(&out).len() as u64 + left, 20_501);
 }

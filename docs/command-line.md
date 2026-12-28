@@ -152,7 +152,7 @@ someone else under way.
 | `listed` | the end of a list: the first, or the one after a reconnection |
 | `check_ended` | a check ended |
 | `connection_lost`, `reconnected` | the service went away; the wait grows from 1 to 30 seconds |
-| `left_out` | how many updates of each level were not written because too many came at once |
+| `left_out` | how much was not written because too many came at once: findings of each level (`high`, `review`, `info`), each counted once until it is written, however often it changes, and `other` lines |
 
 At most 50 lines of each level are written every 10 seconds. A high finding over that number is
 not left out: it is written as soon as there is room, once, as it was last heard of, before what
