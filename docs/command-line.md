@@ -1,6 +1,6 @@
 # Using Tripwarden from a terminal or a script
 
-> What is below (`--json`, `watch`, `--fail-on`, the exit codes and the help) is in the
+> What is below (`--json`, `watch`, `scan`, `--fail-on`, the exit codes and the help) is in the
 > `tripwarden-cli` library and not yet connected to the `tripwarden` program.
 
 `tripwarden help` lists the commands; `tripwarden help <command>` (or `<command> --help`) says
@@ -18,8 +18,8 @@ The same with and without `--json`.
 | 3 | the command line makes no sense |
 | 4 | the service is not running, or cannot be reached |
 | 5 | refused as things stand: changed meanwhile, busy, only observing, nothing with that number |
-| 6 | something open was found; only with `--fail-on` or `--until-finding` |
-| 7 | a check did not examine everything, or a list could not be read to its end: not all clear |
+| 6 | something was found; only with `--fail-on` or `--until-finding` |
+| 7 | a check or a scan did not examine everything, or a list could not be read to its end: not all clear |
 
 - `findings --fail-on review|high` and `check --fail-on review|high` end with 6 when an open
   finding (also one set aside for lack of room) is at that level or above.
@@ -30,6 +30,45 @@ The same with and without `--json`.
 - `findings` tells what the service has recorded. Whether it is still watching the PC is told by
   `status` (`protecting`).
 
+## Scanning files and folders
+
+`tripwarden scan <path>...` has the service read files now. It needs a terminal started as
+administrator, because the service can read what you cannot.
+
+```powershell
+tripwarden scan setup.exe
+tripwarden scan C:\Users\me\Downloads --recursive --fail-on found
+```
+
+- A folder without `--recursive` gives only the files in it.
+- For each file with something in it: what, by whom, and `tripwarden show <n>` when there is a
+  finding about it. At the end, what was examined, what was not and why, and which sources were
+  on. **"Nothing found" does not mean that the files are safe**: only that none of them matched
+  the sources that were on, and Microsoft Defender named no threat.
+- `--all` writes also the files in which nothing was found.
+- `--limit <n>` stops after `n` files (10000 when not given), and says so. A scan also stops
+  after entering 100000 folders.
+- Symbolic links and junctions are not followed; they are counted. Other folders that Windows
+  marks as reparse points, as those of cloud drives (OneDrive), are **not listed** either, and
+  count as not examined.
+- Files on the network and names that cannot be represented are not sent; they are counted as
+  not examined. Hidden streams of a file (`file:stream`) are not looked at.
+- Without `--json`, at most 20 files and folders that were not examined are named.
+- Ctrl+C ends after the file under way, with the counts so far.
+
+`--fail-on found` asks for a verdict. The exit code is then 6 when something was found in a file,
+otherwise 7 when something could not be examined or listed, a limit was reached or no list and no
+rule was on, otherwise 0. While the YARA rules are off the service counts every file as not
+examined in full, so the verdict is 7. An interrupted scan ends with 1 (6 if something had been
+found). Without `--fail-on`, a path you named that could not be looked at at all gives 1; what is
+missed inside a folder does not change the code.
+
+How long it takes is an estimate, not measured from end to end: for 1,000 small files on a PC
+with nothing else to do, about 1 to 5 minutes. The service asks Defender about each file (some
+65 ms) and compares it with the YARA rules (6 ms for half of the files, over 200 ms for one in a
+hundred, about 40 MB a second for large ones). One file that the analyzer never answers for takes
+5 minutes.
+
 ## JSON
 
 `--json` works with every command that asks the service something. Format version: 1.
@@ -39,7 +78,7 @@ The same with and without `--json`.
 {"format":1,"command":"show","error":{"code":"not_found","message":"the service knows nothing with that number"}}
 ```
 
-- One document on one line for each command. `check` and `watch` write one on each line.
+- One document on one line for each command. `check`, `watch` and `scan` write one on each line.
 - Either `data` or `error`. `error.code` is a stable word; `error.message` is for people and may
   change. Errors go to standard output too, and nothing goes to standard error.
 - Only ASCII is written; anything else is escaped as `\uXXXX`.
@@ -60,6 +99,17 @@ The same with and without `--json`.
 
 New fields, events and error codes can be added without changing `format`: ignore what you do
 not know. A field that changes meaning or disappears changes `format`.
+
+### Lines of `scan --json`
+
+| `event` | |
+|---|---|
+| `file` | a file with something found or not examined (all of them with `--all`): `path`, `sha256`, `signature`, `known` (`name`, `source`: `defender` or `hash_list`), `yara` (`rule`, `weight`, `author`), `not_examined` (`why`, `reason`), `finding` |
+| `folder` | a folder that was not listed: `path`, `why` |
+| `ended` | the counts: `examined` (in full), `found`, `not_examined`, `reasons`, `folders_not_listed`, `folders_not_entered` (without `--recursive`), `links_not_followed`, `limit`, `stopped_by` (`limit`, `interrupted`, `error` or `null`), `sources` (whether `hash_lists` and `yara_rules` were on for every file; `null` when no file was read) |
+
+A file can be in `found` and in `not_examined`. When the scan fails part way, the `ended` line is
+followed by an `error` line.
 
 ### Lines of `check --json`
 

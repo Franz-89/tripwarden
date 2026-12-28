@@ -18,9 +18,10 @@ pub enum Exit {
     /// The service will not do it as things stand: changed meanwhile, busy, only observing, or
     /// there is nothing with that number.
     Refused = 5,
-    /// Something open was found; only when asked with `--fail-on` or `--until-finding`.
+    /// Something open was found, or something in the files of `scan`; only when asked with
+    /// `--fail-on` or `--until-finding`.
     Found = 6,
-    /// A check did not examine everything: never taken for all clear.
+    /// A check or a scan did not examine everything: never taken for all clear.
     CheckIncomplete = 7,
 }
 

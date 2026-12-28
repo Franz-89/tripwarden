@@ -78,7 +78,7 @@ fn every_command_of_the_program_has_help() {
     let names = names_of_the_program();
     assert!(names.len() >= 24 && names.contains(&"record"), "{names:?}");
     let all = help(None);
-    for name in names.into_iter().chain(["help", "watch"]) {
+    for name in names.into_iter().chain(["help", "watch", "scan"]) {
         let text = help(Some(name));
         assert!(text.starts_with(&format!("tripwarden {name}: ")), "{text}");
         for part in [
@@ -104,7 +104,10 @@ fn every_command_of_the_program_has_help() {
 
 #[test]
 fn every_example_is_a_command_that_exists_with_options_that_exist() {
-    for name in names_of_the_program().into_iter().chain(["help", "watch"]) {
+    for name in names_of_the_program()
+        .into_iter()
+        .chain(["help", "watch", "scan"])
+    {
         for example in examples(&help(Some(name))) {
             let line = line(example);
             assert_eq!(line.split_whitespace().next(), Some(name), "{example}");
@@ -131,7 +134,7 @@ fn the_options_listed_are_those_that_are_read() {
         .filter(|text| text.starts_with("--") && !text.contains(' ') && *text != "--help")
         .collect();
     assert!(flags.contains(&"--fail-on") && flags.contains(&"--json"));
-    for name in names_of_the_program().into_iter().chain(["watch"]) {
+    for name in names_of_the_program().into_iter().chain(["watch", "scan"]) {
         let text = help(Some(name));
         let listed = options(&text);
         if !tripwarden_cli::handles(name) {

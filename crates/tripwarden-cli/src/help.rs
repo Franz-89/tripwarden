@@ -23,7 +23,7 @@ struct Command {
 enum Kind {
     /// Asks the service something.
     Reads,
-    /// Asks the service to change something.
+    /// Asks the service for what needs an administrator: a change, or to read any file.
     Changes,
     /// Works on its own; `administrator` says whether it needs one.
     Alone { administrator: bool },
@@ -129,6 +129,38 @@ const COMMANDS: &[Command] = &[
         ],
         kind: Kind::Reads,
         exits: &[Done, Failed, WrongUse, Unreachable, Refused, Found],
+    },
+    Command {
+        name: "scan",
+        summary: "have the service read files, or folders of files, and say what it knows of them",
+        usage: &["<path>... [--recursive] [--all] [--limit <n>] [--fail-on found]"],
+        options: &[
+            ("--recursive", "read also the folders inside a folder"),
+            ("--all", "tell also the files in which nothing was found"),
+            (
+                "--limit",
+                "<n>: stop after this many files; 10000 when not given",
+            ),
+            (
+                "--fail-on",
+                "found: exit 6 when something is found, 7 when not all was examined",
+            ),
+        ],
+        examples: &[
+            "tripwarden scan C:\\Users\\me\\Downloads --recursive",
+            "tripwarden scan setup.exe --fail-on found --json",
+        ],
+        kind: Kind::Changes,
+        exits: &[
+            Done,
+            Failed,
+            NeedsAdministrator,
+            WrongUse,
+            Unreachable,
+            Refused,
+            Found,
+            CheckIncomplete,
+        ],
     },
     Command {
         name: "show",
@@ -383,7 +415,7 @@ fn meaning(exit: Exit) -> &'static str {
         WrongUse => "the command line makes no sense",
         Unreachable => "the service is not running or cannot be reached",
         Refused => "refused as things stand (changed, busy, only observing, not found)",
-        Found => "something open was found (only with --fail-on or --until-finding)",
+        Found => "something was found (only with --fail-on or --until-finding)",
         CheckIncomplete => "not everything was examined or listed: not all clear",
     }
 }

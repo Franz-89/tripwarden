@@ -651,6 +651,7 @@ fn a_reader_that_went_away_is_not_a_failure() {
             elevated: false,
             clock: &*fake.1,
             interrupted: &|| false,
+            tree: &*fake.2,
         };
         let exit = run(&invocation, || fake.connect(), &around, &mut Closed(kind));
         assert_eq!(exit, Some(Ok(wanted)));
@@ -668,6 +669,7 @@ fn text_output_is_left_to_the_caller() {
         elevated: false,
         clock: &*fake.1,
         interrupted: &|| false,
+        tree: &*fake.2,
     };
     let mut out = Vec::new();
     assert_eq!(run(&invocation, || fake.connect(), &around, &mut out), None);

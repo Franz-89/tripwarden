@@ -321,6 +321,7 @@ fn a_reader_that_went_away_and_ctrl_c_end_it() {
         elevated: false,
         clock: &*fake.1,
         interrupted: &|| false,
+        tree: &*fake.2,
     };
     let exit = run(&invocation, || fake.connect(), &around, &mut Head(3));
     assert_eq!(exit, Some(Ok(Exit::Done)));

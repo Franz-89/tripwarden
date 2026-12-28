@@ -1,13 +1,14 @@
 # Riga di comando: cosa c'è e come collegarlo
 
-Per chi lavora su `crates/tripwarden`. Il crate nuovo `crates/tripwarden-cli` è portabile e contiene tutto tranne `scan`; `tripwarden` non è stato toccato, quindi oggi non cambia nulla per chi usa il programma. Per chi lo usa c'è [docs/command-line.md](../command-line.md).
+Per chi lavora su `crates/tripwarden`. Il crate nuovo `crates/tripwarden-cli` è portabile e contiene tutti i comandi che parlano col servizio, `scan` compreso; `tripwarden` non è stato toccato, quindi oggi non cambia nulla per chi usa il programma. Per chi lo usa c'è [docs/command-line.md](../command-line.md).
 
 ## Cosa offre la libreria
 
-- `parse(args)` / `handles(nome)`: argomenti di `status`, `findings`, `check`, `show`, `dismiss`, `act`, `undo`, `history`, `quarantine`, `restore`, `delete`, `ignore`, `ignored`, `unignore`, `set`, `watch` e di `help`. I messaggi d'errore di oggi sono rimasti uguali.
-- `run(invocation, connect, around, out)`: esegue i comandi con `--json` e `watch` (anche senza `--json`). Restituisce `None` per i comandi a testo, che restano di `tripwarden`.
+- `parse(args)` / `handles(nome)`: argomenti di `status`, `findings`, `check`, `show`, `dismiss`, `act`, `undo`, `history`, `quarantine`, `restore`, `delete`, `ignore`, `ignored`, `unignore`, `set`, `watch`, `scan` e di `help`. I messaggi d'errore di oggi sono rimasti uguali.
+- `run(invocation, connect, around, out)`: esegue i comandi con `--json`, `watch` e `scan` (questi due anche senza `--json`). Restituisce `None` per i comandi a testo, che restano di `tripwarden`.
 - `write_usage_error`, `write_help`, `Exit`, `Failure`, `FailOn`, `check_exit`, `SystemClock`.
 - Il tratto `Link` con `LinkError`: sostituisce quello di `client.rs`.
+- Il tratto `Tree` con `StdTree`: i file e le cartelle che `scan` percorre.
 
 ## Come collegarla
 
@@ -27,14 +28,14 @@ Per chi lavora su `crates/tripwarden`. Il crate nuovo `crates/tripwarden-cli` è
    - `Ok(Parsed::Run(invocation))`: pipe = `invocation.pipe` o `PIPE_NAME`, poi
 
      ```rust
-     let around = Around { elevated: is_elevated(), clock: &SystemClock, interrupted: &|| INTERRUPTED.load(Ordering::SeqCst) };
+     let around = Around { elevated: is_elevated(), clock: &SystemClock, interrupted: &|| INTERRUPTED.load(Ordering::SeqCst), tree: &StdTree };
      match tripwarden_cli::run(&invocation, || connect(&pipe), &around, &mut io::stdout().lock()) {
          Some(Ok(exit)) => ExitCode::from(exit.code()),
          Some(Err(failure)) => { eprintln!("{}", failure.message); ExitCode::from(failure.exit.code()) }
          None => /* testo, come oggi */,
      }
      ```
-4. Ctrl+C: il gestore di `check` va installato anche per `check --json` e `watch` (il primo segnale alza il flag, il secondo resta a Windows). La libreria dà già il codice giusto: non va forzato a 1 come fa `run_check`.
+4. Ctrl+C: il gestore di `check` va installato anche per `check --json`, `watch` e `scan` (il primo segnale alza il flag, il secondo resta a Windows). La libreria dà già il codice giusto: non va forzato a 1 come fa `run_check`.
 5. Comandi solo di `tripwarden` (`record`, `autostarts`, `evaluate`, `run`, `install`, `uninstall`, `start`, `stop`, `service`): il loro `--help` chiama `write_help(Some(nome))`; argomenti sbagliati escono con 3; `install`, `uninstall`, `start`, `stop` senza amministratore escono con 2, come dice il loro aiuto (oggi 1).
 6. Codici nei comandi a testo: oggi gli errori sono `String` e l'uscita è sempre 1. Farli diventare `Failure` (messaggi invariati):
 
@@ -52,7 +53,7 @@ Per chi lavora su `crates/tripwarden`. Il crate nuovo `crates/tripwarden-cli` è
 
 ## Cosa togliere da `tripwarden`
 
-- In `commands.rs`: `NAMES`, `parse`, `Parsed`, `Task`, `Approval`, `Choice` (usare quelli della libreria: nomi e forma sono gli stessi, `Task` ha in più `Status`, `Findings`, `Check`, `Watch`, che `perform` non riceve o riceve da `main`), e il test degli argomenti.
+- In `commands.rs`: `NAMES`, `parse`, `Parsed`, `Task`, `Approval`, `Choice` (usare quelli della libreria: nomi e forma sono gli stessi, `Task` ha in più `Status`, `Findings`, `Check`, `Watch`, `Scan`, che `perform` non riceve o riceve da `main`), e il test degli argomenti.
 - In `main.rs`: `USAGE` e la lettura di `status`, `findings`, `check` in `parse_service` (resta `run`).
 - In `client.rs`: il tratto `Link` con errori di testo.
 
@@ -70,6 +71,25 @@ Poi aggiornare `crates/tripwarden-cli/tests/help.rs`: legge i nomi dei comandi d
 - `watch` mentre il servizio si riavvia (`tripwarden stop`, `start`).
 - `watch` durante molti eventi: il servizio chiude chi legge piano (`TooMuchNews`); deve ricollegarsi e rielencare senza martellare.
 
-## `scan` (con la prossima PR)
+## `scan`
 
-Non c'è ancora: `tripwarden scan <file o cartella>` arriva con la prossima PR, insieme al suo aiuto, al suo JSON e a questa sezione.
+`tripwarden scan <percorso>... [--recursive] [--all] [--limit <n>] [--fail-on found] [--json]` è tutto nella libreria, testo compreso. Manda un `Request::ScanFile` alla volta sulla stessa connessione; se il servizio risponde `Busy` riprova con attese crescenti (da 0,1 a 2 s) per un minuto. Cammina le cartelle con i diritti di chi lo lancia.
+
+### Cosa serve in `tripwarden` perché funzioni
+
+1. **Attesa nel client:** `wait_for(&Request::ScanFile)` deve superare i 5 minuti che il servizio si prende prima di rispondere `GaveUp`. Oggi 120 s: la scansione finirebbe con `connection_lost`.
+2. **Attesa nel servizio:** `time_to_act` non ha un caso per `ScanFile`, quindi `longest_answer` non dà nulla e il pipe aspetta troppo poco. Anche qui oltre 5 minuti; 8 connessioni in attesa contano nel limite del pipe.
+3. **Risposte in attesa:** il motore ne tiene una sola (`waiting: Option<(u64, SyncSender<Response>)>`). Un secondo `ScanFile`, o un'azione, la sovrascrive e il primo riceve `Busy`. Ne servono fino a 9 (8 file e un'azione).
+4. **Quarantena proposta:** prima di `core.analyzed(analysis, ..)`, se `analysis.known` c'è o ci sono corrispondenze YARA, leggere i dati del file e passarli a `core.observe` come evento `FileFacts`: solo così la segnalazione propone la quarantena.
+5. Il thread di analisi riprova i file persi mentre l'analizzatore era in pausa: un risultato in ritardo per lo stesso percorso risponderebbe a una richiesta. È lo stesso file, quindi è stato lasciato così.
+
+### Da provare su Windows
+
+- `scan` di un file e di una cartella con un EICAR composto al momento, con il vero analizzatore e Defender; il numero di segnalazione che apre `show`.
+- Junction, symlink a file e a cartella, cartella montata: contati e non seguiti (`StdTree` usa `is_symlink`).
+- OneDrive e altre cartelle con attributo reparse che non sono link: oggi **non vengono elencate** (contano come non esaminate). Se è troppo, decidere quali tag si possono attraversare. Un file solo online deve risultare non esaminato con la frase del servizio.
+- Nomi con punto o spazio finale (`StdTree` apre con `\\?\`), percorsi oltre 260 caratteri, `scan C:\`, `scan .`, `scan D:file`.
+- Un'unità di rete mappata ha una lettera e il servizio deve rifiutarla: la libreria giudica solo la scrittura.
+- `scan "C:\cartella\"` in cmd (la barra prima delle virgolette) e i caratteri jolly, che né cmd né PowerShell espandono.
+- Ctrl+C durante una risposta lunga e durante le attese per `Busy`.
+- Tempo reale per 1.000 file (stima in [docs/command-line.md](../command-line.md): da 1 a 5 minuti).

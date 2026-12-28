@@ -14,6 +14,8 @@ use crate::ascii;
 use crate::exit::{Exit, Failure, check_exit};
 use crate::link::{Clock, Link, LinkError};
 use crate::output;
+use crate::scan;
+use crate::tree::Tree;
 use crate::watch;
 
 /// The version of the JSON.
@@ -35,10 +37,13 @@ pub struct Around<'a> {
     pub clock: &'a dyn Clock,
     /// Whether the person has asked to stop, as with Ctrl+C.
     pub interrupted: &'a dyn Fn() -> bool,
+    /// The files and folders that `scan` walks.
+    pub tree: &'a dyn Tree,
 }
 
 /// Carries out a command; `None` when what it writes is text that the caller writes itself.
-/// An error is for the caller to tell a person: only `watch` without `--json` gives one.
+/// `watch` and `scan` write their text themselves. An error is then for the caller to tell a
+/// person: without `--json` only those two give one.
 pub fn run<L: Link>(
     invocation: &Invocation,
     mut connect: impl FnMut() -> Result<L, LinkError>,
@@ -49,13 +54,19 @@ pub fn run<L: Link>(
         Task::Watch(options) => Some(options),
         _ => None,
     };
-    if watched.is_none() && !invocation.json {
+    let writes_text = watched.is_some() || matches!(invocation.task, Task::Scan(_));
+    if !writes_text && !invocation.json {
         return None;
     }
     let mut writer = Writer::new(out, Some(invocation.task.name()));
     let ended = match watched {
         Some(options) => watch::watch(options, invocation.json, &mut connect, around, &mut writer),
-        None => script(&invocation.task, &mut connect, around, &mut writer),
+        None => match &invocation.task {
+            Task::Scan(options) => {
+                scan::scan(options, invocation.json, &mut connect, around, &mut writer)
+            }
+            task => script(task, &mut connect, around, &mut writer),
+        },
     };
     let exit = match ended {
         Ok(exit) => exit,
@@ -171,7 +182,7 @@ fn script<L: Link>(
     let link = &mut link;
     match *task {
         Task::Status => status(link, out),
-        Task::Watch(_) => unreachable!("`run` gives it to `watch`"),
+        Task::Watch(_) | Task::Scan(_) => unreachable!("`run` has its own way for them"),
         Task::Findings { fail_on } => findings(link, fail_on, around, out),
         Task::Check { stop: true, .. } => stop_check(link, out),
         Task::Check { fail_on, .. } => check(link, fail_on, around, out),
@@ -290,7 +301,8 @@ pub(crate) fn unexpected(response: Response) -> Failure {
         | Response::CheckStarted { .. }
         | Response::CheckRunning { .. }
         | Response::CheckTooSoon { .. }
-        | Response::LastCheck { .. } => Failure::new(
+        | Response::LastCheck { .. }
+        | Response::Scanned(_) => Failure::new(
             "unexpected_answer",
             Exit::Failed,
             "the service gave an unexpected answer",

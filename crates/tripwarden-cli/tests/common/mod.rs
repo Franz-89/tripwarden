@@ -3,13 +3,17 @@
 #![allow(dead_code)]
 
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::OsString;
+use std::io;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use tripwarden_cli::{Around, Clock, Exit, Link, LinkError, Parsed, parse, run, write_usage_error};
+use tripwarden_cli::{
+    Around, Clock, Entries, Entry, Exit, Link, LinkError, NodeKind, Parsed, Tree, parse, run,
+    write_usage_error,
+};
 use tripwarden_core::{
     Action, AutostartEntry, AutostartKind, Browser, BrowserExtension, Change, Clue,
     ExtensionSource, FileFacts, Finding, IgnoreEntry, IgnoreScope, Level, ProcessKey, Program,
@@ -17,7 +21,7 @@ use tripwarden_core::{
 };
 use tripwarden_protocol::{
     CheckOutcome, CheckResult, FindingSummary, FindingView, News, Page, Request, Response,
-    Settings, Starter, State, Status,
+    ScanReport, Settings, Starter, State, Status,
 };
 
 /// Longer, on the fake clock, than any test lets a command run.
@@ -39,11 +43,13 @@ pub struct Script {
     /// The findings that are listed, latest first.
     pub findings: Vec<FindingSummary>,
     pub asked: Vec<Request>,
+    /// What the service says of a file; of the others, that nothing was found in them.
+    pub scanned: HashMap<String, Response>,
     pub connected: u32,
 }
 
 #[derive(Clone, Default)]
-pub struct Fake(pub Rc<RefCell<Script>>, pub Rc<FakeClock>);
+pub struct Fake(pub Rc<RefCell<Script>>, pub Rc<FakeClock>, pub Rc<FakeTree>);
 
 pub struct FakeClock {
     base: Instant,
@@ -84,6 +90,11 @@ impl Link for Fake {
             Request::SetAside => Response::SetAside(0),
             Request::Findings { .. } => Response::Findings(page(script.findings.clone())),
             Request::Subscribe | Request::StopCheck => Response::Done,
+            Request::ScanFile { path } => script
+                .scanned
+                .get(&path)
+                .cloned()
+                .unwrap_or_else(|| report(nothing_found())),
             Request::StartCheck => Response::CheckStarted { number: 1 },
             Request::LastCheck => Response::LastCheck {
                 check: Some(check(CheckOutcome::Complete, 5, 0, 0)),
@@ -145,6 +156,7 @@ pub fn ran_as(
                 elevated,
                 clock: &*fake.1,
                 interrupted,
+                tree: &*fake.2,
             };
             run(&invocation, || fake.connect(), &around, &mut out)
                 .unwrap_or_else(|| panic!("'{line}' is not run by the library"))
@@ -310,4 +322,76 @@ pub fn ignored_extension() -> IgnoreEntry {
         rule: RuleId::OutsideExtension,
         scope: IgnoreScope::Extension(extension),
     }
+}
+
+/// Folders written by hand, listed in the order of the names. What is not there does not exist.
+#[derive(Default)]
+pub struct FakeTree {
+    pub current: RefCell<Option<WinPath>>,
+    pub nodes: RefCell<BTreeMap<String, NodeKind>>,
+    pub folders: RefCell<HashMap<String, Vec<(WinPath, NodeKind)>>>,
+    /// Folders that fail after what they hold, again and again.
+    pub broken: RefCell<Vec<String>>,
+    /// How many times each folder was listed.
+    pub listed: RefCell<Vec<String>>,
+}
+
+impl FakeTree {
+    pub fn folder(&self, folder: &str, entries: &[(&str, NodeKind)]) {
+        let entries = entries
+            .iter()
+            .map(|&(name, kind)| (WinPath::new(name), kind));
+        self.folders
+            .borrow_mut()
+            .insert(folder.to_owned(), entries.collect());
+        self.node(folder, NodeKind::Folder);
+    }
+
+    pub fn node(&self, path: &str, kind: NodeKind) {
+        self.nodes.borrow_mut().insert(path.to_owned(), kind);
+    }
+}
+
+impl Tree for FakeTree {
+    fn current_folder(&self) -> Option<WinPath> {
+        self.current.borrow().clone()
+    }
+
+    fn kind(&self, path: &str) -> io::Result<NodeKind> {
+        let kind = self.nodes.borrow().get(path).copied();
+        kind.ok_or_else(|| io::ErrorKind::NotFound.into())
+    }
+
+    fn list(&self, folder: &str) -> io::Result<Entries<'_>> {
+        self.listed.borrow_mut().push(folder.to_owned());
+        let entries = self.folders.borrow().get(folder).cloned();
+        let entries = entries.ok_or(io::ErrorKind::PermissionDenied)?;
+        let entries = entries
+            .into_iter()
+            .map(|(name, kind)| Ok(Entry { name, kind }));
+        let broken = self.broken.borrow().iter().any(|broken| broken == folder);
+        let failures = std::iter::repeat_with(|| Err(io::ErrorKind::Other.into()));
+        Ok(Box::new(entries.chain(failures.take(if broken {
+            1_000
+        } else {
+            0
+        }))))
+    }
+}
+
+pub fn nothing_found() -> ScanReport {
+    ScanReport {
+        sha256: Some(Sha256([0xcd; 32])),
+        signature: None,
+        known: None,
+        yara: Vec::new(),
+        not_examined: None,
+        hash_lists: true,
+        yara_rules: true,
+        finding: None,
+    }
+}
+
+pub fn report(report: ScanReport) -> Response {
+    Response::Scanned(Box::new(report))
 }

@@ -106,7 +106,25 @@ pub enum Task {
     },
     Set(Setting),
     Watch(Watch),
+    Scan(Scan),
 }
+
+/// The options of `scan`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Scan {
+    /// The files and folders, as typed.
+    pub paths: Vec<String>,
+    pub recursive: bool,
+    /// Tell also the files in which nothing is found.
+    pub all: bool,
+    /// Whether `--fail-on found` was given.
+    pub fail_on_found: bool,
+    /// The most files that are looked at.
+    pub limit: u64,
+}
+
+/// The files `scan` looks at when `--limit` is not given.
+pub(crate) const DEFAULT_LIMIT: u64 = 10_000;
 
 impl Task {
     /// The name the command is asked with.
@@ -128,6 +146,7 @@ impl Task {
             Self::Unignore { .. } => "unignore",
             Self::Set(_) => "set",
             Self::Watch(_) => "watch",
+            Self::Scan(_) => "scan",
         }
     }
 
@@ -148,7 +167,8 @@ impl Task {
             | Self::Delete { .. }
             | Self::Ignore { .. }
             | Self::Unignore { .. }
-            | Self::Set(_) => true,
+            | Self::Set(_)
+            | Self::Scan(_) => true,
         }
     }
 
@@ -191,7 +211,7 @@ pub struct UsageError {
 }
 
 /// The commands this crate reads the arguments of.
-const NAMES: [&str; 16] = [
+const NAMES: [&str; 17] = [
     "status",
     "findings",
     "check",
@@ -208,6 +228,7 @@ const NAMES: [&str; 16] = [
     "unignore",
     "set",
     "watch",
+    "scan",
 ];
 
 /// Whether [`parse`] reads the arguments of this command.
@@ -270,6 +291,7 @@ fn read(name: &'static str, args: &[OsString]) -> Result<Parsed, String> {
         for_seconds: None,
         until_finding: false,
     };
+    let (mut recursive, mut fail_on_found, mut limit) = (false, false, DEFAULT_LIMIT);
     let mut given = Vec::new();
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -285,7 +307,18 @@ fn read(name: &'static str, args: &[OsString]) -> Result<Parsed, String> {
             "--json" => json = true,
             "--yes" if asks => approval.yes = true,
             "--revision" if on_finding => approval.revision = Some(number(value()?)?),
-            "--all" if name == "act" || name == "undo" => all = true,
+            "--all" if matches!(name, "act" | "undo" | "scan") => all = true,
+            "--recursive" if name == "scan" => recursive = true,
+            "--limit" if name == "scan" => {
+                limit = number(value()?)?;
+                if limit == 0 {
+                    return Err("--limit must be at least 1 file".to_owned());
+                }
+            }
+            "--fail-on" if name == "scan" => match value()? {
+                "found" => fail_on_found = true,
+                other => return Err(format!("'{other}' is not found, the one value of scan")),
+            },
             "--folder" if name == "ignore" => folder = true,
             "--stop" if name == "check" => stop = true,
             "--fail-on" if lists => {
@@ -362,6 +395,14 @@ fn read(name: &'static str, args: &[OsString]) -> Result<Parsed, String> {
         },
         ("ignored", []) => Task::Ignored,
         ("watch", []) => Task::Watch(watch),
+        ("scan", []) => return Err("say which files or folders".to_owned()),
+        ("scan", paths) => Task::Scan(Scan {
+            paths: paths.iter().map(|&path| path.to_owned()).collect(),
+            recursive,
+            all,
+            fail_on_found,
+            limit,
+        }),
         ("unignore", [item]) => Task::Unignore {
             item: number(item)?,
         },

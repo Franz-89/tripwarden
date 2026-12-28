@@ -24,7 +24,7 @@ pub(crate) fn time(at: core::Timestamp) -> Time {
 
 #[derive(Serialize)]
 pub(crate) struct Path {
-    text: String,
+    pub text: String,
     /// The name holds characters that could not be represented.
     lossy: bool,
 }
@@ -444,6 +444,14 @@ fn subject(subject: core::Subject) -> Subject {
     }
 }
 
+fn weight_word(weight: core::Weight) -> &'static str {
+    match weight {
+        core::Weight::Weak => "weak",
+        core::Weight::Medium => "medium",
+        core::Weight::Strong => "strong",
+    }
+}
+
 #[derive(Serialize)]
 struct Clue {
     /// The number `ignore` takes.
@@ -468,11 +476,7 @@ fn clue((number, clue): (u32, core::Clue)) -> Clue {
     Clue {
         number,
         rule: rule(broken),
-        weight: match weight {
-            core::Weight::Weak => "weak",
-            core::Weight::Medium => "medium",
-            core::Weight::Strong => "strong",
-        },
+        weight: weight_word(weight),
         at: time(at),
         change: change.map(|change| match change {
             core::Change::Added => "added",
@@ -839,5 +843,123 @@ pub(crate) fn ignored(item: protocol::IgnoredItem) -> Ignored {
         added: time(added),
         rule: rule(broken),
         scope,
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct Known {
+    pub name: Option<String>,
+    pub source: &'static str,
+}
+
+#[derive(Serialize)]
+pub(crate) struct Yara {
+    pub rule: String,
+    weight: &'static str,
+    pub author: Option<String>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct NotExamined {
+    why: &'static str,
+    pub reason: String,
+}
+
+/// A line of `scan` about a file.
+#[derive(Serialize)]
+pub(crate) struct Scanned {
+    event: &'static str,
+    pub path: Path,
+    sha256: Option<String>,
+    signature: Option<Signature>,
+    pub known: Option<Known>,
+    pub yara: Vec<Yara>,
+    pub not_examined: Option<NotExamined>,
+    pub finding: Option<u64>,
+}
+
+/// What the service said of a file. Which sources were on is told once, at the end.
+pub(crate) fn scanned(file: core::WinPath, report: protocol::ScanReport) -> Scanned {
+    use protocol::NotExamined as From;
+    let protocol::ScanReport {
+        sha256,
+        signature: signed,
+        known,
+        yara,
+        not_examined,
+        hash_lists: _,
+        yara_rules: _,
+        finding,
+    } = report;
+    let known = known.map(|core::KnownMalware { name, source }| Known {
+        name,
+        source: match source {
+            core::MalwareSource::Defender => "defender",
+            core::MalwareSource::HashList => "hash_list",
+        },
+    });
+    let yara = yara.into_iter().map(|found| {
+        let core::YaraMatch {
+            rule,
+            weight,
+            author,
+        } = found;
+        Yara {
+            rule,
+            weight: weight_word(weight),
+            author,
+        }
+    });
+    let not_examined = not_examined.map(|why| {
+        let (why, reason) = match why {
+            From::Failed { reason } => ("failed", reason),
+            From::AnalyzerStopped => (
+                "analyzer_stopped",
+                "the analyzer of the service does not work".to_owned(),
+            ),
+            From::GaveUp => ("gave_up", "no result came in time".to_owned()),
+            From::ServiceStopping => ("service_stopping", "the service is stopping".to_owned()),
+        };
+        NotExamined { why, reason }
+    });
+    Scanned {
+        event: "file",
+        path: path(file),
+        sha256: sha256.map(|hash| hash.to_string()),
+        signature: signed.map(signature),
+        known,
+        yara: yara.collect(),
+        not_examined,
+        finding,
+    }
+}
+
+/// A file that the service was not asked about, or did not take.
+pub(crate) fn not_sent(file: core::WinPath, why: &'static str, reason: String) -> Scanned {
+    Scanned {
+        event: "file",
+        path: path(file),
+        sha256: None,
+        signature: None,
+        known: None,
+        yara: Vec::new(),
+        not_examined: Some(NotExamined { why, reason }),
+        finding: None,
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct Folder {
+    event: &'static str,
+    path: Path,
+    why: &'static str,
+}
+
+/// A folder that was not listed.
+pub(crate) fn folder(file: core::WinPath, why: &'static str) -> Folder {
+    Folder {
+        event: "folder",
+        path: path(file),
+        why,
     }
 }

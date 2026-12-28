@@ -29,6 +29,7 @@ fn command(request: &Request) -> Option<&'static str> {
         Request::RemoveIgnored { .. } => Some("unignore 9"),
         Request::ChangeSetting(_) => Some("set yara-rules on"),
         // `stop` asks Windows to stop the service, not the service itself.
+        Request::ScanFile { .. } => Some(r"scan C:\a.exe"),
         Request::StopProtection => None,
     }
 }
@@ -75,6 +76,9 @@ fn every_request_is_made_by_a_command_that_needs_the_same_rights() {
         Request::RemoveIgnored { item: 9 },
         Request::ChangeSetting(Setting::YaraRules(true)),
         Request::StopProtection,
+        Request::ScanFile {
+            path: r"C:\a.exe".into(),
+        },
     ];
     for request in requests {
         let Some(line) = command(&request) else {
@@ -101,6 +105,7 @@ fn every_request_is_made_by_a_command_that_needs_the_same_rights() {
             }],
         };
         let fake = Fake::default();
+        fake.2.node(r"C:\a.exe", tripwarden_cli::NodeKind::File);
         fake.0.borrow_mut().answers = match line.split_whitespace().next() {
             Some("show" | "act" | "dismiss" | "ignore") => {
                 vec![Ok(tripwarden_protocol::Response::Finding(Box::new(view())))]
