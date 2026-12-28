@@ -188,6 +188,48 @@ pub(crate) fn windows_arguments(line: &str) -> Vec<String> {
     arguments
 }
 
+/// The arguments of a command line as the C runtime of Microsoft gives them to a program built
+/// with it. It differs from [`windows_arguments`] in one thing: inside quotes, two quotes in a
+/// row are a quote of the text and leave the quotes open.
+pub(crate) fn runtime_arguments(line: &str) -> Vec<String> {
+    let mut arguments = Vec::new();
+    let mut argument = String::new();
+    let (mut started, mut quoted) = (false, false);
+    let mut backslashes = 0_usize;
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if matches!(ch, ' ' | '\t') && !quoted {
+            if std::mem::take(&mut started) {
+                arguments.push(std::mem::take(&mut argument));
+            }
+            backslashes = 0;
+            continue;
+        }
+        started = true;
+        if ch == '\\' {
+            argument.push(ch);
+            backslashes += 1;
+            continue;
+        }
+        if ch != '"' {
+            argument.push(ch);
+        } else {
+            // Half of the backslashes before a quote stay; an odd one makes it text.
+            argument.truncate(argument.len() - backslashes.div_ceil(2));
+            if backslashes % 2 == 1 || (quoted && chars.next_if_eq(&'"').is_some()) {
+                argument.push('"');
+            } else {
+                quoted = !quoted;
+            }
+        }
+        backslashes = 0;
+    }
+    if started {
+        arguments.push(argument);
+    }
+    arguments
+}
+
 /// Whether a browser would open a word of its command line as something from the internet.
 fn is_address(word: &str) -> bool {
     let word = word.to_lowercase();
@@ -225,7 +267,7 @@ fn is_address(word: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::windows_arguments;
+    use super::{runtime_arguments, windows_arguments};
 
     #[test]
     fn arguments_are_split_as_windows_does() {
@@ -248,6 +290,29 @@ mod tests {
         ];
         for (line, arguments) in cases {
             assert_eq!(windows_arguments(line), *arguments, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn arguments_are_split_as_the_c_runtime_does() {
+        let cases: &[(&str, &[&str])] = &[
+            ("", &[]),
+            ("a  b\tc", &["a", "b", "c"]),
+            (r#"a"b c"d"#, &["ab cd"]),
+            (r#""" x """#, &["", "x", ""]),
+            (r#""unclosed quote"#, &["unclosed quote"]),
+            (r"a\\b c\", &[r"a\\b", r"c\"]),
+            (r#"a\" b"#, &[r#"a""#, "b"]),
+            (r#"a\\"b c""#, &[r"a\b c"]),
+            (r#"a\\\"b"#, &[r#"a\"b"#]),
+            // The quotes stay open after two of them.
+            (r#""a""b c"#, &[r#"a"b c"#]),
+            (r#""a"" b" c"#, &[r#"a" b"#, "c"]),
+            (r#""""a b""""#, &[r#""a b""#]),
+            (r#"x\""a"" b\\" -w"#, &[r#"x"a" b\"#, "-w"]),
+        ];
+        for (line, arguments) in cases {
+            assert_eq!(runtime_arguments(line), *arguments, "{line:?}");
         }
     }
 }

@@ -5,7 +5,7 @@ use std::borrow::Cow;
 
 use tripwarden_core::{ExclusionKind, WinPath};
 
-use crate::places::windows_arguments;
+use crate::places::{runtime_arguments, windows_arguments};
 use crate::tables;
 
 /// How many levels of quoted command lines (such as `cmd /c "..."`) are looked into.
@@ -326,12 +326,15 @@ type Split = fn(&str) -> Vec<String>;
 /// The ways a command line may be read: PowerShell, `cmd` and the programs they start do not
 /// split one all the same way, and an option hidden by one reading may be run by another. A rule
 /// about options fires when any of these shows them: [`tokens`]; the splitting of Windows, for
-/// which `\"` and the third of three quotes are quotes that are text; and, for what `cmd` passes
-/// on as written, the line without those.
-fn readings(command: &str) -> impl Iterator<Item = (Cow<'_, str>, Split)> {
+/// which `\"` and the third of three quotes are quotes that are text; for what `cmd` passes on as
+/// written, the line without those; and, where `pwsh` may read it, the splitting of the C runtime
+/// it is built with.
+fn readings(command: &str, pwsh: bool) -> impl Iterator<Item = (Cow<'_, str>, Split)> {
     let quoted = command.contains(['"', '\'']);
     let text_quotes = [r#"\""#, r#"""""#];
     let escaped = text_quotes.iter().any(|quote| command.contains(quote));
+    // The two only differ on two quotes in a row.
+    let by_runtime = command.contains(r#""""#) && (pwsh || mentions_pwsh(command));
     [
         Some((Cow::Borrowed(command), tokens as Split)),
         quoted.then_some((Cow::Borrowed(command), windows_arguments as Split)),
@@ -341,9 +344,19 @@ fn readings(command: &str) -> impl Iterator<Item = (Cow<'_, str>, Split)> {
                 .fold(command.to_owned(), |text, quote| text.replace(quote, ""));
             (Cow::Owned(plain), tokens as Split)
         }),
+        by_runtime.then_some((Cow::Borrowed(command), runtime_arguments as Split)),
     ]
     .into_iter()
     .flatten()
+}
+
+fn is_pwsh(name: &str) -> bool {
+    name.eq_ignore_ascii_case("pwsh")
+}
+
+fn mentions_pwsh(text: &str) -> bool {
+    let mut parts = text.as_bytes().windows(4);
+    parts.any(|part| part.eq_ignore_ascii_case(b"pwsh"))
 }
 
 /// The tokens of a command that may start other programs, arranged so that each started program
@@ -509,22 +522,23 @@ fn any_token(
     false
 }
 
-/// What the options of a PowerShell process hide, in the reading that shows the most.
-fn own_hidden(command: &str) -> Option<Hidden> {
-    readings(command)
+/// What the options of a PowerShell process hide, in the reading that shows the most. Its command
+/// line may name another program: `program` is the one that runs.
+fn own_hidden(command: &str, program: &str) -> Option<Hidden> {
+    readings(command, is_pwsh(program))
         .filter_map(|(text, split)| hidden_options(own_arguments(&split(&text))))
         .max()
 }
 
-/// Whether a PowerShell command hides its window or is encoded. With `whole_command_is_powershell`
-/// the command line belongs to a PowerShell process; otherwise it is any text, such as the command
-/// of an autostart entry, and PowerShell is looked for anywhere in it.
-pub(crate) fn hidden_powershell(command: &str, whole_command_is_powershell: bool) -> bool {
+/// Whether a PowerShell command hides its window or is encoded. With `powershell` the command line
+/// belongs to a process of that PowerShell; otherwise it is any text, such as the command of an
+/// autostart entry, and PowerShell is looked for anywhere in it.
+pub(crate) fn hidden_powershell(command: &str, powershell: Option<&str>) -> bool {
     let command = unescaped(command);
-    if whole_command_is_powershell {
-        own_hidden(&command).is_some()
+    if let Some(program) = powershell {
+        own_hidden(&command, program).is_some()
     } else {
-        readings(&command).any(|(text, split)| {
+        readings(&command, false).any(|(text, split)| {
             any_token(
                 &command_tokens(&text, split),
                 NESTED_COMMANDS,
@@ -535,10 +549,11 @@ pub(crate) fn hidden_powershell(command: &str, whole_command_is_powershell: bool
     }
 }
 
-/// Whether all there is to say about the command line of a PowerShell process is that its command
-/// is encoded: no hidden window, and nothing downloaded and run in plain sight.
-pub(crate) fn only_encoded(command: &str) -> bool {
-    own_hidden(&unescaped(command)) == Some(Hidden::Command) && !downloads_and_runs(command)
+/// Whether all there is to say about the command line of a process of that PowerShell is that its
+/// command is encoded: no hidden window, and nothing downloaded and run in plain sight.
+pub(crate) fn only_encoded(command: &str, powershell: &str) -> bool {
+    own_hidden(&unescaped(command), powershell) == Some(Hidden::Command)
+        && !downloads_and_runs(command)
 }
 
 fn has_word(text: &str, word: &str) -> bool {
@@ -570,7 +585,7 @@ pub(crate) fn launches_hidden_interpreter(command: &str, target: Option<&WinPath
     let target = target.map_or("", program_name);
     let text = unescaped(command);
     let (mut runs_one, mut runs_powershell, mut runs_address_one) = (false, false, false);
-    for (text, split) in readings(&text) {
+    for (text, split) in readings(&text, is_pwsh(target)) {
         let tokens = command_tokens(&text, split);
         let first = tokens.first().map_or("", |token| name_in(token));
         let names = |list: &[&str]| {
@@ -597,8 +612,8 @@ pub(crate) fn launches_hidden_interpreter(command: &str, target: Option<&WinPath
         let lower = command.to_ascii_lowercase();
         lower.contains("http://") || lower.contains("https://")
     };
-    hidden_powershell(command, false)
-        || (arguments_only && hidden_powershell(command, true))
+    hidden_powershell(command, None)
+        || (arguments_only && hidden_powershell(command, Some(target)))
         || downloads_and_runs(command)
         || (has_address() && (listed(tables::ADDRESS_INTERPRETERS, target) || runs_address_one))
 }
@@ -749,8 +764,8 @@ mod tests {
             // Windows does not take an apostrophe as a quote.
             "powershell -wd ' -w hidden",
         ] {
-            assert!(hidden_powershell(command, true), "{command}");
-            assert!(hidden_powershell(command, false), "{command}");
+            assert!(hidden_powershell(command, Some("powershell")), "{command}");
+            assert!(hidden_powershell(command, None), "{command}");
             assert!(launches_hidden_interpreter(command, None), "{command}");
         }
         for command in [
@@ -760,9 +775,13 @@ mod tests {
         ] {
             assert!(launches_hidden_interpreter(command, None), "{command}");
         }
-        assert!(only_encoded(r#"powershell -wd x\" -enc SQBFAFgA"#));
+        assert!(only_encoded(
+            r#"powershell -wd x\" -enc SQBFAFgA"#,
+            "powershell"
+        ));
         assert!(!only_encoded(
-            r#"powershell -enc SQBFAFgA -wd x\" -w hidden"#
+            r#"powershell -enc SQBFAFgA -wd x\" -w hidden"#,
+            "powershell"
         ));
         // Quotes that hide nothing.
         for command in [
@@ -770,8 +789,39 @@ mod tests {
             r#"powershell -Command "Write-Host \"-w hidden\"""#,
             r#"powershell -File "C:\Tools\a.ps1" -Title \"-enc\""#,
         ] {
-            assert!(!hidden_powershell(command, true), "{command}");
+            assert!(!hidden_powershell(command, Some("powershell")), "{command}");
         }
+    }
+
+    #[test]
+    fn two_quotes_inside_quotes_are_read_as_pwsh_reads_them() {
+        // For `pwsh` they are a quote of the text and the quotes stay open; for Windows they
+        // also close them, and the options look quoted.
+        let trick = r#"-ConfigurationName x\""a"" b\\" -w hidden -enc AAAA"#;
+        for command in [
+            format!("pwsh.exe {trick}"),
+            format!(r#""C:\Program Files\PowerShell\7\PWSH.EXE" {trick}"#),
+        ] {
+            assert!(hidden_powershell(&command, Some("powershell")), "{command}");
+            assert!(hidden_powershell(&command, None), "{command}");
+            assert!(launches_hidden_interpreter(&command, None), "{command}");
+            assert!(!only_encoded(&command, "pwsh"), "{command}");
+        }
+        let command = format!("cmd /c pwsh {trick}");
+        assert!(launches_hidden_interpreter(&command, None), "{command}");
+        // A process may be given a command line that names another program.
+        let command = format!("powershell {trick}");
+        assert!(hidden_powershell(&command, Some("PWSH")), "{command}");
+        // The command may name only the arguments of its target.
+        let target = path(r"C:\Program Files\PowerShell\7\pwsh.exe");
+        assert!(launches_hidden_interpreter(trick, Some(&target)));
+        // PowerShell of Windows splits as Windows does.
+        let command = format!("powershell.exe {trick}");
+        assert!(
+            !hidden_powershell(&command, Some("powershell")),
+            "{command}"
+        );
+        assert!(!launches_hidden_interpreter(&command, None), "{command}");
     }
 
     #[test]
@@ -796,7 +846,7 @@ mod tests {
             "-w hidden",
             r#"powershell -w "hidden"#,
         ] {
-            assert!(hidden_powershell(command, true), "{command}");
+            assert!(hidden_powershell(command, Some("powershell")), "{command}");
         }
         for command in [
             "",
@@ -817,7 +867,7 @@ mod tests {
             "powershell 'ciao -w hidden",
             "powershell -è -ñ",
         ] {
-            assert!(!hidden_powershell(command, true), "{command}");
+            assert!(!hidden_powershell(command, Some("powershell")), "{command}");
         }
     }
 
@@ -830,7 +880,7 @@ mod tests {
             "cmd /c powershell -c x & powershell -w hidden",
             r"cmd /c C:\Users\o'neil\a.bat & powershell -w hidden",
         ] {
-            assert!(hidden_powershell(command, false), "{command}");
+            assert!(hidden_powershell(command, None), "{command}");
         }
         for command in [
             "cmd /c tool -w hidden",
@@ -839,7 +889,7 @@ mod tests {
             "\"",
             "'",
         ] {
-            assert!(!hidden_powershell(command, false), "{command}");
+            assert!(!hidden_powershell(command, None), "{command}");
         }
     }
 
@@ -977,9 +1027,9 @@ mod tests {
     #[test]
     fn double_dash_options_are_read_as_pwsh_reads_them() {
         for command in ["pwsh --enc AAAA", "pwsh --w hidden"] {
-            assert!(hidden_powershell(command, true), "{command}");
+            assert!(hidden_powershell(command, Some("powershell")), "{command}");
         }
-        assert!(!hidden_powershell("pwsh -- -w hidden", true));
+        assert!(!hidden_powershell("pwsh -- -w hidden", Some("powershell")));
     }
 
     #[test]
@@ -1092,9 +1142,9 @@ mod tests {
         let long = "è 'a \" ^` -w ".repeat(300_000);
         assert!(!downloads_and_runs(&long));
         assert!(!downloads_and_runs(&"xiex iwr ".repeat(300_000)));
-        assert!(!hidden_powershell(&long, true));
-        assert!(!hidden_powershell(&long, false));
+        assert!(!hidden_powershell(&long, Some("powershell")));
+        assert!(!hidden_powershell(&long, None));
         assert!(!launches_hidden_interpreter(&long, None));
-        assert!(!hidden_powershell(&"powershell ".repeat(100_000), false));
+        assert!(!hidden_powershell(&"powershell ".repeat(100_000), None));
     }
 }
