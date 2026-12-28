@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-use tripwarden_core::{Action, Clue, FileAnalysis, Finding, Level, RuleId, Timestamp};
+use tripwarden_core::{Action, Clue, FileAnalysis, Finding, Level, RuleId, Timestamp, WinPath};
 use tripwarden_protocol::{FindingSummary, News};
 use tripwarden_store::{Error, Limit, MAX_FINDINGS, State, StoredFinding};
 
@@ -43,13 +43,25 @@ pub(crate) struct Known {
 impl Known {
     /// Whether the user has closed it.
     fn is_closed(&self) -> bool {
-        matches!(self.state, State::Resolved | State::Ignored)
+        matches!(
+            self.state,
+            State::Resolved | State::Ignored | State::Dismissed
+        )
     }
 
     fn knows(&self, clue: &Clue, fact: &Fact, now: Timestamp) -> bool {
+        // What was dismissed was left where it was: finding it still there is not news.
+        let dealt_with = self.is_closed() && self.state != State::Dismissed;
         [&self.facts, &self.before]
             .into_iter()
-            .any(|known| facts::is_known(clue, fact, known, self.is_closed(), now))
+            .any(|known| facts::is_known(clue, fact, known, dealt_with, now))
+    }
+
+    /// Forgets what it knew about some things.
+    fn forget(&mut self, pairs: &[u64]) {
+        for facts in [&mut self.facts, &mut self.before] {
+            facts.retain(|fact| !pairs.contains(&fact.pair));
+        }
     }
 
     /// Whether it has something about everything `facts` are about.
@@ -61,7 +73,7 @@ impl Known {
 #[derive(Default)]
 pub(crate) struct Findings {
     known: BTreeMap<u64, Known>,
-    /// The findings of earlier runs by each of their pairs.
+    /// The findings of earlier runs, and those dismissed, by each of their pairs.
     earlier: HashMap<u64, Vec<u64>>,
 }
 
@@ -69,11 +81,7 @@ impl Findings {
     /// Adds a finding of an earlier run.
     pub fn add_earlier(&mut self, finding: &Finding, state: State, changed: Timestamp) {
         let facts = facts::remembered(facts::of(finding));
-        let mut pairs: Vec<u64> = facts.iter().map(|fact| fact.pair).collect();
-        pairs.dedup();
-        for pair in pairs {
-            self.earlier.entry(pair).or_default().push(finding.id);
-        }
+        self.index(finding.id, &facts);
         self.known.insert(
             finding.id,
             Known {
@@ -89,6 +97,52 @@ impl Findings {
                 replaces: Vec::new(),
             },
         );
+    }
+
+    /// Makes a finding one that new ones are compared with: those of earlier runs, and those
+    /// dismissed in this one, which what is still there must not reopen under another number.
+    fn index(&mut self, id: u64, facts: &[Fact]) {
+        for pair in facts.chunk_by(|one, other| one.pair == other.pair) {
+            let ids = self.earlier.entry(pair[0].pair).or_default();
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+
+    fn index_dismissed(&mut self, id: u64) {
+        if let Some(known) = self.known.get(&id) {
+            let facts = known.facts.clone();
+            self.index(id, &facts);
+        }
+    }
+
+    /// Defender was on again: finding it off is news, also where the user had left it so.
+    pub fn defender_turned_off(&mut self) {
+        let pair = facts::defender_off();
+        for known in self.known.values_mut() {
+            if known.state == State::Dismissed {
+                known.forget(&[pair]);
+            }
+        }
+    }
+
+    /// The files that a dismissed finding had already moved away are not among what was left
+    /// there.
+    pub fn forget_files(&mut self, finding: &Finding, files: &[WinPath]) {
+        if let Some(known) = self.known.get_mut(&finding.id) {
+            known.forget(&facts::about_files(finding, files));
+        }
+    }
+
+    /// Whether something about the same thing was resolved after `at`: what was dismissed then
+    /// is no longer what was left there.
+    fn resolved_since(&self, fact: &Fact, at: Timestamp) -> bool {
+        self.known.values().any(|known| {
+            known.state == State::Resolved
+                && known.changed > at
+                && facts::mentions(&known.facts, fact)
+        })
     }
 
     pub fn has(&self, id: u64) -> bool {
@@ -120,7 +174,7 @@ impl Findings {
         (count(Level::Review), count(Level::High))
     }
 
-    /// Findings of earlier runs about something that `facts` are about too.
+    /// Findings of earlier runs, or dismissed, about something that `facts` are about too.
     fn sharing(&self, facts: &[Fact]) -> BTreeMap<u64, &Known> {
         let ids = facts.iter().filter_map(|fact| self.earlier.get(&fact.pair));
         ids.flatten()
@@ -175,6 +229,8 @@ struct Verdict {
     /// For a finding raised for the first time, what the user knew already and at which level.
     before: Vec<Fact>,
     level_before: Level,
+    /// For a finding that stays dismissed, the actions it has proposed so far.
+    proposed: Vec<u64>,
 }
 
 impl Verdict {
@@ -184,6 +240,7 @@ impl Verdict {
             told,
             before: Vec::new(),
             level_before: Level::Info,
+            proposed: Vec::new(),
         }
     }
 }
@@ -224,7 +281,12 @@ impl Core {
             told,
             before,
             level_before,
+            proposed,
         } = self.judge(&finding, &facts, &merged, now);
+        let mut actions = digests(&finding.actions);
+        actions.extend(proposed);
+        actions.sort_unstable();
+        actions.dedup();
         let raised = finding.level > told;
         self.findings.known.insert(
             id,
@@ -236,7 +298,7 @@ impl Core {
                 facts: sorted,
                 before,
                 level_before,
-                actions: digests(&finding.actions),
+                actions,
                 told: told.max(finding.level),
                 replaces: replaces.into_iter().collect(),
             },
@@ -296,7 +358,11 @@ impl Core {
         let mut sources = BTreeSet::new();
         let mut clues = finding.clues.iter().zip(facts);
         let all_known = clues.all(|(clue, fact)| {
-            let knowing = sharing.iter().filter(|(_, k)| k.knows(clue, fact, now));
+            let knowing = sharing.iter().filter(|(_, k)| {
+                let outdated =
+                    k.state == State::Dismissed && self.findings.resolved_since(fact, k.changed);
+                !outdated && k.knows(clue, fact, now)
+            });
             let mut ids = knowing.map(|(&id, _)| id).peekable();
             let known = ids.peek().is_some();
             sources.extend(ids);
@@ -316,11 +382,28 @@ impl Core {
             let closed = sources()
                 .filter(|known| known.covers(facts) && finding.level <= known.level)
                 .max_by_key(|known| known.changed);
+            let dismissed = sources().any(|known| known.state == State::Dismissed);
+            let proposed: Vec<u64> = {
+                let mut all: Vec<u64> = sources().flat_map(|k| &k.actions).copied().collect();
+                all.sort_unstable();
+                all
+            };
+            // An action that was not there when the user chose to run none is news.
+            let new_action = dismissed && !includes(&proposed, &digests(&finding.actions));
+            if new_action && !open {
+                verdict.told = Level::Info;
+            }
             if let Some(closed) = closed
                 && !open
-                && finding.actions.is_empty()
+                && !new_action
             {
-                verdict.state = closed.state;
+                // Dismissed with its actions; closed otherwise only when it proposes none.
+                if closed.state == State::Dismissed {
+                    verdict.state = State::Dismissed;
+                    verdict.proposed = proposed;
+                } else if finding.actions.is_empty() {
+                    verdict.state = closed.state;
+                }
             }
         }
         // What the user was told about a finding holds for the one it became part of.
@@ -404,6 +487,18 @@ impl Core {
         out: &mut Vec<Output>,
     ) -> Result<(), Error> {
         self.archive.set_state(id, state, now)?;
+        self.note_state(id, state, now, out);
+        Ok(())
+    }
+
+    /// Follows in memory a state that was saved, and tells of it.
+    pub(crate) fn note_state(
+        &mut self,
+        id: u64,
+        state: State,
+        now: Timestamp,
+        out: &mut Vec<Output>,
+    ) {
         if let Some(known) = self.findings.known.get_mut(&id) {
             known.state = state;
             known.changed = now;
@@ -411,8 +506,10 @@ impl Core {
         if state != State::Open {
             self.notifier.forget(id);
         }
+        if state == State::Dismissed {
+            self.findings.index_dismissed(id);
+        }
         self.tell_of(id, out);
-        Ok(())
     }
 
     /// `id` is now part of another finding, which was saved saying so.
@@ -498,10 +595,15 @@ fn judge_again(finding: &Finding, facts: &[Fact], before: &Known, now: Timestamp
     // The rules may still propose what the user has done already.
     let nothing_to_do = includes(&before.actions, &digests(&finding.actions));
     if nothing_new && nothing_to_do && finding.level <= before.level.max(before.level_before) {
-        return Verdict::new(before.state, before.told);
+        let mut verdict = Verdict::new(before.state, before.told);
+        if before.state == State::Dismissed {
+            verdict.proposed.clone_from(&before.actions);
+        }
+        return verdict;
     }
-    // What the user had closed is back, or something was added to it.
-    let silent = nothing_new && before.state != State::Resolved;
+    // What the user had closed is back, or something was added to it. An action not proposed
+    // before a dismissal is news even when its facts are not.
+    let silent = nothing_new && !matches!(before.state, State::Resolved | State::Dismissed);
     Verdict::new(State::Open, if silent { before.told } else { Level::Info })
 }
 
@@ -527,6 +629,7 @@ pub(crate) fn shown(state: State) -> tripwarden_protocol::State {
         State::Ignored => tripwarden_protocol::State::Ignored,
         State::Superseded => tripwarden_protocol::State::Superseded,
         State::SetAside => tripwarden_protocol::State::SetAside,
+        State::Dismissed => tripwarden_protocol::State::Dismissed,
     }
 }
 

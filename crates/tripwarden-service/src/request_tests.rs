@@ -117,6 +117,10 @@ fn every_request() -> Vec<Request> {
             revision: 1,
             actions: vec![0],
         },
+        Request::Dismiss {
+            finding: 1,
+            revision: 1,
+        },
         Request::Undo {
             run: 1,
             steps: vec![0],

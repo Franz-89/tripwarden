@@ -53,6 +53,13 @@ pub(crate) struct Pc {
 }
 
 impl Pc {
+    /// A PC with one file.
+    pub(crate) fn holding(path: &str, content: Sha256) -> Self {
+        let mut pc = Self::default();
+        pc.things.files.insert(path.into(), content);
+        pc
+    }
+
     fn restarted(things: Things) -> Self {
         Self {
             things,
@@ -203,7 +210,7 @@ const FILE: &str = r"C:\Users\user\AppData\Local\Temp\a.exe";
 
 /// A program that excludes the whole disk from Defender and starts with the PC: one finding,
 /// with one action of each kind that can be undone, and one that cannot.
-fn infect(core: &mut Core, now: Timestamp) -> Pc {
+pub(crate) fn infect(core: &mut Core, now: Timestamp) -> Pc {
     let mut outputs = Vec::new();
     for kind in unsigned(10, "a.exe", 1) {
         outputs.extend(see(core, now, kind));
@@ -240,7 +247,7 @@ fn infect(core: &mut Core, now: Timestamp) -> Pc {
 }
 
 /// A core that may act, on an infected PC.
-fn infected(dir: &Path) -> (Core, Pc) {
+pub(crate) fn infected(dir: &Path) -> (Core, Pc) {
     let mut core = open(dir, at(0));
     allow(&mut core);
     let pc = infect(&mut core, at(1));
@@ -253,13 +260,13 @@ fn ask(core: &mut Core, pc: &mut Pc, now: Timestamp, request: Request) -> (Respo
     core.handle(&request, Caller::Administrator, pc, now)
 }
 
-fn allow(core: &mut Core) {
+pub(crate) fn allow(core: &mut Core) {
     let request = Request::ChangeSetting(Setting::ObserveOnly(false));
     let (response, _) = ask(core, &mut Pc::default(), at(0), request);
     assert_eq!(response, Response::Done);
 }
 
-fn finding(core: &Core, id: u64) -> (u64, Finding) {
+pub(crate) fn finding(core: &Core, id: u64) -> (u64, Finding) {
     let stored = core.archive.finding(id).unwrap().unwrap();
     (stored.entry.revision, stored.finding)
 }
@@ -272,7 +279,7 @@ fn state(core: &mut Core, id: u64) -> State {
 }
 
 /// Runs the actions at `positions` of a finding as it is now.
-fn run_some(
+pub(crate) fn run_some(
     core: &mut Core,
     pc: &mut Pc,
     now: Timestamp,
@@ -615,6 +622,26 @@ fn a_finding_without_actions_is_closed_by_asking_for_none() {
         assert_eq!(notified(&outputs), [(1, Level::High)]);
         assert_eq!(state(&mut core, 1), State::Open);
     }
+}
+
+#[test]
+fn a_finding_without_actions_stays_open_when_closing_it_does_not_reach_the_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    allow(&mut core);
+    core.accept(made_up(Vec::new()), at(1), &mut Vec::new());
+    core.archive.fault.sync = true;
+    let mut pc = Pc::default();
+    let (response, outputs) = run_some(&mut core, &mut pc, at(2), 1, Vec::new());
+    assert_eq!(response, Response::Error(ErrorCode::Internal));
+    assert_eq!(news(&outputs).len(), 0);
+    assert_eq!(core.findings.state(1), Some(tripwarden_store::State::Open));
+
+    core.archive.fault.sync = false;
+    repair(&mut core, &mut 60);
+    let (response, _) = run_some(&mut core, &mut pc, at(200), 1, Vec::new());
+    assert_eq!(response, Response::Done);
+    assert_eq!(state(&mut core, 1), State::Resolved);
 }
 
 #[test]

@@ -1,10 +1,10 @@
 //! Running, undoing and listing the actions an administrator asked for. The order and the checks
 //! are those of `tripwarden-actions`; here every step is recorded, and the finding follows.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use tripwarden_actions::{self as actions, Record, StepEvent, System, plan};
-use tripwarden_core::{Action, Finding, Timestamp};
+use tripwarden_core::{Action, Finding, Timestamp, WinPath};
 use tripwarden_protocol::{
     ErrorCode, Failure, Outcome, Page, PageLimit, QuarantinedItem, Response, Run, Step, UndoResult,
 };
@@ -185,9 +185,7 @@ impl Core {
         }
         if finding.actions.is_empty() {
             // Nothing can be done about it: the user has seen it, and closes it.
-            self.set_state(id, State::Resolved, now, out)
-                .and_then(|()| self.archive.sync())
-                .map_err(|error| code(&error))?;
+            self.close_finding(id, State::Resolved, now, out)?;
             return Ok(Response::Done);
         }
 
@@ -245,6 +243,23 @@ impl Core {
             at: now,
             steps,
         }))
+    }
+
+    /// The files each finding has put in quarantine, and that have not been restored since.
+    pub(crate) fn moved_away(&self) -> BTreeMap<u64, Vec<WinPath>> {
+        let mut moved: BTreeMap<u64, Vec<WinPath>> = BTreeMap::new();
+        let Ok(store) = self.store() else {
+            return moved;
+        };
+        for entry in store.steps(None, usize::MAX) {
+            if let Ok(Some(past)) = history::step(store, entry.run, entry.step)
+                && past.is_done()
+                && let Action::Quarantine { path, .. } = past.action
+            {
+                moved.entry(past.finding).or_default().push(path);
+            }
+        }
+        moved
     }
 
     /// Whether everything a finding proposes was done, by `run` or before, and still holds.

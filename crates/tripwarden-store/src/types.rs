@@ -14,6 +14,8 @@ pub enum State {
     Superseded,
     /// Closed to make room, without the user having decided anything.
     SetAside,
+    /// Closed by the user without running any action. What it was about may still be there.
+    Dismissed,
 }
 
 /// A finding in the list, without its content.
@@ -40,11 +42,14 @@ pub struct Ignored {
     pub entry: IgnoreEntry,
 }
 
-/// The last known autostart entries and Defender exclusions.
+/// The last known autostart entries and Defender exclusions, and state of Defender.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Inventory {
     pub autostarts: Vec<AutostartEntry>,
     pub exclusions: Vec<(ExclusionKind, String)>,
+    /// Defender was on when last heard of: finding it off again means it was turned off since.
+    #[serde(default)]
+    pub defender_on: bool,
 }
 
 /// How the user wants the service to behave.

@@ -52,6 +52,7 @@ fn ignore(folder: &str) -> IgnoreEntry {
 
 fn inventory(extension: &str) -> Inventory {
     Inventory {
+        defender_on: true,
         autostarts: Vec::new(),
         exclusions: vec![(ExclusionKind::Extension, extension.to_owned())],
     }

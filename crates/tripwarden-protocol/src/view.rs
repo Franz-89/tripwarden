@@ -15,6 +15,9 @@ pub enum State {
     /// Closed by the service for lack of room: the user has decided nothing about it. Something
     /// new about it opens it again. [`Request::SetAside`](crate::Request::SetAside) counts them.
     SetAside,
+    /// Closed by an administrator without running any action: what it was about may still be
+    /// there. Something new about it opens it again.
+    Dismissed,
 }
 
 /// One line of the list of findings; everything in it is small and bounded.

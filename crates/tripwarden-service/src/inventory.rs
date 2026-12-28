@@ -1,4 +1,5 @@
-//! The autostart entries and exclusions known so far, compared with those of the last run.
+//! The autostart entries and exclusions known so far, and whether Defender is on, compared with
+//! those of the last run.
 
 use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -17,6 +18,8 @@ pub(crate) struct Inventory {
     // By a digest of what tells them apart, so that the text is kept once.
     autostarts: BTreeMap<u64, AutostartEntry>,
     exclusions: BTreeMap<u64, (ExclusionKind, String)>,
+    /// `None` until this run or an earlier one has said something about it.
+    defender_on: Option<bool>,
     /// There was an inventory of an earlier run: what it lacks was added since.
     compared: bool,
     /// Everything that exists has been listed at least once, in this run or in an earlier one.
@@ -31,6 +34,7 @@ impl Inventory {
         let Some(earlier) = earlier else { return };
         self.compared = true;
         self.whole = true;
+        self.defender_on = self.defender_on.or(Some(earlier.defender_on));
         for entry in earlier.autostarts {
             self.autostarts
                 .entry(autostart_key(&entry))
@@ -54,6 +58,7 @@ impl Inventory {
         self.whole.then(|| store::Inventory {
             autostarts: self.autostarts.values().cloned().collect(),
             exclusions: self.exclusions.values().cloned().collect(),
+            defender_on: self.defender_on == Some(true),
         })
     }
 
@@ -104,6 +109,18 @@ impl Inventory {
             }
             _ => None,
         }
+    }
+
+    /// Remembers what is said of Defender; `true` when it was on and no longer is.
+    pub fn defender_turned_off(&mut self, enabled: bool, replaced_by_other: Option<bool>) -> bool {
+        // The same reading as the rules: with another antivirus, off is how it should be, and
+        // when that is not known nothing can be told.
+        let on = enabled || replaced_by_other == Some(true);
+        if !on && replaced_by_other.is_none() || self.defender_on == Some(on) {
+            return false;
+        }
+        self.changed = true;
+        self.defender_on.replace(on) == Some(true)
     }
 
     fn was_added(&self, change: Change) -> bool {
@@ -290,5 +307,20 @@ mod tests {
         inventory.observe(&exclusion(Change::Added, r"C:\Projects"));
         assert!(!inventory.is_due(Timestamp(NOW.0 + SAVE_INTERVAL - 1)));
         assert!(inventory.is_due(Timestamp(NOW.0 + SAVE_INTERVAL)));
+    }
+
+    #[test]
+    fn only_a_clear_answer_says_that_defender_was_turned_off() {
+        let mut inventory = Inventory::default();
+        // Never seen on: nothing says it was turned off.
+        assert!(!inventory.defender_turned_off(false, Some(false)));
+        assert!(!inventory.defender_turned_off(true, Some(false)));
+        // Whether another antivirus took its place cannot be told.
+        assert!(!inventory.defender_turned_off(false, None));
+        assert!(inventory.defender_turned_off(false, Some(false)));
+        assert!(!inventory.defender_turned_off(false, Some(false)));
+        // With another antivirus, off is how it should be.
+        assert!(!inventory.defender_turned_off(false, Some(true)));
+        assert!(inventory.defender_turned_off(false, Some(false)));
     }
 }
