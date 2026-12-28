@@ -314,6 +314,7 @@ fn a_flood_of_long_texts_pushes_out_itself() {
     let short = r"C:\Program Files\App\app.dll";
     bench.send(facts(short));
     bench.send(autostart(1_000_000, Change::Added, "app.exe".into()));
+    bench.at += 3 * 60_000;
     for index in 0..1_500 {
         bench.send(facts(&format!(r"C:\{index}\{}", "y".repeat(10_000))));
         bench.send(autostart(index, Change::Added, "z".repeat(10_000)));
@@ -340,7 +341,7 @@ fn findings_over_the_limit_close_and_let_their_settings_go() {
     }
     assert!(bench.engine.memory.findings.bytes <= Limits::default().findings.bytes);
     // Those of open findings stay, and are no more than the findings hold.
-    let most = Limits::default().settings.bytes + Limits::default().findings.bytes / 2;
+    let most = Limits::default().settings.bytes / 2 + Limits::default().findings.bytes;
     assert!(bench.engine.memory.settings.bytes <= most);
     assert!(
         bench.engine.groups.len() > 100,

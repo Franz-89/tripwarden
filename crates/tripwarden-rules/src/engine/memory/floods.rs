@@ -85,7 +85,7 @@ fn the_stages_of_an_attack_join_through_a_flood_of_long_values() {
             bench.send(hidden_value(index, 7_000));
         }
         let found = first_stage(&mut bench);
-        bench.at += 5 * MINUTE;
+        bench.at += 3 * MINUTE;
         for index in 0..between {
             bench.send(hidden_value(before + index, 7_000));
         }
@@ -274,4 +274,352 @@ fn what_cannot_leave_does_not_take_all_the_room() {
     };
     assert!(leave(25).is_empty());
     assert_eq!(leave(26), (0..5).collect::<Vec<_>>());
+}
+
+const REAL: &str = r"C:\Users\u\AppData\Roaming\Net\net.exe";
+
+/// An autostart entry with a command this long. Its file is `target`.
+fn value(name: &str, chars: usize, target: &str) -> EventKind {
+    EventKind::Autostart {
+        change: Change::Added,
+        entry: AutostartEntry {
+            kind: AutostartKind::RunKey,
+            location: r"HKCU\Run".into(),
+            name: name.into(),
+            command: "x".repeat(chars),
+            target: Some(WinPath::new(target)),
+        },
+        suspects: Vec::new(),
+    }
+}
+
+fn knows(bench: &Bench, name: &str) -> bool {
+    let mut names = bench.engine.autostarts.keys().map(|key| key.name.as_str());
+    names.any(|known| known == name)
+}
+
+/// Sends decoys of this length, whose file is known already and signed.
+fn known_values(bench: &mut Bench, from: usize, count: usize, chars: usize) {
+    let mut signed = facts(TOOL);
+    if let EventKind::FileFacts { facts } = &mut signed {
+        facts.signature = Some(Signature::Microsoft);
+    }
+    bench.send(signed);
+    for index in from..from + count {
+        bench.send(value(&format!("decoy{index}"), chars, TOOL));
+    }
+}
+
+#[test]
+fn an_entry_waits_for_its_file_however_long_it_is() {
+    // Short decoys and long ones, before the real one, after it, and both.
+    for chars in [100, 9_000] {
+        let many = 600 * KB / (chars + 500);
+        for (before, after) in [(many, 0), (0, many), (many, many)] {
+            let mut bench = Bench::with(limits());
+            bench.engine.limits.autostarts.records = 5_000;
+            known_values(&mut bench, 0, before, chars);
+            bench.send(value("real", 9_000, REAL));
+            known_values(&mut bench, before, after, chars);
+            let found = bench.send(facts(REAL));
+            let rules: Vec<RuleId> = found
+                .iter()
+                .flat_map(|finding| &finding.clues)
+                .map(|clue| clue.rule)
+                .collect();
+            assert_eq!(
+                rules,
+                [RuleId::AutostartUnsigned],
+                "{chars} {before} {after}"
+            );
+            assert!(bench.engine.memory.autostarts.bytes <= 200 * KB);
+            bench.counted_right();
+        }
+    }
+}
+
+#[test]
+fn an_entry_waits_among_more_entries_than_the_table_holds() {
+    for (before, after) in [(1_500, 0), (0, 1_500), (700, 700)] {
+        let mut bench = Bench::with(limits());
+        bench.engine.limits.autostarts.bytes = 10 * MB;
+        known_values(&mut bench, 0, before, 10);
+        bench.send(value("real", 10, REAL));
+        known_values(&mut bench, before, after, 10);
+        bench.at += MINUTE;
+        assert_eq!(bench.send(facts(REAL)).len(), 1, "{before} {after}");
+        // The number is looked at every thousand events.
+        let held = bench.engine.autostarts.len();
+        assert!(held <= 1_200, "{held}: {before} {after}");
+    }
+}
+
+#[test]
+fn a_place_is_not_held_for_ever_by_a_file_that_never_comes() {
+    let mut bench = Bench::with(limits());
+    bench.send(value("late", 9_000, REAL));
+    bench.at += 3 * MINUTE;
+    known_values(&mut bench, 0, 40, 9_000);
+    assert!(!knows(&bench, "late"));
+}
+
+#[test]
+fn entries_that_wait_leave_room_for_the_ordinary_ones() {
+    let mut bench = Bench::with(limits());
+    for index in 0..100 {
+        let target = format!(r"C:\Program Files\App{index}\app.exe");
+        bench.send(value(&format!("app{index}"), 100, &target));
+    }
+    bench.at += 3 * MINUTE;
+    // Of files that do not exist.
+    for index in 0..60 {
+        let target = format!(r"C:\{index}.exe");
+        bench.send(value(&format!("decoy{index}"), 9_000, &target));
+    }
+    for index in 0..100 {
+        assert!(knows(&bench, &format!("app{index}")), "{index}");
+    }
+    assert!(knows(&bench, "decoy59"));
+    bench.counted_right();
+}
+
+#[test]
+fn an_entry_with_a_clue_that_waits_leaves_after_the_ordinary_ones() {
+    let mut bench = Bench::with(limits());
+    bench.send(value("real", 9_000, REAL));
+    assert_eq!(bench.send(facts(REAL)).len(), 1);
+    // A day later its finding is closed.
+    bench.at += 25 * 60 * MINUTE;
+    bench.start(1, None, TOOL, "");
+    bench.start(2, None, TOOL, "");
+    assert!(bench.engine.groups.is_empty());
+    known_values(&mut bench, 0, 500, 1_000);
+    assert!(!knows(&bench, "decoy0"));
+    // When the program runs, both clues are in one finding.
+    bench.start(3, None, REAL, "");
+    bench.send(super::tests::known_malware(REAL));
+    let clues = bench
+        .engine
+        .groups
+        .values()
+        .map(|group| group.entries.len());
+    assert_eq!(clues.collect::<Vec<_>>(), [2]);
+}
+
+#[test]
+fn the_oldest_settings_leave_first_and_those_of_open_findings_stay() {
+    let mut bench = Bench::with(limits());
+    let long = |index: usize| super::tests::exclusion(format!(r"C:\{index}\{}", "w".repeat(3_000)));
+    let known = |bench: &Bench, index: usize| {
+        let start = format!(r"c:\{index}\");
+        bench.engine.settings.keys().any(
+            |setting| matches!(setting, Setting::Exclusion(_, value) if value.starts_with(&start)),
+        )
+    };
+    bench.send(super::tests::exclusion(r"C:\0\short".into()));
+    for index in 1..200 {
+        bench.send(long(index));
+        bench.at += MINUTE;
+    }
+    let open = bench.engine.groups.len();
+    let kept = (0..200).filter(|&index| known(&bench, index)).count();
+    assert!(!known(&bench, 0), "short, but the oldest");
+    assert!((200 - open..200).all(|index| known(&bench, index)));
+    assert!(kept > open, "{kept} of {open} open");
+    bench.counted_right();
+}
+
+fn knows_file(bench: &Bench, path: &str) -> bool {
+    bench.engine.files.contains_key(&WinPath::new(path))
+}
+
+fn many_files(bench: &mut Bench, count: usize, chars: usize) {
+    for index in 0..count {
+        bench.send(facts(&format!(r"C:\{index}\{}.dll", "y".repeat(chars))));
+    }
+}
+
+#[test]
+fn the_result_of_a_program_in_a_finding_stays() {
+    let mut bench = Bench::with(limits());
+    bench.send(facts(SUSPECT));
+    bench.start(1, None, SUSPECT, "");
+    let mut known = super::tests::known_malware(SUSPECT);
+    if let EventKind::FileAnalysis { analysis } = &mut known {
+        analysis.sha256 = Some(tripwarden_core::Sha256([1; 32]));
+    }
+    bench.send(known);
+    bench.end(1);
+    // Nothing is known against this one, but its finding shows what was read of it.
+    let other = r"C:\Users\u\AppData\Local\Temp\b\o.exe";
+    bench.send(facts(other));
+    bench.start(3, None, other, "");
+    bench.end(3);
+    bench.at += 3 * MINUTE;
+    many_files(&mut bench, 60, 9_000);
+    many_files(&mut bench, 2_500, 10);
+    bench.at += 3 * MINUTE;
+    many_files(&mut bench, 2_500, 11);
+    assert!(knows_file(&bench, other));
+    // Started again, it is known at once for what it is.
+    let found = bench.send(EventKind::ProcessStarted {
+        process: super::tests::key(2),
+        parent: None,
+        image: Some(WinPath::new(SUSPECT)),
+        command_line: None,
+    });
+    let clues = found.iter().flat_map(|finding| &finding.clues);
+    let named = clues
+        .filter(|clue| clue.rule == RuleId::KnownMalware)
+        .count();
+    assert_eq!(named, 2);
+    bench.counted_right();
+}
+
+#[test]
+fn files_leave_by_age_and_those_with_a_bad_result_last() {
+    // Old when the flood comes, or in the middle of it.
+    for (before, after) in [(0, 2_500), (1_500, 1_500)] {
+        let mut bench = Bench::with(limits());
+        many_files(&mut bench, before, 10);
+        let bad = r"C:\Tools\bad.exe";
+        bench.send(super::tests::known_malware(bad));
+        // Its finding closes a day later.
+        bench.at += 25 * 60 * MINUTE;
+        bench.start(1, None, TOOL, "");
+        bench.start(2, None, TOOL, "");
+        assert!(bench.engine.groups.is_empty());
+        bench.send(facts(TOOL));
+        bench.at += 3 * MINUTE;
+        many_files(&mut bench, after, 11);
+        assert!(knows_file(&bench, bad), "{before} {after}");
+        assert!(knows_file(&bench, TOOL), "the flood pushes out itself");
+        // Now that all are old, only the result tells it from the others.
+        bench.at += 3 * MINUTE;
+        many_files(&mut bench, 2_500, 12);
+        assert!(knows_file(&bench, bad), "{before} {after}");
+        assert!(!knows_file(&bench, TOOL), "{before} {after}");
+        assert!(bench.engine.files.len() <= 1_400);
+        bench.counted_right();
+    }
+}
+
+#[test]
+fn a_long_path_just_read_stays_and_an_old_one_leaves_first() {
+    let mut bench = Bench::with(limits());
+    let long = |name: &str| format!(r"C:\{name}\{}.dll", "y".repeat(9_000));
+    bench.send(facts(&long("old")));
+    bench.at += 3 * MINUTE;
+    bench.send(facts(TOOL));
+    for index in 0..1_500 {
+        bench.send(facts(&format!(r"C:\Program Files\App\{index}.dll")));
+    }
+    assert!(!knows_file(&bench, &long("old")));
+    bench.send(facts(&long("new")));
+    assert!(knows_file(&bench, &long("new")));
+    bench.at += 3 * MINUTE;
+    many_files(&mut bench, 100, 9_000);
+    let short = bench
+        .engine
+        .files
+        .keys()
+        .filter(|path| path.text.len() < 100);
+    assert!(short.count() > 100, "the flood pushes out itself");
+}
+
+#[test]
+fn an_entry_waits_after_others_that_wait_too() {
+    let mut bench = Bench::with(limits());
+    for index in 0..60 {
+        let target = format!(r"C:\{index}.exe");
+        bench.send(value(&format!("decoy{index}"), 9_000, &target));
+    }
+    bench.send(value("real", 9_000, REAL));
+    known_values(&mut bench, 100, 60, 9_000);
+    assert_eq!(bench.send(facts(REAL)).len(), 1);
+}
+
+#[test]
+fn removed_entries_leave_first_then_long_ones_then_the_oldest() {
+    let mut bench = Bench::with(limits());
+    known_values(&mut bench, 0, 1, 100);
+    bench.send(value("long", 9_000, TOOL));
+    for index in 0..8 {
+        let gone = value(&format!("gone{index}"), 9_000, TOOL);
+        let EventKind::Autostart { entry, .. } = &gone else {
+            unreachable!()
+        };
+        let removed = EventKind::Autostart {
+            change: Change::Removed,
+            entry: entry.clone(),
+            suspects: Vec::new(),
+        };
+        bench.send(gone);
+        bench.send(removed);
+    }
+    let mut index = 100;
+    while knows(&bench, "gone0") {
+        known_values(&mut bench, index, 1, 9_000);
+        index += 1;
+    }
+    assert!(knows(&bench, "long"), "older, but still there");
+    known_values(&mut bench, 200, 60, 9_000);
+    assert!(!knows(&bench, "long"));
+    assert!(knows(&bench, "decoy0"), "older, but short");
+}
+
+#[test]
+fn what_an_open_finding_is_about_stays_whatever_it_takes() {
+    let mut bench = Bench::with(limits());
+    bench.engine.limits.findings = Limit {
+        records: 1_000,
+        bytes: 10 * MB,
+    };
+    for index in 0..150 {
+        bench.send(hidden_value(index, 3_000));
+        bench.send(super::tests::exclusion(format!(
+            r"C:\{index}\{}",
+            "w".repeat(3_000)
+        )));
+    }
+    assert_eq!(bench.engine.groups.len(), 300);
+    assert_eq!(bench.engine.autostarts.len(), 150);
+    assert_eq!(bench.engine.settings.len(), 150);
+}
+
+#[test]
+fn settings_have_a_limit_of_number_and_the_removed_leave_first() {
+    let mut bench = Bench::with(limits());
+    let numbered = |index: usize| super::tests::exclusion(format!(r"C:\Folder\{index}"));
+    let removed = |index: usize| EventKind::DefenderExclusion {
+        change: Change::Removed,
+        kind: tripwarden_core::ExclusionKind::Path,
+        value: format!(r"C:\Folder\{index}"),
+        suspects: Vec::new(),
+    };
+    let known = |bench: &Bench, index: usize| {
+        let kind = tripwarden_core::ExclusionKind::Path;
+        let setting = Setting::exclusion(kind, &format!(r"C:\Folder\{index}"));
+        bench.engine.settings.contains_key(&setting)
+    };
+    for index in 0..1_300 {
+        bench.send(numbered(index));
+    }
+    assert!(bench.engine.settings.len() <= 1_200);
+    // A day later they are of closed findings, and the next ones push them out.
+    let mut bench = Bench::with(limits());
+    for index in 0..210 {
+        bench.send(numbered(index));
+    }
+    for index in 100..130 {
+        bench.send(removed(index));
+    }
+    bench.at += 25 * 60 * MINUTE;
+    bench.start(1, None, TOOL, "");
+    bench.start(2, None, TOOL, "");
+    assert!(bench.engine.groups.is_empty());
+    // The thirty removed, and the five oldest.
+    assert!(known(&bench, 5));
+    assert!(!known(&bench, 129));
+    assert_eq!(bench.engine.settings.len(), 175);
 }

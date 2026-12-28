@@ -2281,17 +2281,8 @@ impl RulesEngine {
         ));
         self.forget_processes(&ended);
 
-        let removable = self
-            .files
-            .iter()
-            .filter(|(path, _)| !self.is_needed(path))
-            .map(|(path, record)| (path, record.used));
-        let unused: Vec<WinPath> = oldest(removable, self.files.len(), self.limits.files.records)
-            .into_iter()
-            .cloned()
-            .collect();
-        for path in unused {
-            self.forget_file(&path);
+        if self.files.len() > self.limits.files.records {
+            self.shed_files();
         }
 
         let gone: Vec<AutostartKey> = self
@@ -2302,27 +2293,14 @@ impl RulesEngine {
             })
             .map(|(key, _)| key.clone())
             .collect();
-        let removable = self
-            .autostarts
-            .iter()
-            .filter(|(_, known)| !self.is_open(known.slot.group))
-            .map(|(key, known)| (key.clone(), known.slot.seen));
-        let unused = oldest(
-            removable,
-            self.autostarts.len(),
-            self.limits.autostarts.records,
-        );
-        for key in gone.iter().chain(&unused) {
+        for key in &gone {
             self.forget_autostart(key);
         }
-
-        let removable = self
-            .settings
-            .iter()
-            .filter(|(_, slot)| !self.is_open(slot.group))
-            .map(|(setting, slot)| (setting.clone(), slot.seen));
-        for setting in oldest(removable, self.settings.len(), self.limits.settings.records) {
-            self.forget_setting(&setting);
+        if self.autostarts.len() > self.limits.autostarts.records {
+            self.shed_autostarts();
+        }
+        if self.settings.len() > self.limits.settings.records {
+            self.shed_settings();
         }
 
         self.threats.retain(|_, times| {
@@ -2342,6 +2320,7 @@ impl RulesEngine {
     /// Whether something lasting is about the file, so that its record stays.
     fn is_needed(&self, path: &WinPath) -> bool {
         self.by_target.contains_key(path)
+            || self.member_files.contains_key(path)
             || self.file_groups.contains_key(path)
             || self
                 .proxies

@@ -11,8 +11,8 @@ use tripwarden_core::{
 };
 
 use super::{
-    Autostart, AutostartKey, CLUE_WINDOW, FileRecord, Process, RulesEngine, Setting, Slot,
-    shorten_to,
+    Autostart, AutostartKey, CLUE_WINDOW, FACTS_DELAY, FileRecord, Process, RulesEngine, Setting,
+    Slot, analysis_clues, shorten_to,
 };
 use crate::size;
 
@@ -20,6 +20,11 @@ const MB: usize = 1 << 20;
 /// What the processes no finding names keep, however much the others take: without it, many
 /// suspected processes would leave no room to follow anything new.
 const MIN_LOOSE_PROCESS_BYTES: usize = 4 * MB;
+/// Texts longer than this in a record of a file or of an autostart entry are not ordinary.
+/// Windows documents 260 characters for a command of a `Run` key, 262 for one given to `schtasks`
+/// and 260 for a path without the long form; with names of 255 at most, an entry stays under
+/// 1,100.
+const LONG_TEXT: usize = 4_096;
 /// A record longer than this leaves before the shorter ones, so that a flood of long texts
 /// pushes out itself and not what is ordinary.
 const LONG_RECORD: usize = 1_024;
@@ -175,11 +180,17 @@ impl FileRecord {
 }
 
 impl Autostart {
+    fn texts(&self) -> usize {
+        let entry = &self.entry;
+        let target = entry.target.as_ref().map_or(0, |path| path.text.len());
+        entry.location.len() + entry.name.len() + entry.command.len() + target
+    }
+
     pub(super) fn size(&self) -> usize {
         let entry = &self.entry;
         let named = entry.location.len() + entry.name.len();
         let target = entry.target.as_ref().map_or(0, |path| path.text.len());
-        let texts = named + entry.command.len() + target;
+        let texts = self.texts();
         let dormant: usize = self
             .dormant
             .iter()
@@ -243,6 +254,14 @@ struct Loose<K> {
     seen: i64,
 }
 
+/// Of a record that is no longer there.
+const GONE: u8 = 0;
+/// Of one that takes much more than the ordinary ones, or came with too many like it.
+const CROWDING: u8 = 1;
+const ORDINARY: u8 = 2;
+/// Of one that something bad is known about.
+const SUSPECT: u8 = 3;
+
 impl<K> Loose<K> {
     /// The records in the order they leave. Whoever fills a table chooses how many records come,
     /// when and how long: none of these comes before what a record is still needed for.
@@ -251,6 +270,23 @@ impl<K> Loose<K> {
             let Self { awaited, worth, .. } = *record;
             (awaited, worth, record.seen, Reverse(record.bytes))
         });
+    }
+}
+
+/// Lets the records just come, of which more is awaited, keep only half of a table, the newest:
+/// a flood of them would otherwise push out all that was there before.
+fn crowd<K>(records: &mut [Loose<K>], limit: Limit) {
+    records.sort_unstable_by_key(|record| Reverse(record.seen));
+    let (mut number, mut bytes) = (0, 0);
+    for record in records.iter_mut().filter(|record| record.awaited) {
+        number += 1;
+        bytes += record.bytes;
+        if number > limit.records / 2 || bytes > limit.bytes / 2 {
+            record.awaited = false;
+            if record.worth == ORDINARY {
+                record.worth = CROWDING;
+            }
+        }
     }
 }
 
@@ -340,42 +376,14 @@ impl RulesEngine {
         if self.memory.findings.is_over(self.limits.findings.bytes) {
             self.shed_findings();
         }
-        if let Some(excess) = self.memory.autostarts.excess(self.limits.autostarts.bytes) {
-            let records = self
-                .autostarts
-                .iter()
-                .filter(|(_, known)| !self.is_open(known.slot.group))
-                .map(|(key, known)| {
-                    // What is gone leaves first.
-                    let class = u8::from(known.slot.change != Some(Change::Removed));
-                    (class, known.size(), known.slot.seen, key.clone())
-                });
-            for key in to_free(records, LONG_RECORD, excess) {
-                self.forget_autostart(&key);
-            }
-            self.memory.autostarts.looked(self.limits.autostarts.bytes);
+        if self.memory.autostarts.is_over(self.limits.autostarts.bytes) {
+            self.shed_autostarts();
         }
-        if let Some(excess) = self.memory.settings.excess(self.limits.settings.bytes) {
-            let records = self
-                .settings
-                .iter()
-                .filter(|(_, slot)| !self.is_open(slot.group))
-                .map(|(setting, slot)| (0, setting_bytes(setting), slot.seen, setting.clone()));
-            for setting in to_free(records, LONG_RECORD, excess) {
-                self.forget_setting(&setting);
-            }
-            self.memory.settings.looked(self.limits.settings.bytes);
+        if self.memory.settings.is_over(self.limits.settings.bytes) {
+            self.shed_settings();
         }
-        if let Some(excess) = self.memory.files.excess(self.limits.files.bytes) {
-            let records = self
-                .files
-                .iter()
-                .filter(|(path, _)| !self.is_needed(path))
-                .map(|(path, record)| (0, record.counted(path), record.used, path.clone()));
-            for path in to_free(records, LONG_RECORD, excess) {
-                self.forget_file(&path);
-            }
-            self.memory.files.looked(self.limits.files.bytes);
+        if self.memory.files.is_over(self.limits.files.bytes) {
+            self.shed_files();
         }
         if let Some(excess) = self.memory.processes.excess(self.limits.processes.bytes) {
             self.shed_processes(excess);
@@ -465,6 +473,120 @@ impl RulesEngine {
         *command = shorten_to(command, SHORT_COMMAND_CHARS);
         self.count_process(key, before);
         true
+    }
+
+    /// Forgets autostart entries without an open finding. The clues of one that is forgotten do
+    /// not join those of its program any more, and the entry counts as new when it is listed
+    /// again. Until its file is known, no rule has said all it can: it was perhaps just written.
+    pub(super) fn shed_autostarts(&mut self) {
+        let limit = self.limits.autostarts;
+        let mut loose: Vec<Loose<&AutostartKey>> = self
+            .autostarts
+            .iter()
+            .filter(|(_, known)| !self.is_open(known.slot.group))
+            .map(|(key, known)| {
+                let target = known.entry.target.as_ref();
+                let unread = target.is_some_and(|target| self.facts_of(target).is_none());
+                let there = known.slot.change != Some(Change::Removed);
+                Loose {
+                    key,
+                    bytes: known.size(),
+                    awaited: there && unread && self.is_recent(known.at),
+                    worth: if !there {
+                        GONE
+                    } else if !known.dormant.is_empty() {
+                        SUSPECT
+                    } else if known.texts() > LONG_TEXT {
+                        CROWDING
+                    } else {
+                        ORDINARY
+                    },
+                    seen: known.slot.seen,
+                }
+            })
+            .collect();
+        crowd(&mut loose, limit);
+        let holds = Limit {
+            records: self.autostarts.len(),
+            bytes: self.memory.autostarts.bytes,
+        };
+        let gone = leaving(loose, holds, limit);
+        for key in gone.into_iter().cloned().collect::<Vec<_>>() {
+            self.forget_autostart(&key);
+        }
+        self.memory.autostarts.looked(limit.bytes);
+    }
+
+    /// Forgets settings without an open finding. All they are kept for is not to be reported
+    /// again when they are listed again.
+    pub(super) fn shed_settings(&mut self) {
+        let limit = self.limits.settings;
+        let loose = self
+            .settings
+            .iter()
+            .filter(|(_, slot)| !self.is_open(slot.group))
+            .map(|(setting, slot)| Loose {
+                key: setting,
+                bytes: setting_bytes(setting),
+                awaited: false,
+                worth: if slot.change == Some(Change::Removed) {
+                    GONE
+                } else {
+                    ORDINARY
+                },
+                seen: slot.seen,
+            });
+        let holds = Limit {
+            records: self.settings.len(),
+            bytes: self.memory.settings.bytes,
+        };
+        let gone = leaving(loose.collect(), holds, limit);
+        for setting in gone.into_iter().cloned().collect::<Vec<_>>() {
+            self.forget_setting(&setting);
+        }
+        self.memory.settings.looked(limit.bytes);
+    }
+
+    /// Forgets files that nothing lasting is about. What was read of one just seen is for the
+    /// program that is about to start from it, and a bad result is for all those that will.
+    pub(super) fn shed_files(&mut self) {
+        let limit = self.limits.files;
+        let mut loose: Vec<Loose<&WinPath>> = self
+            .files
+            .iter()
+            .filter(|(path, _)| !self.is_needed(path))
+            .map(|(path, record)| {
+                let analysis = record.analysis.as_ref();
+                Loose {
+                    key: path,
+                    bytes: record.counted(path),
+                    awaited: self.is_recent(record.used),
+                    worth: if analysis.is_some_and(|found| !analysis_clues(found).is_empty()) {
+                        SUSPECT
+                    } else if path.text.len() > LONG_TEXT {
+                        CROWDING
+                    } else {
+                        ORDINARY
+                    },
+                    seen: record.used,
+                }
+            })
+            .collect();
+        crowd(&mut loose, limit);
+        let holds = Limit {
+            records: self.files.len(),
+            bytes: self.memory.files.bytes,
+        };
+        let gone = leaving(loose, holds, limit);
+        for path in gone.into_iter().cloned().collect::<Vec<_>>() {
+            self.forget_file(&path);
+        }
+        self.memory.files.looked(limit.bytes);
+    }
+
+    /// Whether what is still missing may be about to come.
+    fn is_recent(&self, at: i64) -> bool {
+        self.now.saturating_sub(at) <= FACTS_DELAY
     }
 
     pub(super) fn forget_file(&mut self, path: &WinPath) {
