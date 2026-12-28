@@ -5,7 +5,8 @@
 //!
 //! What is remembered and what is written are both bounded: a flood of findings must not fill the
 //! memory or bury the terminal. Each level has its own share of lines, so that a crowd of lesser
-//! findings cannot push a high one out.
+//! findings cannot push a high one out. A high one over its share is not left out: it waits for
+//! the next window, as it was last heard of.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -21,7 +22,7 @@ use crate::exit::{Exit, Failure};
 use crate::link::{Link, LinkError};
 use crate::output;
 use crate::run::{Around, Writer, done, listed, unexpected};
-use crate::time::rfc3339;
+use crate::text::finding_line;
 
 /// How long it waits for news before it looks around.
 const NEWS_WAIT: Duration = Duration::from_millis(100);
@@ -119,10 +120,12 @@ impl Share {
         let room = self.used[kind] < LINES;
         if room {
             self.used[kind] += 1;
-        } else {
-            self.left[kind] = self.left[kind].saturating_add(1);
         }
         room
+    }
+
+    fn leave_out(&mut self, kind: usize) {
+        self.left[kind] = self.left[kind].saturating_add(1);
     }
 }
 
@@ -133,6 +136,9 @@ struct Watcher<'a, 'b> {
     out: &'a mut Writer<'b>,
     deadline: Option<Instant>,
     told: Told,
+    /// High findings to be told as soon as their share has room, each as it was last heard
+    /// of: no more than are remembered.
+    waiting: BTreeMap<u64, FindingSummary>,
     /// The protection, the settings and the parts that work, as last told.
     status: Option<Status>,
     share: Share,
@@ -140,6 +146,8 @@ struct Watcher<'a, 'b> {
     listed: bool,
     subscribed_once: bool,
     found: bool,
+    /// Some list was not given to its end.
+    cut: bool,
 }
 
 pub(crate) fn watch<L: Link>(
@@ -159,6 +167,7 @@ pub(crate) fn watch<L: Link>(
             .for_seconds
             .and_then(|seconds| start.checked_add(Duration::from_secs(seconds))),
         told: Told::default(),
+        waiting: BTreeMap::new(),
         status: None,
         share: Share {
             since: start,
@@ -168,6 +177,7 @@ pub(crate) fn watch<L: Link>(
         listed: false,
         subscribed_once: false,
         found: false,
+        cut: false,
     };
     let mut wait = FIRST_WAIT;
     // Why there is no connection now.
@@ -175,7 +185,7 @@ pub(crate) fn watch<L: Link>(
     while !watcher.over() {
         let began = around.clock.now();
         let mut subscribed = false;
-        let failure = match watcher.session(connect, &mut subscribed) {
+        let mut failure = match watcher.session(connect, &mut subscribed) {
             Ok(()) => {
                 away = None;
                 break;
@@ -185,12 +195,17 @@ pub(crate) fn watch<L: Link>(
         // Nothing to wait for at the start, nor when trying again cannot help.
         let hopeless = matches!(
             failure.code,
-            "version_mismatch" | "connection_refused" | "needs_administrator" | "unexpected_answer"
+            "version_mismatch"
+                | "connection_refused"
+                | "not_the_service"
+                | "needs_administrator"
+                | "unexpected_answer"
         );
-        if failure.code == "interrupted" {
-            break;
-        }
         if !watcher.subscribed_once || hopeless {
+            if watcher.found {
+                failure.exit = Exit::Found;
+            }
+            watcher.finish();
             return Err(failure);
         }
         if around.clock.now().saturating_duration_since(began) >= HEALTHY {
@@ -211,11 +226,12 @@ pub(crate) fn watch<L: Link>(
         watcher.pause(wait);
         wait = (wait * 2).min(LONGEST_WAIT);
     }
-    watcher.left_out();
+    watcher.finish();
     match away {
         _ if watcher.found => Ok(Exit::Found),
         // What happened while away is not known.
-        Some(failure) if !watcher.out.closed => Err(failure),
+        Some(failure) if !watcher.out.stopped() => Err(failure),
+        _ if watcher.cut => Ok(Exit::CheckIncomplete),
         _ => Ok(Exit::Done),
     }
 }
@@ -223,7 +239,7 @@ pub(crate) fn watch<L: Link>(
 impl Watcher<'_, '_> {
     /// Whether it was asked to end, or has nobody to write to.
     fn over(&self) -> bool {
-        self.out.closed
+        self.out.stopped()
             || (self.around.interrupted)()
             || self
                 .deadline
@@ -283,12 +299,15 @@ impl Watcher<'_, '_> {
 
     /// The first time the open findings; after a reconnection what changed since.
     fn list(&mut self, link: &mut impl Link) -> Result<(), Failure> {
-        let (findings, truncated) = listed(link, self.around)?;
+        let mut findings = Vec::new();
+        let listing = listed(link, self.around, &mut findings);
+        // What waits goes first, if a new window began while there was no connection.
+        self.roll();
         let first = !self.listed;
         let mut count = 0;
         for finding in findings {
-            let new = match self.told.0.get(&finding.id) {
-                Some(seen) => *seen != Seen::from(&finding),
+            let new = match self.seen(finding.id) {
+                Some(seen) => seen != Seen::from(&finding),
                 None => self.wanted(&finding),
             };
             // The first list is as long as the one of `findings`; later ones have their share.
@@ -296,6 +315,9 @@ impl Watcher<'_, '_> {
                 count += 1;
             }
         }
+        // What came before an error was told all the same.
+        let truncated = listing?;
+        self.cut |= truncated;
         self.listed = true;
         let mut line = if first {
             format!("open findings: {count}")
@@ -315,17 +337,23 @@ impl Watcher<'_, '_> {
         Ok(())
     }
 
+    /// The last that was heard of a finding that was told, or that waits to be.
+    fn seen(&self, id: u64) -> Option<Seen> {
+        let waiting = self.waiting.get(&id).map(Seen::from);
+        waiting.or_else(|| self.told.0.get(&id).copied())
+    }
+
     /// Whether a finding never told is worth telling.
     fn wanted(&self, finding: &FindingSummary) -> bool {
         is_open(finding.state) && finding.level >= self.options.level
     }
 
     fn news(&mut self, finding: FindingSummary) {
-        let new = match self.told.0.get(&finding.id) {
+        let new = match self.seen(finding.id) {
             // Sent before the list was made. The service can also lose the last versions it
             // could not save: an older revision with a later clue is news all the same.
             Some(seen) => {
-                *seen != Seen::from(&finding)
+                seen != Seen::from(&finding)
                     && (finding.revision >= seen.revision || finding.last_at > seen.last_at)
             }
             None => self.wanted(&finding),
@@ -335,39 +363,47 @@ impl Watcher<'_, '_> {
         }
     }
 
-    /// Writes a finding, unless its share of lines is used up; then it is not remembered either,
-    /// so that it is told when it changes again or is listed again. Returns whether it was
-    /// written.
+    /// Writes a finding, unless its share of lines is used up. A high one then waits for room;
+    /// another is not remembered either, so that it is told when it changes again or is listed
+    /// again. Returns whether it was written.
     fn tell(&mut self, finding: FindingSummary, shared: bool) -> bool {
-        let ends = is_open(finding.state) && finding.level >= self.options.level;
+        // One that waits keeps the share it waits for, whatever it has become.
         let kind = match finding.level {
+            _ if self.waiting.contains_key(&finding.id) => HIGH,
             Level::High => HIGH,
             Level::Review => REVIEW,
             Level::Info => INFO,
         };
         // The one that ends the command is always written.
-        if shared && !(ends && self.options.until_finding) && !self.share.take(kind) {
+        let ends = self.options.until_finding && self.ends(&finding);
+        if shared && !ends && !self.share.take(kind) {
+            if kind != HIGH {
+                self.share.leave_out(kind);
+                return false;
+            }
+            if self.waiting.len() >= REMEMBERED && !self.waiting.contains_key(&finding.id) {
+                self.waiting.pop_first();
+                self.share.leave_out(HIGH);
+            }
+            self.waiting.insert(finding.id, finding);
             return false;
         }
+        self.waiting.remove(&finding.id);
+        self.write(finding);
+        true
+    }
+
+    /// Whether a finding is one that `--until-finding` waits for.
+    fn ends(&self, finding: &FindingSummary) -> bool {
+        is_open(finding.state) && finding.level >= self.options.level
+    }
+
+    fn write(&mut self, finding: FindingSummary) {
+        self.found |= self.options.until_finding && self.ends(&finding);
         self.told.remember(&finding);
-        self.found |= ends && self.options.until_finding;
-        let rules: Vec<String> = finding
-            .rules
-            .iter()
-            .map(|rule| format!("{rule:?}"))
-            .collect();
-        // As `findings` writes it.
-        let line = format!(
-            "{}\t{:?}\t{:?}\t{}\t{}",
-            finding.id,
-            finding.level,
-            finding.state,
-            date(finding.last_at),
-            rules.join(", ")
-        );
+        let line = finding_line(&finding);
         let finding = output::summary(finding);
         self.say(Event::Finding { finding }, line);
-        true
     }
 
     /// Tells the status when what protects the PC changed; counts change with every finding.
@@ -377,7 +413,11 @@ impl Watcher<'_, '_> {
                 && told.settings == status.settings
                 && told.failed_parts == status.failed_parts
         });
-        if same || (self.status.is_some() && !self.share.take(OTHER)) {
+        if same {
+            return;
+        }
+        if self.status.is_some() && !self.share.take(OTHER) {
+            self.share.leave_out(OTHER);
             return;
         }
         let yes = |on: bool| if on { "yes" } else { "no" };
@@ -403,10 +443,11 @@ impl Watcher<'_, '_> {
 
     fn check_ended(&mut self, check: CheckResult) {
         if !self.share.take(OTHER) {
+            self.share.leave_out(OTHER);
             return;
         }
         let line = format!(
-            "check ended: {} items examined, {} not examined, {} files still to be analyzed",
+            "check ended: {} items examined, {} not examined, at least {} files still to be analyzed",
             check.items_read, check.items_not_read, check.analyses_waiting
         );
         let check = output::check(check);
@@ -420,7 +461,24 @@ impl Watcher<'_, '_> {
             self.left_out();
             self.share.since = now;
             self.share.used = [0; 4];
+            while !self.waiting.is_empty() && self.share.take(HIGH) {
+                self.write_waiting();
+            }
         }
+    }
+
+    fn write_waiting(&mut self) {
+        if let Some((_, finding)) = self.waiting.pop_first() {
+            self.write(finding);
+        }
+    }
+
+    /// Nothing that waits is lost when the command ends.
+    fn finish(&mut self) {
+        while !self.waiting.is_empty() {
+            self.write_waiting();
+        }
+        self.left_out();
     }
 
     fn left_out(&mut self) {
@@ -450,14 +508,6 @@ impl Watcher<'_, '_> {
             self.out.bytes(Ok(format!("{line}\n").into_bytes()));
         }
     }
-}
-
-/// The time as the other commands write it.
-fn date(at: Timestamp) -> String {
-    rfc3339(at).map_or_else(
-        || "unknown time".to_owned(),
-        |text| format!("{} {} UTC", &text[..10], &text[11..19]),
-    )
 }
 
 #[cfg(test)]

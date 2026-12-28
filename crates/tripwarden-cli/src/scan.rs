@@ -4,7 +4,6 @@
 //! names of a folder are read one by one, and only so many folders wait to be entered.
 
 use std::collections::{BTreeMap, HashSet};
-use std::hash::{BuildHasher, RandomState};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -12,18 +11,21 @@ use tripwarden_core::WinPath;
 use tripwarden_protocol::{ErrorCode, Request, Response, ScanReport};
 
 use crate::args::Scan;
-use crate::ascii::shown;
 use crate::exit::{Exit, Failure};
 use crate::link::{Link, LinkError};
 use crate::output;
 use crate::paths;
 use crate::run::{Around, Writer, unexpected};
-use crate::tree::NodeKind;
+use crate::text::{NAME_CHARS, shown};
+use crate::tree::{Entries, NodeKind, Tree};
 
 /// The most bytes of names of folders that wait to be entered.
 const WAITING: usize = 2 << 20;
 /// The most folders that are entered.
 const FOLDERS: usize = 100_000;
+/// The most folders one inside the other below a named one. Each is looked at again before what
+/// it holds is read, so the depth also bounds that work.
+const DEPTH: usize = 256;
 /// The most files and folders not examined that are named without `--json`.
 const NAMED: u64 = 20;
 /// The most reasons for not examining that are counted apart.
@@ -57,8 +59,12 @@ struct Counts {
     named: u64,
     /// Something named on the command line could not be looked at.
     missed_named: bool,
-    /// For the lists of known malware and for the YARA rules: whether they were on for some
-    /// file, and for every file. `None` before the first answer.
+    /// A folder was left out because a limit was reached.
+    cut: bool,
+    /// The service met an error with a file.
+    service_errors: u64,
+    /// For the lists of known malware and for the YARA rules: whether they were used for some
+    /// examined file, and for every one. `None` before the first such file.
     sources: Option<[(bool, bool); 2]>,
 }
 
@@ -69,9 +75,8 @@ struct Scanner<'a, 'b, 'c, L> {
     around: &'a Around<'b>,
     out: &'a mut Writer<'c>,
     counts: Counts,
-    /// Folders already entered, by a hash of their path: two arguments can lead to the same one.
-    entered: HashSet<u64>,
-    hasher: RandomState,
+    /// The folders entered.
+    folders: usize,
 }
 
 pub(crate) fn scan<L: Link>(
@@ -97,8 +102,7 @@ pub(crate) fn scan<L: Link>(
         around,
         out,
         counts: Counts::default(),
-        entered: HashSet::new(),
-        hasher: RandomState::new(),
+        folders: 0,
     };
     let stop = scanner.all().err();
     scanner.end(stop)
@@ -107,6 +111,7 @@ pub(crate) fn scan<L: Link>(
 impl<L: Link> Scanner<'_, '_, '_, L> {
     fn all(&mut self) -> Result<(), Stop> {
         let current = self.around.tree.current_folder();
+        let mut named = HashSet::new();
         for given in &self.options.paths {
             self.look_for_ctrl_c()?;
             let path = match paths::full(given, current.as_ref()) {
@@ -116,8 +121,20 @@ impl<L: Link> Scanner<'_, '_, '_, L> {
                     continue;
                 }
             };
+            if !named.insert(path.clone()) {
+                continue;
+            }
+            if self.around.tree.on_network(&path) {
+                let (why, reason) = paths::NETWORK;
+                self.missed(WinPath::new(path), why, reason.to_owned());
+                continue;
+            }
             match self.around.tree.kind(&path) {
-                Ok(NodeKind::File) => self.file(WinPath::new(path))?,
+                Ok(NodeKind::File) => {
+                    let before = self.counts.not_examined;
+                    self.file(WinPath::new(path))?;
+                    self.counts.missed_named |= self.counts.not_examined > before;
+                }
                 Ok(NodeKind::Folder) => self.folder(path)?,
                 Ok(NodeKind::Link) => {
                     let reason = "it is a link, and links are not followed".to_owned();
@@ -147,36 +164,27 @@ impl<L: Link> Scanner<'_, '_, '_, L> {
 
     /// The files of a folder and, with `--recursive`, of those under it.
     fn folder(&mut self, root: String) -> Result<(), Stop> {
-        let tree = self.around.tree;
-        let mut waiting = vec![root];
+        // With each, how many folders below the named one it is.
+        let mut waiting = vec![(root, 0)];
         let mut bytes = 0;
-        let mut is_root = true;
-        while let Some(folder) = waiting.pop() {
-            if !is_root {
+        while let Some((folder, below)) = waiting.pop() {
+            if below > 0 {
                 bytes -= folder.len();
             }
             self.look_for_ctrl_c()?;
-            if !self.entered.insert(self.hasher.hash_one(&folder)) {
-                is_root = false;
-                continue;
-            }
-            if self.entered.len() > FOLDERS {
+            self.folders += 1;
+            if self.folders > FOLDERS {
                 return Err(Stop::Limit);
             }
-            let entries = paths::sendable(&WinPath::new(folder.as_str())).and_then(|()| {
-                tree.list(&folder)
-                    .map_err(|_| ("cannot_list", "it cannot be listed"))
-            });
-            let entries = match entries {
+            let tree = self.around.tree;
+            let entries = match open(tree, &folder, below) {
                 Ok(entries) => entries,
                 Err(why) => {
-                    self.counts.missed_named |= is_root;
-                    is_root = false;
+                    self.counts.missed_named |= below == 0;
                     self.not_listed(WinPath::new(folder), why);
                     continue;
                 }
             };
-            is_root = false;
             for entry in entries {
                 self.look_for_ctrl_c()?;
                 let Ok(entry) = entry else {
@@ -190,7 +198,15 @@ impl<L: Link> Scanner<'_, '_, '_, L> {
                     lossy: entry.name.lossy,
                 };
                 match entry.kind {
-                    NodeKind::File => self.file(path)?,
+                    NodeKind::File => {
+                        // Files take time: a link may have been put on the way meanwhile.
+                        if let Err(why) = plain(tree, &folder, below) {
+                            self.counts.missed_named |= below == 0;
+                            self.not_listed(WinPath::new(folder.as_str()), why);
+                            break;
+                        }
+                        self.file(path)?;
+                    }
                     NodeKind::Link => self.counts.links_not_followed += 1,
                     NodeKind::Other => {
                         self.count_file()?;
@@ -200,12 +216,17 @@ impl<L: Link> Scanner<'_, '_, '_, L> {
                     NodeKind::Folder if self.options.recursive => {
                         if let Err(why) = paths::sendable(&path) {
                             self.not_listed(path, why);
+                        } else if below == DEPTH {
+                            self.counts.cut = true;
+                            let why = ("too_deep", "it is too many folders down");
+                            self.not_listed(path, why);
                         } else if bytes + path.text.len() > WAITING {
+                            self.counts.cut = true;
                             let why = ("too_many_folders", "too many folders wait to be listed");
                             self.not_listed(path, why);
                         } else {
                             bytes += path.text.len();
-                            waiting.push(path.text);
+                            waiting.push((path.text, below + 1));
                         }
                     }
                     NodeKind::Folder | NodeKind::Reparse => self.counts.folders_not_entered += 1,
@@ -238,30 +259,36 @@ impl<L: Link> Scanner<'_, '_, '_, L> {
             return Ok(());
         }
         match self.ask(&path.text)? {
-            Some(report) => self.report(path, *report),
-            None => {
-                let reason = "the service does not read a path written like this".to_owned();
-                self.not_examined(path, "refused_path", reason);
-            }
+            Ok(report) => self.report(path, *report),
+            Err((why, reason)) => self.not_examined(path, why, reason.to_owned()),
         }
         Ok(())
     }
 
-    /// What the service says of a file, asking again while it is busy; `None` when it does not
-    /// take the path.
-    fn ask(&mut self, path: &str) -> Result<Option<Box<ScanReport>>, Stop> {
+    /// What the service says of a file, asking again while it is busy, or why it says nothing
+    /// of this one. An error about one file does not end the scan: a file made to cause one
+    /// would hide all that comes after it.
+    fn ask(&mut self, path: &str) -> Result<Result<Box<ScanReport>, paths::Refusal>, Stop> {
         let (mut wait, mut waited) = (FIRST_WAIT, Duration::ZERO);
         loop {
             let request = Request::ScanFile {
                 path: path.to_owned(),
             };
-            let answer = self.link.ask(request).map_err(|error| match error {
-                LinkError::Interrupted => Stop::Interrupted,
-                error => Stop::Failed(error.into()),
-            })?;
+            let answer = self
+                .link
+                .ask(request)
+                .map_err(|error| Stop::Failed(error.into()))?;
             match answer {
-                Response::Scanned(report) => return Ok(Some(report)),
-                Response::Error(ErrorCode::InvalidRequest) => return Ok(None),
+                Response::Scanned(report) => return Ok(Ok(report)),
+                Response::Error(ErrorCode::InvalidRequest) => return Ok(Err(REFUSED_PATH)),
+                Response::Error(ErrorCode::Internal) => {
+                    self.counts.service_errors += 1;
+                    return Ok(Err(INTERNAL));
+                }
+                Response::Error(ErrorCode::TooLarge) => {
+                    self.counts.service_errors += 1;
+                    return Ok(Err(TOO_LARGE));
+                }
                 Response::Error(ErrorCode::Busy) if waited < PATIENCE => {
                     self.look_for_ctrl_c()?;
                     self.around.clock.sleep(wait);
@@ -274,11 +301,17 @@ impl<L: Link> Scanner<'_, '_, '_, L> {
     }
 
     fn report(&mut self, path: WinPath, report: ScanReport) {
-        let on = [report.hash_lists, report.yara_rules];
-        let before = self.counts.sources.unwrap_or([(false, true); 2]);
-        self.counts.sources = Some(
-            [0, 1].map(|source| (before[source].0 | on[source], before[source].1 & on[source])),
-        );
+        // A file that was not examined used no source: it says nothing of them.
+        if report.not_examined.is_none() {
+            let used = [report.hash_lists, report.yara_rules];
+            let before = self.counts.sources.unwrap_or([(false, true); 2]);
+            self.counts.sources = Some([0, 1].map(|source| {
+                (
+                    before[source].0 | used[source],
+                    before[source].1 & used[source],
+                )
+            }));
+        }
         let found = report.known.is_some() || !report.yara.is_empty();
         let report = output::scanned(path, report);
         self.counts.found += u64::from(found);
@@ -293,7 +326,7 @@ impl<L: Link> Scanner<'_, '_, '_, L> {
             self.out.data(&report);
             return;
         }
-        let path = shown(&report.path.text);
+        let path = named(&report.path.text);
         if found {
             let mut what = Vec::new();
             if let Some(known) = &report.known {
@@ -302,11 +335,11 @@ impl<L: Link> Scanner<'_, '_, '_, L> {
                     "defender" => "Microsoft Defender",
                     _ => "list of known malware",
                 };
-                what.push(format!("known malware {} ({source})", shown(name)));
+                what.push(format!("known malware {} ({source})", named(name)));
             }
             for rule in &report.yara {
-                let by = rule.author.as_ref().map(|by| format!(" by {}", shown(by)));
-                let name = shown(&rule.rule);
+                let by = rule.author.as_ref().map(|by| format!(" by {}", named(by)));
+                let name = named(&rule.rule);
                 what.push(format!(
                     "matches the YARA rule {name}{}",
                     by.unwrap_or_default()
@@ -318,7 +351,7 @@ impl<L: Link> Scanner<'_, '_, '_, L> {
             }
         }
         match &report.not_examined {
-            Some(why) => self.name(&format!("{path}: not examined: {}", shown(&why.reason))),
+            Some(why) => self.name(&format!("{path}: not examined: {}", named(&why.reason))),
             None if !found => self.line(&format!("{path}: nothing found")),
             None => {}
         }
@@ -341,7 +374,8 @@ impl<L: Link> Scanner<'_, '_, '_, L> {
         if self.json {
             self.out.data(&output::not_sent(path, why, reason));
         } else {
-            self.name(&format!("{}: not examined: {reason}", shown(&path.text)));
+            let line = format!("{}: not examined: {}", named(&path.text), named(&reason));
+            self.name(&line);
         }
     }
 
@@ -352,7 +386,7 @@ impl<L: Link> Scanner<'_, '_, '_, L> {
         } else {
             self.name(&format!(
                 "{}: folder not listed: {reason}",
-                shown(&path.text)
+                named(&path.text)
             ));
         }
     }
@@ -378,7 +412,13 @@ impl<L: Link> Scanner<'_, '_, '_, L> {
             self.summary(&stop);
         }
         match stop {
-            Some(Stop::Failed(failure)) => Err(failure),
+            Some(Stop::Failed(mut failure)) => {
+                // The error is still told: the code says what was found before it.
+                if exit == Exit::Found {
+                    failure.exit = Exit::Found;
+                }
+                Err(failure)
+            }
             _ => Ok(exit),
         }
     }
@@ -389,19 +429,25 @@ impl<L: Link> Scanner<'_, '_, '_, L> {
         let nothing_compared = counts
             .sources
             .is_some_and(|sources| sources.iter().all(|&(some, _)| !some));
+        let limit_reached = counts.cut || matches!(stop, Some(Stop::Limit));
         let incomplete = counts.not_examined > 0
             || counts.folders_not_listed > 0
-            || matches!(stop, Some(Stop::Limit))
-            || nothing_compared;
+            || limit_reached
+            || nothing_compared
+            || counts.examined == 0;
         if self.options.fail_on_found && counts.found > 0 {
             Exit::Found
         } else if matches!(stop, Some(Stop::Interrupted)) {
             Exit::Failed
         } else if self.options.fail_on_found && incomplete {
             Exit::CheckIncomplete
-        } else if !self.options.fail_on_found && counts.missed_named {
+        } else if !self.options.fail_on_found && (counts.missed_named || counts.service_errors > 0)
+        {
             // Without a verdict, what was named and not looked at is still not done.
             Exit::Failed
+        } else if limit_reached {
+            // Asked for or not, the rest was not looked at.
+            Exit::CheckIncomplete
         } else {
             Exit::Done
         }
@@ -456,7 +502,7 @@ impl<L: Link> Scanner<'_, '_, '_, L> {
         if !counts.reasons.is_empty() {
             self.line("Not examined, and why:");
             for (reason, count) in &counts.reasons {
-                self.line(&format!("  {count}  {}", shown(reason)));
+                self.line(&format!("  {count}  {}", named(reason)));
             }
         }
         for (what, count) in [
@@ -485,14 +531,18 @@ impl<L: Link> Scanner<'_, '_, '_, L> {
             None => {}
         }
         let Some(sources) = counts.sources else {
-            if counts.examined == 0 && counts.not_examined == 0 {
-                self.line("Nothing was examined.");
+            if counts.examined == 0 {
+                self.line(if counts.not_examined == 0 {
+                    "Nothing was examined."
+                } else {
+                    "No file was examined in full."
+                });
             }
             return;
         };
         if sources.iter().all(|&(some, _)| !some) {
             self.line(
-                "Nothing was compared: the lists of known malware and the YARA rules were not on.",
+                "Nothing was compared: the lists of known malware and the YARA rules were not used.",
             );
             return;
         }
@@ -522,9 +572,60 @@ impl<L: Link> Scanner<'_, '_, '_, L> {
     }
 }
 
+/// The names of a folder, only if it can be found plain both before and after it is opened:
+/// anyone may have put a link in its place since it was found. What can still happen is a change
+/// undone between the two looks, which only a handle held by the host would see.
+fn open<'a>(tree: &'a dyn Tree, folder: &str, below: usize) -> Result<Entries<'a>, paths::Refusal> {
+    paths::sendable(&WinPath::new(folder))?;
+    plain(tree, folder, below)?;
+    let entries = tree.list(folder).map_err(|_| CANNOT_LIST)?;
+    plain(tree, folder, below)?;
+    Ok(entries)
+}
+
+/// Whether a folder, and those that lead to it from the named one, are still folders of this
+/// computer: a link in the place of any of them would lead the walk elsewhere.
+fn plain(tree: &dyn Tree, folder: &str, below: usize) -> Result<(), paths::Refusal> {
+    if tree.on_network(folder) {
+        return Err(paths::NETWORK);
+    }
+    let mut path = folder;
+    for _ in 0..=below {
+        match tree.kind(path) {
+            Ok(NodeKind::Folder) => {}
+            Ok(_) => return Err(CHANGED),
+            Err(_) => return Err(CANNOT_LIST),
+        }
+        path = paths::parent(path);
+    }
+    Ok(())
+}
+
+/// Text from the PC as a line of `scan` writes it.
+fn named(text: &str) -> String {
+    shown(text, NAME_CHARS)
+}
+
 const REPARSE: paths::Refusal = (
     "reparse_point",
     "Windows marks it as leading elsewhere or as kept elsewhere",
+);
+const REFUSED_PATH: paths::Refusal = (
+    "refused_path",
+    "the service does not read a path written like this",
+);
+const INTERNAL: paths::Refusal = (
+    "internal_error",
+    "the service met an internal error with it: see its log",
+);
+const TOO_LARGE: paths::Refusal = (
+    "too_large_answer",
+    "what the service has to say of it is too large to be sent",
+);
+const CANNOT_LIST: paths::Refusal = ("cannot_list", "it cannot be listed");
+const CHANGED: paths::Refusal = (
+    "changed",
+    "it is no longer the folder that was found: not entered",
 );
 const NOT_A_FILE: paths::Refusal = ("not_a_file", "it is not a file that can be read");
 

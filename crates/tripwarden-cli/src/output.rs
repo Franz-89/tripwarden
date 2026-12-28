@@ -6,8 +6,6 @@ use serde::Serialize;
 use tripwarden_core as core;
 use tripwarden_protocol as protocol;
 
-use crate::time::rfc3339;
-
 #[derive(Serialize)]
 pub(crate) struct Time {
     /// `null` for a time that has no date.
@@ -17,7 +15,7 @@ pub(crate) struct Time {
 
 pub(crate) fn time(at: core::Timestamp) -> Time {
     Time {
-        utc: rfc3339(at),
+        utc: at.rfc3339(),
         ms: at.0,
     }
 }
@@ -861,7 +859,7 @@ pub(crate) struct Scanned {
     pub finding: Option<u64>,
 }
 
-/// What the service said of a file. Which sources were on is told once, at the end.
+/// What the service said of a file. Which sources were used is told once, at the end.
 pub(crate) fn scanned(file: core::WinPath, report: protocol::ScanReport) -> Scanned {
     use protocol::NotExamined as From;
     let protocol::ScanReport {

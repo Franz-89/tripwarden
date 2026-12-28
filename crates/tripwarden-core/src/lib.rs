@@ -1,6 +1,7 @@
 //! Shared portable types and event log format for Tripwarden.
 
 pub mod action;
+mod date;
 pub mod event;
 pub mod file;
 pub mod finding;

@@ -4,6 +4,7 @@ use tripwarden_protocol::{CheckOutcome, CheckResult, ErrorCode};
 
 use crate::args::FailOn;
 use crate::link::LinkError;
+use crate::text::{COMMAND_CHARS, sentence, shown};
 
 /// The exit codes. They are the same with and without `--json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,7 +22,8 @@ pub enum Exit {
     /// Something open was found, or something in the files of `scan`; only when asked with
     /// `--fail-on` or `--until-finding`.
     Found = 6,
-    /// A check or a scan did not examine everything: never taken for all clear.
+    /// A check or a scan did not examine everything, or a list was cut before its end: never
+    /// taken for all clear.
     CheckIncomplete = 7,
 }
 
@@ -68,73 +70,35 @@ impl From<LinkError> for Failure {
             ),
             LinkError::Lost(why) => unreachable(
                 "connection_lost",
-                format!("the connection to the service was lost: {why}"),
+                format!(
+                    "the connection to the service was lost: {}",
+                    shown(&why, COMMAND_CHARS)
+                ),
             ),
-            LinkError::Interrupted => Self::new("interrupted", Exit::Failed, "interrupted"),
+            LinkError::NotTheService => unreachable(
+                "not_the_service",
+                "the pipe does not belong to the service: nothing is sent over it".to_owned(),
+            ),
         }
     }
 }
 
 impl From<ErrorCode> for Failure {
     fn from(error: ErrorCode) -> Self {
-        let (code, exit, message) = match error {
-            ErrorCode::Changed => (
-                "changed",
-                Exit::Refused,
-                "the finding has changed since it was shown: nothing was done",
-            ),
-            ErrorCode::NotFound => (
-                "not_found",
-                Exit::Refused,
-                "the service knows nothing with that number",
-            ),
-            ErrorCode::NotAuthorized => (
-                "needs_administrator",
-                Exit::NeedsAdministrator,
-                "this needs a terminal started as administrator",
-            ),
-            ErrorCode::InvalidRequest => (
-                "invalid_request",
-                Exit::Refused,
-                "it cannot be done to this as it is now",
-            ),
-            ErrorCode::ObserveOnly => (
-                "observe_only",
-                Exit::Refused,
-                "the service only observes, so no action can be run",
-            ),
-            ErrorCode::Busy => (
-                "busy",
-                Exit::Refused,
-                "the service is busy with something else: try again",
-            ),
-            ErrorCode::ActionRunning => (
-                "action_running",
-                Exit::Refused,
-                "another action is still running: try again when it has ended",
-            ),
-            ErrorCode::OthersCheck => (
-                "others_check",
-                Exit::Refused,
-                "someone else began the running check: only an administrator stops it",
-            ),
-            ErrorCode::StorageFull => (
-                "storage_full",
-                Exit::Refused,
-                "the service has no room to record it: free some disk space",
-            ),
-            ErrorCode::TooLarge => (
-                "too_large",
-                Exit::Failed,
-                "the answer is too large to be sent",
-            ),
-            ErrorCode::Internal => (
-                "internal",
-                Exit::Failed,
-                "the service met an internal error: see its log",
-            ),
+        let (code, exit) = match error {
+            ErrorCode::Changed => ("changed", Exit::Refused),
+            ErrorCode::NotFound => ("not_found", Exit::Refused),
+            ErrorCode::NotAuthorized => ("needs_administrator", Exit::NeedsAdministrator),
+            ErrorCode::InvalidRequest => ("invalid_request", Exit::Refused),
+            ErrorCode::ObserveOnly => ("observe_only", Exit::Refused),
+            ErrorCode::Busy => ("busy", Exit::Refused),
+            ErrorCode::ActionRunning => ("action_running", Exit::Refused),
+            ErrorCode::OthersCheck => ("others_check", Exit::Refused),
+            ErrorCode::StorageFull => ("storage_full", Exit::Refused),
+            ErrorCode::TooLarge => ("too_large", Exit::Failed),
+            ErrorCode::Internal => ("internal", Exit::Failed),
         };
-        Self::new(code, exit, message)
+        Self::new(code, exit, sentence(error))
     }
 }
 
@@ -142,8 +106,9 @@ impl From<ErrorCode> for Failure {
 /// `fail_on`, `truncated` that not all findings could be listed, and `check` is `None` when how
 /// the check ended is not known.
 ///
-/// A check that did not complete is never a success. What was left out of a complete one (items
-/// not read, files still to be analyzed) counts when a verdict was asked for with `--fail-on`.
+/// A check that did not complete, or whose findings could not all be listed, is never a success.
+/// What was left out of a complete one (items not read, files still to be analyzed) counts when
+/// a verdict was asked for with `--fail-on`.
 pub fn check_exit(
     fail_on: Option<FailOn>,
     check: Option<&CheckResult>,
@@ -155,10 +120,9 @@ pub fn check_exit(
     }
     let complete = check.is_some_and(|check| {
         check.outcome == CheckOutcome::Complete
-            && (fail_on.is_none()
-                || (check.items_not_read == 0 && check.analyses_waiting == 0 && !truncated))
+            && (fail_on.is_none() || (check.items_not_read == 0 && check.analyses_waiting == 0))
     });
-    if complete {
+    if complete && !truncated {
         Exit::Done
     } else {
         Exit::CheckIncomplete

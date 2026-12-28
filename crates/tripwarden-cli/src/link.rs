@@ -25,7 +25,7 @@ impl<L: Link + ?Sized> Link for &mut L {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LinkError {
     NotRunning,
-    /// The pipe did not let this program in, or does not belong to the service.
+    /// The pipe did not let this program in.
     Denied,
     VersionMismatch {
         ours: u32,
@@ -33,8 +33,8 @@ pub enum LinkError {
     },
     /// The connection ended, or the answer did not come; with what is known about why.
     Lost(String),
-    /// The wait was cut short by who runs the command.
-    Interrupted,
+    /// The pipe is not the one of the service: someone else holds its name.
+    NotTheService,
 }
 
 /// The time, for the waits of `check` and `watch`.
