@@ -6,6 +6,7 @@ use tripwarden_core::{
 
 use super::super::memory::tests::{Bench, TOOL, facts, key, known_malware};
 use super::*;
+use crate::Limits;
 
 const MINUTE: i64 = 60_000;
 const DAY: i64 = 24 * 60 * MINUTE;
@@ -378,5 +379,52 @@ fn an_exclusion_listed_again_takes_the_place_of_its_first_finding() {
     assert_eq!(
         (again.supersedes, again.actions),
         (vec![first.id], first.actions)
+    );
+}
+
+#[test]
+fn what_closed_findings_offered_has_a_limit_of_bytes() {
+    // Programs deep in the folders, some in a finding with a value of its own.
+    let mut limits = Limits::default();
+    limits.findings.bytes = 200 * 1_024;
+    let most = limits.findings.bytes / 4;
+    let mut bench = Bench::with(limits);
+    let held = |bench: &Bench| -> usize { bench.engine.closed.values().map(Closed::size).sum() };
+    let deep = r"\d".repeat(400);
+    let mut last = 0;
+    for n in 0..30_u32 {
+        let writer = 1_000 + n * 100;
+        let program = |index: u32| format!(r"C:\Users\u\AppData\Local\Temp{deep}\{n}\{index}.exe");
+        bench.start(writer, None, TOOL, "");
+        for index in 0..5 {
+            bench.send(content(&program(index), 1));
+            bench.start(writer + 1 + index, Some(writer), &program(index), "");
+        }
+        let mut written = value(&format!("v{n}"), &program(0), 0, false);
+        if let EventKind::Autostart { suspects, .. } = &mut written {
+            suspects.push(key(writer));
+        }
+        let found = bench.send(written).pop().expect("a finding");
+        assert!(found.actions.len() > 5);
+        if bench.engine.groups.contains_key(&found.id) {
+            bench.engine.close_group(found.id);
+        }
+        last = found.id;
+        assert!(held(&bench) <= most);
+    }
+    assert!(held(&bench) > most / 2);
+    // Of the last it is not known what it offered: it stays with that, whatever follows it.
+    assert!(bench.engine.closed[&last].offers.is_none());
+    let image = format!(r"C:\Users\u\AppData\Local\Temp{deep}\29\0.exe");
+    let next = runs(&mut bench, 9_001, &image);
+    assert_ne!(next.id, last);
+    assert!(next.supersedes.is_empty());
+    // When nothing leads to them any more, there is room again.
+    bench.engine.autostarts.clear();
+    bench.engine.groups.clear();
+    bench.engine.review_closed();
+    assert_eq!(
+        (bench.engine.closed.len(), bench.engine.closed_bytes),
+        (0, 0)
     );
 }

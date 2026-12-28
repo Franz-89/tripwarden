@@ -37,13 +37,28 @@ impl Offer {
             Action::EnableDefender => Self::Restore(Setting::DefenderOff),
         }
     }
+
+    fn size(&self) -> usize {
+        let text = match self {
+            Self::Quarantine(path, _) => path.text.len(),
+            Self::Restore(Setting::Exclusion(_, value)) => value.len(),
+            Self::Terminate(_) | Self::Remove(..) | Self::Restore(_) => 0,
+        };
+        size_of::<Self>() + text
+    }
 }
 
 pub(super) struct Closed {
-    /// `None` when they were too many to remember.
+    /// `None` when they were too many to remember, in this finding or in all.
     offers: Option<Vec<Offer>>,
     /// Those that it followed in turn and had not superseded.
     follows: Vec<u64>,
+}
+
+impl Closed {
+    fn size(&self) -> usize {
+        self.offers.iter().flatten().map(Offer::size).sum()
+    }
 }
 
 impl RulesEngine {
@@ -65,10 +80,16 @@ impl RulesEngine {
             .map_or(Vec::new(), |finding| finding.actions);
         let long = |action: &Action| matches!(action, Action::Quarantine { path, .. } if path.text.len() > MAX_PATH);
         let too_much = actions.len() > MAX_OFFERS || actions.iter().any(long);
-        let closed = Closed {
+        let mut closed = Closed {
             offers: (!too_much).then(|| actions.iter().map(Offer::of).collect()),
             follows: group.follows.iter().copied().collect(),
         };
+        // However many programs somebody puts in findings, this takes no more than a quarter of
+        // what the open ones may. Beyond that a finding is never superseded, and loses nothing.
+        if self.closed_bytes + closed.size() > self.limits.findings.bytes / 4 {
+            closed.offers = None;
+        }
+        self.closed_bytes += closed.size();
         self.closed.insert(id, closed);
     }
 
@@ -163,6 +184,7 @@ impl RulesEngine {
     pub(super) fn review_closed(&mut self) {
         let withdrawn = std::mem::take(&mut self.withdrawn);
         if self.closed.is_empty() {
+            self.closed_bytes = 0;
             return;
         }
         let mut led_to: HashSet<u64> = HashSet::new();
@@ -180,6 +202,8 @@ impl RulesEngine {
             .collect();
         led_to.extend(followed);
         self.closed.retain(|id, _| led_to.contains(id));
+        // What left since the last time is only taken off here: until then it counts too much.
+        self.closed_bytes = self.closed.values().map(Closed::size).sum();
 
         let mut changed = Vec::new();
         for (&id, group) in &self.groups {

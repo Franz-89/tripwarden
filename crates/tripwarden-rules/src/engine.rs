@@ -121,6 +121,8 @@ pub struct RulesEngine {
     became: HashMap<u64, u64>,
     /// What can be done from the closed findings that another may follow.
     closed: HashMap<u64, closed::Closed>,
+    /// The bytes of what they offer, or more.
+    closed_bytes: usize,
     /// Those that offer less since the last sweep, because something was undone.
     withdrawn: BTreeSet<u64>,
     /// For each program file, the findings with processes running it and how many.
@@ -579,6 +581,7 @@ impl RulesEngine {
             groups: BTreeMap::new(),
             became: HashMap::new(),
             closed: HashMap::new(),
+            closed_bytes: 0,
             withdrawn: BTreeSet::new(),
             member_files: HashMap::new(),
             file_groups: HashMap::new(),
