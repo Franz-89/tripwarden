@@ -461,9 +461,10 @@ impl Core {
         };
         let actions = digests(&finding.actions);
         let proposed = sorted(sources().flat_map(|k| &k.actions).copied().collect());
-        // An action that was not there when the user chose to run none is news, whatever else
-        // is still open.
-        if sources().any(|k| k.state == State::Dismissed) && !includes(&proposed, &actions) {
+        // An action that was not there when the user chose to run none, or when what was closed
+        // was dealt with, is news, whatever else is still open.
+        let decided = |known: &Known| matches!(known.state, State::Resolved | State::Dismissed);
+        if sources().any(decided) && !includes(&proposed, &actions) {
             verdict.told = Level::Info;
             return Some(verdict);
         }

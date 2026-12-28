@@ -3,9 +3,9 @@
 use std::path::Path;
 
 use tripwarden_core::{
-    AnalysisOutcome, AutostartEntry, AutostartKind, Change, Clue, Event, EventKind, ExclusionKind,
-    FileAnalysis, FileFacts, Finding, KnownMalware, Level, MalwareSource, ProcessKey, RuleId,
-    Sha256, Signature, Subject, Timestamp, Weight, WinPath,
+    Action, AnalysisOutcome, AutostartEntry, AutostartKind, Change, Clue, Event, EventKind,
+    ExclusionKind, FileAnalysis, FileFacts, Finding, KnownMalware, Level, MalwareSource,
+    ProcessKey, RuleId, Sha256, Signature, Subject, Timestamp, Weight, WinPath,
 };
 use tripwarden_protocol::{FindingSummary, News, Part, Status};
 use tripwarden_rules::SystemFolders;
@@ -372,6 +372,50 @@ fn what_was_resolved_stays_so_until_it_comes_back() {
     let mut core = open(dir.path(), at(200));
     let outputs = see(&mut core, at(201), exclusion(Change::Present, r"C:\"));
     assert_eq!(notified(&outputs), [(2, Level::High)]);
+}
+
+#[test]
+fn what_was_resolved_is_told_when_it_comes_back_with_a_new_action() {
+    let path = WinPath::new(r"C:\Users\user\a.exe");
+    let quarantine = Action::Quarantine {
+        path: path.clone(),
+        sha256: Sha256([1; 32]),
+    };
+    let finding = |id, actions: &[Action]| Finding {
+        id,
+        level: Level::Review,
+        clues: vec![Clue {
+            rule: RuleId::YaraMatch,
+            weight: Weight::Medium,
+            at: at(0),
+            subject: Subject::File(path.clone()),
+            detail: None,
+            change: None,
+        }],
+        programs: Vec::new(),
+        files: Vec::new(),
+        actions: actions.to_vec(),
+        supersedes: Vec::new(),
+    };
+    let more = [quarantine.clone(), Action::EnableDefender];
+    // In the same run it keeps its number; after a restart it has a new one.
+    for restarted in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = open(dir.path(), at(0));
+        let mut out = Vec::new();
+        let first = finding(1, std::slice::from_ref(&quarantine));
+        core.accept(first, at(0), &mut out);
+        core.set_state(1, State::Resolved, at(1), &mut out).unwrap();
+        if restarted {
+            assert!(core.close(at(2)));
+            core = open(dir.path(), at(100));
+        }
+        let id = if restarted { 2 } else { 1 };
+        let mut out = Vec::new();
+        core.accept(finding(id, &more), at(100), &mut out);
+        assert_eq!(notified(&out), [(id, Level::Review)], "{restarted}");
+        assert_eq!(core.status().open_review, 1);
+    }
 }
 
 #[test]
