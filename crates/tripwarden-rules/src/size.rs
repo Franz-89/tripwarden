@@ -19,12 +19,17 @@ pub(crate) fn finding(finding: &Finding) -> usize {
         programs,
         files,
         actions,
+        proxy_programs,
         supersedes,
     } = finding;
     ITEM + clues.iter().map(clue).sum::<usize>()
         + programs.iter().map(program).sum::<usize>()
         + files.iter().map(file).sum::<usize>()
         + actions.iter().map(action).sum::<usize>()
+        + proxy_programs
+            .iter()
+            .map(|file| ITEM + text(&file.text))
+            .sum::<usize>()
         + supersedes.len() * ID
 }
 
@@ -181,9 +186,13 @@ mod tests {
                             sha256: Sha256([255; 32]),
                         },
                         Action::RemoveAutostart(entry),
-                        Action::RemoveExclusion { kind, value: long },
+                        Action::RemoveExclusion {
+                            kind,
+                            value: long.clone(),
+                        },
                         Action::EnableDefender,
                     ],
+                    proxy_programs: vec![WinPath::new(long.clone()); 3],
                     supersedes: vec![u64::MAX; 1_000],
                 };
                 let truth = serde_json::to_vec(&finding).unwrap().len();

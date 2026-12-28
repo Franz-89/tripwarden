@@ -81,6 +81,7 @@
   },
   "actions": {
     "proxy_left": "Il browser non andrà più in rete finché non togli a mano l'impostazione del proxy, in Windows: Impostazioni > Rete e Internet > Proxy.",
+    "proxy_left_at_start": "Dal prossimo avvio di Windows il browser non andrà più in rete, finché non togli a mano l'impostazione del proxy, in Windows: Impostazioni > Rete e Internet > Proxy.",
     "terminate": "Chiude “{program}” (processo {pid}). Non si può annullare: eventuale lavoro non salvato in quel programma va perso.",
     "quarantine": "Sposta “{path}” in quarantena, dove non può più avviarsi. Si può ripristinare.",
     "remove_autostart": "Rimuove l'avvio automatico “{name}”. Si può ripristinare.",

@@ -3,7 +3,7 @@
 
 use sha2::Digest;
 use tripwarden_core::{
-    BrowserExtension, BrowserShortcut, Change, ExtensionSource, HostsEntry, ProcessKey,
+    BrowserExtension, BrowserShortcut, Change, ExtensionSource, Finding, HostsEntry, ProcessKey,
     ProxySetting, RuleId, Sha256, Subject, Unexamined, UserScope, Weight, WinPath,
 };
 
@@ -96,9 +96,11 @@ impl RulesEngine {
             self.proxies
                 .retain(|known| Setting::proxy(&known.setting) != setting);
             self.setting_removed(&setting);
+            self.proxy_changed(proxy.local_program.as_ref());
             return;
         }
         self.proxy_replaced(&proxy);
+        self.proxy_changed(proxy.local_program.as_ref());
         // Elsewhere, a proxy says nothing by itself.
         let Some(program) = proxy.local_program.clone() else {
             if change == Change::Added {
@@ -122,9 +124,15 @@ impl RulesEngine {
     /// no longer in force, as if removed, and setting one again is news.
     fn proxy_replaced(&mut self, proxy: &ProxySetting) {
         let scope = folded(&proxy.scope);
-        self.proxies.retain(|known| {
-            known.setting.kind != proxy.kind || folded(&known.setting.scope) != scope
-        });
+        let (gone, kept) = std::mem::take(&mut self.proxies)
+            .into_iter()
+            .partition::<Vec<_>, _>(|known| {
+                known.setting.kind == proxy.kind && folded(&known.setting.scope) == scope
+            });
+        self.proxies = kept;
+        for known in gone {
+            self.proxy_changed(known.setting.local_program.as_ref());
+        }
         let new = Setting::proxy(proxy);
         let others: Vec<Setting> = self
             .settings
@@ -153,8 +161,42 @@ impl RulesEngine {
         let count = |user| users.iter().filter(|other| *other == user).count();
         let most = users.iter().map(count).max();
         if let Some(oldest) = users.iter().position(|user| Some(count(user)) == most) {
-            self.proxies.remove(oldest);
+            let gone = self.proxies.remove(oldest);
+            self.proxy_changed(gone.setting.local_program.as_ref());
         }
+    }
+
+    /// The findings that can propose an action on this program may now warn of something else.
+    /// They are reported again only if they do.
+    fn proxy_changed(&mut self, program: Option<&WinPath>) {
+        let Some(program) = program else {
+            return;
+        };
+        let running = self.member_files.get(program).into_iter().flatten();
+        self.dirty.extend(running.map(|(id, _)| *id));
+        self.dirty
+            .extend(self.file_groups.get(program).into_iter().flatten());
+        let starting = self.by_target.get(program).into_iter().flatten();
+        self.dirty
+            .extend(starting.filter_map(|key| self.autostarts.get(key)?.slot.group));
+    }
+
+    /// The files served by the proxies in use that the actions of a finding would stop.
+    pub(super) fn proxies_broken_by(&self, finding: &Finding) -> Vec<WinPath> {
+        let serves = |file: &&WinPath| {
+            self.proxies
+                .iter()
+                .any(|known| known.setting.local_program.as_ref() == Some(*file))
+        };
+        let mut files: Vec<WinPath> = Vec::new();
+        for action in &finding.actions {
+            if let Some(file) = finding.program_of(action).filter(serves)
+                && !files.contains(file)
+            {
+                files.push(file.clone());
+            }
+        }
+        files
     }
 
     pub(super) fn hosts_line(

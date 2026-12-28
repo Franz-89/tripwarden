@@ -123,9 +123,40 @@ pub struct Finding {
     #[serde(default)]
     pub files: Vec<FileFacts>,
     pub actions: Vec<Action>,
+    /// The files, among those the actions end, move away or stop from starting, that serve a
+    /// proxy setting of Windows in use, whether or not it gave a clue. Read it with
+    /// [`breaks_proxy`](Self::breaks_proxy).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proxy_programs: Vec<WinPath>,
     /// Ids of earlier findings merged into this one; they get no further updates.
     #[serde(default)]
     pub supersedes: Vec<u64>,
+}
+
+impl Finding {
+    /// The file whose program an action ends, moves away or stops from starting, when there is
+    /// one and it is known.
+    pub fn program_of<'a>(&'a self, action: &'a Action) -> Option<&'a WinPath> {
+        match action {
+            Action::TerminateProcess(process) => self
+                .programs
+                .iter()
+                .find(|program| program.process == *process)?
+                .image
+                .as_ref(),
+            Action::Quarantine { path, .. } => Some(path),
+            Action::RemoveAutostart(entry) => entry.target.as_ref(),
+            Action::RemoveExclusion { .. } | Action::EnableDefender => None,
+        }
+    }
+
+    /// Whether carrying out the action leaves the browser with a proxy nobody serves, so that it
+    /// no longer reaches the internet until the setting is removed by hand. Removing an autostart
+    /// entry does so only from the next start of Windows.
+    pub fn breaks_proxy(&self, action: &Action) -> bool {
+        self.program_of(action)
+            .is_some_and(|file| self.proxy_programs.contains(file))
+    }
 }
 
 /// Stateful rules and correlation engine; returns new or updated findings (same `id` on update).

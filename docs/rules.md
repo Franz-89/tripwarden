@@ -96,7 +96,7 @@ Solo per `Review` e `High`.
 | `known-malware` | Come sopra, anche se la firma è `Trusted` |
 | Interprete o strumento abusato nel gruppo, ancora attivo | `TerminateProcess` |
 | `recurring-detection`, `findings-flood`, `unread-hosts` | Nessuna |
-| Estensione di un browser, proxy, riga di `hosts`, collegamento | Nessuna: non si sa ancora annullare. Se l'azione chiude o mette in quarantena il programma che serve un proxy, il suo testo avverte che il browser non andrà più in rete finché il proxy non si toglie a mano |
+| Estensione di un browser, proxy, riga di `hosts`, collegamento | Nessuna: non si sa ancora annullare. Se l'azione chiude o mette in quarantena il programma che serve un proxy, o ne toglie l'avvio automatico (dal prossimo avvio di Windows), il suo testo avverte che il browser non andrà più in rete finché il proxy non si toglie a mano. Quali programmi servono un proxy lo dice il motore nella segnalazione (`proxy_programs`), anche quando il proxy non ha dato indizi; la segnalazione si aggiorna se il proxy cambia dopo |
 
 Mai proposte:
 - `Quarantine` con firma `Microsoft` o sconosciuta, impronta sconosciuta, percorso in `Windows` o `lossy`;
