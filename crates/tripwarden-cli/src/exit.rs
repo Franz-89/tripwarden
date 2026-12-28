@@ -4,6 +4,7 @@ use tripwarden_protocol::{CheckOutcome, CheckResult, ErrorCode};
 
 use crate::args::FailOn;
 use crate::link::LinkError;
+use crate::text::{COMMAND_CHARS, shown};
 
 /// The exit codes. They are the same with and without `--json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,7 +69,10 @@ impl From<LinkError> for Failure {
             ),
             LinkError::Lost(why) => unreachable(
                 "connection_lost",
-                format!("the connection to the service was lost: {why}"),
+                format!(
+                    "the connection to the service was lost: {}",
+                    shown(&why, COMMAND_CHARS)
+                ),
             ),
             LinkError::Interrupted => Self::new("interrupted", Exit::Failed, "interrupted"),
         }

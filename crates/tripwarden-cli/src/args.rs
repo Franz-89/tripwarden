@@ -6,6 +6,7 @@ use tripwarden_core::Level;
 use tripwarden_protocol::{FindingSummary, Setting, State};
 
 use crate::help::topic;
+use crate::text::{COMMAND_CHARS, shown};
 
 /// What the command line says about the question before a change.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -241,10 +242,11 @@ pub fn parse(args: &[OsString]) -> Result<Parsed, UsageError> {
     let json = args.iter().any(|arg| arg == "--json");
     let first = args.first().and_then(|arg| arg.to_str());
     let command = NAMES.iter().copied().find(|name| first == Some(name));
+    // The arguments quoted may come from a script that read them from the PC.
     let usage = |message: String| UsageError {
         command,
         json,
-        message,
+        message: shown(&message, COMMAND_CHARS),
     };
     if matches!(first, Some("help" | "-h" | "--help")) {
         return help(&args[1..]).map_err(usage);

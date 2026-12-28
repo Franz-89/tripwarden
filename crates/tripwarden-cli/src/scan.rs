@@ -12,12 +12,12 @@ use tripwarden_core::WinPath;
 use tripwarden_protocol::{ErrorCode, Request, Response, ScanReport};
 
 use crate::args::Scan;
-use crate::ascii::shown;
 use crate::exit::{Exit, Failure};
 use crate::link::{Link, LinkError};
 use crate::output;
 use crate::paths;
 use crate::run::{Around, Writer, unexpected};
+use crate::text::{NAME_CHARS, shown};
 use crate::tree::NodeKind;
 
 /// The most bytes of names of folders that wait to be entered.
@@ -293,7 +293,7 @@ impl<L: Link> Scanner<'_, '_, '_, L> {
             self.out.data(&report);
             return;
         }
-        let path = shown(&report.path.text);
+        let path = named(&report.path.text);
         if found {
             let mut what = Vec::new();
             if let Some(known) = &report.known {
@@ -302,11 +302,11 @@ impl<L: Link> Scanner<'_, '_, '_, L> {
                     "defender" => "Microsoft Defender",
                     _ => "list of known malware",
                 };
-                what.push(format!("known malware {} ({source})", shown(name)));
+                what.push(format!("known malware {} ({source})", named(name)));
             }
             for rule in &report.yara {
-                let by = rule.author.as_ref().map(|by| format!(" by {}", shown(by)));
-                let name = shown(&rule.rule);
+                let by = rule.author.as_ref().map(|by| format!(" by {}", named(by)));
+                let name = named(&rule.rule);
                 what.push(format!(
                     "matches the YARA rule {name}{}",
                     by.unwrap_or_default()
@@ -318,7 +318,7 @@ impl<L: Link> Scanner<'_, '_, '_, L> {
             }
         }
         match &report.not_examined {
-            Some(why) => self.name(&format!("{path}: not examined: {}", shown(&why.reason))),
+            Some(why) => self.name(&format!("{path}: not examined: {}", named(&why.reason))),
             None if !found => self.line(&format!("{path}: nothing found")),
             None => {}
         }
@@ -341,7 +341,8 @@ impl<L: Link> Scanner<'_, '_, '_, L> {
         if self.json {
             self.out.data(&output::not_sent(path, why, reason));
         } else {
-            self.name(&format!("{}: not examined: {reason}", shown(&path.text)));
+            let line = format!("{}: not examined: {}", named(&path.text), named(&reason));
+            self.name(&line);
         }
     }
 
@@ -352,7 +353,7 @@ impl<L: Link> Scanner<'_, '_, '_, L> {
         } else {
             self.name(&format!(
                 "{}: folder not listed: {reason}",
-                shown(&path.text)
+                named(&path.text)
             ));
         }
     }
@@ -456,7 +457,7 @@ impl<L: Link> Scanner<'_, '_, '_, L> {
         if !counts.reasons.is_empty() {
             self.line("Not examined, and why:");
             for (reason, count) in &counts.reasons {
-                self.line(&format!("  {count}  {}", shown(reason)));
+                self.line(&format!("  {count}  {}", named(reason)));
             }
         }
         for (what, count) in [
@@ -520,6 +521,11 @@ impl<L: Link> Scanner<'_, '_, '_, L> {
             });
         }
     }
+}
+
+/// Text from the PC as a line of `scan` writes it.
+fn named(text: &str) -> String {
+    shown(text, NAME_CHARS)
 }
 
 const REPARSE: paths::Refusal = (

@@ -1,5 +1,7 @@
 mod common;
 
+use std::ffi::OsString;
+
 use common::args;
 use tripwarden_cli::{Approval, Choice, FailOn, Parsed, Task, handles, parse};
 use tripwarden_protocol::Setting;
@@ -115,4 +117,11 @@ fn with_json_a_change_must_be_approved_on_the_line() {
     ] {
         assert!(parse(&args(line)).is_ok(), "{line}");
     }
+}
+
+#[test]
+fn an_argument_in_a_message_cannot_fake_lines() {
+    let args = [OsString::from("show"), "1\nfinding 9\u{202e}".into()];
+    let message = parse(&args).unwrap_err().message;
+    assert!(!message.contains(['\n', '\u{202e}']), "{message:?}");
 }

@@ -615,3 +615,30 @@ fn what_makes_no_sense_is_a_wrong_use() {
         assert_eq!(ran(line, &Fake::default()).1, Exit::WrongUse, "{line}");
     }
 }
+
+#[test]
+fn spaces_and_invisible_characters_cannot_fake_the_text() {
+    let name = format!("a.exe{}: nothing found\u{3164}\u{a0}.txt", " ".repeat(300));
+    let path = format!(r"C:\d\{name}");
+    let fake = Fake::default();
+    fake.2.folder(r"C:\d", &[(&name, File)]);
+    let mut found = known();
+    found.yara[0].rule = format!("r{}x", "\u{2800}".repeat(3));
+    says(&fake, &path, report(found));
+    let (out, _) = ran(r"scan C:\d", &fake);
+    assert!(out.contains("a.exe[300 spaces]: nothing found"), "{out}");
+    assert!(out.contains(r"\u{3164}\u{a0}.txt"), "{out}");
+    assert!(out.contains(r"r\u{2800}\u{2800}\u{2800}x"), "{out}");
+
+    // An enormous one is cut in the middle, and said to be.
+    let fake = Fake::default();
+    fake.2.node(&format!(r"C:\{}", "n".repeat(30_000)), File);
+    says(
+        &fake,
+        &format!(r"C:\{}", "n".repeat(30_000)),
+        failed(&"why ".repeat(10_000)),
+    );
+    let (out, _) = ran(&format!(r"scan C:\{}", "n".repeat(30_000)), &fake);
+    assert!(out.contains("characters left out"), "{out}");
+    assert!(out.len() < 5_000, "{}", out.len());
+}
