@@ -111,6 +111,7 @@ I punti G6-G9, e questi:
 3. **Molti programmi sullo stesso proxy.** Copie dello stesso programma che prendono la porta a turno fanno una segnalazione ciascuna, e oltre 1.500 da rivedere si mette da parte la più vecchia, cioè quella vera. Oltre un certo numero per indirizzo, mettere da parte le più nuove.
 4. `tripwarden-cli/src/watch.rs:385`: `left_out` conta di nuovo ogni aggiornamento della stessa segnalazione.
 5. L'uscita JSON di `not_the_service` non dice che cosa fare.
+6. **Una cartella riempita apposta è essa stessa una segnalazione.** La cartella di avvio e quelle dei collegamenti ora si leggono a turni, ma chi le riempie più in fretta dei turni può ancora ritardare una voce vera, e oggi lo dice solo lo stato. Serve un evento come `HostsUnread` (`tripwarden-core/src/event.rs`), per esempio `FolderUnread { change, location, reason, suspects }`: aggiunto quando la cartella supera il massimo o un giro non finisce, tolto dopo un giro intero. La regola ne fa una segnalazione da rivedere che nomina la cartella e chi può averla riempita. Cambia il protocollo. Il primo agente lo invia da Windows.
 
 ## Consegna
 
