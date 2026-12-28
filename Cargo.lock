@@ -2120,6 +2120,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tripwarden-cli"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tripwarden-core",
+ "tripwarden-protocol",
+]
+
+[[package]]
 name = "tripwarden-core"
 version = "0.1.0"
 dependencies = [

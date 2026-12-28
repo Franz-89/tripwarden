@@ -1,0 +1,1 @@
+{"format":1,"command":"ignored","data":{"items":[{"item":9,"added":{"utc":"2023-11-14T22:13:20.000Z","ms":1700000000000},"rule":"outside-extension","scope":{"type":"extension","browser":"chrome","id":"abcdefgh","source":"registry","update_url":"https://updates.invalid/x","user":{"whom":"one_user"}}}],"truncated":false}}

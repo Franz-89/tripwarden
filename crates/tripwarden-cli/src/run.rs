@@ -1,0 +1,833 @@
+//! The commands run for a script: nothing is asked, and each writes its JSON.
+
+use std::io::{self, Write};
+use std::time::Duration;
+
+use serde::Serialize;
+use tripwarden_protocol::{
+    CheckOutcome, CheckResult, ErrorCode, FindingSummary, FindingView, IgnoreTarget, News, Page,
+    PageLimit, Request, Response, Run, Setting, State, Step, UndoResult,
+};
+
+use crate::args::{Approval, Choice, FailOn, Invocation, Task, UsageError};
+use crate::ascii;
+use crate::exit::{Exit, Failure, check_exit};
+use crate::link::{Clock, Link, LinkError};
+use crate::output;
+
+/// The version of the JSON.
+pub const FORMAT: u32 = 1;
+
+/// The most pages a list is followed for: more than the service keeps.
+const PAGES: usize = 1_000;
+/// How long `check` waits for news before it looks around.
+const NEWS_WAIT: Duration = Duration::from_millis(100);
+/// How often `check` asks whether the check still runs.
+const LOOK_EVERY: Duration = Duration::from_millis(500);
+/// How long `check` still listens after the end, for the news sent before it.
+const AFTER_END: Duration = Duration::from_millis(500);
+
+/// What surrounds a command being run.
+pub struct Around<'a> {
+    /// Whether the terminal was started as administrator.
+    pub elevated: bool,
+    pub clock: &'a dyn Clock,
+    /// Whether the person has asked to stop, as with Ctrl+C.
+    pub interrupted: &'a dyn Fn() -> bool,
+}
+
+/// Carries out a command; `None` when what it writes is text that the caller writes itself.
+pub fn run<L: Link>(
+    invocation: &Invocation,
+    mut connect: impl FnMut() -> Result<L, LinkError>,
+    around: &Around,
+    out: &mut dyn Write,
+) -> Option<Exit> {
+    if !invocation.json {
+        return None;
+    }
+    let mut writer = Writer::new(out, Some(invocation.task.name()));
+    let ended = script(&invocation.task, &mut connect, around, &mut writer);
+    let exit = ended.unwrap_or_else(|failure| writer.error(&failure));
+    Some(writer.ended(exit))
+}
+
+/// Tells a script that the arguments make no sense. It writes nothing when `--json` was not
+/// given: the words for a person are the caller's.
+pub fn write_usage_error(error: &UsageError, out: &mut dyn Write) -> Exit {
+    let failure = Failure::new("usage", Exit::WrongUse, error.message.clone());
+    if !error.json {
+        return failure.exit;
+    }
+    let mut writer = Writer::new(out, error.command);
+    let exit = writer.error(&failure);
+    writer.ended(exit)
+}
+
+/// Writes one document on each line. A reader that goes away is not a failure: what follows is
+/// not written, and the code the command ends with stays true.
+pub(crate) struct Writer<'a> {
+    out: &'a mut dyn Write,
+    command: Option<&'static str>,
+    pub(crate) closed: bool,
+    failed: bool,
+}
+
+#[derive(Serialize)]
+struct Envelope<'a, T> {
+    format: u32,
+    command: Option<&'a str>,
+    #[serde(flatten)]
+    body: Body<'a, T>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Body<'a, T> {
+    Data(&'a T),
+    Error { code: &'a str, message: &'a str },
+}
+
+impl<'a> Writer<'a> {
+    pub(crate) fn new(out: &'a mut dyn Write, command: Option<&'static str>) -> Self {
+        Self {
+            out,
+            command,
+            closed: false,
+            failed: false,
+        }
+    }
+
+    pub(crate) fn data(&mut self, data: &impl Serialize) {
+        self.envelope(Body::Data(data));
+    }
+
+    pub(crate) fn error(&mut self, failure: &Failure) -> Exit {
+        self.envelope(Body::<()>::Error {
+            code: failure.code,
+            message: &failure.message,
+        });
+        failure.exit
+    }
+
+    fn envelope<T: Serialize>(&mut self, body: Body<T>) {
+        let envelope = Envelope {
+            format: FORMAT,
+            command: self.command,
+            body,
+        };
+        let line = ascii::line(&envelope).map_err(io::Error::from);
+        self.bytes(line);
+    }
+
+    pub(crate) fn bytes(&mut self, line: io::Result<Vec<u8>>) {
+        if self.closed || self.failed {
+            return;
+        }
+        let written = line.and_then(|line| {
+            self.out.write_all(&line)?;
+            self.out.flush()
+        });
+        match written {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => self.closed = true,
+            Err(_) => self.failed = true,
+        }
+    }
+
+    pub(crate) fn ended(&self, exit: Exit) -> Exit {
+        if self.failed { Exit::Failed } else { exit }
+    }
+}
+
+fn script<L: Link>(
+    task: &Task,
+    connect: &mut impl FnMut() -> Result<L, LinkError>,
+    around: &Around,
+    out: &mut Writer,
+) -> Result<Exit, Failure> {
+    // The service refuses it anyway: this says why before anything else.
+    if task.needs_administrator() && !around.elevated {
+        return Err(Failure::new(
+            "needs_administrator",
+            Exit::NeedsAdministrator,
+            "this changes something: run it in a terminal started as administrator",
+        ));
+    }
+    let mut link = connect()?;
+    let link = &mut link;
+    match *task {
+        Task::Status => status(link, out),
+        Task::Findings { fail_on } => findings(link, fail_on, around, out),
+        Task::Check { stop: true, .. } => stop_check(link, out),
+        Task::Check { fail_on, .. } => check(link, fail_on, around, out),
+        Task::Show { finding } => {
+            let view = fetch(link, finding)?;
+            out.data(&output::finding(view));
+            Ok(Exit::Done)
+        }
+        Task::Dismiss { finding, approval } => dismiss(link, finding, approval, out),
+        Task::Act {
+            finding,
+            ref which,
+            approval,
+        } => act(link, finding, which, approval, out),
+        Task::Undo { run, ref which, .. } => undo(link, run, which, around, out),
+        Task::History => {
+            let mut runs = Vec::new();
+            let truncated = history(link, around, |run| {
+                runs.push(output::run(run));
+                false
+            })?;
+            out.data(&List {
+                items: runs,
+                truncated,
+            });
+            Ok(Exit::Done)
+        }
+        Task::Quarantine => {
+            let mut items = Vec::new();
+            let truncated = pages(
+                link,
+                around,
+                |cursor, limit| Request::QuarantineList { cursor, limit },
+                |response| match response {
+                    Response::QuarantineList(page) => Ok(page),
+                    other => Err(other),
+                },
+                |item| {
+                    items.push(output::held(item));
+                    false
+                },
+            )?;
+            out.data(&List { items, truncated });
+            Ok(Exit::Done)
+        }
+        Task::Ignored => {
+            let mut items = Vec::new();
+            let truncated = pages(
+                link,
+                around,
+                |cursor, limit| Request::IgnoredItems { cursor, limit },
+                |response| match response {
+                    Response::IgnoredItems(page) => Ok(page),
+                    other => Err(other),
+                },
+                |item| {
+                    items.push(output::ignored(item));
+                    false
+                },
+            )?;
+            out.data(&List { items, truncated });
+            Ok(Exit::Done)
+        }
+        Task::Restore { item, .. } => restore(link, item, out),
+        Task::Delete { item, .. } => {
+            done(change(link, Request::DeleteQuarantined { item })?)?;
+            out.data(&serde_json::json!({"item": item, "deleted": true}));
+            Ok(Exit::Done)
+        }
+        Task::Ignore {
+            finding,
+            clue,
+            folder,
+            approval,
+        } => ignore(link, finding, clue, folder, approval, out),
+        Task::Unignore { item } => {
+            done(change(link, Request::RemoveIgnored { item })?)?;
+            out.data(&serde_json::json!({"item": item, "removed": true}));
+            Ok(Exit::Done)
+        }
+        Task::Set(setting) => {
+            let (name, on) = match setting {
+                Setting::ObserveOnly(on) => ("observe-only", on),
+                Setting::FullScriptLogging(on) => ("full-script-logging", on),
+                Setting::HashLists(on) => ("hash-lists", on),
+                Setting::YaraRules(on) => ("yara-rules", on),
+            };
+            done(change(link, Request::ChangeSetting(setting))?)?;
+            out.data(&serde_json::json!({"setting": name, "on": on}));
+            Ok(Exit::Done)
+        }
+    }
+}
+
+/// The failure of an answer that is not the one the request has.
+pub(crate) fn unexpected(response: Response) -> Failure {
+    // No catch-all arm: a new answer does not compile until this is decided for it.
+    match response {
+        Response::Error(code) => code.into(),
+        Response::Status(_)
+        | Response::SetAside(_)
+        | Response::Findings(_)
+        | Response::Finding(_)
+        | Response::History(_)
+        | Response::IgnoredItems(_)
+        | Response::QuarantineList(_)
+        | Response::Ran(_)
+        | Response::Undone(_)
+        | Response::Done
+        | Response::CheckStarted { .. }
+        | Response::CheckRunning { .. }
+        | Response::CheckTooSoon { .. }
+        | Response::LastCheck { .. } => Failure::new(
+            "unexpected_answer",
+            Exit::Failed,
+            "the service gave an unexpected answer",
+        ),
+    }
+}
+
+pub(crate) fn done(response: Response) -> Result<(), Failure> {
+    match response {
+        Response::Done => Ok(()),
+        other => Err(unexpected(other)),
+    }
+}
+
+/// Asks for a change. When no answer comes, it may have happened all the same.
+fn change(link: &mut impl Link, request: Request) -> Result<Response, Failure> {
+    let unknown = |why: Failure| {
+        Failure::new(
+            "outcome_unknown",
+            Exit::Failed,
+            format!(
+                "{}; what was done is not known: look with `tripwarden history` \
+                 and `tripwarden show`",
+                why.message
+            ),
+        )
+    };
+    match link.ask(request) {
+        Err(error) => Err(unknown(error.into())),
+        Ok(Response::Error(ErrorCode::Internal)) => Err(unknown(ErrorCode::Internal.into())),
+        Ok(Response::Error(code)) => Err(code.into()),
+        Ok(response) => Ok(response),
+    }
+}
+
+#[derive(Serialize)]
+struct List<T> {
+    items: Vec<T>,
+    /// There is more that could not be listed.
+    truncated: bool,
+}
+
+/// Gives `each` the items of a list, page after page, until it says to stop. Returns whether the
+/// list was cut before its end, by the service or by who asks to stop.
+pub(crate) fn pages<T>(
+    link: &mut impl Link,
+    around: &Around,
+    request: impl Fn(Option<u64>, PageLimit) -> Request,
+    page: impl Fn(Response) -> Result<Page<T>, Response>,
+    mut each: impl FnMut(T) -> bool,
+) -> Result<bool, Failure> {
+    let limit = PageLimit::new(PageLimit::MAX)
+        .ok_or_else(|| Failure::new("internal", Exit::Failed, "no page limit"))?;
+    let mut cursor = None;
+    let before = (around.interrupted)();
+    for _ in 0..PAGES {
+        if !before && (around.interrupted)() {
+            break;
+        }
+        let found = page(link.ask(request(cursor, limit))?).map_err(unexpected)?;
+        for item in found.items {
+            if each(item) {
+                return Ok(false);
+            }
+        }
+        match found.next {
+            None => return Ok(false),
+            // A cursor that does not go down would list for ever.
+            Some(next) if cursor.is_none_or(|cursor| next < cursor) => cursor = Some(next),
+            Some(_) => break,
+        }
+    }
+    Ok(true)
+}
+
+/// The findings, without those merged into a later one, which tells them.
+pub(crate) fn listed(
+    link: &mut impl Link,
+    around: &Around,
+) -> Result<(Vec<FindingSummary>, bool), Failure> {
+    let mut found = Vec::new();
+    let truncated = pages(
+        link,
+        around,
+        |cursor, limit| Request::Findings { cursor, limit },
+        |response| match response {
+            Response::Findings(page) => Ok(page),
+            other => Err(other),
+        },
+        |finding: FindingSummary| {
+            if finding.state != State::Superseded {
+                found.push(finding);
+            }
+            false
+        },
+    )?;
+    Ok((found, truncated))
+}
+
+fn status(link: &mut impl Link, out: &mut Writer) -> Result<Exit, Failure> {
+    let status = match link.ask(Request::Status)? {
+        Response::Status(status) => status,
+        other => return Err(unexpected(other)),
+    };
+    let set_aside = match link.ask(Request::SetAside)? {
+        Response::SetAside(count) => count,
+        other => return Err(unexpected(other)),
+    };
+    out.data(&output::status(status, Some(set_aside)));
+    Ok(Exit::Done)
+}
+
+fn findings(
+    link: &mut impl Link,
+    fail_on: Option<FailOn>,
+    around: &Around,
+    out: &mut Writer,
+) -> Result<Exit, Failure> {
+    let (found, truncated) = listed(link, around)?;
+    let exit = match fail_on {
+        Some(fail_on) if found.iter().any(|finding| fail_on.counts(finding)) => Exit::Found,
+        // What was not listed could be what was looked for.
+        Some(_) if truncated => Exit::CheckIncomplete,
+        _ => Exit::Done,
+    };
+    out.data(&List {
+        items: found.into_iter().map(output::summary).collect(),
+        truncated,
+    });
+    Ok(exit)
+}
+
+fn running(link: &mut impl Link) -> Result<bool, Failure> {
+    match link.ask(Request::Status)? {
+        Response::Status(status) => Ok(status.check_running),
+        other => Err(unexpected(other)),
+    }
+}
+
+fn stop_check(link: &mut impl Link, out: &mut Writer) -> Result<Exit, Failure> {
+    let asked = running(link)?;
+    if asked {
+        done(link.ask(Request::StopCheck)?)?;
+    }
+    out.data(&serde_json::json!({"asked_to_stop": asked}));
+    Ok(Exit::Done)
+}
+
+#[derive(Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+enum CheckEvent {
+    Started {
+        number: u64,
+        yours: bool,
+    },
+    Progress {
+        done: u32,
+        total: u32,
+    },
+    /// The command was interrupted and the check of someone else goes on.
+    LeftRunning {
+        number: u64,
+    },
+    Ended {
+        check: Option<output::Check>,
+        /// The open findings; `null` when the service is stopping and cannot list them.
+        findings: Option<Vec<output::Summary>>,
+        truncated: bool,
+    },
+}
+
+/// Runs a full check and follows it to its end, then lists the open findings. Once interrupted it
+/// asks the service to stop the check, unless another command started it: that one is only left.
+fn check(
+    link: &mut impl Link,
+    fail_on: Option<FailOn>,
+    around: &Around,
+    out: &mut Writer,
+) -> Result<Exit, Failure> {
+    let (own, number) = begin(link)?;
+    out.data(&CheckEvent::Started { number, yours: own });
+    let told = match follow(link, own, number, around, out)? {
+        Followed::Left => {
+            out.data(&CheckEvent::LeftRunning { number });
+            return Ok(Exit::Failed);
+        }
+        Followed::Told(check) => Some(check),
+        Followed::Ended => match link.ask(Request::LastCheck)? {
+            // Another may have ended meanwhile.
+            Response::LastCheck { check, .. } => check.filter(|check| check.number == number),
+            other => return Err(unexpected(other)),
+        },
+    };
+    if told.is_some_and(|check| check.outcome == CheckOutcome::ServiceStopping) {
+        out.data(&CheckEvent::Ended {
+            check: told.map(output::check),
+            findings: None,
+            truncated: false,
+        });
+        return Err(Failure::new(
+            "service_stopping",
+            Exit::Failed,
+            "the findings cannot be listed: the service is stopping",
+        ));
+    }
+    let (mut found, truncated) = listed(link, around)?;
+    found.retain(|finding| finding.state == State::Open || finding.state == State::SetAside);
+    let any = fail_on.is_some_and(|fail_on| found.iter().any(|finding| fail_on.counts(finding)));
+    // An interrupted check ends as it always has.
+    let exit = if (around.interrupted)() {
+        Exit::Failed
+    } else {
+        check_exit(fail_on, told.as_ref(), any, truncated)
+    };
+    out.data(&CheckEvent::Ended {
+        check: told.map(output::check),
+        findings: Some(found.into_iter().map(output::summary).collect()),
+        truncated,
+    });
+    Ok(exit)
+}
+
+/// Subscribes and asks for a check: whether it is this command's, and its number.
+fn begin(link: &mut impl Link) -> Result<(bool, u64), Failure> {
+    done(link.ask(Request::Subscribe)?)?;
+    match link.ask(Request::StartCheck)? {
+        Response::CheckStarted { number } => Ok((true, number)),
+        // One is under way already: it is followed instead.
+        Response::CheckRunning { number, .. } => Ok((false, number)),
+        Response::CheckTooSoon { seconds } => Err(Failure::new(
+            "check_too_soon",
+            Exit::Refused,
+            format!("a check was asked for too recently: try again in {seconds} seconds"),
+        )),
+        other => Err(unexpected(other)),
+    }
+}
+
+enum Followed {
+    /// The service told how it ended.
+    Told(CheckResult),
+    /// It ended without a word about how.
+    Ended,
+    /// Interrupted, leaving the check of someone else under way.
+    Left,
+}
+
+fn follow(
+    link: &mut impl Link,
+    own: bool,
+    number: u64,
+    around: &Around,
+    out: &mut Writer,
+) -> Result<Followed, Failure> {
+    let clock = around.clock;
+    let mut said = None;
+    let mut asked_to_stop = false;
+    let mut look = clock.now();
+    // Set once the check is over: until when to listen.
+    let mut ended = None;
+    loop {
+        let news = link.news(NEWS_WAIT)?;
+        let quiet = news.is_none();
+        // No catch-all arm: new news does not compile until this is decided for it.
+        match news {
+            Some(News::CheckProgress { done, total }) if total > 0 => {
+                // A line for each hundredth, not for each item.
+                let hundredth = u64::from(done) * 100 / u64::from(total);
+                if said != Some((hundredth, total)) {
+                    said = Some((hundredth, total));
+                    out.data(&CheckEvent::Progress { done, total });
+                }
+            }
+            // A service that stops says no more after this.
+            Some(News::CheckEnded(check)) if check.number == number => {
+                return Ok(Followed::Told(check));
+            }
+            Some(
+                News::CheckProgress { .. }
+                | News::CheckEnded(_)
+                | News::Finding(_)
+                | News::Status(_)
+                | News::Closing(_),
+            )
+            | None => {}
+        }
+        if (around.interrupted)() && !asked_to_stop {
+            if ended.is_some() {
+                return Ok(Followed::Ended);
+            }
+            if !own {
+                return Ok(Followed::Left);
+            }
+            asked_to_stop = true;
+            done(link.ask(Request::StopCheck)?)?;
+        }
+        match ended {
+            // Findings that keep changing would never leave it quiet.
+            Some(until) if quiet || clock.now() >= until => return Ok(Followed::Ended),
+            Some(_) => {}
+            None if clock.now() >= look => {
+                look = clock.now() + LOOK_EVERY;
+                if !running(link)? {
+                    ended = Some(clock.now() + AFTER_END);
+                }
+            }
+            None => {}
+        }
+    }
+}
+
+fn fetch(link: &mut impl Link, finding: u64) -> Result<FindingView, Failure> {
+    match link.ask(Request::Finding { id: finding })? {
+        Response::Finding(view) => Ok(*view),
+        other => Err(unexpected(other)),
+    }
+}
+
+/// [`fetch`], refusing another revision than the one the user says they saw.
+fn fetch_seen(
+    link: &mut impl Link,
+    finding: u64,
+    approval: Approval,
+) -> Result<FindingView, Failure> {
+    let view = fetch(link, finding)?;
+    if approval.revision != Some(view.revision) {
+        return Err(ErrorCode::Changed.into());
+    }
+    Ok(view)
+}
+
+fn pending(view: &FindingView) -> Result<(), Failure> {
+    match view.state {
+        State::Open | State::SetAside => Ok(()),
+        State::Resolved | State::Ignored | State::Superseded | State::Dismissed => {
+            Err(Failure::new(
+                "not_open",
+                Exit::Refused,
+                format!(
+                    "finding {} is {}: nothing was done",
+                    view.finding.id,
+                    output::state(view.state)
+                ),
+            ))
+        }
+    }
+}
+
+fn no_such(what: &str, number: impl std::fmt::Display) -> Failure {
+    Failure::new(
+        "not_found",
+        Exit::Refused,
+        format!("there is no {what} {number}: nothing was done"),
+    )
+}
+
+/// The chosen numbers among those from 1 to `count`, each once.
+fn chosen(numbers: &[u32], count: usize, what: &str) -> Result<Vec<u32>, Failure> {
+    let mut chosen = numbers.to_vec();
+    chosen.sort_unstable();
+    chosen.dedup();
+    match chosen
+        .iter()
+        .find(|&&number| usize::try_from(number).is_ok_and(|number| number > count))
+    {
+        Some(number) => Err(no_such(what, number)),
+        None => Ok(chosen),
+    }
+}
+
+fn dismiss(
+    link: &mut impl Link,
+    finding: u64,
+    approval: Approval,
+    out: &mut Writer,
+) -> Result<Exit, Failure> {
+    let view = fetch_seen(link, finding, approval)?;
+    pending(&view)?;
+    let request = Request::Dismiss {
+        finding,
+        revision: view.revision,
+    };
+    done(change(link, request)?)?;
+    out.data(&serde_json::json!({"finding": finding, "dismissed": true}));
+    Ok(Exit::Done)
+}
+
+#[derive(Serialize)]
+struct Ran {
+    #[serde(flatten)]
+    run: output::Run,
+    actions_asked: usize,
+    all_done: bool,
+}
+
+fn act(
+    link: &mut impl Link,
+    finding: u64,
+    which: &Choice,
+    approval: Approval,
+    out: &mut Writer,
+) -> Result<Exit, Failure> {
+    let view = fetch_seen(link, finding, approval)?;
+    pending(&view)?;
+    let count = view.finding.actions.len();
+    if count == 0 {
+        return Err(Failure::new(
+            "no_action",
+            Exit::Refused,
+            format!("finding {finding} proposes no action"),
+        ));
+    }
+    let numbers = match which {
+        Choice::Numbers(numbers) => chosen(numbers, count, "action")?,
+        Choice::All => (1..).take(count).collect(),
+    };
+    let request = Request::RunActions {
+        finding,
+        revision: view.revision,
+        actions: numbers.iter().map(|number| number - 1).collect(),
+    };
+    let run: Run = match change(link, request)? {
+        Response::Ran(run) => run,
+        other => return Err(unexpected(other)),
+    };
+    let done = |step: &Step| {
+        use tripwarden_protocol::Outcome::{AlreadyGone, Done};
+        matches!(step.outcome, Some(Done | AlreadyGone))
+    };
+    let all_done = run.steps.len() >= numbers.len() && run.steps.iter().all(done);
+    out.data(&Ran {
+        run: output::run(run),
+        actions_asked: numbers.len(),
+        all_done,
+    });
+    Ok(if all_done { Exit::Done } else { Exit::Failed })
+}
+
+/// The runs, latest first.
+fn history(
+    link: &mut impl Link,
+    around: &Around,
+    each: impl FnMut(Run) -> bool,
+) -> Result<bool, Failure> {
+    pages(
+        link,
+        around,
+        |cursor, limit| Request::History { cursor, limit },
+        |response| match response {
+            Response::History(page) => Ok(page),
+            other => Err(other),
+        },
+        each,
+    )
+}
+
+#[derive(Serialize)]
+struct Undone {
+    number: u32,
+    undone: bool,
+    /// `null` also when the service said nothing of this step: then it is not known.
+    failure: Option<output::Why>,
+}
+
+fn undo(
+    link: &mut impl Link,
+    run: u64,
+    which: &Choice,
+    around: &Around,
+    out: &mut Writer,
+) -> Result<Exit, Failure> {
+    let mut found = None;
+    history(link, around, |one| {
+        let past = one.run <= run;
+        if one.run == run {
+            found = Some(one);
+        }
+        past
+    })?;
+    let found = found.ok_or_else(|| no_such("run", run))?;
+    let numbers = match which {
+        Choice::Numbers(numbers) => chosen(numbers, found.steps.len(), "step")?,
+        Choice::All => (1..)
+            .zip(&found.steps)
+            .filter(|(_, step)| step.can_undo && !step.undone)
+            .map(|(number, _)| number)
+            .collect(),
+    };
+    if numbers.is_empty() {
+        return Err(Failure::new(
+            "nothing_to_undo",
+            Exit::Refused,
+            format!("nothing in run {run} can be undone"),
+        ));
+    }
+    let request = Request::Undo {
+        run,
+        steps: numbers.iter().map(|number| number - 1).collect(),
+    };
+    let results = undone(change(link, request)?)?;
+    let steps: Vec<Undone> = numbers
+        .iter()
+        .map(|&number| {
+            let result = results.iter().find(|result| result.step == number - 1);
+            Undone {
+                number,
+                undone: result.is_some_and(|result| result.failed.is_none()),
+                failure: result.and_then(|result| result.failed).map(output::why),
+            }
+        })
+        .collect();
+    let all_done = steps.iter().all(|step| step.undone);
+    out.data(&serde_json::json!({"run": run, "steps": steps, "all_done": all_done}));
+    Ok(if all_done { Exit::Done } else { Exit::Failed })
+}
+
+fn undone(response: Response) -> Result<Vec<UndoResult>, Failure> {
+    match response {
+        Response::Undone(results) => Ok(results),
+        other => Err(unexpected(other)),
+    }
+}
+
+fn restore(link: &mut impl Link, item: u64, out: &mut Writer) -> Result<Exit, Failure> {
+    let results = undone(change(link, Request::RestoreQuarantined { item })?)?;
+    let restored = matches!(results.as_slice(), [UndoResult { failed: None, .. }]);
+    let failure = results
+        .first()
+        .and_then(|result| result.failed)
+        .map(output::why);
+    out.data(&serde_json::json!({"item": item, "restored": restored, "failure": failure}));
+    Ok(if restored { Exit::Done } else { Exit::Failed })
+}
+
+fn ignore(
+    link: &mut impl Link,
+    finding: u64,
+    number: u32,
+    folder: bool,
+    approval: Approval,
+    out: &mut Writer,
+) -> Result<Exit, Failure> {
+    let view = fetch_seen(link, finding, approval)?;
+    chosen(&[number], view.finding.clues.len(), "clue")?;
+    let request = Request::AddIgnored {
+        finding,
+        revision: view.revision,
+        clue: number - 1,
+        target: if folder {
+            IgnoreTarget::Folder
+        } else {
+            IgnoreTarget::Item
+        },
+    };
+    done(change(link, request)?)?;
+    out.data(&serde_json::json!({
+        "finding": finding, "clue": number, "folder": folder, "ignored": true
+    }));
+    Ok(Exit::Done)
+}

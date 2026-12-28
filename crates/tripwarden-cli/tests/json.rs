@@ -1,0 +1,657 @@
+mod common;
+
+use common::*;
+use serde_json::{Value, json};
+use tripwarden_cli::{Exit, LinkError};
+use tripwarden_core::{Action, Level, Timestamp};
+use tripwarden_protocol::{
+    CheckOutcome, ErrorCode, Failure as Why, IgnoredItem, News, Outcome, Page, QuarantinedItem,
+    Request, Response, Run, Setting, State, Step, StoppedBy, UndoResult,
+};
+
+/// Compares with the file under `golden/`; run with `UPDATE_GOLDEN=1` to write it again.
+fn golden(name: &str, out: &str) {
+    let file = format!("{}/tests/golden/{name}.json", env!("CARGO_MANIFEST_DIR"));
+    if std::env::var_os("UPDATE_GOLDEN").is_some() {
+        std::fs::write(&file, out).unwrap();
+    }
+    let wanted = std::fs::read_to_string(&file).unwrap_or_else(|error| panic!("{file}: {error}"));
+    assert_eq!(out, wanted.replace("\r\n", "\n"), "{name}");
+}
+
+#[test]
+fn status_is_one_line_in_an_envelope() {
+    let fake = Fake::default();
+    let (out, exit) = ran("status --json", &fake);
+    assert_eq!(exit, Exit::Done);
+    assert_eq!(
+        out,
+        concat!(
+            r#"{"format":1,"command":"status","data":{"protecting":true,"check_running":false,"#,
+            r#""open_review":1,"open_high":2,"set_aside":0,"lost_events":3,"failed_parts":[],"#,
+            r#""settings":{"observe_only":false,"full_script_logging":false,"#,
+            r#""hash_lists":true,"yara_rules":true}}}"#,
+            "\n"
+        )
+    );
+}
+
+#[test]
+fn every_failure_has_a_word_and_an_exit_code() {
+    let lost = || LinkError::Lost("gone".to_owned());
+    let version = LinkError::VersionMismatch { ours: 8, theirs: 9 };
+    for (error, word, exit) in [
+        (LinkError::NotRunning, "service_not_running", 4),
+        (LinkError::Denied, "connection_refused", 4),
+        (version, "version_mismatch", 4),
+        (lost(), "connection_lost", 4),
+        (LinkError::Interrupted, "interrupted", 1),
+    ] {
+        let fake = Fake::default();
+        fake.0.borrow_mut().connections.push_back(Err(error));
+        let (out, ended) = ran("status --json", &fake);
+        let said = document(&out);
+        assert_eq!(said["error"]["code"], word);
+        assert!(said["error"]["message"].as_str().unwrap().len() > 5);
+        assert!(said.get("data").is_none());
+        assert_eq!(ended.code(), exit, "{word}");
+    }
+    for (code, word, exit) in [
+        (ErrorCode::Changed, "changed", 5),
+        (ErrorCode::NotFound, "not_found", 5),
+        (ErrorCode::NotAuthorized, "needs_administrator", 2),
+        (ErrorCode::InvalidRequest, "invalid_request", 5),
+        (ErrorCode::ObserveOnly, "observe_only", 5),
+        (ErrorCode::Busy, "busy", 5),
+        (ErrorCode::ActionRunning, "action_running", 5),
+        (ErrorCode::OthersCheck, "others_check", 5),
+        (ErrorCode::StorageFull, "storage_full", 5),
+        (ErrorCode::TooLarge, "too_large", 1),
+        (ErrorCode::Internal, "internal", 1),
+    ] {
+        let fake = Fake::answering([Response::Error(code)]);
+        let (out, ended) = ran("history --json", &fake);
+        assert_eq!(document(&out)["error"]["code"], word);
+        assert_eq!(ended.code(), exit, "{word}");
+    }
+    let fake = Fake::answering([Response::Done]);
+    let (out, ended) = ran("history --json", &fake);
+    assert_eq!(document(&out)["error"]["code"], "unexpected_answer");
+    assert_eq!(ended, Exit::Failed);
+}
+
+#[test]
+fn wrong_use_is_told_as_json_when_json_was_asked() {
+    let fake = Fake::default();
+    let (out, exit) = ran("dismiss 7 --json", &fake);
+    let said = document(&out);
+    assert_eq!(said["command"], "dismiss");
+    assert_eq!(said["error"]["code"], "usage");
+    assert_eq!(exit, Exit::WrongUse);
+    let (out, exit) = ran("frobnicate --json", &fake);
+    assert_eq!(document(&out)["command"], Value::Null);
+    assert_eq!(exit, Exit::WrongUse);
+    assert!(fake.asked().is_empty());
+}
+
+#[test]
+fn a_finding_is_shown_in_full() {
+    let fake = Fake::answering([Response::Finding(Box::new(view()))]);
+    let (out, exit) = ran("show 7 --json", &fake);
+    assert_eq!(exit, Exit::Done);
+    golden("show", &out);
+    // The user is named by identifier only in the technical part, once.
+    assert_eq!(out.matches(SID).count(), 1);
+}
+
+#[test]
+fn lists_are_the_same_shape() {
+    let fake = Fake::default();
+    fake.0.borrow_mut().findings = vec![
+        summary(3, Level::High, State::Open),
+        summary(2, Level::Info, State::Superseded),
+        summary(1, Level::Review, State::Resolved),
+    ];
+    golden("findings", &ran("findings --json", &fake).0);
+
+    let run = Run {
+        run: 4,
+        finding: 7,
+        at: Timestamp(1_700_000_000_000),
+        steps: steps(),
+    };
+    let fake = Fake::answering([Response::History(page(vec![run]))]);
+    golden("history", &ran("history --json", &fake).0);
+
+    let fake = Fake::answering([Response::QuarantineList(page(vec![held()]))]);
+    golden("quarantine", &ran("quarantine --json", &fake).0);
+
+    let item = IgnoredItem {
+        item: 9,
+        added: Timestamp(1_700_000_000_000),
+        entry: ignored_extension(),
+    };
+    let fake = Fake::answering([Response::IgnoredItems(page(vec![item]))]);
+    let (out, _) = ran("ignored --json", &fake);
+    golden("ignored", &out);
+    assert!(!out.contains(SID));
+}
+
+fn steps() -> Vec<Step> {
+    let step = |outcome, can_undo, undone| Step {
+        action: Action::EnableDefender,
+        outcome,
+        can_undo,
+        undone,
+    };
+    vec![
+        step(Some(Outcome::Done), true, false),
+        step(Some(Outcome::Failed(Why::Other(5))), false, false),
+        step(None, true, true),
+    ]
+}
+
+fn held() -> QuarantinedItem {
+    QuarantinedItem {
+        item: 2,
+        at: Timestamp(1_700_000_000_000),
+        finding: 7,
+        path: path(r"C:\Users\user\a.exe"),
+        sha256: tripwarden_core::Sha256([0xab; 32]),
+        size: 1234,
+    }
+}
+
+#[test]
+fn what_comes_from_the_pc_is_written_in_ascii_on_one_line_and_in_full() {
+    let hostile = format!(
+        "C:\\a\u{202e}txt.exe\r\n\u{1b}[2J\u{7f}\u{9b}\u{2028} caff\u{e8} \u{1f600}{}",
+        " ".repeat(5_000)
+    );
+    let mut view = view();
+    view.finding.programs[0].command_line = Some(hostile.clone());
+    view.finding.programs[0].image = Some(tripwarden_core::WinPath {
+        text: hostile.clone(),
+        lossy: true,
+    });
+    let fake = Fake::answering([Response::Finding(Box::new(view))]);
+    let (out, _) = ran("show 7 --json", &fake);
+    assert!(out.is_ascii());
+    assert!(
+        out.trim_end_matches('\n').chars().all(|c| !c.is_control()),
+        "a control character"
+    );
+    let said = document(&out);
+    let program = &said["data"]["programs"][0];
+    assert_eq!(program["command_line"], hostile.as_str());
+    assert_eq!(program["path"]["text"], hostile.as_str());
+    assert_eq!(program["path"]["lossy"], true);
+}
+
+#[test]
+fn a_time_that_has_no_date_keeps_its_milliseconds() {
+    for (ms, utc) in [
+        (0, json!("1970-01-01T00:00:00.000Z")),
+        (-1, json!("1969-12-31T23:59:59.999Z")),
+        (951_827_696_007, json!("2000-02-29T12:34:56.007Z")),
+        (253_402_300_799_999, json!("9999-12-31T23:59:59.999Z")),
+        (253_402_300_800_000, Value::Null),
+        (i64::MAX, Value::Null),
+        (i64::MIN, Value::Null),
+    ] {
+        let mut finding = summary(1, Level::High, State::Open);
+        finding.last_at = Timestamp(ms);
+        let fake = Fake::default();
+        fake.0.borrow_mut().findings = vec![finding];
+        let (out, _) = ran("findings --json", &fake);
+        let at = &document(&out)["data"]["items"][0]["last_at"];
+        assert_eq!((&at["utc"], at["ms"].as_i64()), (&utc, Some(ms)));
+    }
+}
+
+#[test]
+fn a_list_that_cannot_be_followed_to_its_end_says_so() {
+    let stuck = Response::Findings(Page {
+        items: vec![summary(5, Level::Info, State::Open)],
+        next: Some(5),
+    });
+    let fake = Fake::answering([stuck.clone(), stuck.clone()]);
+    let (out, exit) = ran("findings --json", &fake);
+    assert_eq!(document(&out)["data"]["truncated"], true);
+    assert_eq!(exit, Exit::Done);
+    // Nothing found in what was listed is not all clear.
+    let fake = Fake::answering([stuck.clone(), stuck]);
+    let (_, exit) = ran("findings --json --fail-on high", &fake);
+    assert_eq!(exit, Exit::CheckIncomplete);
+    assert_eq!(fake.asked().len(), 2);
+}
+
+#[test]
+fn fail_on_counts_what_is_still_open_at_that_level() {
+    for (level, state, review, high) in [
+        (Level::High, State::Open, 6, 6),
+        (Level::Review, State::Open, 6, 0),
+        (Level::Info, State::Open, 0, 0),
+        (Level::High, State::SetAside, 6, 6),
+        (Level::High, State::Resolved, 0, 0),
+        (Level::High, State::Ignored, 0, 0),
+        (Level::High, State::Dismissed, 0, 0),
+        (Level::High, State::Superseded, 0, 0),
+    ] {
+        for (line, code) in [
+            ("findings --json --fail-on review", review),
+            ("findings --json --fail-on high", high),
+            ("findings --json", 0),
+        ] {
+            let fake = Fake::default();
+            fake.0.borrow_mut().findings = vec![summary(1, level, state)];
+            assert_eq!(
+                ran(line, &fake).1.code(),
+                code,
+                "{line} {level:?} {state:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_change_without_elevation_asks_the_service_nothing() {
+    for line in [
+        "dismiss 7 --yes --revision 3",
+        "act 7 --all --yes --revision 3",
+        "undo 4 --all --yes",
+        "restore 2 --yes",
+        "delete 2 --yes",
+        "ignore 7 1 --yes --revision 3",
+        "unignore 2",
+        "set observe-only off",
+    ] {
+        let fake = Fake::default();
+        let (out, exit) = ran_as(&format!("{line} --json"), &fake, false, &|| false);
+        assert_eq!(document(&out)["error"]["code"], "needs_administrator");
+        assert_eq!(exit, Exit::NeedsAdministrator, "{line}");
+        assert!(fake.0.borrow().connected == 0, "{line}");
+    }
+}
+
+fn shown() -> Response {
+    Response::Finding(Box::new(view()))
+}
+
+#[test]
+fn another_revision_or_a_closed_finding_changes_nothing() {
+    for line in [
+        "dismiss 7 --yes --revision 2",
+        "act 7 --all --yes --revision 2",
+        "ignore 7 1 --yes --revision 2",
+    ] {
+        let fake = Fake::answering([shown()]);
+        let (out, exit) = ran(&format!("{line} --json"), &fake);
+        assert_eq!(document(&out)["error"]["code"], "changed", "{line}");
+        assert_eq!(exit, Exit::Refused);
+        assert_eq!(fake.asked(), [Request::Finding { id: 7 }]);
+    }
+    let mut closed = view();
+    closed.state = State::Resolved;
+    for line in ["dismiss 7", "act 7 --all"] {
+        let fake = Fake::answering([Response::Finding(Box::new(closed.clone()))]);
+        let (out, exit) = ran(&format!("{line} --yes --revision 3 --json"), &fake);
+        assert_eq!(document(&out)["error"]["code"], "not_open", "{line}");
+        assert_eq!(exit, Exit::Refused);
+        assert_eq!(fake.asked().len(), 1);
+    }
+    let fake = Fake::answering([shown()]);
+    let (out, _) = ran("act 7 4 --yes --revision 3 --json", &fake);
+    assert_eq!(document(&out)["error"]["code"], "not_found");
+    assert_eq!(fake.asked().len(), 1);
+}
+
+#[test]
+fn what_was_run_is_told_step_by_step() {
+    let run = |outcomes: &[Outcome]| {
+        Response::Ran(Run {
+            run: 4,
+            finding: 7,
+            at: Timestamp(1_700_000_000_000),
+            steps: outcomes
+                .iter()
+                .map(|&outcome| Step {
+                    action: Action::EnableDefender,
+                    outcome: Some(outcome),
+                    can_undo: false,
+                    undone: false,
+                })
+                .collect(),
+        })
+    };
+    let done = [Outcome::Done, Outcome::AlreadyGone];
+    let fake = Fake::answering([shown(), run(&done)]);
+    let (out, exit) = ran("act 7 3 1 3 --yes --revision 3 --json", &fake);
+    assert_eq!(exit, Exit::Done);
+    golden("act", &out);
+    assert_eq!(
+        fake.asked()[1],
+        Request::RunActions {
+            finding: 7,
+            revision: 3,
+            actions: vec![0, 2]
+        }
+    );
+    for outcomes in [
+        &[Outcome::Done, Outcome::Failed(Why::Refused)][..],
+        &done[..1],
+    ] {
+        let fake = Fake::answering([shown(), run(outcomes)]);
+        let (out, exit) = ran("act 7 1 3 --yes --revision 3 --json", &fake);
+        assert_eq!(document(&out)["data"]["all_done"], false);
+        assert_eq!(exit, Exit::Failed);
+    }
+}
+
+#[test]
+fn a_change_with_no_answer_may_have_happened() {
+    for answer in [
+        Err(LinkError::Lost("gone".to_owned())),
+        Ok(Response::Error(ErrorCode::Internal)),
+    ] {
+        let fake = Fake::default();
+        fake.0.borrow_mut().answers = [Ok(shown()), answer].into();
+        let (out, exit) = ran("dismiss 7 --yes --revision 3 --json", &fake);
+        let said = document(&out);
+        assert_eq!(said["error"]["code"], "outcome_unknown", "{out}");
+        assert!(
+            said["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("history")
+        );
+        assert_eq!(exit, Exit::Failed);
+    }
+}
+
+#[test]
+fn the_other_changes_send_what_was_asked_and_say_it_is_done() {
+    let cases: [(&str, Vec<Response>, Request, Value); 6] = [
+        (
+            "dismiss 7 --yes --revision 3",
+            vec![shown(), Response::Done],
+            Request::Dismiss {
+                finding: 7,
+                revision: 3,
+            },
+            json!({"finding": 7, "dismissed": true}),
+        ),
+        (
+            "ignore 7 2 --folder --yes --revision 3",
+            vec![shown(), Response::Done],
+            Request::AddIgnored {
+                finding: 7,
+                revision: 3,
+                clue: 1,
+                target: tripwarden_protocol::IgnoreTarget::Folder,
+            },
+            json!({"finding": 7, "clue": 2, "folder": true, "ignored": true}),
+        ),
+        (
+            "restore 2 --yes",
+            vec![Response::Undone(vec![UndoResult {
+                step: 0,
+                failed: None,
+            }])],
+            Request::RestoreQuarantined { item: 2 },
+            json!({"item": 2, "restored": true, "failure": null}),
+        ),
+        (
+            "delete 2 --yes",
+            vec![Response::Done],
+            Request::DeleteQuarantined { item: 2 },
+            json!({"item": 2, "deleted": true}),
+        ),
+        (
+            "unignore 9",
+            vec![Response::Done],
+            Request::RemoveIgnored { item: 9 },
+            json!({"item": 9, "removed": true}),
+        ),
+        (
+            "set observe-only off",
+            vec![Response::Done],
+            Request::ChangeSetting(Setting::ObserveOnly(false)),
+            json!({"setting": "observe-only", "on": false}),
+        ),
+    ];
+    for (line, answers, request, data) in cases {
+        let fake = Fake::answering(answers);
+        let (out, exit) = ran(&format!("{line} --json"), &fake);
+        assert_eq!(document(&out)["data"], data, "{line}");
+        assert_eq!(exit, Exit::Done, "{line}");
+        assert_eq!(fake.asked().last(), Some(&request), "{line}");
+    }
+    let failed = Response::Undone(vec![UndoResult {
+        step: 0,
+        failed: Some(Why::Changed),
+    }]);
+    let (out, exit) = ran("restore 2 --yes --json", &Fake::answering([failed]));
+    assert_eq!(
+        document(&out)["data"],
+        json!({"item": 2, "restored": false, "failure": {"reason": "changed"}})
+    );
+    assert_eq!(exit, Exit::Failed);
+}
+
+#[test]
+fn undo_all_takes_what_can_be_undone() {
+    let history = Response::History(page(vec![Run {
+        run: 4,
+        finding: 7,
+        at: Timestamp(1_700_000_000_000),
+        steps: steps(),
+    }]));
+    let undone = Response::Undone(vec![UndoResult {
+        step: 0,
+        failed: None,
+    }]);
+    let fake = Fake::answering([history.clone(), undone]);
+    let (out, exit) = ran("undo 4 --all --yes --json", &fake);
+    assert_eq!(exit, Exit::Done);
+    golden("undo", &out);
+    assert_eq!(
+        fake.asked()[1],
+        Request::Undo {
+            run: 4,
+            steps: vec![0]
+        }
+    );
+    // A step the service says nothing about is not taken as undone.
+    let fake = Fake::answering([history.clone(), Response::Undone(Vec::new())]);
+    let (out, exit) = ran("undo 4 1 --yes --json", &fake);
+    assert_eq!(document(&out)["data"]["all_done"], false);
+    assert_eq!(exit, Exit::Failed);
+
+    for (line, word) in [("undo 3 --all", "not_found"), ("undo 4 9", "not_found")] {
+        let fake = Fake::answering([history.clone()]);
+        let (out, exit) = ran(&format!("{line} --yes --json"), &fake);
+        assert_eq!(document(&out)["error"]["code"], word, "{line}");
+        assert_eq!(exit, Exit::Refused);
+        assert_eq!(fake.asked().len(), 1);
+    }
+}
+
+fn progress(done: u32) -> Result<Option<News>, LinkError> {
+    Ok(Some(News::CheckProgress { done, total: 1000 }))
+}
+
+#[test]
+fn a_check_is_followed_one_line_at_a_time() {
+    let fake = Fake::default();
+    let mut ended = check(CheckOutcome::Complete, 1000, 0, 0);
+    ended.number = 1;
+    {
+        let mut script = fake.0.borrow_mut();
+        script.news = (1..=400).map(progress).collect();
+        script.news.push_back(Ok(Some(News::CheckEnded(ended))));
+        script.findings = vec![
+            summary(2, Level::High, State::Open),
+            summary(1, Level::High, State::Resolved),
+        ];
+    }
+    let (out, exit) = ran("check --json", &fake);
+    assert_eq!(exit, Exit::Done);
+    let said = lines(&out);
+    assert_eq!(
+        said[0]["data"],
+        json!({"event": "started", "number": 1, "yours": true})
+    );
+    // One line for each hundredth, not one for each item.
+    assert!(said.len() <= 43, "{}", said.len());
+    let last = &said[said.len() - 1]["data"];
+    assert_eq!(last["event"], "ended");
+    assert_eq!(last["check"]["outcome"], "complete");
+    assert_eq!(last["findings"].as_array().unwrap().len(), 1);
+    assert_eq!(last["truncated"], false);
+}
+
+#[test]
+fn a_check_that_left_something_out_is_never_all_clear() {
+    use CheckOutcome::{Complete, Incomplete, Stopped};
+    for (ended, plain, asked) in [
+        (check(Complete, 5, 0, 0), 0, 0),
+        (check(Complete, 5, 1, 0), 0, 7),
+        (check(Complete, 5, 0, 1), 0, 7),
+        (check(Incomplete, 0, 0, 0), 7, 7),
+        (check(Stopped(StoppedBy::Administrator), 5, 0, 0), 7, 7),
+    ] {
+        for (line, code) in [
+            ("check --json", plain),
+            ("check --json --fail-on high", asked),
+        ] {
+            let fake = Fake::default();
+            fake.0.borrow_mut().news = [Ok(Some(News::CheckEnded(ended)))].into();
+            assert_eq!(ran(line, &fake).1.code(), code, "{line} {ended:?}");
+        }
+    }
+    // Something found weighs more than something left out.
+    let fake = Fake::default();
+    fake.0.borrow_mut().findings = vec![summary(2, Level::High, State::Open)];
+    fake.0.borrow_mut().news = [Ok(Some(News::CheckEnded(check(Incomplete, 0, 0, 0))))].into();
+    assert_eq!(ran("check --json --fail-on high", &fake).1, Exit::Found);
+}
+
+#[test]
+fn a_check_ends_even_when_news_never_stop() {
+    // The end is learnt by asking, and not from the news.
+    let fake = Fake::default();
+    fake.0.borrow_mut().news = (0..100_000).map(|_| progress(1)).collect();
+    let (out, exit) = ran("check --json", &fake);
+    assert_eq!(exit, Exit::Done);
+    assert_eq!(lines(&out).last().unwrap()["data"]["event"], "ended");
+    assert!(!fake.0.borrow().news.is_empty());
+}
+
+#[test]
+fn ctrl_c_stops_the_check_of_this_command_and_only_that() {
+    let fake = Fake::default();
+    let stopped = check(CheckOutcome::Stopped(StoppedBy::Author), 1, 4, 0);
+    fake.0.borrow_mut().news = [Ok(None), Ok(Some(News::CheckEnded(stopped)))].into();
+    let (_, exit) = ran_as("check --json", &fake, true, &|| true);
+    assert!(fake.asked().contains(&Request::StopCheck));
+    assert_eq!(exit, Exit::Failed);
+
+    let fake = Fake::default();
+    fake.0.borrow_mut().answers = [
+        Ok(Response::Done),
+        Ok(Response::CheckRunning {
+            number: 1,
+            by: tripwarden_protocol::Starter::Service,
+            yours: false,
+        }),
+    ]
+    .into();
+    let (out, exit) = ran_as("check --json", &fake, true, &|| true);
+    assert!(!fake.asked().contains(&Request::StopCheck));
+    assert_eq!(lines(&out).last().unwrap()["data"]["event"], "left_running");
+    assert_eq!(exit, Exit::Failed);
+}
+
+#[test]
+fn a_check_that_cannot_start_or_be_finished_says_why() {
+    let fake = Fake::answering([Response::Done, Response::CheckTooSoon { seconds: 30 }]);
+    let (out, exit) = ran("check --json", &fake);
+    assert_eq!(document(&out)["error"]["code"], "check_too_soon");
+    assert_eq!(exit, Exit::Refused);
+
+    let fake = Fake::default();
+    let cut = check(CheckOutcome::ServiceStopping, 1, 4, 0);
+    fake.0.borrow_mut().news = [Ok(Some(News::CheckEnded(cut)))].into();
+    let (out, exit) = ran("check --json", &fake);
+    let said = lines(&out);
+    assert_eq!(said[1]["data"]["check"]["outcome"], "service_stopping");
+    assert_eq!(said[1]["data"]["findings"], Value::Null);
+    assert_eq!(said[2]["error"]["code"], "service_stopping");
+    assert_eq!(exit, Exit::Failed);
+    assert!(!fake.asked().contains(&Request::LastCheck));
+}
+
+#[test]
+fn check_stop_says_whether_there_was_a_check() {
+    let mut running = status();
+    running.check_running = true;
+    let fake = Fake::answering([Response::Status(running)]);
+    let (out, _) = ran("check --stop --json", &fake);
+    assert_eq!(document(&out)["data"], json!({"asked_to_stop": true}));
+    let fake = Fake::default();
+    let (out, _) = ran("check --stop --json", &fake);
+    assert_eq!(document(&out)["data"], json!({"asked_to_stop": false}));
+    assert!(!fake.asked().contains(&Request::StopCheck));
+}
+
+struct Closed(std::io::ErrorKind);
+
+impl std::io::Write for Closed {
+    fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+        Err(self.0.into())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_reader_that_went_away_is_not_a_failure() {
+    use std::io::ErrorKind;
+    use tripwarden_cli::{Around, Parsed, parse, run};
+    for (kind, wanted) in [
+        (ErrorKind::BrokenPipe, Exit::Done),
+        (ErrorKind::Other, Exit::Failed),
+    ] {
+        let fake = Fake::default();
+        let Ok(Parsed::Run(invocation)) = parse(&args("status --json")) else {
+            panic!("a command");
+        };
+        let around = Around {
+            elevated: false,
+            clock: &*fake.1,
+            interrupted: &|| false,
+        };
+        let exit = run(&invocation, || fake.connect(), &around, &mut Closed(kind));
+        assert_eq!(exit, Some(wanted));
+    }
+}
+
+#[test]
+fn text_output_is_left_to_the_caller() {
+    use tripwarden_cli::{Around, Parsed, parse, run};
+    let fake = Fake::default();
+    let Ok(Parsed::Run(invocation)) = parse(&args("status")) else {
+        panic!("a command");
+    };
+    let around = Around {
+        elevated: false,
+        clock: &*fake.1,
+        interrupted: &|| false,
+    };
+    let mut out = Vec::new();
+    assert_eq!(run(&invocation, || fake.connect(), &around, &mut out), None);
+    assert!(out.is_empty() && fake.0.borrow().connected == 0);
+}

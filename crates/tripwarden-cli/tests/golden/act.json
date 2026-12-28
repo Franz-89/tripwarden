@@ -1,0 +1,1 @@
+{"format":1,"command":"act","data":{"run":4,"finding":7,"at":{"utc":"2023-11-14T22:13:20.000Z","ms":1700000000000},"steps":[{"number":1,"type":"enable_defender","outcome":{"result":"done"},"can_undo":false,"undone":false},{"number":2,"type":"enable_defender","outcome":{"result":"already_gone"},"can_undo":false,"undone":false}],"actions_asked":2,"all_done":true}}
