@@ -174,6 +174,11 @@ impl Undoing {
         });
     }
 
+    /// The step whose job is out, if there is one.
+    pub fn current(&self) -> Option<(u32, &Action)> {
+        self.current.as_ref().map(|(step, action)| (*step, action))
+    }
+
     /// What happened to each step. Those that were not begun were not tried.
     pub fn report(self) -> UndoReport {
         let left = self.left.into_iter().rev();
