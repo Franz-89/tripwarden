@@ -177,7 +177,9 @@ pub struct CheckResult {
     /// ended before listing everything, both counts are 0.
     pub items_not_read: u32,
     /// Files in the queue of the analyzer when it ended, whatever had asked for them: while there
-    /// are some, a finding can still appear or rise.
+    /// are some, a finding can still appear or rise. A least number: the queue has a limit, and
+    /// of the files that found no place only the findings that want them are remembered, not how
+    /// many they are. Say "at least" to the user.
     pub analyses_waiting: u32,
 }
 

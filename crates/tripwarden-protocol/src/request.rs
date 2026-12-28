@@ -49,8 +49,16 @@ pub enum Request {
     Subscribe,
     /// Begins a full check of the PC. It goes on also when the caller disconnects.
     StartCheck,
-    /// Ends the check under way: only for who asked for it, or an administrator.
+    /// Ends the check under way: only for who asked for it, or an administrator. It may be
+    /// another than the caller has in mind: see [`Request::StopCheckNumber`].
     StopCheck,
+    /// Ends the check with this number, and no other: [`ErrorCode::NotFound`] when it is not
+    /// the one under way.
+    ///
+    /// [`ErrorCode::NotFound`]: crate::ErrorCode::NotFound
+    StopCheckNumber {
+        number: u64,
+    },
     /// How the last check that ended went.
     LastCheck,
     /// `actions` are positions in the actions of the finding, as it was at `revision`.
@@ -105,6 +113,7 @@ impl Request {
             | Self::Subscribe
             | Self::StartCheck
             | Self::StopCheck
+            | Self::StopCheckNumber { .. }
             | Self::LastCheck => false,
             Self::RunActions { .. }
             | Self::Dismiss { .. }

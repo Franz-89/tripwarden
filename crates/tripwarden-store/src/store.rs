@@ -345,6 +345,7 @@ impl Store {
                 finding: index.finding,
                 at: index.at,
                 undoable: index.undoable,
+                half_undone: index.half_undone,
             })
             .collect()
     }

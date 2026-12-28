@@ -30,6 +30,7 @@ fn all_requests() -> Vec<(Request, bool)> {
         (Request::Subscribe, false),
         (Request::StartCheck, false),
         (Request::StopCheck, false),
+        (Request::StopCheckNumber { number: 3 }, false),
         (Request::LastCheck, false),
         (
             Request::RunActions {
