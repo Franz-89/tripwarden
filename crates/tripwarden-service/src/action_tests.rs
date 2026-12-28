@@ -431,7 +431,9 @@ fn every_action_done_resolves_the_finding_until_something_new_happens() {
     ] {
         let outputs = see(&mut core, at(11), kind);
         assert_eq!(notified(&outputs), []);
-        assert_eq!(state(&mut core, 1), State::Resolved);
+        // Asking for the finding would not let them wait.
+        let state = core.findings.state(1);
+        assert_eq!(state, Some(tripwarden_store::State::Resolved));
     }
     // All of it together, a minute after the last version.
     let outputs = core.tick(at(80));

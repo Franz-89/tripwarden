@@ -472,6 +472,69 @@ fn actions_asked_while_a_version_waits_are_those_the_user_saw() {
     }
 }
 
+/// The finding as it is answered to a program that asks for it.
+fn shown(core: &mut Core, seconds: i64) -> (tripwarden_protocol::FindingView, Vec<Output>) {
+    let request = Request::Finding { id: 1 };
+    match answer(core, at(seconds), &request, Caller::User) {
+        (Response::Finding(view), outputs) => (*view, outputs),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn who_looks_at_a_finding_sees_the_process_that_runs_now() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut core, mut pc) = infected(dir.path());
+    see(&mut core, at(4), again(11));
+    let process = process(10);
+    see(&mut core, at(5), EventKind::ProcessEnded { process });
+    let (view, outputs) = shown(&mut core, 6);
+    let ends: Vec<_> = view
+        .finding
+        .actions
+        .iter()
+        .filter(|action| matches!(action, Action::TerminateProcess(_)))
+        .collect();
+    assert_eq!(ends, [&Action::TerminateProcess(crate::tests::process(11))]);
+    // Who listens is told too, and an action asked now is about what was shown.
+    assert_eq!(ids(&outputs), [1]);
+    assert_eq!(finding(&core, 1), (view.revision, view.finding.clone()));
+    let request = Request::RunActions {
+        finding: 1,
+        revision: view.revision,
+        actions: vec![0],
+    };
+    let (response, _) = ask(&mut core, &mut pc, at(7), request);
+    assert!(matches!(response, Response::Ran(_)), "{response:?}");
+}
+
+#[test]
+fn asking_without_pause_writes_no_more_than_the_rules_have_to_say() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    accept(&mut core, started(1, &[1]), 1);
+    let mut told = 0;
+    for second in 2..12 {
+        accept(&mut core, started(1, &[1, second]), second.into());
+        let (first, outputs) = shown(&mut core, second.into());
+        told += ids(&outputs).len();
+        for _ in 0..100 {
+            let (view, outputs) = shown(&mut core, second.into());
+            assert_eq!((view.revision, ids(&outputs)), (first.revision, vec![]));
+        }
+    }
+    // One for each version, as when none waited.
+    assert_eq!(told, 10);
+    // A list of findings accepts nothing: it says little of each.
+    accept(&mut core, started(1, &[1, 99]), 12);
+    let request = Request::Findings {
+        cursor: None,
+        limit: tripwarden_protocol::PageLimit::new(100).unwrap(),
+    };
+    let (_, outputs) = answer(&mut core, at(12), &request, Caller::User);
+    assert_eq!(outputs, []);
+}
+
 #[test]
 fn what_happens_to_a_finding_while_it_is_dealt_with_does_not_wait() {
     let dir = tempfile::tempdir().unwrap();

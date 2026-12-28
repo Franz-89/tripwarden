@@ -77,7 +77,12 @@ impl Core {
             Request::Status => Response::Status(self.status()),
             Request::SetAside => Response::SetAside(self.archive.set_aside()),
             Request::Findings { cursor, limit } => self.list_findings(cursor, limit)?,
-            Request::Finding { id } => self.show_finding(id)?,
+            Request::Finding { id } => {
+                // Whoever looks at it may act on it: of a program that keeps starting, the last
+                // version saved may offer to end a process that is gone.
+                self.accept_held(id, now, out);
+                self.show_finding(id)?
+            }
             Request::IgnoredItems { cursor, limit } => self.list_ignored(cursor, limit)?,
             Request::History { cursor, limit } => self.list_history(cursor, limit)?,
             Request::QuarantineList { cursor, limit } => self.list_quarantine(cursor, limit)?,

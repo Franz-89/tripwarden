@@ -9,8 +9,9 @@
 //! history as half done, and nothing is repeated on its own.
 //!
 //! A new version of a finding that adds only details to one of less than a minute ago, as another
-//! process of the same program, waits until the minute has passed, or the end of the service.
-//! Meanwhile everybody sees the last version saved. [`Core::tick`] is what ends the wait.
+//! process of the same program, waits until the minute has passed, somebody asks for the finding,
+//! or the service ends. Meanwhile everybody sees the last version saved. [`Core::tick`] is what
+//! ends the wait.
 //!
 //! ```
 //! use tripwarden_core::{Event, EventKind, ExclusionKind, Change, Timestamp};
