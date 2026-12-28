@@ -2,40 +2,73 @@
 //! bound. A record is counted when it enters, changes or leaves: going through a table at every
 //! event would cost more than the events.
 
+use std::cmp::Reverse;
 use std::collections::HashSet;
 
 use tripwarden_core::{
-    AnalysisOutcome, Change, FileAnalysis, FileFacts, ProcessKey, Signature, UserScope, WinPath,
+    AnalysisOutcome, Change, FileAnalysis, FileFacts, ProcessKey, Signature, Subject, UserScope,
+    WinPath,
 };
 
-use super::{Autostart, AutostartKey, FileRecord, Process, RulesEngine, Setting, Slot, shorten_to};
+use super::{
+    Autostart, AutostartKey, CLUE_WINDOW, FileRecord, Process, RulesEngine, Setting, Slot,
+    shorten_to,
+};
+use crate::size;
 
 const MB: usize = 1 << 20;
-/// Most the remembered processes take.
-const MAX_PROCESS_BYTES: usize = 16 * MB;
 /// What the processes no finding names keep, however much the others take: without it, many
 /// suspected processes would leave no room to follow anything new.
 const MIN_LOOSE_PROCESS_BYTES: usize = 4 * MB;
-const MAX_FILE_BYTES: usize = 16 * MB;
-const MAX_AUTOSTART_BYTES: usize = 8 * MB;
-const MAX_SETTING_BYTES: usize = 8 * MB;
-/// Most the open findings take, counted as they are written.
-const MAX_FINDINGS_BYTES: usize = 16 * MB;
 /// A record longer than this leaves before the shorter ones, so that a flood of long texts
 /// pushes out itself and not what is ordinary.
 const LONG_RECORD: usize = 1_024;
-const LONG_FINDING: usize = 16 * 1_024;
-/// What the command line of a process in no finding is cut to when memory is short.
+/// What the command line of a process is cut to when memory is short.
 const SHORT_COMMAND_CHARS: usize = 256;
 /// What a record takes beside itself and its texts: the slots of the tables that lead to it.
 const AROUND: usize = 64;
+
+/// Most that one table holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limit {
+    pub records: usize,
+    pub bytes: usize,
+}
+
+/// Most that the tables of the engine hold. The default is what the program runs with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    pub processes: Limit,
+    pub files: Limit,
+    pub autostarts: Limit,
+    /// Exclusions, extensions, proxies and the other settings that rules are about.
+    pub settings: Limit,
+    /// Open findings, their bytes counted as they are written.
+    pub findings: Limit,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        let limit = |records, megabytes| Limit {
+            records,
+            bytes: megabytes * MB,
+        };
+        Self {
+            processes: limit(20_000, 16),
+            files: limit(20_000, 16),
+            autostarts: limit(10_000, 8),
+            settings: limit(10_000, 8),
+            findings: limit(2_000, 16),
+        }
+    }
+}
 
 /// The bytes of one table.
 #[derive(Default)]
 pub(super) struct Held {
     bytes: usize,
-    /// Not looked at again below this: when little can be removed, trying at every event would
-    /// go through the whole table each time.
+    /// Not looked at again below this: when what cannot leave is over the limit by itself, trying
+    /// at every event would go through the whole table each time.
     check_at: usize,
 }
 
@@ -44,14 +77,23 @@ impl Held {
         self.bytes = (self.bytes + after).saturating_sub(before);
     }
 
+    fn is_over(&self, limit: usize) -> bool {
+        self.bytes > limit.max(self.check_at)
+    }
+
     /// How much to remove so that a quarter of the limit is free, when the table is over it: the
     /// more is freed, the more rarely the table is gone through.
     fn excess(&self, limit: usize) -> Option<usize> {
-        (self.bytes > limit.max(self.check_at)).then(|| self.bytes - (limit - limit / 4))
+        self.is_over(limit)
+            .then(|| self.bytes - (limit - limit / 4))
     }
 
     fn looked(&mut self, limit: usize) {
-        self.check_at = self.bytes + limit / 4;
+        self.check_at = if self.bytes > limit {
+            self.bytes + limit / 4
+        } else {
+            0
+        };
     }
 }
 
@@ -190,6 +232,67 @@ fn to_free<K>(
         .collect()
 }
 
+/// A record that may leave its table.
+struct Loose<K> {
+    key: K,
+    bytes: usize,
+    /// More is about to be known of it, or to join it: it leaves only when nothing else can.
+    awaited: bool,
+    /// The lower, the less is lost without it.
+    worth: u8,
+    seen: i64,
+}
+
+impl<K> Loose<K> {
+    /// The records in the order they leave. Whoever fills a table chooses how many records come,
+    /// when and how long: none of these comes before what a record is still needed for.
+    fn sort(records: &mut [Self]) {
+        records.sort_unstable_by_key(|record| {
+            let Self { awaited, worth, .. } = *record;
+            (awaited, worth, record.seen, Reverse(record.bytes))
+        });
+    }
+}
+
+/// The records that leave a table that holds this much in all, if it is over its limit. Those
+/// that cannot leave take room from the others, which always keep a quarter of the limit:
+/// otherwise nothing new could be followed.
+fn leaving<K>(mut loose: Vec<Loose<K>>, holds: Limit, limit: Limit) -> Vec<K> {
+    let mut records = loose.len();
+    let mut bytes: usize = loose.iter().map(|record| record.bytes).sum();
+    let room = |limit: usize, all: usize, loose: usize| {
+        limit
+            .saturating_sub(all.saturating_sub(loose))
+            .max(limit / 4)
+    };
+    let most_records = room(limit.records, holds.records, records);
+    let most_bytes = room(limit.bytes, holds.bytes, bytes);
+    // An eighth is freed at once, so that the table is gone through rarely.
+    let least = |held: usize, most: usize| if held > most { most - most / 8 } else { most };
+    let (least_records, least_bytes) = (least(records, most_records), least(bytes, most_bytes));
+    if records <= most_records && bytes <= most_bytes {
+        return Vec::new();
+    }
+    Loose::sort(&mut loose);
+    let mut gone = Vec::new();
+    let mut only_awaited = false;
+    for record in loose {
+        if record.awaited && !only_awaited {
+            only_awaited = true;
+            if records <= most_records && bytes <= most_bytes {
+                break;
+            }
+        }
+        if records <= least_records && bytes <= least_bytes {
+            break;
+        }
+        records -= 1;
+        bytes = bytes.saturating_sub(record.bytes);
+        gone.push(record.key);
+    }
+    gone
+}
+
 impl RulesEngine {
     /// Counts again a process that may have changed, given what it took before.
     pub(super) fn count_process(&mut self, key: ProcessKey, before: usize) {
@@ -234,18 +337,10 @@ impl RulesEngine {
     /// Brings every table back within its limit. The findings come first: closing one leaves
     /// processes, settings and entries that nothing holds any more.
     pub(super) fn keep_within_bytes(&mut self) {
-        if let Some(excess) = self.memory.findings.excess(MAX_FINDINGS_BYTES) {
-            let records = self
-                .groups
-                .iter()
-                .map(|(&id, group)| (0, group.bytes, group.touched, id));
-            for id in to_free(records, LONG_FINDING, excess) {
-                self.close_group(id);
-            }
-            self.memory.findings.looked(MAX_FINDINGS_BYTES);
-            self.memory.processes.check_at = 0;
+        if self.memory.findings.is_over(self.limits.findings.bytes) {
+            self.shed_findings();
         }
-        if let Some(excess) = self.memory.autostarts.excess(MAX_AUTOSTART_BYTES) {
+        if let Some(excess) = self.memory.autostarts.excess(self.limits.autostarts.bytes) {
             let records = self
                 .autostarts
                 .iter()
@@ -258,9 +353,9 @@ impl RulesEngine {
             for key in to_free(records, LONG_RECORD, excess) {
                 self.forget_autostart(&key);
             }
-            self.memory.autostarts.looked(MAX_AUTOSTART_BYTES);
+            self.memory.autostarts.looked(self.limits.autostarts.bytes);
         }
-        if let Some(excess) = self.memory.settings.excess(MAX_SETTING_BYTES) {
+        if let Some(excess) = self.memory.settings.excess(self.limits.settings.bytes) {
             let records = self
                 .settings
                 .iter()
@@ -269,9 +364,9 @@ impl RulesEngine {
             for setting in to_free(records, LONG_RECORD, excess) {
                 self.forget_setting(&setting);
             }
-            self.memory.settings.looked(MAX_SETTING_BYTES);
+            self.memory.settings.looked(self.limits.settings.bytes);
         }
-        if let Some(excess) = self.memory.files.excess(MAX_FILE_BYTES) {
+        if let Some(excess) = self.memory.files.excess(self.limits.files.bytes) {
             let records = self
                 .files
                 .iter()
@@ -280,12 +375,96 @@ impl RulesEngine {
             for path in to_free(records, LONG_RECORD, excess) {
                 self.forget_file(&path);
             }
-            self.memory.files.looked(MAX_FILE_BYTES);
+            self.memory.files.looked(self.limits.files.bytes);
         }
-        if let Some(excess) = self.memory.processes.excess(MAX_PROCESS_BYTES) {
+        if let Some(excess) = self.memory.processes.excess(self.limits.processes.bytes) {
             self.shed_processes(excess);
-            self.memory.processes.looked(MAX_PROCESS_BYTES);
+            self.memory.processes.looked(self.limits.processes.bytes);
         }
+    }
+
+    /// Closes findings, after cutting the lines of their programs if that is enough. One that is
+    /// closed was returned when it was written, and stays where the caller keeps it: what is
+    /// lost is that later clues join it. None does after `CLUE_WINDOW`, except through an
+    /// autostart entry, where the clue then waits; so the recent ones close last.
+    pub(super) fn shed_findings(&mut self) {
+        let limit = self.limits.findings;
+        if self.memory.findings.bytes > limit.bytes {
+            self.shorten_findings(limit.bytes - limit.bytes / 8);
+        }
+        let holds = Limit {
+            records: self.groups.len(),
+            bytes: self.memory.findings.bytes,
+        };
+        for id in leaving(self.loose_findings(), holds, limit) {
+            self.close_group(id);
+        }
+        self.memory.findings.looked(limit.bytes);
+        self.memory.processes.check_at = 0;
+    }
+
+    fn loose_findings(&self) -> Vec<Loose<u64>> {
+        let findings = self.groups.iter();
+        findings
+            .map(|(&id, group)| {
+                // Every clue goes back to its autostart entry, and joins what comes later as it
+                // would from here. Such findings cost nothing to make, at any level.
+                let waits = group.entries.iter().all(|entry| {
+                    matches!(entry.clue.subject, Subject::Autostart(_)) && entry.chain.is_empty()
+                });
+                Loose {
+                    key: id,
+                    bytes: group.bytes,
+                    awaited: self.now.saturating_sub(group.touched) <= CLUE_WINDOW,
+                    worth: match group.graded {
+                        Some(level) if !waits => 1 + level as u8,
+                        _ => 0,
+                    },
+                    seen: group.touched,
+                }
+            })
+            .collect()
+    }
+
+    /// Cuts the command lines that findings show, in the order they would close, until they take
+    /// no more than this. The rules judged the whole lines; the values that an action undoes are
+    /// left alone, because it compares them.
+    fn shorten_findings(&mut self, most: usize) {
+        let mut findings = self.loose_findings();
+        Loose::sort(&mut findings);
+        for Loose { key: id, .. } in findings {
+            if self.memory.findings.bytes <= most {
+                return;
+            }
+            let members: Vec<ProcessKey> = self
+                .groups
+                .get(&id)
+                .map(|group| group.members.keys().copied().collect())
+                .unwrap_or_default();
+            let mut shorter = false;
+            for member in members {
+                shorter |= self.shorten_line(member);
+            }
+            if shorter && let Some(finding) = self.finding(id) {
+                self.count_finding(id, size::finding(&finding));
+            }
+        }
+    }
+
+    /// Cuts the command line of a process, if it is long; returns whether it was.
+    fn shorten_line(&mut self, key: ProcessKey) -> bool {
+        let before = self.process_bytes(key);
+        let Some(command) = self
+            .processes
+            .get_mut(&key)
+            .and_then(|process| process.command_line.as_mut())
+            .filter(|command| command.len() > SHORT_COMMAND_CHARS)
+        else {
+            return false;
+        };
+        *command = shorten_to(command, SHORT_COMMAND_CHARS);
+        self.count_process(key, before);
+        true
     }
 
     pub(super) fn forget_file(&mut self, path: &WinPath) {
@@ -329,15 +508,7 @@ impl RulesEngine {
             if self.memory.processes.bytes <= target {
                 return;
             }
-            let before = self.process_bytes(key);
-            if let Some(command) = self
-                .processes
-                .get_mut(&key)
-                .and_then(|process| process.command_line.as_mut())
-            {
-                *command = shorten_to(command, SHORT_COMMAND_CHARS);
-                self.count_process(key, before);
-            }
+            self.shorten_line(key);
         }
 
         let mut above_running = HashSet::new();
@@ -370,5 +541,7 @@ impl RulesEngine {
     }
 }
 
+#[cfg(test)]
+mod floods;
 #[cfg(test)]
 mod tests;

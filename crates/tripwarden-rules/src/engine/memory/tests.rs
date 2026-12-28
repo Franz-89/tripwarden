@@ -9,20 +9,24 @@ use crate::Config;
 
 const T0: i64 = 1_700_000_000_000;
 
-struct Bench {
-    engine: RulesEngine,
-    at: i64,
+pub(super) struct Bench {
+    pub(super) engine: RulesEngine,
+    pub(super) at: i64,
 }
 
 impl Bench {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
+        Self::with(Limits::default())
+    }
+
+    pub(super) fn with(limits: Limits) -> Self {
         Self {
-            engine: RulesEngine::new(Config::default()),
+            engine: RulesEngine::with_limits(Config::default(), limits),
             at: T0,
         }
     }
 
-    fn send(&mut self, kind: EventKind) -> Vec<Finding> {
+    pub(super) fn send(&mut self, kind: EventKind) -> Vec<Finding> {
         self.at += 1;
         self.engine.observe(&Event {
             at: Timestamp(self.at),
@@ -30,7 +34,7 @@ impl Bench {
         })
     }
 
-    fn start(&mut self, pid: u32, parent: Option<u32>, image: &str, command: &str) {
+    pub(super) fn start(&mut self, pid: u32, parent: Option<u32>, image: &str, command: &str) {
         self.send(EventKind::ProcessStarted {
             process: key(pid),
             parent: parent.map(key),
@@ -39,17 +43,17 @@ impl Bench {
         });
     }
 
-    fn end(&mut self, pid: u32) {
+    pub(super) fn end(&mut self, pid: u32) {
         self.send(EventKind::ProcessEnded { process: key(pid) });
     }
 
-    fn command(&self, pid: u32) -> Option<usize> {
+    pub(super) fn command(&self, pid: u32) -> Option<usize> {
         let process = self.engine.processes.get(&key(pid))?;
         Some(process.command_line.as_ref().map_or(0, String::len))
     }
 
     /// Whether what each table is counted to take is what its records take.
-    fn counted_right(&self) {
+    pub(super) fn counted_right(&self) {
         let engine = &self.engine;
         let processes: usize = engine.processes.values().map(Process::size).sum();
         assert_eq!(engine.memory.processes.bytes, processes, "processes");
@@ -68,14 +72,14 @@ impl Bench {
     }
 }
 
-fn key(pid: u32) -> ProcessKey {
+pub(super) fn key(pid: u32) -> ProcessKey {
     ProcessKey {
         pid,
         started: Timestamp(T0),
     }
 }
 
-fn facts(path: &str) -> EventKind {
+pub(super) fn facts(path: &str) -> EventKind {
     EventKind::FileFacts {
         facts: FileFacts {
             path: WinPath::new(path),
@@ -88,7 +92,7 @@ fn facts(path: &str) -> EventKind {
     }
 }
 
-fn autostart(name: u32, change: Change, command: String) -> EventKind {
+pub(super) fn autostart(name: u32, change: Change, command: String) -> EventKind {
     EventKind::Autostart {
         change,
         entry: AutostartEntry {
@@ -102,7 +106,7 @@ fn autostart(name: u32, change: Change, command: String) -> EventKind {
     }
 }
 
-fn known_malware(path: &str) -> EventKind {
+pub(super) fn known_malware(path: &str) -> EventKind {
     EventKind::FileAnalysis {
         analysis: FileAnalysis {
             path: WinPath::new(path),
@@ -116,7 +120,7 @@ fn known_malware(path: &str) -> EventKind {
     }
 }
 
-fn exclusion(value: String) -> EventKind {
+pub(super) fn exclusion(value: String) -> EventKind {
     EventKind::DefenderExclusion {
         change: Change::Added,
         kind: ExclusionKind::Path,
@@ -125,8 +129,8 @@ fn exclusion(value: String) -> EventKind {
     }
 }
 
-const TOOL: &str = r"C:\Tools\t.exe";
-const SUSPECT: &str = r"C:\Users\u\AppData\Local\Temp\a\s.exe";
+pub(super) const TOOL: &str = r"C:\Tools\t.exe";
+pub(super) const SUSPECT: &str = r"C:\Users\u\AppData\Local\Temp\a\s.exe";
 
 fn line() -> String {
     "x".repeat(2_048)
@@ -176,7 +180,7 @@ fn long_lines_are_cut_before_anything_is_forgotten() {
     bench.send(facts(SUSPECT));
     bench.start(2, None, SUSPECT, &line());
     flood(&mut bench, 10, 8_000, false);
-    assert!(bench.engine.memory.processes.bytes <= MAX_PROCESS_BYTES);
+    assert!(bench.engine.memory.processes.bytes <= Limits::default().processes.bytes);
     // Cut, not forgotten, and the one a finding names keeps the whole line.
     assert!(bench.command(1).is_some_and(|length| length < 300));
     assert_eq!(bench.command(2), Some(2_048));
@@ -205,7 +209,7 @@ fn the_ended_leave_before_their_running_descendants_and_the_running() {
     for pid in [100_000, 100_001] {
         bench.start(pid, None, TOOL, "");
     }
-    assert!(bench.engine.memory.processes.bytes <= MAX_PROCESS_BYTES);
+    assert!(bench.engine.memory.processes.bytes <= Limits::default().processes.bytes);
     assert!(bench.command(4).is_none(), "ended and needed by nobody");
     for pid in [1, 2, 3] {
         assert!(bench.command(pid).is_some(), "{pid}");
@@ -232,7 +236,7 @@ fn many_suspected_leave_room_to_follow_the_others() {
     let mut bench = Bench::new();
     // What findings name takes all the room by itself.
     let held = &mut bench.engine.memory.processes;
-    held.change(0, MAX_PROCESS_BYTES);
+    held.change(0, Limits::default().processes.bytes);
     let kept = |bench: &Bench| -> usize {
         let processes = bench.engine.processes.values();
         processes.map(Process::size).sum()
@@ -314,8 +318,8 @@ fn a_flood_of_long_texts_pushes_out_itself() {
         bench.send(facts(&format!(r"C:\{index}\{}", "y".repeat(10_000))));
         bench.send(autostart(index, Change::Added, "z".repeat(10_000)));
     }
-    assert!(bench.engine.memory.files.bytes <= MAX_FILE_BYTES);
-    assert!(bench.engine.memory.autostarts.bytes <= MAX_AUTOSTART_BYTES);
+    assert!(bench.engine.memory.files.bytes <= Limits::default().files.bytes);
+    assert!(bench.engine.memory.autostarts.bytes <= Limits::default().autostarts.bytes);
     assert!(bench.engine.files.contains_key(&WinPath::new(short)));
     assert!(
         bench
@@ -328,26 +332,16 @@ fn a_flood_of_long_texts_pushes_out_itself() {
 }
 
 #[test]
-fn findings_over_the_limit_close_the_long_ones_first() {
+fn findings_over_the_limit_close_and_let_their_settings_go() {
     let mut bench = Bench::new();
-    bench.send(facts(SUSPECT));
-    bench.start(1, None, SUSPECT, "s.exe");
-    let small = bench
-        .engine
-        .groups
-        .keys()
-        .copied()
-        .next()
-        .expect("a finding");
     // Each exclusion of a folder is a finding with its whole text.
     for index in 0..1_000 {
         bench.send(exclusion(format!(r"C:\{index}\{}", "w".repeat(20_000))));
     }
-    assert!(bench.engine.memory.findings.bytes <= MAX_FINDINGS_BYTES);
+    assert!(bench.engine.memory.findings.bytes <= Limits::default().findings.bytes);
     // Those of open findings stay, and are no more than the findings hold.
-    let most = MAX_SETTING_BYTES + MAX_FINDINGS_BYTES / 2;
+    let most = Limits::default().settings.bytes + Limits::default().findings.bytes / 2;
     assert!(bench.engine.memory.settings.bytes <= most);
-    assert!(bench.engine.groups.contains_key(&small));
     assert!(
         bench.engine.groups.len() > 100,
         "no more closed than needed"

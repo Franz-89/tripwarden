@@ -6,6 +6,8 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 mod configured;
 mod memory;
 
+pub use memory::{Limit, Limits};
+
 use tripwarden_core::{
     Action, AnalysisOutcome, AutostartEntry, AutostartKind, Browser, Change, Clue, Engine, Event,
     EventKind, ExclusionKind, ExtensionSource, FileAnalysis, FileFacts, Finding, IgnoreEntry,
@@ -41,12 +43,8 @@ const CLOCK_STEP: i64 = 5 * MINUTE;
 const SWEEP_INTERVAL: i64 = 30_000;
 const SWEEP_EVENTS: u32 = 1_000;
 
-const MAX_PROCESSES: usize = 20_000;
-const MAX_FILES: usize = 20_000;
-const MAX_CHANGES: usize = 10_000;
 const MAX_THREATS: usize = 10_000;
 const MAX_THREAT_CHARS: usize = 200;
-const MAX_FINDINGS: usize = 2_000;
 const MAX_CLUES: usize = 100;
 /// Processes one finding keeps in memory, those above its clues included.
 const MAX_GROUP_PROCESSES: usize = 1_000;
@@ -88,6 +86,7 @@ impl Default for Config {
 /// Rules engine of section 7 of the design document.
 pub struct RulesEngine {
     pub(crate) config: Config,
+    limits: Limits,
     next_id: u64,
     /// Time by which things are forgotten, taken from the events: the engine has no clock.
     now: i64,
@@ -343,6 +342,8 @@ struct Group {
     reported: Option<u64>,
     /// The level it had before clues were given up because of their length.
     level: Option<Level>,
+    /// The level of the finding as last written.
+    graded: Option<Level>,
     /// The length of the finding as last returned or not.
     bytes: usize,
 }
@@ -453,9 +454,16 @@ impl Engine for RulesEngine {
 
 impl RulesEngine {
     pub fn new(config: Config) -> Self {
+        Self::with_limits(config, Limits::default())
+    }
+
+    /// An engine that holds more or less than usual, for example to try what it forgets without
+    /// filling the tables of a real one.
+    pub fn with_limits(config: Config, limits: Limits) -> Self {
         Self {
             next_id: config.first_id,
             config,
+            limits,
             now: i64::MIN,
             ahead: None,
             stamp: i64::MIN,
@@ -1964,6 +1972,7 @@ impl RulesEngine {
             self.count_finding(id, length);
             let digest = digest(&finding);
             if let Some(group) = self.groups.get_mut(&id) {
+                group.graded = Some(finding.level);
                 for entry in &mut group.entries {
                     entry.fresh = false;
                 }
@@ -2212,12 +2221,12 @@ impl RulesEngine {
     }
 
     fn over_limits(&self) -> bool {
-        self.processes.len() > MAX_PROCESSES
-            || self.files.len() > MAX_FILES
-            || self.autostarts.len() > MAX_CHANGES
-            || self.settings.len() > MAX_CHANGES
+        self.processes.len() > self.limits.processes.records
+            || self.files.len() > self.limits.files.records
+            || self.autostarts.len() > self.limits.autostarts.records
+            || self.settings.len() > self.limits.settings.records
             || self.threats.len() > MAX_THREATS
-            || self.groups.len() > MAX_FINDINGS
+            || self.groups.len() > self.limits.findings.records
     }
 
     /// Forgets what is too old, then the oldest of whatever is still too much.
@@ -2227,16 +2236,17 @@ impl RulesEngine {
         self.memory.look_again();
         let now = self.now;
 
-        let mut closed: Vec<u64> = self
+        let closed: Vec<u64> = self
             .groups
             .iter()
             .filter(|(_, group)| now.saturating_sub(group.touched) > FINDING_LIFETIME)
             .map(|(id, _)| *id)
             .collect();
-        let by_age = self.groups.iter().map(|(id, group)| (*id, group.touched));
-        closed.extend(oldest(by_age, self.groups.len(), MAX_FINDINGS));
         for id in closed {
             self.close_group(id);
+        }
+        if self.groups.len() > self.limits.findings.records {
+            self.shed_findings();
         }
 
         let mut ended: Vec<ProcessKey> = self
@@ -2264,7 +2274,11 @@ impl RulesEngine {
                 };
                 (*key, (process.alive, last_seen))
             });
-        ended.extend(oldest(removable, self.processes.len(), MAX_PROCESSES));
+        ended.extend(oldest(
+            removable,
+            self.processes.len(),
+            self.limits.processes.records,
+        ));
         self.forget_processes(&ended);
 
         let removable = self
@@ -2272,7 +2286,7 @@ impl RulesEngine {
             .iter()
             .filter(|(path, _)| !self.is_needed(path))
             .map(|(path, record)| (path, record.used));
-        let unused: Vec<WinPath> = oldest(removable, self.files.len(), MAX_FILES)
+        let unused: Vec<WinPath> = oldest(removable, self.files.len(), self.limits.files.records)
             .into_iter()
             .cloned()
             .collect();
@@ -2293,7 +2307,11 @@ impl RulesEngine {
             .iter()
             .filter(|(_, known)| !self.is_open(known.slot.group))
             .map(|(key, known)| (key.clone(), known.slot.seen));
-        let unused = oldest(removable, self.autostarts.len(), MAX_CHANGES);
+        let unused = oldest(
+            removable,
+            self.autostarts.len(),
+            self.limits.autostarts.records,
+        );
         for key in gone.iter().chain(&unused) {
             self.forget_autostart(key);
         }
@@ -2303,7 +2321,7 @@ impl RulesEngine {
             .iter()
             .filter(|(_, slot)| !self.is_open(slot.group))
             .map(|(setting, slot)| (setting.clone(), slot.seen));
-        for setting in oldest(removable, self.settings.len(), MAX_CHANGES) {
+        for setting in oldest(removable, self.settings.len(), self.limits.settings.records) {
             self.forget_setting(&setting);
         }
 

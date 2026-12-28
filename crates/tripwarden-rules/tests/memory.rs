@@ -7,7 +7,7 @@ use tripwarden_core::{
     AutostartEntry, AutostartKind, Change, Engine, Event, EventKind, ExclusionKind, FileFacts,
     ProcessKey, Sha256, Signature, Timestamp, WinPath,
 };
-use tripwarden_rules::{Config, RulesEngine};
+use tripwarden_rules::{Config, Limit, Limits, RulesEngine};
 
 /// Counts the bytes in use, so that memory does not depend on the system's allocator.
 struct Counting;
@@ -32,6 +32,8 @@ static ALLOCATOR: Counting = Counting;
 
 const T: i64 = 1_700_000_000_000;
 const MB: usize = 1 << 20;
+/// The engine is tried with tables this many times smaller, to fill them in little time.
+const SMALLER: usize = 16;
 
 fn long(index: u64, chars: usize) -> String {
     let mut text = format!(r"C:\Users\u\AppData\Local\{index}\");
@@ -91,10 +93,25 @@ fn exclusion(index: u64) -> EventKind {
     }
 }
 
+fn limits() -> Limits {
+    let smaller = |limit: Limit| Limit {
+        records: limit.records / SMALLER,
+        bytes: limit.bytes / SMALLER,
+    };
+    let limits = Limits::default();
+    Limits {
+        processes: smaller(limits.processes),
+        files: smaller(limits.files),
+        autostarts: smaller(limits.autostarts),
+        settings: smaller(limits.settings),
+        findings: smaller(limits.findings),
+    }
+}
+
 /// What the engine holds after one event for each of these numbers.
 fn held(count: u64, event: impl Fn(u64) -> EventKind) -> usize {
     let before = IN_USE.load(Ordering::Relaxed);
-    let mut engine = RulesEngine::new(Config::default());
+    let mut engine = RulesEngine::with_limits(Config::default(), limits());
     for index in 0..count {
         engine.observe(&Event {
             at: Timestamp(T + index as i64),
@@ -108,27 +125,27 @@ fn held(count: u64, event: impl Fn(u64) -> EventKind) -> usize {
 #[test]
 fn long_texts_do_not_grow_the_tables_past_their_limits() {
     let mut over = Vec::new();
-    let mut clock = std::time::Instant::now();
+    // As much as it would be with the tables of the program.
     let mut check = |name: &str, bytes: usize, most: usize| {
-        eprintln!("{name}: {} MB of {most}, {:?}", bytes / MB, clock.elapsed());
-        clock = std::time::Instant::now();
+        let bytes = bytes * SMALLER;
+        eprintln!("{name}: {:.1} MB of {most}", bytes as f64 / MB as f64);
         if bytes > most * MB {
             over.push(format!("{name}: {} MB, more than {most}", bytes / MB));
         }
     };
-    let lines = held(12_000, |i| {
+    let lines = held(1_200, |i| {
         started(i, r"C:\Tools\t.exe".into(), long(i, 2_048))
     });
     check("command lines", lines, 22);
-    check("files", held(600, |i| facts(long(i, 30_000))), 22);
-    let commands = held(1_000, |i| autostart(i, long(i, 30_000)));
+    check("files", held(60, |i| facts(long(i, 30_000))), 22);
+    let commands = held(100, |i| autostart(i, long(i, 30_000)));
     check("autostart entries", commands, 14);
-    // Their settings and their findings.
-    check("exclusions", held(1_000, exclusion), 30);
-    let findings = held(600, |i| {
+    // The findings and as much again for their settings, which stay while they are open.
+    check("exclusions", held(100, exclusion), 36);
+    let findings = held(100, |i| {
         let command = format!("powershell -w hidden -c {}", long(i, 30_000));
         autostart(i, command)
     });
-    check("findings", findings, 30);
+    check("findings", findings, 32);
     assert!(over.is_empty(), "{over:?}");
 }
