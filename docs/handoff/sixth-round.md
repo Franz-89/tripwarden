@@ -128,7 +128,7 @@ La 48 si può unire: nessun difetto la blocca. Questi punti vanno su un ramo nuo
 6. **Il margine di memoria è finito:** 49,5 MB su 50 nella prova di `performance.rs`. Trovare che cosa si può ridurre in `FileFacts` e nei processi, senza alzare il limite.
 7. **Una segnalazione che cambia spesso scrive troppo sul disco.** Misurato su Windows in due ore: 3.329 salvataggi e 37 riscritture del registro, circa 300 MB. La causa è una segnalazione informativa con 100 processi, salvata per intero (94 KB) a ogni programma che si avvia (`save` in `tripwarden-service/src/findings.rs`). Salvare subito ciò che conta: segnalazione nuova, livello, stato, azioni, un tipo di indizio mai visto. Il resto, cioè altri processi o orari dello stesso tipo, al massimo una volta al minuto per segnalazione e all'arresto. Anche chi riceve le novità non deve riceverne una per processo. Limite da provare: 3.000 avvii dello stesso programma in due ore scrivono meno di 15 MB. Dopo un arresto improvviso si può perdere solo l'ultimo minuto di quei dettagli, mai la segnalazione.
 
-## K. Revisione della richiesta 49 (89a205d)
+## K. Revisione della richiesta 49 (89a205d) — fatto e unito, resta il punto 5
 
 I punti J1, J4, J5 e J6 sono a posto. Il primo punto qui sotto **blocca** l'unione: correggilo sullo stesso ramo. Gli altri, compreso J7, possono stare lì o in una richiesta dopo.
 
@@ -138,12 +138,21 @@ I punti J1, J4, J5 e J6 sono a posto. Il primo punto qui sotto **blocca** l'unio
 4. **Un malware che diventa illeggibile dopo un nuovo avvio:** se i fatti nuovi non hanno impronta, sostituiscono quelli vecchi e la quarantena non è più proposta. Il test copre solo l'analisi illeggibile. Proporla con il contenuto ricordato, oppure scrivere che non succede.
 5. **Una frase di `docs/rules.md` promette troppo.** "Poche enormi non chiudono quelle che c'erano già" vale solo per quelle più piccole della massa. Una vera grande, scritta prima, costa poco da far uscire: circa 3 finte uguali se è di 4 MB, circa 80 se è di 200 KB. Scriverlo.
 
-## L. Revisione della richiesta 50 (86d47e5)
+## L. Revisione della richiesta 50 (86d47e5) — fatto e unito
 
 Si può unire dopo la 49, che aspetta ancora il punto K1. Due correzioni piccole, da fare sullo stesso ramo della 50:
 
 1. **Chi guarda una segnalazione deve vedere il processo vivo.** Per un programma che si riavvia, la versione salvata propone di terminare un processo già finito, mentre quello vivo aspetta fino a un minuto. Accettare la versione in attesa quando qualcuno chiede quella segnalazione (`Request::Finding`, prima di mostrarla). Con un test.
 2. **Una riga di comando nuova può essere l'attacco.** Un secondo PowerShell dello stesso file e con lo stesso tipo di indizio passa per dettaglio (`said` in `pace.rs` non guarda le righe di comando): arriva fino a un minuto dopo, e si perde con un arresto improvviso. Se è già finito, la segnalazione può chiudersi come risolta prima che l'utente l'abbia letta. Accettare subito una riga mai vista su un processo nominato da un indizio, fino a un piccolo numero per segnalazione, così chi cambia riga ogni volta non fa tornare le troppe scritture. Con i due test, e quello di `writes.rs` con una riga diversa a ogni avvio.
+
+## M. Piccoli punti rimasti dopo la 49 e la 50
+
+Nessuno è urgente: una sola richiesta, insieme a K5.
+
+1. **`--revision` con un programma che si riavvia di continuo.** `act`, `dismiss` e `ignore --revision N` dopo `show` rispondono `Changed` ogni volta che una versione aspetta, perché è la lettura stessa ad accettarla (`tripwarden-cli/src/run.rs:737`, `tripwarden/src/commands.rs:222`). Chi usa gli script non riesce mai ad agire. Accettare il numero indicato se le azioni e gli indizi sono gli stessi di allora; se è cambiato qualcosa da leggere, `Changed` resta giusto.
+2. **I fatti ricordati di un file ora illeggibile vanno dichiarati.** La quarantena proposta con ciò che si è letto l'ultima volta (`tripwarden-rules/src/actions.rs:153`) mostra firma e percorso come se fossero di adesso. Dire nel testo e nel JSON che il file ora non si può leggere e che i dati sono dell'ultima lettura.
+3. **Un file illeggibile e poi cancellato, con il programma ancora attivo** (sospetto): l'unione dei fatti in `engine.rs:210-229` tiene il vecchio `unexamined`, e la quarantena resta proposta per un file che non c'è più. Prima il test.
+4. **`docs/command-line.md`** dice il limite di 16 righe nuove per segnalazione, ma non che si può consumare apposta con righe innocue: allora quella vera aspetta fino a un minuto. Scriverlo.
 
 ## Consegna
 
