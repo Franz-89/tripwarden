@@ -335,3 +335,121 @@ fn who_comes_later_can_ask_how_the_last_check_ended() {
     let mut core = open(dir.path(), at(4));
     assert_eq!(last(&mut core, &user(1)), (None, false));
 }
+
+#[test]
+fn a_check_is_stopped_by_its_number_only_while_it_is_under_way() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    let first = started(&mut core, 1, &user(1));
+    end(&mut core, CheckProgress::Complete);
+    let second = started(&mut core, 2, &administrator(2));
+    let stop =
+        |core: &mut Core, who: &Who, number| ask(core, 3, who, Request::StopCheckNumber { number });
+    let gone = Response::Error(ErrorCode::NotFound);
+    for number in [first, second + 1, 0, u64::MAX] {
+        for who in [user(1), administrator(1)] {
+            let (response, outputs) = stop(&mut core, &who, number);
+            assert_eq!((response, outputs), (gone.clone(), Vec::new()), "{number}");
+        }
+    }
+    // The number gives no right that the caller does not have.
+    assert_eq!(stop(&mut core, &user(1), second).0, REFUSED);
+    let (response, outputs) = stop(&mut core, &administrator(2), second);
+    assert_eq!(response, Response::Done);
+    assert!(outputs.contains(&Output::StopCheck));
+    let result = end(&mut core, CheckProgress::Stopped);
+    assert_eq!(result.outcome, CheckOutcome::Stopped(StoppedBy::Author));
+    assert_eq!(stop(&mut core, &administrator(2), second).0, gone);
+}
+
+/// Seconds that a check may take.
+const LONGEST: i64 = 30 * 60;
+
+/// The service ticks every `step` seconds from `from` to `until`, `until` included.
+fn ticks(core: &mut Core, from: i64, until: i64, step: i64) -> Vec<Output> {
+    let mut outputs = Vec::new();
+    let mut seconds = from;
+    while seconds <= until {
+        outputs.extend(core.tick(at(seconds)));
+        seconds += step;
+    }
+    outputs
+}
+
+#[test]
+fn a_check_that_does_not_end_is_given_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    let number = started(&mut core, 0, &user(1));
+    core.check(CheckProgress::Running { done: 7, total: 9 });
+    let outputs = ticks(&mut core, 0, LONGEST - 1, 1);
+    assert_eq!(ended(&outputs), []);
+    assert!(!outputs.contains(&Output::StopCheck));
+    let outputs = core.tick(at(LONGEST));
+    let result = ended(&outputs)[0];
+    assert_eq!(
+        (result.number, result.outcome, result.items_not_read),
+        (number, CheckOutcome::Incomplete, 2)
+    );
+    assert!(outputs.contains(&Output::StopCheck));
+    assert!(!core.status().check_running);
+
+    // What still comes of it starts nothing and changes nothing.
+    for late in [
+        CheckProgress::Running { done: 8, total: 9 },
+        CheckProgress::Complete,
+    ] {
+        assert_eq!(core.check(late), [], "{late:?}");
+        assert!(!core.status().check_running);
+    }
+    assert_eq!(last(&mut core, &user(1)), (Some(result), true));
+    // Its end was told: what comes now is of another check.
+    core.check(CheckProgress::Running { done: 1, total: 9 });
+    assert!(core.status().check_running);
+}
+
+#[test]
+fn a_new_check_after_one_given_up_is_followed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    let first = started(&mut core, 0, &user(1));
+    ticks(&mut core, 0, LONGEST, 1);
+    // The one given up never says that it ended.
+    let second = started(&mut core, LONGEST + 1, &user(1));
+    assert!(second > first);
+    core.check(CheckProgress::Running { done: 3, total: 3 });
+    let result = end(&mut core, CheckProgress::Complete);
+    assert_eq!(
+        (result.number, result.outcome, result.items_read),
+        (second, CheckOutcome::Complete, 3)
+    );
+}
+
+#[test]
+fn a_check_that_was_asked_to_stop_and_does_not_says_who_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    started(&mut core, 0, &user(1));
+    stop(&mut core, 1, &user(1));
+    let outputs = ticks(&mut core, 1, 1 + LONGEST, 1);
+    let outcome = ended(&outputs)[0].outcome;
+    assert_eq!(outcome, CheckOutcome::Stopped(StoppedBy::Author));
+}
+
+#[test]
+fn a_clock_that_jumps_neither_ends_a_check_nor_keeps_it_forever() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    started(&mut core, 0, &user(1));
+    let mut outputs = ticks(&mut core, 0, 10, 1);
+    // Ahead by a day, as after the PC has slept: that time was not spent reading.
+    outputs.extend(ticks(&mut core, DAY, DAY + 10, 1));
+    // Back to where it was.
+    outputs.extend(ticks(&mut core, 0, 10, 1));
+    assert_eq!(ended(&outputs), []);
+    // Back again and again: the time between the jumps still adds up.
+    for _ in 0..LONGEST / 10 {
+        outputs.extend(ticks(&mut core, 0, 10, 1));
+    }
+    assert_eq!(ended(&outputs).len(), 1);
+}

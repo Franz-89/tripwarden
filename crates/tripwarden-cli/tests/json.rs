@@ -556,7 +556,23 @@ fn ctrl_c_stops_the_check_of_this_command_and_only_that() {
     let stopped = check(CheckOutcome::Stopped(StoppedBy::Author), 1, 4, 0);
     fake.0.borrow_mut().news = [Ok(None), Ok(Some(News::CheckEnded(stopped)))].into();
     let (_, exit) = ran_as("check --json", &fake, true, &|| true);
-    assert!(fake.asked().contains(&Request::StopCheck));
+    // By number: one that began since must not be stopped in its place.
+    let stop = Request::StopCheckNumber { number: 1 };
+    assert!(fake.asked().contains(&stop));
+    assert!(!fake.asked().contains(&Request::StopCheck));
+    assert_eq!(exit, Exit::Failed);
+
+    // It had just ended by itself.
+    let fake = Fake::default();
+    fake.0.borrow_mut().answers = [
+        Ok(Response::Done),
+        Ok(Response::CheckStarted { number: 1 }),
+        Ok(Response::Error(ErrorCode::NotFound)),
+    ]
+    .into();
+    let (out, exit) = ran_as("check --json", &fake, true, &|| true);
+    assert!(fake.asked().contains(&stop));
+    assert_eq!(lines(&out).last().unwrap()["data"]["event"], "ended");
     assert_eq!(exit, Exit::Failed);
 
     let fake = Fake::default();
@@ -570,7 +586,7 @@ fn ctrl_c_stops_the_check_of_this_command_and_only_that() {
     ]
     .into();
     let (out, exit) = ran_as("check --json", &fake, true, &|| true);
-    assert!(!fake.asked().contains(&Request::StopCheck));
+    assert!(!fake.asked().contains(&stop) && !fake.asked().contains(&Request::StopCheck));
     assert_eq!(lines(&out).last().unwrap()["data"]["event"], "left_running");
     assert_eq!(exit, Exit::Failed);
 }

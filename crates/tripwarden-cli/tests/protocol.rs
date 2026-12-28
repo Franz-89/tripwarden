@@ -15,7 +15,10 @@ fn command(request: &Request) -> Option<&'static str> {
         Request::History { .. } => Some("history"),
         Request::IgnoredItems { .. } => Some("ignored"),
         Request::QuarantineList { .. } => Some("quarantine"),
-        Request::Subscribe | Request::StartCheck | Request::LastCheck => Some("check"),
+        Request::Subscribe
+        | Request::StartCheck
+        | Request::StopCheckNumber { .. }
+        | Request::LastCheck => Some("check"),
         Request::StopCheck => Some("check --stop"),
         Request::RunActions { .. } => Some("act 7 1 --yes --revision 3"),
         Request::Dismiss { .. } => Some("dismiss 7 --yes --revision 3"),
@@ -46,6 +49,7 @@ fn every_request_is_made_by_a_command_that_needs_the_same_rights() {
         Request::Subscribe,
         Request::StartCheck,
         Request::StopCheck,
+        Request::StopCheckNumber { number: 1 },
         Request::LastCheck,
         Request::RunActions {
             finding: 7,
@@ -108,7 +112,9 @@ fn every_request_is_made_by_a_command_that_needs_the_same_rights() {
             _ => Vec::new(),
         }
         .into();
-        ran(&format!("{line} --json"), &fake);
+        // A check is stopped by its number when its command is interrupted.
+        let interrupted = matches!(request, Request::StopCheckNumber { .. });
+        ran_as(&format!("{line} --json"), &fake, true, &|| interrupted);
         let same =
             |asked: &Request| std::mem::discriminant(asked) == std::mem::discriminant(&request);
         assert!(

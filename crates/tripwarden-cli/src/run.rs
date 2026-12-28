@@ -641,7 +641,12 @@ fn follow(
                 return Ok(Followed::Left);
             }
             asked_to_stop = true;
-            done(link.ask(Request::StopCheck)?)?;
+            // By number, so as not to stop one that began since.
+            match link.ask(Request::StopCheckNumber { number })? {
+                // It had just ended: how is told below.
+                Response::Error(ErrorCode::NotFound) => {}
+                answer => done(answer)?,
+            }
         }
         match ended {
             // Findings that keep changing would never leave it quiet.

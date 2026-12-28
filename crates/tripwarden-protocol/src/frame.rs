@@ -12,7 +12,7 @@ pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 /// Longest message the service may send, not counting its length.
 pub const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 /// Raised whenever a message changes in a way the other side might not understand.
-pub const PROTOCOL_VERSION: u32 = 8;
+pub const PROTOCOL_VERSION: u32 = 9;
 
 /// Why a message could not be sent or received. None of them carries bytes sent by the peer.
 #[derive(Debug)]
