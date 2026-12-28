@@ -15,6 +15,22 @@ Run every command from a console started as administrator. `install`, `uninstall
 
 `tripwarden run --data <folder>` is unchanged and is for development.
 
+### Commands on the running service
+
+`show`, `history`, `quarantine` and `ignored` only read; the others need the administrator console.
+
+| Command | What it does |
+|---|---|
+| `tripwarden show <finding>` | Everything about a finding: clues, programs, files, proposed actions with their numbers, revision. |
+| `tripwarden act <finding> <action>... \| --all` | Runs the chosen actions. Refused while the service only observes. |
+| `tripwarden dismiss <finding>` | Closes the finding without running anything. |
+| `tripwarden ignore <finding> <clue> [--folder]` | Stops reporting what the clue is about. `ignored` lists, `unignore <item>` removes. |
+| `tripwarden history`, `tripwarden undo <run> <step>... \| --all` | Lists what was run, and undoes it. |
+| `tripwarden quarantine`, `tripwarden restore <item>`, `tripwarden delete <item>` | Lists the quarantined files, puts one back, or deletes one permanently. |
+| `tripwarden set <observe-only\|full-script-logging\|hash-lists\|yara-rules> <on\|off>` | Changes a setting. |
+
+`act`, `dismiss`, `ignore`, `undo`, `restore` and `delete` show what they will do and wait for `yes`. In a script, pass `--yes`; on a finding also `--revision <n>`, as printed by `show`, so that nothing unseen is approved. All accept `--pipe <name>`.
+
 ## What is installed where
 
 - `%ProgramFiles%\Tripwarden`: the two programs. Users may read and run them; only the system and administrators may change them.

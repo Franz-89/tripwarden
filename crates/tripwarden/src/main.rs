@@ -22,6 +22,8 @@ fn main() -> ExitCode {
 #[cfg(windows)]
 mod client;
 #[cfg(windows)]
+mod commands;
+#[cfg(windows)]
 mod evaluate;
 #[cfg(windows)]
 mod installed;
@@ -33,7 +35,7 @@ mod win_cli {
     use std::collections::BTreeMap;
     use std::ffi::{OsStr, OsString};
     use std::fs::File;
-    use std::io::{self, BufWriter, Write};
+    use std::io::{self, BufWriter, IsTerminal, Write};
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::path::{Path, PathBuf};
     use std::process::ExitCode;
@@ -48,6 +50,7 @@ mod win_cli {
     use tripwarden_win::pipe::PIPE_NAME;
     use tripwarden_win::{Collector, CollectorOptions};
 
+    use crate::commands::{self, Parsed, Session, Task};
     use crate::service::{self, Stopper, one_line};
     use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
     use windows_sys::Win32::Security::{
@@ -74,6 +77,16 @@ mod win_cli {
         tripwarden findings [--pipe <name>] \
         \n       \
         tripwarden check [--pipe <name>] [--stop]\n       \
+        tripwarden show <finding>\n       \
+        tripwarden dismiss <finding> [--yes --revision <n>]\n       \
+        tripwarden act <finding> (<action>...|--all) [--yes --revision <n>]\n       \
+        tripwarden ignore <finding> <clue> [--folder] [--yes --revision <n>]\n       \
+        tripwarden undo <run> (<step>...|--all) [--yes]\n       \
+        tripwarden restore|delete <item> [--yes]\n       \
+        tripwarden history|quarantine|ignored\n       \
+        tripwarden unignore <item>\n       \
+        tripwarden set <observe-only|full-script-logging|hash-lists|yara-rules> <on|off>\n       \
+        (all of these accept --pipe <name>)\n       \
         tripwarden install [--start]\n       \
         tripwarden uninstall [--delete-data [--delete-quarantine-too]]\n       \
         tripwarden start\n       \
@@ -106,6 +119,11 @@ mod win_cli {
         Check {
             pipe: String,
             stop: bool,
+        },
+        /// One of the commands of `commands`.
+        Ask {
+            pipe: String,
+            task: Task,
         },
         Service,
         Install {
@@ -171,6 +189,7 @@ mod win_cli {
                 ask_service(&pipe, crate::client::stop_check)
             }
             Ok(Command::Check { pipe, stop: false }) => run_check(&pipe),
+            Ok(Command::Ask { pipe, task }) => run_task(&pipe, &task),
             Ok(Command::Service) => said(crate::installed::run().map(|()| Vec::new())),
             Ok(Command::Install { start }) => said(
                 std::env::current_exe()
@@ -203,6 +222,13 @@ mod win_cli {
 
         if subcommand == "-h" || subcommand == "--help" {
             return Ok(Command::Help);
+        }
+
+        if commands::NAMES.iter().any(|name| subcommand == name) {
+            return Ok(match commands::parse(args)? {
+                Parsed::Help => Command::Help,
+                Parsed::Task { pipe, task } => Command::Ask { pipe, task },
+            });
         }
 
         if subcommand == "autostarts" {
@@ -396,6 +422,19 @@ mod win_cli {
                 ExitCode::from(1)
             }
         }
+    }
+
+    fn run_task(pipe: &str, task: &Task) -> ExitCode {
+        let elevated = is_elevated();
+        let console = io::stdin().is_terminal();
+        ask_service(pipe, |pipe, out| {
+            let mut session = Session {
+                input: &mut io::stdin().lock(),
+                console,
+                elevated,
+            };
+            commands::perform(|| crate::client::connect(pipe), task, &mut session, out)
+        })
     }
 
     /// Set by Ctrl+C while `check` follows a check.

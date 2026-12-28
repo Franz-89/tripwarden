@@ -9,6 +9,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 mod checks;
+mod commands;
 mod rules;
 
 use tripwarden_actions::{Failure, System};
