@@ -2,6 +2,7 @@
 //! again.
 
 use tripwarden_core::Timestamp;
+use tripwarden_protocol::{CheckOutcome, UserId, Who};
 use tripwarden_service::{CheckProgress, Core, Output};
 use tripwarden_win::{CheckCounts, CheckEnd, CheckReport};
 
@@ -28,7 +29,11 @@ impl Running {
     }
 
     fn start_check(&self) {
-        assert_eq!(self.ask(Request::StartCheck), Response::Done);
+        let response = self.ask(Request::StartCheck);
+        assert!(
+            matches!(response, Response::CheckStarted { .. }),
+            "{response:?}"
+        );
     }
 
     fn wait_for_end(&self) {
@@ -72,7 +77,10 @@ fn a_second_start_changes_nothing() {
     service.start_check();
     wait_for("the check", || service.checks_started() == 1);
     let second = service.ask(Request::StartCheck);
-    assert_eq!(second, Response::Error(ErrorCode::Busy));
+    assert!(
+        matches!(second, Response::CheckRunning { .. }),
+        "{second:?}"
+    );
     thread::sleep(Duration::from_millis(200));
     assert_eq!(service.checks_started(), 1);
     service.tells(1, 1, Some(CheckEnd::Complete));
@@ -274,5 +282,65 @@ fn a_report_of_an_earlier_check_does_not_end_the_one_that_runs() {
     assert!(service.queue.push_source(FromSource::Check(1, late)));
     thread::sleep(Duration::from_millis(300));
     assert!(service.status().check_running);
+    service.stop();
+}
+
+/// How the last check of `service` ended.
+fn last_outcome(service: &Running) -> Option<CheckOutcome> {
+    match service.ask(Request::LastCheck) {
+        Response::LastCheck { check, .. } => check.map(|check| check.outcome),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_check_that_the_source_cannot_finish_is_incomplete() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut service = start(dir.path());
+    service.start_check();
+    wait_for("the check", || service.checks_started() == 1);
+    service.tells(3, 4, Some(CheckEnd::Stopped));
+    service.wait_for_end();
+    assert_eq!(last_outcome(&service), Some(CheckOutcome::Incomplete));
+    service.stop();
+}
+
+#[test]
+fn the_end_of_the_service_is_told_as_the_end_of_its_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut service = start(dir.path());
+    let news = Arc::new(Mutex::new(Vec::new()));
+    let listener = Box::new(Listener(Arc::clone(&news)));
+    assert!(service.queue.push(Message::Subscribe(listener), SOON));
+    service.start_check();
+    wait_for("the check", || service.checks_started() == 1);
+    service.stop();
+    let cut_off = |news: &News| matches!(news, News::CheckEnded(check) if check.outcome == CheckOutcome::ServiceStopping);
+    assert!(news.lock().unwrap().iter().any(cut_off), "{news:?}");
+}
+
+#[test]
+fn the_user_that_the_pipe_tells_reaches_the_core() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut service = start(dir.path());
+    let requests = Requests {
+        queue: Arc::clone(&service.queue),
+        wait: SOON,
+    };
+    let user = |id: &str| Who {
+        caller: Caller::User,
+        user: Some(UserId::new(id)),
+    };
+    let ask = |request, who| requests.handle_for(&request, who);
+    let first = ask(Request::StartCheck, user("S-1-5-21-1-1001"));
+    assert!(matches!(first, Response::CheckStarted { .. }), "{first:?}");
+    assert_eq!(
+        ask(Request::StopCheck, user("S-1-5-21-1-1002")),
+        Response::Error(ErrorCode::OthersCheck)
+    );
+    assert_eq!(
+        ask(Request::StopCheck, user("S-1-5-21-1-1001")),
+        Response::Done
+    );
     service.stop();
 }

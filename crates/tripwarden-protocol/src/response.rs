@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 use crate::frame::{FrameError, MAX_RESPONSE_BYTES};
 use crate::request::{PageLimit, Refused};
 use crate::view::{
-    FindingSummary, FindingView, IgnoredItem, QuarantinedItem, Run, Status, UndoResult,
+    CheckResult, FindingSummary, FindingView, IgnoredItem, QuarantinedItem, Run, Starter, Status,
+    UndoResult,
 };
 
 /// One message from the service.
@@ -29,6 +30,8 @@ pub enum News {
         done: u32,
         total: u32,
     },
+    /// The check ended.
+    CheckEnded(CheckResult),
     /// The service is about to close this connection, subscribed or not. Nothing follows; on a
     /// refused connection it comes only after both greetings. It may never arrive: the connection
     /// then just ends.
@@ -61,6 +64,27 @@ pub enum Response {
     /// The outcome of each step that was asked to be undone.
     Undone(Vec<UndoResult>),
     Done,
+    /// The check asked for begins, with this number.
+    CheckStarted {
+        number: u64,
+    },
+    /// No check begins because one is under way: one at a time.
+    CheckRunning {
+        number: u64,
+        by: Starter,
+        /// Asked for by the user who receives this.
+        yours: bool,
+    },
+    /// The user asked for a check too recently: one can be asked again in this time.
+    CheckTooSoon {
+        seconds: u32,
+    },
+    /// The last check that ended since the service started; `None` when none has.
+    LastCheck {
+        check: Option<CheckResult>,
+        /// Asked for by the user who receives this.
+        yours: bool,
+    },
     Error(ErrorCode),
 }
 
@@ -78,6 +102,9 @@ pub enum ErrorCode {
     Busy,
     /// An action, an undo or a deletion asked for before is still under way: one at a time.
     ActionRunning,
+    /// The check under way was asked for by someone else, or by the service: only an
+    /// administrator stops it.
+    OthersCheck,
     StorageFull,
     /// The answer does not fit in one message.
     TooLarge,

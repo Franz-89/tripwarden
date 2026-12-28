@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
-use tripwarden_protocol::{Caller, ErrorCode, News, Request, Response};
+use tripwarden_protocol::{Caller, ErrorCode, News, Request, Response, Who};
 use tripwarden_win::pipe::{Handler, NewsSender};
 
 use super::queue::{Asked, Message, Queue, Subscriber};
@@ -30,12 +30,17 @@ pub(crate) struct Requests {
 
 impl Handler for Requests {
     fn handle(&self, request: &Request, caller: Caller) -> Response {
+        self.handle_for(request, caller.into())
+    }
+
+    fn handle_for(&self, request: &Request, who: Who) -> Response {
         const BUSY: Response = Response::Error(ErrorCode::Busy);
         let (reply, answer) = mpsc::sync_channel(1);
         let claimed = Arc::new(AtomicBool::new(false));
         let asked = Asked {
             request: request.clone(),
-            caller,
+            caller: who.caller,
+            user: who.user,
             reply,
             claimed: Arc::clone(&claimed),
         };

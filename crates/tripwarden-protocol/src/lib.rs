@@ -38,9 +38,11 @@ pub use frame::{
     FrameError, MAX_HELLO_BYTES, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, PROTOCOL_VERSION,
     read_frame, read_hello, write_frame, write_hello,
 };
-pub use request::{Call, Caller, IgnoreTarget, PageLimit, Refused, Request, Setting, authorize};
+pub use request::{
+    Call, Caller, IgnoreTarget, PageLimit, Refused, Request, Setting, UserId, Who, authorize,
+};
 pub use response::{ClosingReason, ErrorCode, News, Page, Response, ServerMessage};
 pub use view::{
-    Failure, FindingSummary, FindingView, IgnoredItem, Outcome, Part, QuarantinedItem, Run,
-    Settings, State, Status, Step, UndoResult,
+    CheckOutcome, CheckResult, Failure, FindingSummary, FindingView, IgnoredItem, Outcome, Part,
+    QuarantinedItem, Run, Settings, Starter, State, Status, Step, StoppedBy, UndoResult,
 };

@@ -4,7 +4,8 @@ use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
 use tripwarden_protocol::{
-    Call, Caller, ErrorCode, IgnoreTarget, PageLimit, Refused, Request, Setting, authorize,
+    Call, Caller, ErrorCode, IgnoreTarget, PageLimit, Refused, Request, Setting, UserId, Who,
+    authorize,
 };
 
 /// Every request, with whether it needs an administrator.
@@ -29,6 +30,7 @@ fn all_requests() -> Vec<(Request, bool)> {
         (Request::Subscribe, false),
         (Request::StartCheck, false),
         (Request::StopCheck, false),
+        (Request::LastCheck, false),
         (
             Request::RunActions {
                 finding: 1,
@@ -227,4 +229,15 @@ fn a_page_limit_outside_its_range_is_refused() {
     }
     // The first page needs no cursor.
     parse(r#"{"id":1,"request":{"history":{"limit":5}}}"#).unwrap();
+}
+
+#[test]
+fn the_identifier_of_a_user_does_not_show_in_a_log() {
+    let who = Who {
+        caller: Caller::User,
+        user: Some(UserId::new("S-1-5-21-1-2-3-1001")),
+    };
+    let shown = format!("{who:?}");
+    assert!(!shown.contains("S-1-5"), "{shown}");
+    assert_eq!(Who::from(Caller::User).user, None);
 }

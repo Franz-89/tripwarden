@@ -330,6 +330,10 @@ pub(crate) fn sentence(code: ErrorCode) -> &'static str {
         }
         ErrorCode::Busy => "the service is busy with something else: try again",
         ErrorCode::ActionRunning => "another action is still running: try again when it has ended",
+        ErrorCode::OthersCheck => {
+            "someone else asked for the check that is running, or the service began it: \
+             stopping it needs a terminal started as administrator"
+        }
         ErrorCode::StorageFull => "the service has no room to record it: free some disk space",
         ErrorCode::TooLarge => "the answer is too large to be sent",
         ErrorCode::Internal => "the service met an internal error: see its log",
@@ -2059,6 +2063,7 @@ mod tests {
             ObserveOnly,
             Busy,
             ActionRunning,
+            OthersCheck,
             StorageFull,
             TooLarge,
             Internal,
