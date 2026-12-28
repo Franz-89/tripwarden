@@ -8,6 +8,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::event::WinPath;
 
+/// Whom a setting of Windows is for: two users of a PC have settings of their own.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UserScope {
+    /// The whole PC: the settings of the machine, and what all users share, such as the public
+    /// desktop.
+    #[default]
+    Machine,
+    /// One user, by the identifier Windows gives (`S-1-5-21-...`). It is personal data.
+    User(String),
+}
+
 /// A browser whose extensions are listed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -37,6 +49,8 @@ pub struct BrowserExtension {
     /// Where it gets itself and its updates, when the installer says so.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_url: Option<String>,
+    #[serde(default)]
+    pub scope: UserScope,
 }
 
 /// Which of the two proxy settings of Windows.
@@ -59,6 +73,8 @@ pub struct ProxySetting {
     /// collector decides, so that no spelling of this PC's address can get past the rules.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_program: Option<WinPath>,
+    #[serde(default)]
+    pub scope: UserScope,
 }
 
 /// A line of the `hosts` file, which decides the address of a name before any server is asked.
@@ -96,4 +112,6 @@ pub struct BrowserShortcut {
     pub target: WinPath,
     /// Everything after the program, as Windows gives it.
     pub arguments: String,
+    #[serde(default)]
+    pub scope: UserScope,
 }

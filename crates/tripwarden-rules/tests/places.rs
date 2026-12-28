@@ -10,6 +10,8 @@ use tripwarden_core::{
 use tripwarden_rules::{Config, RulesEngine, hosts_entry_matters};
 
 const T0: i64 = 1_700_000_000_000;
+/// What a shortened text carries besides its beginning.
+const KEPT_MORE: usize = 73;
 
 struct Bench {
     engine: RulesEngine,
@@ -54,6 +56,7 @@ const EDGE_STORE: &str = "https://edge.microsoft.com/extensionwebstorebase/v1/cr
 
 fn extension(browser: Browser, source: ExtensionSource, url: Option<&str>) -> BrowserExtension {
     BrowserExtension {
+        scope: Default::default(),
         browser,
         id: "abcdefghijklmnopabcdefghijklmnop".into(),
         source,
@@ -214,8 +217,8 @@ fn a_long_text_of_an_extension_is_shortened_after_it_is_judged() {
     let Subject::Extension(kept) = &found[0].clues[0].subject else {
         panic!("{found:?}");
     };
-    assert!(kept.id.chars().count() <= 129);
-    assert!(kept.update_url.as_ref().unwrap().chars().count() <= 2_049);
+    assert!(kept.id.chars().count() <= 128 + KEPT_MORE);
+    assert!(kept.update_url.as_ref().unwrap().chars().count() <= 2_048 + KEPT_MORE);
 }
 
 // --- Proxy --------------------------------------------------------------------------------------
@@ -224,6 +227,7 @@ const TOOL: &str = r"C:\Users\u\AppData\Roaming\net\proxy.exe";
 
 fn proxy(kind: ProxyKind, value: &str, program: Option<&str>) -> ProxySetting {
     ProxySetting {
+        scope: Default::default(),
         kind,
         value: value.into(),
         local_program: program.map(WinPath::new),
@@ -436,7 +440,7 @@ fn only_the_latest_proxies_wait_for_facts_and_long_values_are_shortened() {
     let Subject::Proxy(kept) = &found[0].clues[0].subject else {
         panic!("{found:?}");
     };
-    assert!(kept.value.chars().count() <= 2_049);
+    assert!(kept.value.chars().count() <= 2_048 + KEPT_MORE);
 }
 
 // --- The hosts file -----------------------------------------------------------------------------
@@ -618,6 +622,7 @@ const LNK: &str = r"C:\Users\u\Desktop\Google Chrome.lnk";
 
 fn shortcut(target: &str, arguments: &str) -> BrowserShortcut {
     BrowserShortcut {
+        scope: Default::default(),
         path: WinPath::new(LNK),
         target: WinPath::new(target),
         arguments: arguments.into(),
@@ -740,7 +745,7 @@ fn a_shortcut_is_judged_whole_then_followed_and_ignored_as_one_item() {
     let Subject::Shortcut(kept) = &found[0].clues[0].subject else {
         panic!("{found:?}");
     };
-    assert!(kept.arguments.chars().count() <= 2_049);
+    assert!(kept.arguments.chars().count() <= 2_048 + KEPT_MORE);
     let long = format!("http://x.invalid/{}", "a".repeat(100_000));
     let found = play(vec![saved(shortcut(CHROME, &long), Change::Added)]);
     assert!(found[0].clues[0].detail.as_ref().unwrap().chars().count() <= 201);
@@ -817,4 +822,221 @@ fn another_content_added_where_one_was_added_takes_its_place() {
         assert_ne!(changed[0].clues[0].subject, shown[0].clues[0].subject);
         assert!(bench.send(second).is_empty());
     }
+}
+
+#[test]
+fn quoting_tricks_do_not_hide_an_option_of_a_shortcut() {
+    let hidden = [
+        r#"--x=\" --load-extension=C:\evil"#,
+        r"' --load-extension=C:\evil",
+        r#"" --load-extension=C:\evil""#,
+        "\t\"\t--load-extension=C:\\evil",
+        r#""" --load-extension=C:\evil"#,
+        // Three quotes in a row are one of the text, and leave what follows unquoted.
+        r#""x"" --load-extension=C:\evil "y"#,
+        r#"--x=\\\" --load-extension=C:\evil"#,
+        r#"a"b c"d --load-extension=C:\evil"#,
+    ];
+    for arguments in hidden {
+        let found = reason(CHROME, arguments).map(|(_, _, reason)| reason);
+        assert_eq!(found.as_deref(), Some("--load-extension"), "{arguments:?}");
+    }
+    // Inside quotes it is part of another argument, and Windows gives it as such.
+    for arguments in [
+        r#""x --load-extension=C:\evil""#,
+        r#"--app="a \" --load-extension=C:\evil""#,
+    ] {
+        assert_eq!(reason(CHROME, arguments), None, "{arguments:?}");
+    }
+}
+
+#[test]
+fn what_becomes_harmless_counts_as_removed() {
+    let weak_extension = |url| {
+        let found = extension(Browser::Chrome, ExtensionSource::Registry, Some(url));
+        installed(found, Change::Added, None)
+    };
+    let served = |program| {
+        set(
+            proxy(ProxyKind::Server, "127.0.0.1:8080", program),
+            Change::Added,
+        )
+    };
+    let started = |arguments| saved(shortcut(CHROME, arguments), Change::Added);
+    let good = r"C:\Program Files\Filter\filter.exe";
+    let cases = [
+        (
+            weak_extension("https://ext.invalid/u"),
+            weak_extension(CHROME_STORE),
+        ),
+        // Nobody serves it any more, or a signed program does.
+        (served(Some(TOOL)), served(None)),
+        (served(Some(TOOL)), served(Some(good))),
+        (
+            started("--no-sandbox"),
+            started("--profile-directory=Default"),
+        ),
+    ];
+    for (bad, harmless) in cases {
+        let mut bench = Bench::new();
+        bench.send(unsigned(TOOL));
+        bench.send(signed(good));
+        assert!(!bench.send(bad.clone()).is_empty(), "{bad:?}");
+        bench.send(harmless);
+        assert!(!bench.send(bad.clone()).is_empty(), "back: {bad:?}");
+    }
+}
+
+#[test]
+fn a_signature_read_later_also_makes_a_proxy_harmless() {
+    let good = r"C:\Program Files\Filter\filter.exe";
+    let served = |program| {
+        set(
+            proxy(ProxyKind::Server, "h:1", Some(program)),
+            Change::Added,
+        )
+    };
+    let mut bench = Bench::new();
+    bench.send(unsigned(TOOL));
+    assert!(!bench.send(served(TOOL)).is_empty());
+    bench.send(served(good));
+    bench.send(signed(good));
+    assert!(!bench.send(served(TOOL)).is_empty());
+}
+
+#[test]
+fn a_policy_on_a_pc_that_may_be_managed_is_not_a_removal() {
+    let forced = |managed| {
+        let found = extension(Browser::Edge, ExtensionSource::Policy, None);
+        installed(found, Change::Added, managed)
+    };
+    let mut bench = Bench::new();
+    assert!(!bench.send(forced(Some(false))).is_empty());
+    assert!(bench.send(forced(None)).is_empty());
+    assert!(bench.send(forced(Some(false))).is_empty());
+}
+
+// --- A hosts file that was not read --------------------------------------------------------------
+
+fn unread(change: Change, reason: Unexamined, suspects: Vec<ProcessKey>) -> EventKind {
+    EventKind::HostsUnread {
+        change,
+        reason,
+        suspects,
+    }
+}
+
+#[test]
+fn a_hosts_file_that_cannot_be_read_is_said() {
+    let cases = [
+        (Unexamined::TooLarge, Review, Weight::Medium),
+        (Unexamined::Held, Info, Weight::Weak),
+        (Unexamined::Unreadable, Info, Weight::Weak),
+    ];
+    for (reason, level, weight) in cases {
+        let found = Bench::new().send(unread(Change::Present, reason, Vec::new()));
+        assert_eq!(
+            judged(&found),
+            Some((level, vec![(RuleId::UnreadHosts, weight)]))
+        );
+        assert_eq!(found[0].clues[0].subject, Subject::HostsUnread(reason));
+    }
+
+    let mut bench = Bench::new();
+    let held = unread(Change::Added, Unexamined::Held, Vec::new());
+    assert!(!bench.send(held.clone()).is_empty());
+    assert!(bench.send(held.clone()).is_empty());
+    let large = bench.send(unread(Change::Added, Unexamined::TooLarge, Vec::new()));
+    assert_eq!(
+        judged(&large),
+        Some((Review, vec![(RuleId::UnreadHosts, Weight::Medium)]))
+    );
+    bench.send(unread(Change::Removed, Unexamined::TooLarge, Vec::new()));
+    assert!(!bench.send(held).is_empty());
+}
+
+#[test]
+fn an_unread_hosts_file_keeps_what_was_read_and_does_not_count_twice() {
+    let suspects = vec![ProcessKey {
+        pid: 7,
+        started: Timestamp(T0),
+    }];
+    let line = EventKind::Hosts {
+        change: Change::Added,
+        entry: HostsEntry {
+            address: "192.0.2.1".into(),
+            host: "paypal.com".into(),
+        },
+        suspects: suspects.clone(),
+    };
+    let found = play(vec![
+        line,
+        unread(Change::Added, Unexamined::Held, suspects),
+    ]);
+    // The same place: one rule of the two, however weak the second.
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].level, Review);
+    assert_eq!(found[0].clues.len(), 2);
+}
+
+#[test]
+fn the_lines_of_one_kind_make_one_finding() {
+    let written = |address: &str, host: &str| EventKind::Hosts {
+        change: Change::Present,
+        entry: HostsEntry {
+            address: address.into(),
+            host: host.into(),
+        },
+        suspects: Vec::new(),
+    };
+    let found = play(vec![
+        written("0.0.0.0", "kaspersky.com"),
+        written("192.0.2.1", "paypal.com"),
+        written("0.0.0.0", "eset.com"),
+        written("192.0.2.1", "poste.it"),
+        written("0.0.0.0", "windowsupdate.com"),
+    ]);
+    let sites: Vec<Vec<&str>> = found
+        .iter()
+        .map(|finding| {
+            let hosts = finding.clues.iter().map(|clue| match &clue.subject {
+                Subject::Hosts(line) => line.host.as_str(),
+                other => panic!("{other:?}"),
+            });
+            hosts.collect()
+        })
+        .collect();
+    assert_eq!(
+        sites,
+        [
+            vec!["kaspersky.com", "eset.com", "windowsupdate.com"],
+            vec!["paypal.com", "poste.it"],
+        ]
+    );
+}
+
+#[test]
+fn options_that_leak_keys_weaken_pages_or_hand_over_firefox_are_dangerous() {
+    let medium =
+        |target, arguments| reason(target, arguments).map(|(_, weight, reason)| (weight, reason));
+    let cases = [
+        (
+            CHROME,
+            r"--ssl-key-log-file=C:\Users\u\keys.log",
+            "--ssl-key-log-file",
+        ),
+        (
+            CHROME,
+            "--allow-running-insecure-content",
+            "--allow-running-insecure-content",
+        ),
+        (FIREFOX, "-marionette", "--marionette"),
+        (FIREFOX, "--Marionette", "--marionette"),
+    ];
+    for (target, arguments, name) in cases {
+        let expected = Some((Weight::Medium, name.to_owned()));
+        assert_eq!(medium(target, arguments), expected, "{arguments}");
+    }
+    // Only Firefox reads it.
+    assert_eq!(medium(CHROME, "--marionette"), None);
 }

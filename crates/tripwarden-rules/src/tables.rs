@@ -21,6 +21,7 @@ pub(crate) const RULES: &[(RuleId, Weight)] = &[
     (RuleId::UnsignedProxy, Weight::Medium),
     (RuleId::HostsRedirect, Weight::Medium),
     (RuleId::BrowserShortcut, Weight::Medium),
+    (RuleId::UnreadHosts, Weight::Weak),
 ];
 
 /// Host of each browser's store of extensions, and how the path of its update address starts.
@@ -48,6 +49,10 @@ pub(crate) const DANGEROUS_OPTIONS: &[&str] = &[
     "load-extension",
     "disable-extensions-except",
     "disable-web-security",
+    // Secure pages then take code sent in the clear.
+    "allow-running-insecure-content",
+    // Writes down the keys of every connection.
+    "ssl-key-log-file",
     "ignore-certificate-errors",
     "no-sandbox",
     "proxy-server",
@@ -63,6 +68,9 @@ pub(crate) const DANGEROUS_OPTIONS: &[&str] = &[
     "utility-cmd-prefix",
     "gpu-launcher",
 ];
+
+/// An option of Firefox only, that lets another program drive it.
+pub(crate) const FIREFOX_OPTION: &str = "marionette";
 
 /// Endings of file names that a name of a site is not mistaken for.
 pub(crate) const PAGE_ENDINGS: &[&str] = &[
@@ -286,7 +294,7 @@ mod tests {
             assert!(RULES[index + 1..].iter().all(|(other, _)| other != rule));
             assert_eq!(weight(*rule), *expected);
         }
-        assert_eq!(RULES.len(), 17);
+        assert_eq!(RULES.len(), 18);
         assert_eq!(weight(RuleId::DefenderNarrowExclusion), Weight::Weak);
         assert_eq!(weight(RuleId::YaraMatch), Weight::Medium);
         assert_eq!(weight(RuleId::RecurringDetection), Weight::Strong);
