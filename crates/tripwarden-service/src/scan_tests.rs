@@ -439,7 +439,7 @@ fn a_service_that_stops_answers_everyone() {
             core.handle(&Request::StopProtection, Caller::Administrator, at(2))
                 .1
         } else {
-            core.stop()
+            core.stop(at(2))
         };
         let why: Vec<_> = reports(&outputs)
             .iter()

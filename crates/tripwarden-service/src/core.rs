@@ -465,24 +465,16 @@ impl Core {
         out
     }
 
-    /// The service is stopping: who waits for a file is answered, and nothing more is begun. To
-    /// be called before [`Core::close`], which tells nobody anything.
-    pub fn stop(&mut self) -> Vec<Output> {
-        let mut out = Vec::new();
-        self.stopping = true;
-        self.give_up_all(NotExamined::ServiceStopping, &mut out);
-        self.tell_status(&mut out);
-        out
-    }
-
     /// The service is being stopped from outside, as [`Request::StopProtection`] does: no further
     /// step is begun. The job under way can still be given its result, or be said to be lost.
+    /// Who waits for a file is answered.
     ///
     /// [`Request::StopProtection`]: tripwarden_protocol::Request::StopProtection
     pub fn stop(&mut self, now: Timestamp) -> Vec<Output> {
         let mut out = Vec::new();
         self.stopping = true;
         self.refuse_waiting(now, &mut out);
+        self.give_up_all(NotExamined::ServiceStopping, &mut out);
         self.tell_status(&mut out);
         out
     }
