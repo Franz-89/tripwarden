@@ -608,6 +608,7 @@ impl Core {
             }
             self.save_waiting(now, &mut out);
         }
+        self.drop_warnings(now, &mut out);
         self.tell_of_flood(now, &mut out);
         if self.checks.is_overdue(now)
             && let Some(result) = self

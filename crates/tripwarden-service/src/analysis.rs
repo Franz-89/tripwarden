@@ -177,7 +177,7 @@ impl Analyses {
         let files = files_of(finding);
         let mut files = files
             .iter()
-            .filter(|(_, facts)| !judged.contains(facts.path.text.as_str()));
+            .filter(|(_, facts)| !judged.contains(&(facts.path.text.as_str(), facts.sha256)));
         // They are sorted: an autostart entry runs the first one, or none.
         if let Some(&(autostart, _)) = files.next() {
             self.leave_out(finding.id, autostart, 0);
@@ -198,7 +198,7 @@ impl Analyses {
         let mut known = Vec::new();
         let mut room = true;
         for (at, (autostart, facts)) in files.into_iter().enumerate().skip(from) {
-            if judged.contains(facts.path.text.as_str()) {
+            if judged.contains(&(facts.path.text.as_str(), facts.sha256)) {
                 continue;
             }
             let importance = (finding.level, autostart);
@@ -652,22 +652,38 @@ fn files_of(finding: &Finding) -> Vec<(bool, &FileFacts)> {
     files
 }
 
-/// The files that a clue of an analysis is about.
-fn judged(finding: &Finding) -> HashSet<&str> {
-    let analysis = |rule| matches!(rule, RuleId::KnownMalware | RuleId::YaraMatch);
-    let clues = finding.clues.iter().filter(|clue| analysis(clue.rule));
-    clues
-        .filter_map(|clue| match &clue.subject {
-            Subject::File(path) => Some(path),
-            Subject::Process(key) => {
-                let program = finding.programs.iter().find(|p| p.process == *key)?;
-                let facts = program.facts.as_ref().map(|facts| &facts.path);
-                facts.or(program.image.as_ref())
+/// The files that a clue of an analysis is about, as they are written, each with the content that
+/// was judged: another one may have been at the same path before or since. A copy without a clue of its own is not
+/// among them, because the rules know nothing about it.
+fn judged(finding: &Finding) -> HashSet<(&str, Option<Sha256>)> {
+    let ran = || finding.programs.iter().filter_map(|p| p.facts.as_ref());
+    let mut judged = HashSet::new();
+    for clue in &finding.clues {
+        if !matches!(clue.rule, RuleId::KnownMalware | RuleId::YaraMatch) {
+            continue;
+        }
+        match &clue.subject {
+            Subject::File(path) => {
+                let there = ran().chain(&finding.files).filter(|f| f.path == *path);
+                let contents: HashSet<_> = there.map(|facts| facts.sha256).collect();
+                // Of several, which one it was cannot be told.
+                if contents.len() == 1 {
+                    judged.extend(
+                        contents
+                            .into_iter()
+                            .map(|content| (path.text.as_str(), content)),
+                    );
+                }
             }
-            _ => None,
-        })
-        .map(|path| path.text.as_str())
-        .collect()
+            Subject::Process(key) => {
+                let program = finding.programs.iter().find(|p| p.process == *key);
+                let facts = program.and_then(|program| program.facts.as_ref());
+                judged.extend(facts.map(|facts| (facts.path.text.as_str(), facts.sha256)));
+            }
+            _ => {}
+        }
+    }
+    judged
 }
 
 fn at_path(analysis: &FileAnalysis, path: &WinPath) -> FileAnalysis {

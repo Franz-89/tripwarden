@@ -13,4 +13,4 @@ mod tables;
 pub use actions::names_setting;
 pub use definitions::SystemFolders;
 pub use engine::{Config, RulesEngine};
-pub use places::{browser_of, hosts_entry_matters, shortcut_reason};
+pub use places::{browser_of, hosts_entry_matters, hosts_entry_site, shortcut_reason};

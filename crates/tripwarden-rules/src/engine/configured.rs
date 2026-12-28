@@ -29,6 +29,19 @@ const MAX_PROXIES: usize = 64;
 /// which holding it weighs more. Whoever only has it open for a moment is gone by the next one,
 /// and a jump of the clock adds one reading, not the time it spans.
 const HELD_READINGS: u32 = 5;
+/// How long the `hosts` file must be read without a failure for the count to start again: about
+/// what it takes to reach [`HELD_READINGS`]. Less would let whoever lets go of the file for a
+/// moment, now and then, hold it for hours without weighing more.
+const READ_FOR: i64 = 5 * MINUTE;
+
+/// Failed readings of the `hosts` file.
+pub(super) struct Held {
+    readings: u32,
+    /// When the last one counted was made.
+    last: i64,
+    /// Since when the file is read again.
+    read_since: Option<i64>,
+}
 
 /// A proxy setting served from this PC.
 pub(super) struct Proxy {
@@ -93,10 +106,16 @@ impl RulesEngine {
         };
         let setting = Setting::proxy(&proxy);
         if change == Change::Removed {
-            self.proxies
-                .retain(|known| Setting::proxy(&known.setting) != setting);
+            // The program is the one known until now: by the time of the removal nobody may be
+            // listening there, or another may.
+            let (gone, kept) = std::mem::take(&mut self.proxies)
+                .into_iter()
+                .partition::<Vec<_>, _>(|known| Setting::proxy(&known.setting) == setting);
+            self.proxies = kept;
+            for known in gone {
+                self.proxy_changed(known.setting.local_program.as_ref());
+            }
             self.setting_removed(&setting);
-            self.proxy_changed(proxy.local_program.as_ref());
             return;
         }
         self.proxy_replaced(&proxy);
@@ -240,7 +259,9 @@ impl RulesEngine {
         suspects: &[ProcessKey],
     ) {
         if change == Change::Removed {
-            self.hosts_held = None;
+            if let Some(held) = &mut self.hosts_held {
+                held.read_since.get_or_insert(at);
+            }
             self.setting_removed(&Setting::HostsUnread);
             return;
         }
@@ -249,7 +270,8 @@ impl RulesEngine {
         // No real list comes near the limit, while a file held or unreadable can be the doing
         // of a tool that protects it.
         // Held or unreadable for long, it is no longer a moment of whoever was looking at it.
-        if reason == Unexamined::TooLarge || self.held_reading(at) >= HELD_READINGS {
+        let readings = self.held_reading(at);
+        if reason == Unexamined::TooLarge || readings >= HELD_READINGS {
             entry.clue.weight = Weight::Medium;
             self.weigh_unread_hosts();
         }
@@ -257,17 +279,25 @@ impl RulesEngine {
     }
 
     /// Counts a failed reading, unless it comes within a minute of the one counted before, and
-    /// returns how many there were.
+    /// returns how many there were since the file was last read for a while.
     fn held_reading(&mut self, at: i64) -> u32 {
-        let (readings, last) = match self.hosts_held {
-            None => (1, at),
+        let held = self.hosts_held.get_or_insert(Held {
+            readings: 0,
+            last: at.saturating_sub(MINUTE),
+            read_since: None,
+        });
+        let read_since = held.read_since.take();
+        if read_since.is_some_and(|since| at.saturating_sub(since) >= READ_FOR) {
+            held.readings = 0;
+        }
+        if at < held.last {
             // The clock went back: the next minute starts from here.
-            Some((readings, last)) if at < last => (readings, at),
-            Some((readings, last)) if at.saturating_sub(last) < MINUTE => (readings, last),
-            Some((readings, _)) => (readings.saturating_add(1), at),
-        };
-        self.hosts_held = Some((readings, last));
-        readings
+            held.last = at;
+        } else if held.readings == 0 || at.saturating_sub(held.last) >= MINUTE {
+            held.readings = held.readings.saturating_add(1);
+            held.last = at;
+        }
+        held.readings
     }
 
     /// The clues already in a finding take the weight too: a repetition adds nothing to them.

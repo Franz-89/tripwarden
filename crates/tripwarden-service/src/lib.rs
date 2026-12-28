@@ -75,6 +75,7 @@ mod inventory;
 mod jobs;
 mod notify;
 mod places;
+mod proxies;
 mod requests;
 mod scan;
 
@@ -94,6 +95,8 @@ mod flood_tests;
 mod news_tests;
 #[cfg(test)]
 mod places_tests;
+#[cfg(test)]
+mod proxy_tests;
 #[cfg(test)]
 mod request_tests;
 #[cfg(test)]
