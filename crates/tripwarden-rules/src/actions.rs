@@ -52,6 +52,7 @@ impl RulesEngine {
 
         for clue in clues {
             match &clue.subject {
+                Subject::Tripwarden => {}
                 // Nothing here can be undone yet.
                 Subject::Process(_)
                 | Subject::Extension(_)
@@ -193,6 +194,7 @@ impl RulesEngine {
                 | RuleId::DefenderNarrowExclusion
                 | RuleId::DefenderWeakened
                 | RuleId::RecurringDetection
+                | RuleId::FindingsFlood
         ) {
             return None;
         }

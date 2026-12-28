@@ -274,6 +274,7 @@ impl Writer<'_> {
             Subject::Autostart(entry) => self.file_name(entry.target.as_ref()?),
             Subject::Exclusion { .. }
             | Subject::Defender
+            | Subject::Tripwarden
             | Subject::Extension(_)
             | Subject::Hosts(_)
             | Subject::Shortcut(_) => None,
@@ -360,6 +361,7 @@ impl Writer<'_> {
                     pick(&t.shortcut_address_added, &t.shortcut_address_present)
                 }
             }
+            RuleId::FindingsFlood => &t.findings_flood,
             RuleId::UnexaminedProgram => match clue.subject {
                 Subject::Autostart(_) => pick(
                     &t.unexamined_autostart_added,
@@ -484,6 +486,7 @@ impl Writer<'_> {
                         | Subject::Proxy(_)
                         | Subject::Hosts(_)
                         | Subject::Shortcut(_)
+                        | Subject::Tripwarden
                 )
             });
         if unattributed {
@@ -820,7 +823,7 @@ impl Writer<'_> {
                 Subject::Proxy(proxy) => sections.push(self.proxy_section(proxy)),
                 Subject::Hosts(line) => sections.push(self.hosts_section(line)),
                 Subject::Shortcut(shortcut) => sections.push(self.shortcut_section(shortcut)),
-                Subject::Process(_) | Subject::Defender => {}
+                Subject::Process(_) | Subject::Defender | Subject::Tripwarden => {}
             }
         }
         sections.extend(self.source_section(RuleId::KnownMalware, &d.source));

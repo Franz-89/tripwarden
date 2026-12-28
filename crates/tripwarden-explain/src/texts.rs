@@ -102,6 +102,7 @@ texts! {
         shortcut_option_present: String,
         shortcut_address_added: String,
         shortcut_address_present: String,
+        findings_flood: String,
     }
     Actions {
         terminate: String,

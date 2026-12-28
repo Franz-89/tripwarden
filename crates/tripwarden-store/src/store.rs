@@ -11,13 +11,15 @@ use crate::index::{Index, Place};
 use crate::open;
 use crate::record::{Entry, Record};
 use crate::types::{
-    ActionEntry, FindingEntry, Ignored, Inventory, Settings, State, StepEntry, StepEvent,
-    StoredFinding,
+    ActionEntry, FindingEntry, Ignored, Inventory, MovedFile, Settings, State, StepEntry,
+    StepEvent, StoredFinding,
 };
-use tripwarden_core::{Finding, IgnoreEntry};
+use tripwarden_core::{Finding, IgnoreEntry, Level};
 
-/// Findings kept at most; closed ones make room for new ones.
+/// Findings kept at most, besides [`RESERVED_FINDING`]; closed ones make room for new ones.
 pub const MAX_FINDINGS: usize = 2000;
+/// The id of a finding that always has a place, and gives it up for no other.
+pub const RESERVED_FINDING: u64 = 0;
 pub const MAX_IGNORED: usize = 1000;
 pub const MAX_STEPS: usize = 10_000;
 /// Largest undo data of one step.
@@ -32,6 +34,10 @@ pub struct Store {
     pub(crate) dir: PathBuf,
     pub(crate) generation: u64,
     pub(crate) damaged: bool,
+    /// The file is still in the format of an older version.
+    pub(crate) old_format: bool,
+    /// Every operation waits for the disk, as in [`Store::synced`].
+    pub(crate) durable: bool,
     /// The latest time the caller has given.
     pub(crate) now: Timestamp,
     pub(crate) retry_at: u64,
@@ -49,12 +55,18 @@ impl Store {
             dir: dir.to_owned(),
             generation: opened.generation,
             damaged: opened.damaged,
+            old_format: opened.old_format,
+            durable: false,
             now,
             retry_at: 0,
-            problems: Vec::new(),
+            problems: opened.problems,
         };
         store.index.prune(now);
-        Ok((store, opened.problems))
+        if store.old_format {
+            store.rewrite_if_due();
+        }
+        let problems = store.take_problems();
+        Ok((store, problems))
     }
 
     /// The highest finding id ever used, even if its finding is gone: new ones start above it.
@@ -73,6 +85,20 @@ impl Store {
     /// open again unless the user ignored it and it still proposes nothing. The findings it
     /// supersedes are marked as such.
     pub fn save_finding(&mut self, finding: &Finding, now: Timestamp) -> Result<u64, Error> {
+        self.save(finding, None, now)
+    }
+
+    /// The same, remembering until [`Store::told`] that the user has still to be told of it.
+    pub fn save_untold(&mut self, finding: &Finding, now: Timestamp) -> Result<u64, Error> {
+        self.save(finding, Some(finding.level), now)
+    }
+
+    fn save(
+        &mut self,
+        finding: &Finding,
+        untold: Option<Level>,
+        now: Timestamp,
+    ) -> Result<u64, Error> {
         self.now = self.now.max(now);
         let mut revision = self.index.revision;
         let mut superseded: Vec<(u64, u64)> = Vec::new();
@@ -93,6 +119,7 @@ impl Store {
         };
         let removed = match previous {
             Some(_) => Vec::new(),
+            None if finding.id == RESERVED_FINDING => Vec::new(),
             None => self.room_for_a_finding(&superseded)?,
         };
         revision = after(revision)?;
@@ -102,15 +129,18 @@ impl Store {
             changed: now,
             superseded,
             removed,
+            untold: untold.or(previous.and_then(|known| known.untold)),
             finding: Box::new(finding.clone()),
         };
         self.commit(revision, self.index.id.max(finding.id), record, false)?;
         Ok(revision)
     }
 
-    /// The closed findings to remove so that one more fits, oldest first.
+    /// The closed findings to remove so that one more fits, oldest first. The user has decided
+    /// nothing about those set aside: they go when there are no others.
     fn room_for_a_finding(&self, superseded: &[(u64, u64)]) -> Result<Vec<u64>, Error> {
-        let count = self.index.findings.len();
+        let reserved = self.index.findings.contains_key(&RESERVED_FINDING);
+        let count = self.index.findings.len() - usize::from(reserved);
         if count < MAX_FINDINGS {
             return Ok(Vec::new());
         }
@@ -118,21 +148,43 @@ impl Store {
             .index
             .findings
             .iter()
+            .filter(|&(&id, _)| id != RESERVED_FINDING)
             .filter(|&(&id, finding)| {
                 finding.state != State::Open || superseded.iter().any(|&(other, _)| other == id)
             })
-            .map(|(&id, finding)| (finding.changed, finding.revision, id))
+            .map(|(&id, finding)| {
+                let set_aside = finding.state == State::SetAside;
+                (set_aside, finding.changed, finding.revision, id)
+            })
             .collect();
         closed.sort_unstable();
         let needed = count - MAX_FINDINGS + 1;
         if closed.len() < needed {
             return Err(Error::Full(Limit::Findings));
         }
-        Ok(closed
-            .into_iter()
-            .take(needed)
-            .map(|(_, _, id)| id)
-            .collect())
+        Ok(closed.into_iter().take(needed).map(|(.., id)| id).collect())
+    }
+
+    /// The findings the user has still to be told of, and at which level.
+    pub fn untold(&self) -> Vec<(u64, Level)> {
+        let findings = self.index.findings.iter();
+        findings
+            .filter_map(|(&id, finding)| Some((id, finding.untold?)))
+            .collect()
+    }
+
+    /// The user was told of every finding that waited for it at this level.
+    pub fn told(&mut self, level: Level) -> Result<(), Error> {
+        if !self.untold().iter().any(|&(_, untold)| untold == level) {
+            return Ok(());
+        }
+        let revision = after(self.index.revision)?;
+        self.commit(revision, self.index.id, Record::Told(level), false)
+    }
+
+    /// How long a finding is on the disk; `None` when it is not there.
+    pub fn size_of(&self, id: u64) -> Option<usize> {
+        self.index.findings.get(&id).map(|known| known.place.len)
     }
 
     /// Returns the revision of the finding, which stays the same if it already had that state.
@@ -283,6 +335,22 @@ impl Store {
             .collect()
     }
 
+    /// The files in quarantine because of an action, or that may be. Nothing is read from the
+    /// disk.
+    pub fn moved_files(&self) -> Vec<MovedFile> {
+        let steps = self.index.steps.iter();
+        let moved = steps.filter_map(|(&(run, _), step)| {
+            let (file, at) = step.moved?;
+            Some(MovedFile {
+                file,
+                at,
+                run,
+                finding: step.finding,
+            })
+        });
+        moved.collect()
+    }
+
     /// Everything recorded about a step, in order, undo data included.
     pub fn step(&self, run: u64, step: u32) -> Result<Vec<ActionEntry>, Error> {
         let Some(index) = self.index.steps.get(&(run, step)) else {
@@ -342,6 +410,20 @@ impl Store {
         mem::take(&mut self.problems)
     }
 
+    /// Runs operations each of which is on the disk when it returns. One that fails, also because
+    /// the disk does not confirm it, is taken back: it is not found by the next opening either.
+    pub fn synced<T>(
+        &mut self,
+        operations: impl FnOnce(&mut Self) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        // What was already so may be waiting for the disk.
+        self.flush()?;
+        self.durable = true;
+        let result = operations(self);
+        self.durable = false;
+        result
+    }
+
     /// Returns once everything written so far is on the disk.
     pub fn flush(&mut self) -> Result<(), Error> {
         self.journal.sync()
@@ -365,9 +447,9 @@ impl Store {
             offset: self.journal.len,
             len: line.len(),
         };
-        self.journal.append(&line, durable)?;
+        self.journal.append(&line, durable || self.durable)?;
         self.index.apply(entry, place);
-        self.rewrite_if_long();
+        self.rewrite_if_due();
         Ok(())
     }
 }
@@ -397,6 +479,24 @@ mod tests {
         let (mut store, _) = Store::open(dir.path(), NOW).unwrap();
         store.raise_last_id(2).unwrap();
         store.flush().unwrap();
+    }
+
+    #[test]
+    fn what_cannot_be_synced_is_not_found_by_the_next_opening() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, _) = Store::open(dir.path(), NOW).unwrap();
+        store.raise_last_id(1).unwrap();
+        store.synced(|store| store.raise_last_id(2)).unwrap();
+        // The second sync is that of the operation itself.
+        for syncs in [0, 1] {
+            SYNCS.set(syncs);
+            let result = store.synced(|store| store.raise_last_id(3));
+            assert!(matches!(result, Err(Error::Io(_))));
+            assert_eq!(store.last_id(), 2);
+            drop(store);
+            store = Store::open(dir.path(), NOW).unwrap().0;
+            assert_eq!(store.last_id(), 2);
+        }
     }
 
     #[test]

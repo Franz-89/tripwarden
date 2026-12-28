@@ -72,6 +72,7 @@ fn prepare(store: &mut Store) {
     for id in 1..=3 {
         store.save_finding(&finding(id), NOW).unwrap();
     }
+    store.save_untold(&finding(1), NOW).unwrap();
     store.set_state(2, State::Resolved, NOW).unwrap();
     store.add_ignored(ignore(r"C:\demo"), NOW).unwrap();
     store
@@ -95,6 +96,10 @@ fn operations() -> Vec<(&'static str, Operation)> {
             merged.supersedes = vec![1];
             s.save_finding(&merged, NOW).map(drop)
         }),
+        ("finding to tell of", |s| {
+            s.save_untold(&finding(9), NOW).map(drop)
+        }),
+        ("told", |s| s.told(Level::High)),
         ("updated finding", |s| {
             s.save_finding(&finding(3), NOW).map(drop)
         }),
@@ -129,7 +134,8 @@ fn view(store: &Store) -> String {
         .map(|step| (*step, store.step(step.run, step.step).unwrap()))
         .collect();
     format!(
-        "{findings:?}\n{:?}\n{steps:?}\n{:?}\n{:?}\n{}",
+        "{findings:?}\n{:?}\n{:?}\n{steps:?}\n{:?}\n{:?}\n{}",
+        store.untold(),
         store.ignored(),
         store.inventory().unwrap(),
         store.settings(),
@@ -416,4 +422,78 @@ fn a_failed_sync_while_repairing_fails_the_opening() {
     SYNCS.set(0);
     assert!(matches!(Store::open(dir.path(), NOW), Err(Error::Io(_))));
     assert!(Store::open(dir.path(), NOW).unwrap().0.last_id() > 20);
+}
+
+/// Leaves in the folder what an older version wrote, and returns what a caller sees in it.
+fn leave_version_1(dir: &Path) -> (String, Vec<u8>) {
+    let (mut store, _) = Store::open(dir, NOW).unwrap();
+    prepare(&mut store);
+    store.set_state(3, State::SetAside, NOW).unwrap();
+    let seen = view(&store);
+    drop(store);
+    let path = dir.join("store-1.log");
+    let bytes = fs::read(&path).unwrap();
+    let rest = bytes.iter().position(|&b| b == b'\n').unwrap() + 1;
+    let header = r#"{"revision":0,"id":0,"record":{"header":{"version":1}}}"#;
+    let mut old = crate::line::encode(header).into_bytes();
+    old.extend_from_slice(&bytes[rest..]);
+    refill(dir, &[("store-1.log", &old)]);
+    (seen, old)
+}
+
+fn is_version_2(bytes: &[u8]) -> bool {
+    let first = bytes.split(|&b| b == b'\n').next().unwrap();
+    String::from_utf8_lossy(first).contains(r#""version":2}"#)
+}
+
+#[test]
+fn a_store_of_version_1_becomes_one_of_version_2_whatever_interrupts_it() {
+    NO_DISK.set(true);
+    let dir = tempfile::tempdir().unwrap();
+    let (seen, old) = leave_version_1(dir.path());
+    let (store, problems) = Store::open(dir.path(), NOW).unwrap();
+    assert_eq!(problems, []);
+    assert_eq!(view(&store), seen);
+    let (revision, last_id) = (store.index.revision, store.last_id());
+    drop(store);
+    let after = files(dir.path());
+    let new = &after["store-2.log"];
+    assert!(is_version_2(new));
+    assert_eq!(after.len(), 1);
+
+    for cut in cuts(new) {
+        let left: [(&str, &[u8]); 2] = [("store-1.log", &old), ("store-2.log", &new[..cut])];
+        refill(dir.path(), &left);
+        check(dir.path(), &[&seen], revision, last_id, &format!("{cut}"));
+        let after = files(dir.path());
+        assert_eq!(after.len(), 1, "{cut}");
+        assert!(after.values().all(|bytes| is_version_2(bytes)), "{cut}");
+    }
+}
+
+#[test]
+fn a_store_of_version_1_still_works_when_there_is_no_room_to_convert_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (seen, old) = leave_version_1(dir.path());
+    for syncs in [None, Some(0), Some(1)] {
+        refill(dir.path(), &[("store-1.log", &old)]);
+        match syncs {
+            None => SPACE.set(300),
+            Some(syncs) => SYNCS.set(syncs),
+        }
+        let (mut store, problems) = Store::open(dir.path(), NOW).unwrap();
+        SPACE.set(usize::MAX);
+        SYNCS.set(usize::MAX);
+        assert!(
+            matches!(problems[..], [Problem::NotRewritten { .. }]),
+            "{syncs:?} {problems:?}"
+        );
+        assert_eq!(view(&store), seen);
+        store.start_run().unwrap();
+        drop(store);
+        let (store, problems) = Store::open(dir.path(), NOW).unwrap();
+        assert_eq!((view(&store), problems), (seen.clone(), vec![]));
+        drop(store);
+        assert!(files(dir.path()).values().all(|bytes| is_version_2(bytes)));
+    }
 }

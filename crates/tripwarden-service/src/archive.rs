@@ -5,13 +5,14 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use tripwarden_core::{Finding, IgnoreEntry, Timestamp};
+use tripwarden_core::{Finding, IgnoreEntry, Level, Timestamp};
 use tripwarden_store::{
-    ActionEntry, Error, FindingEntry, Ignored, Inventory, Problem, Settings, State, Store,
-    StoredFinding,
+    ActionEntry, Error, FindingEntry, Ignored, Inventory, MovedFile, Problem, Settings, State,
+    Store, StoredFinding,
 };
 
 use crate::clock::Timer;
+use crate::flood::FLOOD;
 
 /// Time between two attempts to save what could not be saved.
 const RETRY: i64 = 10_000;
@@ -38,8 +39,9 @@ pub(crate) struct Archive {
     unsaved: BTreeMap<u64, Unsaved>,
     last_revision: u64,
     /// Findings that memory had no room for: what the store holds of them, if anything, is not
-    /// their last version, and is shown as set aside until the store says so itself.
-    outdated: BTreeSet<u64>,
+    /// their last version, and is shown in this state until the store says so itself: the one the
+    /// user chose, or set aside.
+    outdated: BTreeMap<u64, State>,
     /// Those that memory had no room for since [`Archive::take_dropped`] was last called.
     dropped: Vec<StoredFinding>,
     /// Findings set aside that the store has not counted yet.
@@ -81,7 +83,7 @@ impl Archive {
             first_id: u64::try_from(now.0).unwrap_or(1).clamp(1, MAX_ID),
             unsaved: BTreeMap::new(),
             last_revision: UNSAVED_REVISIONS,
-            outdated: BTreeSet::new(),
+            outdated: BTreeMap::new(),
             dropped: Vec::new(),
             uncounted: 0,
             unflushed: BTreeSet::new(),
@@ -173,9 +175,39 @@ impl Archive {
         result
     }
 
-    /// Saves a finding in a state, and returns its revision.
-    pub fn save(&mut self, finding: &Finding, state: State, now: Timestamp) -> Result<u64, Error> {
-        self.write(|store| store.save_finding(finding, now))?;
+    /// The same, for what the user is told is done: it is on the disk when this succeeds, and is
+    /// not found there later when this fails.
+    fn write_synced<T>(
+        &mut self,
+        operation: impl FnOnce(&mut Store) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        #[cfg(test)]
+        if self.fault.sync {
+            self.broken = true;
+            return Err(Error::Broken);
+        }
+        let result = self.write(|store| store.synced(operation))?;
+        self.dirty = false;
+        self.unflushed.clear();
+        Ok(result)
+    }
+
+    /// Saves a finding in a state, and returns its revision. `untold` when the user has still to
+    /// be told of it.
+    pub fn save(
+        &mut self,
+        finding: &Finding,
+        state: State,
+        untold: bool,
+        now: Timestamp,
+    ) -> Result<u64, Error> {
+        self.write(|store| {
+            if untold {
+                store.save_untold(finding, now)
+            } else {
+                store.save_finding(finding, now)
+            }
+        })?;
         // The store reopens what changes. After an interruption between the two writes the
         // finding is open, which only makes the user look at it once more.
         let revision = self.write(|store| store.set_state(finding.id, state, now))?;
@@ -205,26 +237,35 @@ impl Archive {
                 too_large: matches!(error, Error::TooLarge),
             },
         );
-        if self.unsaved.len() > MAX_UNSAVED {
+        // The one that says that others were lost has a place of its own.
+        let others = self.unsaved.len() - usize::from(self.is_unsaved(FLOOD));
+        if others > MAX_UNSAVED {
             self.drop_the_least(now);
         }
         self.last_revision
     }
 
-    /// Closed findings go first, then those of the lowest level, then the oldest.
+    /// What the user has closed goes first, then what was set aside; then the lowest level, then
+    /// the oldest. The finding that says that others were lost never goes.
     fn drop_the_least(&mut self, now: Timestamp) {
         let rank = |id: &u64, unsaved: &Unsaved| {
             let StoredFinding { entry, finding } = &unsaved.stored;
-            (entry.state == State::Open, finding.level, *id)
+            let set_aside = entry.state == State::SetAside;
+            (entry.state == State::Open, set_aside, finding.level, *id)
         };
-        let ranks = self.unsaved.iter().map(|(id, unsaved)| rank(id, unsaved));
+        let unsaved = self.unsaved.iter().filter(|&(&id, _)| id != FLOOD);
+        let ranks = unsaved.map(|(id, unsaved)| rank(id, unsaved));
         let Some((_, unsaved)) = ranks
             .min()
             .and_then(|(.., id)| self.unsaved.remove_entry(&id))
         else {
             return;
         };
-        self.outdated.insert(unsaved.stored.entry.id);
+        let state = match unsaved.stored.entry.state {
+            State::Open => State::SetAside,
+            closed => closed,
+        };
+        self.outdated.insert(unsaved.stored.entry.id, state);
         if self.outdated.len() > MAX_OUTDATED {
             self.outdated.pop_first();
         }
@@ -232,7 +273,7 @@ impl Archive {
             self.uncounted = self.uncounted.saturating_add(1);
         }
         self.dropped.push(unsaved.stored);
-        self.set_outdated_aside(now);
+        self.close_outdated(now);
     }
 
     /// The findings that memory had no room for since this was last asked, in the last version
@@ -241,10 +282,11 @@ impl Archive {
         std::mem::take(&mut self.dropped)
     }
 
-    /// Writes down what was set aside, as far as the store accepts it.
-    pub fn set_outdated_aside(&mut self, now: Timestamp) {
-        while let Some(&id) = self.outdated.first() {
-            match self.write(|store| store.set_state(id, State::SetAside, now)) {
+    /// Writes down how the findings that memory had no room for stand, as far as the store accepts
+    /// it.
+    pub fn close_outdated(&mut self, now: Timestamp) {
+        while let Some((&id, &state)) = self.outdated.first_key_value() {
+            match self.write(|store| store.set_state(id, state, now)) {
                 Ok(_) => {
                     self.unflushed.insert(id);
                 }
@@ -290,6 +332,14 @@ impl Archive {
         Ok(revision)
     }
 
+    /// Closes a finding of the store as the user has decided, which is on the disk when this
+    /// succeeds.
+    pub fn close(&mut self, id: u64, state: State, now: Timestamp) -> Result<(), Error> {
+        self.write_synced(|store| store.set_state(id, state, now))?;
+        self.outdated.remove(&id);
+        Ok(())
+    }
+
     /// The latest version of a finding, saved or not.
     pub fn finding(&self, id: u64) -> Result<Option<StoredFinding>, Error> {
         if let Some(unsaved) = self.unsaved.get(&id) {
@@ -307,8 +357,8 @@ impl Archive {
 
     /// What the store says of a finding, unless it is an old version.
     fn as_known(&self, mut entry: FindingEntry) -> FindingEntry {
-        if self.outdated.contains(&entry.id) {
-            entry.state = State::SetAside;
+        if let Some(&state) = self.outdated.get(&entry.id) {
+            entry.state = state;
         }
         entry
     }
@@ -331,6 +381,41 @@ impl Archive {
         all
     }
 
+    /// Whether a finding can still be asked for.
+    pub fn has(&self, id: u64) -> bool {
+        let store = self.store.as_ref();
+        self.is_unsaved(id) || store.is_some_and(|store| store.size_of(id).is_some())
+    }
+
+    /// The files that actions put in quarantine, or may have, sorted by file.
+    pub fn moved_files(&self) -> Vec<MovedFile> {
+        let mut moved = self
+            .store
+            .as_ref()
+            .map_or_else(Vec::new, Store::moved_files);
+        moved.sort_unstable_by_key(|moved| moved.file);
+        moved
+    }
+
+    /// How long a finding is on the disk: what reading it costs.
+    pub fn size_of(&self, id: u64) -> usize {
+        let store = self.store.as_ref();
+        store.and_then(|store| store.size_of(id)).unwrap_or(0)
+    }
+
+    /// The findings of the store that the user has still to be told of.
+    pub fn untold(&self) -> Vec<(u64, Level)> {
+        self.store.as_ref().map_or_else(Vec::new, Store::untold)
+    }
+
+    /// The user was told of what waited at this level. When that cannot be written the user is
+    /// told again after a restart.
+    pub fn told(&mut self, level: Level) {
+        if self.untold().iter().any(|&(_, untold)| untold == level) {
+            let _ = self.write(|store| store.told(level));
+        }
+    }
+
     pub fn is_unsaved(&self, id: u64) -> bool {
         self.unsaved.contains_key(&id)
     }
@@ -347,20 +432,19 @@ impl Archive {
 
     /// The item is on the disk when this succeeds.
     pub fn add_ignored(&mut self, entry: IgnoreEntry, now: Timestamp) -> Result<(), Error> {
-        self.write(|store| store.add_ignored(entry, now))?;
-        self.sync()
+        self.write_synced(|store| store.add_ignored(entry, now))
+            .map(drop)
     }
 
     /// The item is gone from the disk when this succeeds.
     pub fn remove_ignored(&mut self, number: u64) -> Result<(), Error> {
-        self.write(|store| store.remove_ignored(number))?;
-        self.sync()
+        self.write_synced(|store| store.remove_ignored(number))
+            .map(drop)
     }
 
     /// The settings are on the disk when this succeeds.
     pub fn save_settings(&mut self, settings: Settings) -> Result<(), Error> {
-        self.write(|store| store.save_settings(settings))?;
-        self.sync()
+        self.write_synced(|store| store.save_settings(settings))
     }
 
     /// A number for a new run of actions.

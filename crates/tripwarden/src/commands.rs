@@ -538,6 +538,7 @@ fn write_clue(
         Subject::Proxy(found) => vec![proxy(found)],
         Subject::Hosts(line) => vec![hosts(line)],
         Subject::Shortcut(found) => shortcut(found),
+        Subject::Tripwarden => vec!["about: Tripwarden itself".to_owned()],
     };
     write_lines(&about, out)?;
     if let Some(detail) = &clue.detail {
@@ -1224,6 +1225,7 @@ fn responsible_file<'a>(
         | RuleId::DefenderNarrowExclusion
         | RuleId::DefenderWeakened
         | RuleId::RecurringDetection
+        | RuleId::FindingsFlood
         | RuleId::OutsideExtension
         | RuleId::UnsignedProxy
         | RuleId::HostsRedirect

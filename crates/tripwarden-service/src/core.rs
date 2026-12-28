@@ -1,6 +1,7 @@
 //! The one structure that the service runs.
 
-use std::collections::VecDeque;
+use std::cmp::Reverse;
+use std::collections::{HashSet, VecDeque};
 use std::fmt;
 use std::path::PathBuf;
 
@@ -8,11 +9,12 @@ use tripwarden_actions::plan;
 use tripwarden_core::{Engine, Event, EventKind, FileAnalysis, Finding, Level, Timestamp, WinPath};
 use tripwarden_protocol::{News, Part, Settings, Status};
 use tripwarden_rules::{Config, RulesEngine, SystemFolders};
-use tripwarden_store::{Error, Inventory, Problem, State};
+use tripwarden_store::{Error, FindingEntry, Inventory, Problem, State};
 
 use crate::analysis::Analyses;
 use crate::archive::Archive;
 use crate::findings::Findings;
+use crate::flood::{FLOOD, Flood};
 use crate::inventory;
 use crate::notify::Notifier;
 
@@ -23,6 +25,11 @@ const DEFAULTS: Settings = Settings {
     hash_lists: false,
     yara_rules: true,
 };
+
+/// Findings read again in one second at most, and how long they may be together, to ask for the
+/// files that found no place in the queue.
+const READ_AGAIN: usize = 100;
+const READ_BYTES: usize = 4 << 20;
 
 /// In the order in which the status lists them.
 const PARTS: [Part; 5] = [
@@ -108,6 +115,7 @@ pub struct Core {
     pub(crate) findings: Findings,
     pub(crate) inventory: inventory::Inventory,
     pub(crate) notifier: Notifier,
+    pub(crate) flood: Flood,
     pub(crate) analyses: Analyses,
     pub(crate) settings: Settings,
     /// The Windows folder, whose content no action touches.
@@ -154,6 +162,7 @@ impl Core {
             findings: Findings::default(),
             inventory: inventory::Inventory::default(),
             notifier: Notifier::default(),
+            flood: Flood::default(),
             analyses: Analyses::default(),
             settings: DEFAULTS,
             windows,
@@ -173,6 +182,7 @@ impl Core {
             },
         };
         core.load();
+        core.resume();
         core.told = core.status();
         let outputs = vec![Output::SettingsChanged(core.settings)];
         Ok((core, outputs))
@@ -183,8 +193,14 @@ impl Core {
         let Some(store) = self.archive.store() else {
             return;
         };
-        let moved = self.moved_away();
-        for entry in self.archive.findings() {
+        let entries = self.archive.findings();
+        let dismissed = |entry: &FindingEntry| entry.state == State::Dismissed;
+        let moved = if entries.iter().any(dismissed) {
+            self.archive.moved_files()
+        } else {
+            Vec::new()
+        };
+        for entry in entries {
             let earlier = entry.id < self.archive.first_id();
             if !earlier || entry.state == State::Superseded || self.findings.has(entry.id) {
                 continue;
@@ -193,16 +209,56 @@ impl Core {
             if let Ok(Some(stored)) = self.archive.finding(entry.id) {
                 self.findings
                     .add_earlier(&stored.finding, entry.state, entry.changed);
-                if entry.state == State::Dismissed
-                    && let Some(files) = moved.get(&entry.id)
-                {
-                    self.findings.forget_files(&stored.finding, files);
-                }
+                self.findings.forget_moved(entry.id, entry.revision, &moved);
             }
         }
         self.inventory.load(store.inventory().unwrap_or_default());
         self.settings = store.settings().map_or(DEFAULTS, from_store);
         self.apply_ignored();
+    }
+
+    /// Makes a store just opened again say what everyone was told: a line that was refused, and
+    /// could not be taken back, may be there.
+    fn write_known_states(&mut self, now: Timestamp) {
+        for entry in self.archive.findings() {
+            if let Some(state) = self.findings.state(entry.id)
+                && state != entry.state
+                && state != State::Superseded
+                && !self.archive.is_unsaved(entry.id)
+                && self.archive.set_state(entry.id, state, now).is_err()
+            {
+                return;
+            }
+        }
+    }
+
+    /// Goes on with what an earlier run left half said: notifications not sent, and a flood.
+    fn resume(&mut self) {
+        for (id, level) in self.archive.untold() {
+            if matches!(self.findings.state(id), Some(State::Open | State::SetAside)) {
+                self.notifier.wait(id, level);
+            }
+        }
+        let set_aside = self.archive.findings().into_iter();
+        let set_aside = set_aside.filter(|entry| entry.state == State::SetAside);
+        let said = self.archive.finding(FLOOD).ok().flatten();
+        self.flood.load(
+            set_aside.map(|entry| entry.changed).collect(),
+            said.as_ref().map(|stored| &stored.finding),
+        );
+    }
+
+    /// Sends a notification, and remembers that it was sent. The finding it names may have been
+    /// removed while it waited: the one about the flood takes its place.
+    pub(crate) fn notify(&mut self, told: Option<Output>, out: &mut Vec<Output>) {
+        let Some(mut told) = told else { return };
+        if let Output::Notify { finding, level, .. } = &mut told {
+            if !self.archive.has(*finding) && self.archive.has(FLOOD) {
+                *finding = FLOOD;
+            }
+            self.archive.told(*level);
+        }
+        out.push(told);
     }
 
     /// Makes the rules follow the list of ignored items.
@@ -279,16 +335,68 @@ impl Core {
 
     /// Gives an event to the rules, then the results already known for the files they found.
     fn apply(&mut self, event: &Event, now: Timestamp, out: &mut Vec<Output>) {
-        let mut results: VecDeque<FileAnalysis> = VecDeque::new();
+        let mut results = Vec::new();
         for finding in self.engine.observe(event) {
             results.extend(self.accept(finding, now, out));
         }
-        // Every place of a content gets its result once, so this ends.
+        self.give(results, event.at, now, out);
+    }
+
+    /// Gives to the rules the results known for some files, and for those of the findings that
+    /// come of it.
+    fn give(
+        &mut self,
+        results: Vec<FileAnalysis>,
+        at: Timestamp,
+        now: Timestamp,
+        out: &mut Vec<Output>,
+    ) {
+        let mut results = VecDeque::from(results);
+        // Each file once, so this ends.
+        let mut given = HashSet::new();
         while let Some(analysis) = results.pop_front() {
+            if !given.insert(analysis.path.clone()) {
+                continue;
+            }
             let kind = EventKind::FileAnalysis { analysis };
-            for finding in self.engine.observe(&Event { at: event.at, kind }) {
+            for finding in self.engine.observe(&Event { at, kind }) {
                 results.extend(self.accept(finding, now, out));
             }
+        }
+    }
+
+    /// Reads again the findings with files that found no place in the queue, now that there is
+    /// room: the open ones first, then those of the highest level.
+    fn ask_again(&mut self, now: Timestamp, out: &mut Vec<Output>) {
+        if !self.analyses.has_room() {
+            return;
+        }
+        let mut waiting = Vec::new();
+        let mut closed = Vec::new();
+        for (id, order) in self.analyses.left_out() {
+            match self.findings.standing(id) {
+                Some((state @ (State::Open | State::SetAside), level)) => {
+                    waiting.push(Reverse((state == State::Open, level, order, id)));
+                }
+                _ => closed.push(id),
+            }
+        }
+        for id in closed {
+            self.analyses.forget(id);
+        }
+        waiting.sort_unstable();
+        let mut bytes = 0;
+        for Reverse((.., id)) in waiting.into_iter().take(READ_AGAIN) {
+            if bytes > READ_BYTES || self.analyses.is_filled() {
+                break;
+            }
+            bytes += self.archive.size_of(id);
+            let Ok(Some(stored)) = self.archive.finding(id) else {
+                self.analyses.forget(id);
+                continue;
+            };
+            let results = self.analyses.want_again(&stored.finding);
+            self.give(results, now, now, out);
         }
     }
 
@@ -354,13 +462,17 @@ impl Core {
 
     /// What does not depend on events; to be called about once a second.
     pub fn tick(&mut self, now: Timestamp) -> Vec<Output> {
-        let mut out = self.notifier.tick(now);
+        let mut out = Vec::new();
+        for told in self.notifier.tick(now) {
+            self.notify(Some(told), &mut out);
+        }
         if self.archive.is_due(now) {
             let reopened = self.archive.recover(now);
-            self.let_go(&mut out);
+            self.let_go(now, &mut out);
             if reopened {
                 let before = self.settings;
                 self.load();
+                self.write_known_states(now);
                 self.inventory.save_again();
                 if self.settings != before {
                     out.push(Output::SettingsChanged(self.settings));
@@ -368,10 +480,12 @@ impl Core {
             }
             self.save_waiting(now, &mut out);
         }
+        self.tell_of_flood(now, &mut out);
         if self.inventory.is_due(now) {
             self.save_inventory(now);
         }
         self.archive.flush();
+        self.ask_again(now, &mut out);
         self.ask_for_analysis(now, &mut out);
         self.tell_status(&mut out);
         out

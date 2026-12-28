@@ -124,7 +124,7 @@ fn a_line_without_end_is_not_loaded() {
 #[test]
 fn a_newer_version_stops_the_opening_and_nothing_changes() {
     let (dir, _) = three_lines();
-    let json = r#"{"revision":0,"id":0,"record":{"header":{"version":2,"more":true}}}"#;
+    let json = r#"{"revision":0,"id":0,"record":{"header":{"version":3,"more":true}}}"#;
     let newer = framed(json);
     for generation in [1, 2] {
         // The older file ends with an interrupted write, which must be left alone.
@@ -133,7 +133,7 @@ fn a_newer_version_stops_the_opening_and_nothing_changes() {
         fs::write(log(dir.path(), 1), &old).unwrap();
         fs::write(log(dir.path(), generation), &newer).unwrap();
         let result = Store::open(dir.path(), NOW);
-        assert!(matches!(result, Err(Error::NewerVersion { version: 2 })));
+        assert!(matches!(result, Err(Error::NewerVersion { version: 3 })));
         assert_eq!(fs::read(log(dir.path(), generation)).unwrap(), newer);
         if generation == 2 {
             assert_eq!(fs::read(log(dir.path(), 1)).unwrap(), old);

@@ -1,10 +1,10 @@
 //! Running, undoing and listing the actions an administrator asked for. The order and the checks
 //! are those of `tripwarden-actions`; here every step is recorded, and the finding follows.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use tripwarden_actions::{self as actions, Record, StepEvent, System, plan};
-use tripwarden_core::{Action, Finding, Timestamp, WinPath};
+use tripwarden_core::{Action, Finding, Timestamp};
 use tripwarden_protocol::{
     ErrorCode, Failure, Outcome, Page, PageLimit, QuarantinedItem, Response, Run, Step, UndoResult,
 };
@@ -232,6 +232,7 @@ impl Core {
         }
         steps.extend(not_run);
 
+        self.forget_moved_by(run);
         if self.is_all_done(&finding, run) && self.set_state(id, State::Resolved, now, out).is_ok()
         {
             // The steps are on the disk. If this is not, the finding is open after a power cut.
@@ -245,21 +246,18 @@ impl Core {
         }))
     }
 
-    /// The files each finding has put in quarantine, and that have not been restored since.
-    pub(crate) fn moved_away(&self) -> BTreeMap<u64, Vec<WinPath>> {
-        let mut moved: BTreeMap<u64, Vec<WinPath>> = BTreeMap::new();
-        let Ok(store) = self.store() else {
-            return moved;
-        };
-        for entry in store.steps(None, usize::MAX) {
-            if let Ok(Some(past)) = history::step(store, entry.run, entry.step)
-                && past.is_done()
-                && let Action::Quarantine { path, .. } = past.action
-            {
-                moved.entry(past.finding).or_default().push(path);
-            }
+    /// What the user left where it was, by dismissing a finding, is not what `run` has moved away.
+    fn forget_moved_by(&mut self, run: u64) {
+        let dismissed = self.findings.in_state(State::Dismissed);
+        if dismissed.is_empty() {
+            return;
         }
-        moved
+        let mut moved = self.archive.moved_files();
+        moved.retain(|moved| moved.run == run);
+        for id in dismissed {
+            // It was dismissed before.
+            self.findings.forget_moved(id, 0, &moved);
+        }
     }
 
     /// Whether everything a finding proposes was done, by `run` or before, and still holds.

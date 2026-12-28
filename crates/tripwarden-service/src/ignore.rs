@@ -91,6 +91,7 @@ fn responsible_file<'a>(
         | RuleId::DefenderNarrowExclusion
         | RuleId::DefenderWeakened
         | RuleId::RecurringDetection
+        | RuleId::FindingsFlood
         | RuleId::OutsideExtension
         | RuleId::UnsignedProxy
         | RuleId::HostsRedirect

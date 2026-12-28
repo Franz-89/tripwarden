@@ -2380,7 +2380,10 @@ impl Setting {
                 hosts_site(line).map(|(site, blocked)| Self::Hosts(site, blocked))
             }
             Subject::Shortcut(shortcut) => Some(Self::Shortcut(shortcut.path.clone())),
-            Subject::Process(_) | Subject::File(_) | Subject::Autostart(_) => None,
+            Subject::Process(_)
+            | Subject::File(_)
+            | Subject::Autostart(_)
+            | Subject::Tripwarden => None,
         }
     }
 }

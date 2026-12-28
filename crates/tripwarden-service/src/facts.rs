@@ -1,11 +1,17 @@
 //! What the clues of a finding say, kept short, to tell a new fact from one known already.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::num::NonZeroU64;
 
 use tripwarden_core::{Change, Clue, Finding, RuleId, Sha256, Subject, Timestamp, Weight, WinPath};
+use tripwarden_store::{MovedFile, path_digest};
 
 /// Facts remembered of one finding at most: those of its clues, and as many of earlier findings.
 const MAX_FACTS: usize = 200;
+
+/// The content of a file that was moved to quarantine after the clue. A value and not a field of
+/// its own, because facts are many.
+const MOVED: NonZeroU64 = NonZeroU64::MAX;
 
 /// A clue without its text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -15,7 +21,9 @@ pub(crate) struct Fact {
     /// When the clue was raised.
     at: Timestamp,
     /// The content of the file the clue is about, when known.
-    content: Option<u64>,
+    content: Option<NonZeroU64>,
+    /// That file, as [`path_digest`].
+    file: Option<NonZeroU64>,
 }
 
 /// The facts of a finding, in the order of its clues.
@@ -24,6 +32,7 @@ pub(crate) fn of(finding: &Finding) -> Vec<Fact> {
         pair: pair(clue),
         at: clue.at,
         content: content(finding, clue),
+        file: file_of(clue).map(path_digest),
     };
     finding.clues.iter().map(fact).collect()
 }
@@ -59,15 +68,25 @@ pub(crate) fn is_known(
     now: Timestamp,
 ) -> bool {
     let known = about(known, fact.pair);
-    let Some(latest) = known.iter().map(|known| known.at).max() else {
+    // Of a file that was moved away only the clue itself is known: finding it there is news.
+    let is_moved = |known: &&Fact| known.content == Some(MOVED);
+    if known
+        .iter()
+        .filter(is_moved)
+        .any(|moved| moved.at == fact.at)
+    {
+        return true;
+    }
+    let known = || known.iter().filter(|known| !is_moved(known));
+    let Some(latest) = known().map(|known| known.at).max() else {
         return false;
     };
-    let mut contents = known.iter().filter_map(|known| known.content).peekable();
+    let mut contents = known().filter_map(|known| known.content).peekable();
     let compared = fact.content.is_some() && contents.peek().is_some();
     if compared && !contents.any(|content| Some(content) == fact.content) {
         return false;
     }
-    if clue.change == Some(Change::Present) || known.iter().any(|known| known.at == fact.at) {
+    if clue.change == Some(Change::Present) || known().any(|known| known.at == fact.at) {
         return true;
     }
     match clue.subject {
@@ -86,7 +105,8 @@ pub(crate) fn is_known(
         | Subject::Extension(_)
         | Subject::Proxy(_)
         | Subject::Hosts(_)
-        | Subject::Shortcut(_) => false,
+        | Subject::Shortcut(_)
+        | Subject::Tripwarden => false,
     }
 }
 
@@ -115,10 +135,10 @@ fn pair(clue: &Clue) -> u64 {
 }
 
 /// A digest of the content of the file a clue is about.
-fn content(finding: &Finding, clue: &Clue) -> Option<u64> {
+fn content(finding: &Finding, clue: &Clue) -> Option<NonZeroU64> {
     let mut hasher = DefaultHasher::new();
     content_of(finding, file_of(clue)?)?.hash(&mut hasher);
-    Some(hasher.finish())
+    NonZeroU64::new(hasher.finish()).or(Some(NonZeroU64::MIN))
 }
 
 /// The file a clue is about, when its content says whether it is the same thing.
@@ -134,11 +154,23 @@ fn file_of(clue: &Clue) -> Option<&WinPath> {
     }
 }
 
-/// What the clues about any of `files` are about, as [`Fact::pair`].
-pub(crate) fn about_files(finding: &Finding, files: &[WinPath]) -> Vec<u64> {
-    let clues = finding.clues.iter();
-    let about = clues.filter(|clue| file_of(clue).is_some_and(|file| files.contains(file)));
-    about.map(pair).collect()
+/// Marks what a finding says of a file that was moved to quarantine since. `moved` is sorted by
+/// file. What a run moved after `revision`, the last one of the finding, came later whatever the
+/// clock said; so does what the finding itself moved.
+pub(crate) fn mark_moved(facts: &mut [Fact], finding: u64, revision: u64, moved: &[MovedFile]) {
+    for fact in facts {
+        if was_moved(fact, finding, revision, moved) {
+            fact.content = Some(MOVED);
+        }
+    }
+}
+
+fn was_moved(fact: &Fact, finding: u64, revision: u64, moved: &[MovedFile]) -> bool {
+    let Some(file) = fact.file else { return false };
+    let start = moved.partition_point(|moved| moved.file < file);
+    let same = moved[start..].iter().take_while(|moved| moved.file == file);
+    same.into_iter()
+        .any(|moved| moved.finding == finding || moved.run > revision || moved.at >= fact.at)
 }
 
 fn content_of(finding: &Finding, path: &WinPath) -> Option<Sha256> {
