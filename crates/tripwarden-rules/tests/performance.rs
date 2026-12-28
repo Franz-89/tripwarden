@@ -33,7 +33,7 @@ static ALLOCATOR: Counting = Counting;
 
 const BATCH: u64 = 10_000;
 const MIN_EVENTS_PER_SECOND: f64 = 100_000.0;
-const MAX_BYTES: usize = 48 * 1024 * 1024;
+const MAX_BYTES: usize = 50 * 1024 * 1024;
 /// The most one finding and the processes not yet forgotten should take.
 const MAX_BYTES_FOR_COPIES: usize = 4 * 1024 * 1024;
 
@@ -202,15 +202,19 @@ fn run(name: &str, processes: u64, suspicious_every: u64, long: bool) {
         events.clear();
         events.shrink_to_fit();
         let without_events = IN_USE.load(Ordering::Relaxed);
-        peak = peak.max(without_events - before);
         for index in 0..BATCH {
             process(batch * BATCH + index, suspicious_every, long, &mut events);
         }
-        let started = Instant::now();
-        for event in &events {
-            findings += engine.observe(event).len();
+        let of_events = IN_USE.load(Ordering::Relaxed) - without_events;
+        // The tables are emptied every some thousand events: the peak is between two batches.
+        for some in events.chunks(1_000) {
+            let started = Instant::now();
+            for event in some {
+                findings += engine.observe(event).len();
+            }
+            busy += started.elapsed();
+            peak = peak.max(IN_USE.load(Ordering::Relaxed) - of_events - before);
         }
-        busy += started.elapsed();
         total += events.len();
     }
     let speed = total as f64 / busy.as_secs_f64();

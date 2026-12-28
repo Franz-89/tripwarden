@@ -246,7 +246,8 @@ fn many_suspected_leave_room_to_follow_the_others() {
     for batch in 1..100 {
         flood(&mut bench, 10_000 + batch * 100, 100, false);
         let kept = kept(&bench);
-        assert!(kept >= MIN_LOOSE_PROCESS_BYTES - 100_000, "{kept}");
+        let least = Limits::default().processes.bytes * 7 / 32;
+        assert!(kept >= least - 100_000, "{kept}");
     }
 }
 

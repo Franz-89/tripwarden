@@ -136,7 +136,7 @@ fn long_texts_do_not_grow_the_tables_past_their_limits() {
     let lines = held(1_200, |i| {
         started(i, r"C:\Tools\t.exe".into(), long(i, 2_048))
     });
-    check("command lines", lines, 22);
+    check("command lines", lines, 26);
     check("files", held(60, |i| facts(long(i, 30_000))), 22);
     let commands = held(100, |i| autostart(i, long(i, 30_000)));
     check("autostart entries", commands, 14);

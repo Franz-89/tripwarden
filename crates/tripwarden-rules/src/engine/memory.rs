@@ -3,7 +3,7 @@
 //! event would cost more than the events.
 
 use std::cmp::Reverse;
-use std::collections::HashSet;
+use std::collections::{BinaryHeap, HashSet};
 
 use tripwarden_core::{
     AnalysisOutcome, Change, FileAnalysis, FileFacts, ProcessKey, Signature, Subject, UserScope,
@@ -17,17 +17,11 @@ use super::{
 use crate::size;
 
 const MB: usize = 1 << 20;
-/// What the processes no finding names keep, however much the others take: without it, many
-/// suspected processes would leave no room to follow anything new.
-const MIN_LOOSE_PROCESS_BYTES: usize = 4 * MB;
 /// Texts longer than this in a record of a file or of an autostart entry are not ordinary.
 /// Windows documents 260 characters for a command of a `Run` key, 262 for one given to `schtasks`
 /// and 260 for a path without the long form; with names of 255 at most, an entry stays under
 /// 1,100.
 const LONG_TEXT: usize = 4_096;
-/// A record longer than this leaves before the shorter ones, so that a flood of long texts
-/// pushes out itself and not what is ordinary.
-const LONG_RECORD: usize = 1_024;
 /// What the command line of a process is cut to when memory is short.
 const SHORT_COMMAND_CHARS: usize = 256;
 /// What a record takes beside itself and its texts: the slots of the tables that lead to it.
@@ -84,13 +78,6 @@ impl Held {
 
     fn is_over(&self, limit: usize) -> bool {
         self.bytes > limit.max(self.check_at)
-    }
-
-    /// How much to remove so that a quarter of the limit is free, when the table is over it: the
-    /// more is freed, the more rarely the table is gone through.
-    fn excess(&self, limit: usize) -> Option<usize> {
-        self.is_over(limit)
-            .then(|| self.bytes - (limit - limit / 4))
     }
 
     fn looked(&mut self, limit: usize) {
@@ -153,6 +140,11 @@ fn analysis_bytes(analysis: &FileAnalysis) -> usize {
 }
 
 impl Process {
+    /// When it started, or ended if it did.
+    fn last_seen(&self) -> i64 {
+        if self.alive { self.at } else { self.ended }
+    }
+
     pub(super) fn size(&self) -> usize {
         // The path is also the key of the processes that run it.
         let image = self.image.as_ref().map_or(0, |path| 2 * path.text.len());
@@ -222,27 +214,6 @@ fn setting_bytes(setting: &Setting) -> usize {
     size_of::<(Setting, Slot)>() + AROUND + texts
 }
 
-/// The records to remove to free this much: the lowest class first, in each the long ones, and
-/// of those the oldest.
-fn to_free<K>(
-    records: impl Iterator<Item = (u8, usize, i64, K)>,
-    long: usize,
-    excess: usize,
-) -> Vec<K> {
-    let mut records: Vec<_> = records.collect();
-    records.sort_unstable_by_key(|&(class, bytes, age, _)| (class, bytes <= long, age));
-    let mut freed = 0;
-    records
-        .into_iter()
-        .take_while(|(_, bytes, ..)| {
-            let more = freed < excess;
-            freed += bytes;
-            more
-        })
-        .map(|(.., key)| key)
-        .collect()
-}
-
 /// A record that may leave its table.
 struct Loose<K> {
     key: K,
@@ -259,26 +230,38 @@ const GONE: u8 = 0;
 /// Of one that takes much more than the ordinary ones, or came with too many like it.
 const CROWDING: u8 = 1;
 const ORDINARY: u8 = 2;
-/// Of one that something bad is known about.
-const SUSPECT: u8 = 3;
+/// Of one that something bad is known about, or that a running program descends from.
+const NEEDED: u8 = 3;
+/// Of a running program, unless it is the kind that crowds the table.
+const RUNNING: u8 = 5;
 
-impl<K> Loose<K> {
-    /// The records in the order they leave. Whoever fills a table chooses how many records come,
-    /// when and how long: none of these comes before what a record is still needed for.
-    fn sort(records: &mut [Self]) {
-        records.sort_unstable_by_key(|record| {
-            let Self { awaited, worth, .. } = *record;
-            (awaited, worth, record.seen, Reverse(record.bytes))
-        });
-    }
+/// The records in the order they leave. Whoever fills a table chooses how many records come,
+/// when and how long: none of these comes before what a record is still needed for. Few of them
+/// are taken, so they are not all put in order.
+fn in_order<K>(records: Vec<Loose<K>>) -> impl Iterator<Item = Loose<K>> {
+    let mut order: BinaryHeap<_> = records
+        .iter()
+        .enumerate()
+        .map(|(index, record)| {
+            let Loose { awaited, worth, .. } = *record;
+            Reverse((awaited, worth, record.seen, Reverse(record.bytes), index))
+        })
+        .collect();
+    let mut records: Vec<Option<Loose<K>>> = records.into_iter().map(Some).collect();
+    std::iter::from_fn(move || {
+        let Reverse((.., index)) = order.pop()?;
+        records.get_mut(index)?.take()
+    })
 }
 
 /// Lets the records just come, of which more is awaited, keep only half of a table, the newest:
 /// a flood of them would otherwise push out all that was there before.
 fn crowd<K>(records: &mut [Loose<K>], limit: Limit) {
-    records.sort_unstable_by_key(|record| Reverse(record.seen));
+    let mut awaited: Vec<&mut Loose<K>> =
+        records.iter_mut().filter(|record| record.awaited).collect();
+    awaited.sort_unstable_by_key(|record| Reverse(record.seen));
     let (mut number, mut bytes) = (0, 0);
-    for record in records.iter_mut().filter(|record| record.awaited) {
+    for record in awaited {
         number += 1;
         bytes += record.bytes;
         if number > limit.records / 2 || bytes > limit.bytes / 2 {
@@ -293,7 +276,7 @@ fn crowd<K>(records: &mut [Loose<K>], limit: Limit) {
 /// The records that leave a table that holds this much in all, if it is over its limit. Those
 /// that cannot leave take room from the others, which always keep a quarter of the limit:
 /// otherwise nothing new could be followed.
-fn leaving<K>(mut loose: Vec<Loose<K>>, holds: Limit, limit: Limit) -> Vec<K> {
+fn leaving<K>(loose: Vec<Loose<K>>, holds: Limit, limit: Limit) -> Vec<K> {
     let mut records = loose.len();
     let mut bytes: usize = loose.iter().map(|record| record.bytes).sum();
     let room = |limit: usize, all: usize, loose: usize| {
@@ -309,10 +292,9 @@ fn leaving<K>(mut loose: Vec<Loose<K>>, holds: Limit, limit: Limit) -> Vec<K> {
     if records <= most_records && bytes <= most_bytes {
         return Vec::new();
     }
-    Loose::sort(&mut loose);
     let mut gone = Vec::new();
     let mut only_awaited = false;
-    for record in loose {
+    for record in in_order(loose) {
         if record.awaited && !only_awaited {
             only_awaited = true;
             if records <= most_records && bytes <= most_bytes {
@@ -385,9 +367,8 @@ impl RulesEngine {
         if self.memory.files.is_over(self.limits.files.bytes) {
             self.shed_files();
         }
-        if let Some(excess) = self.memory.processes.excess(self.limits.processes.bytes) {
-            self.shed_processes(excess);
-            self.memory.processes.looked(self.limits.processes.bytes);
+        if self.memory.processes.is_over(self.limits.processes.bytes) {
+            self.shed_processes();
         }
     }
 
@@ -420,13 +401,16 @@ impl RulesEngine {
                 let waits = group.entries.iter().all(|entry| {
                     matches!(entry.clue.subject, Subject::Autostart(_)) && entry.chain.is_empty()
                 });
+                let recent = self.now.saturating_sub(group.touched) <= CLUE_WINDOW;
                 Loose {
                     key: id,
                     bytes: group.bytes,
-                    awaited: self.now.saturating_sub(group.touched) <= CLUE_WINDOW,
+                    awaited: recent,
                     worth: match group.graded {
-                        Some(level) if !waits => 1 + level as u8,
-                        _ => 0,
+                        _ if waits => 0,
+                        // One just opened has a low level, and may be the start of the worst.
+                        Some(level) if !recent => 1 + level as u8,
+                        _ => 1,
                     },
                     seen: group.touched,
                 }
@@ -438,9 +422,7 @@ impl RulesEngine {
     /// no more than this. The rules judged the whole lines; the values that an action undoes are
     /// left alone, because it compares them.
     fn shorten_findings(&mut self, most: usize) {
-        let mut findings = self.loose_findings();
-        Loose::sort(&mut findings);
-        for Loose { key: id, .. } in findings {
+        for Loose { key: id, .. } in in_order(self.loose_findings()) {
             if self.memory.findings.bytes <= most {
                 return;
             }
@@ -459,14 +441,15 @@ impl RulesEngine {
         }
     }
 
-    /// Cuts the command line of a process, if it is long; returns whether it was.
+    /// Cuts the command line of a process, if it is long; returns whether it was. One already cut
+    /// ends with the sign of it, and is not long.
     fn shorten_line(&mut self, key: ProcessKey) -> bool {
         let before = self.process_bytes(key);
         let Some(command) = self
             .processes
             .get_mut(&key)
             .and_then(|process| process.command_line.as_mut())
-            .filter(|command| command.len() > SHORT_COMMAND_CHARS)
+            .filter(|command| is_long(command))
         else {
             return false;
         };
@@ -495,7 +478,7 @@ impl RulesEngine {
                     worth: if !there {
                         GONE
                     } else if !known.dormant.is_empty() {
-                        SUSPECT
+                        NEEDED
                     } else if known.texts() > LONG_TEXT {
                         CROWDING
                     } else {
@@ -562,7 +545,7 @@ impl RulesEngine {
                     bytes: record.counted(path),
                     awaited: self.is_recent(record.used),
                     worth: if analysis.is_some_and(|found| !analysis_clues(found).is_empty()) {
-                        SUSPECT
+                        NEEDED
                     } else if path.text.len() > LONG_TEXT {
                         CROWDING
                     } else {
@@ -595,44 +578,19 @@ impl RulesEngine {
         }
     }
 
-    /// Frees memory of the processes no finding names; those a finding names always stay, and
-    /// are bounded by the limit of the findings.
+    /// Forgets processes that no finding names; those a finding names always stay, and are
+    /// bounded by the limits of the findings.
     ///
     /// First the long command lines are cut, which only shortens what a finding would show of a
-    /// process that joins it later: the rules judged the whole line when it started. Then
-    /// processes are forgotten: the ended ones, then the ended ones a running process descends
-    /// from, and only then running ones, whose later events and children are no longer joined
-    /// to what they did.
-    fn shed_processes(&mut self, excess: usize) {
-        let target = self.memory.processes.bytes - excess;
-        let seen = |process: &Process| {
-            if process.alive {
-                process.at
-            } else {
-                process.ended
-            }
-        };
-        // Only those with a long line, which is often all it takes: far fewer to put in order.
-        let mut long: Vec<(i64, ProcessKey)> = self
-            .processes
-            .iter()
-            .filter(|(_, process)| {
-                process.groups.is_empty()
-                    && process
-                        .command_line
-                        .as_ref()
-                        .is_some_and(|command| command.len() > SHORT_COMMAND_CHARS)
-            })
-            .map(|(&key, process)| (seen(process), key))
-            .collect();
-        long.sort_unstable_by_key(|&(seen, _)| seen);
-        for (_, key) in long {
-            if self.memory.processes.bytes <= target {
-                return;
-            }
-            self.shorten_line(key);
+    /// process that joins it later: the rules judged the whole line when it started. Then the
+    /// ended ones go, except those that ended a moment ago and whose file is still to be read;
+    /// then those too, and only at last running ones, whose later events and children are no
+    /// longer joined to what they did.
+    pub(super) fn shed_processes(&mut self) {
+        let limit = self.limits.processes;
+        if self.memory.processes.bytes > limit.bytes {
+            self.shorten_lines(limit.bytes - limit.bytes / 8);
         }
-
         let mut above_running = HashSet::new();
         for process in self.processes.values().filter(|process| process.alive) {
             let mut parent = process.parent;
@@ -642,25 +600,62 @@ impl RulesEngine {
                 parent = self.parent_of(key);
             }
         }
-        let records: Vec<_> = self
+        let loose = self
             .processes
             .iter()
             .filter(|(_, process)| process.groups.is_empty())
             .map(|(&key, process)| {
-                let class = match (process.alive, above_running.contains(&key)) {
-                    (false, false) => 0,
-                    (false, true) => 1,
-                    (true, _) => 2,
-                };
-                (class, process.size(), seen(process), key)
-            })
-            .collect();
-        let held: usize = records.iter().map(|(_, bytes, ..)| bytes).sum();
-        let excess = (self.memory.processes.bytes.saturating_sub(target))
-            .min(held.saturating_sub(MIN_LOOSE_PROCESS_BYTES));
-        let gone = to_free(records.into_iter(), LONG_RECORD, excess);
+                let waits = process.facts.is_none() && self.is_recent(process.last_seen());
+                let image = process.image.as_ref();
+                let crowds = !waits && image.is_some_and(|path| path.text.len() > LONG_TEXT);
+                Loose {
+                    key,
+                    bytes: process.size(),
+                    awaited: process.alive || waits,
+                    worth: match (process.alive, crowds) {
+                        (true, false) => RUNNING,
+                        (true, true) => RUNNING - 1,
+                        _ if above_running.contains(&key) => NEEDED,
+                        (false, false) => ORDINARY,
+                        (false, true) => CROWDING,
+                    },
+                    seen: process.last_seen(),
+                }
+            });
+        let holds = Limit {
+            records: self.processes.len(),
+            bytes: self.memory.processes.bytes,
+        };
+        let gone = leaving(loose.collect(), holds, limit);
         self.forget_processes(&gone);
+        self.memory.processes.looked(limit.bytes);
     }
+
+    /// Cuts the long command lines of processes no finding names, the oldest first, until the
+    /// table takes no more than this.
+    fn shorten_lines(&mut self, most: usize) {
+        // Only those with a long line, which is often all it takes: far fewer to put in order.
+        let mut long: Vec<(i64, ProcessKey)> = self
+            .processes
+            .iter()
+            .filter(|(_, process)| {
+                process.groups.is_empty() && process.command_line.as_deref().is_some_and(is_long)
+            })
+            .map(|(&key, process)| (process.last_seen(), key))
+            .collect();
+        long.sort_unstable_by_key(|&(seen, _)| seen);
+        for (_, key) in long {
+            if self.memory.processes.bytes <= most {
+                return;
+            }
+            self.shorten_line(key);
+        }
+    }
+}
+
+/// Whether a command line is longer than one that was cut.
+fn is_long(command: &str) -> bool {
+    command.len() > SHORT_COMMAND_CHARS && command.chars().nth(SHORT_COMMAND_CHARS + 1).is_some()
 }
 
 #[cfg(test)]

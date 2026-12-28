@@ -568,7 +568,11 @@ impl RulesEngine {
         }
         self.memory.processes.change(before, after);
         if let Some(path) = image {
-            self.by_image.entry(path.clone()).or_default().push(key);
+            // Most files are run by one process at a time.
+            self.by_image
+                .entry(path.clone())
+                .or_insert_with(|| Vec::with_capacity(1))
+                .push(key);
             for id in joined {
                 self.index_member(path, id);
             }
@@ -715,7 +719,7 @@ impl RulesEngine {
             if let Some(known) = self.autostarts.get_mut(&key) {
                 known.slot.change = Some(change);
                 known.slot.seen = now;
-                known.dormant.clear();
+                known.dormant = Vec::new();
                 self.dirty.extend(known.slot.group);
                 self.count_autostart(&key, before);
             }
@@ -2249,7 +2253,7 @@ impl RulesEngine {
             self.shed_findings();
         }
 
-        let mut ended: Vec<ProcessKey> = self
+        let ended: Vec<ProcessKey> = self
             .processes
             .iter()
             .filter(|(_, process)| {
@@ -2260,26 +2264,9 @@ impl RulesEngine {
             .map(|(key, _)| *key)
             .collect();
         self.forget_processes(&ended);
-        ended.clear();
-        // Processes whose end was lost go last.
-        let removable = self
-            .processes
-            .iter()
-            .filter(|(_, process)| process.groups.is_empty())
-            .map(|(key, process)| {
-                let last_seen = if process.alive {
-                    process.at
-                } else {
-                    process.ended
-                };
-                (*key, (process.alive, last_seen))
-            });
-        ended.extend(oldest(
-            removable,
-            self.processes.len(),
-            self.limits.processes.records,
-        ));
-        self.forget_processes(&ended);
+        if self.processes.len() > self.limits.processes.records {
+            self.shed_processes();
+        }
 
         if self.files.len() > self.limits.files.records {
             self.shed_files();
@@ -2380,10 +2367,11 @@ impl RulesEngine {
                     known.slot.group = None;
                     known.slot.expired = Some(id);
                     if known.entry == *target && known.slot.change != Some(Change::Removed) {
-                        // Its processes may be forgotten by the time it is used again.
-                        entry.chain.clear();
-                        entry.members.clear();
-                        entry.suspects.clear();
+                        // Its processes may be forgotten by the time it is used again. The
+                        // lists give back their room: it may wait for months.
+                        entry.chain = Vec::new();
+                        entry.members = Vec::new();
+                        entry.suspects = Vec::new();
                         let key = AutostartKey::new(&known.entry);
                         let before = self.autostart_bytes(&key);
                         if let Some(known) = self.autostarts.get_mut(&key) {

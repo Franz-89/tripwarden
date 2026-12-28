@@ -142,6 +142,21 @@ fn an_older_finding_closes_before_a_recent_one_of_a_lower_level() {
 }
 
 #[test]
+fn a_finding_just_opened_stays_among_recent_ones_of_a_higher_level() {
+    let mut bench = Bench::with(limits());
+    for index in 0..100 {
+        decoy_program(&mut bench, index, "");
+    }
+    let found = first_stage(&mut bench);
+    bench.at += MINUTE;
+    for index in 100..110 {
+        decoy_program(&mut bench, index, "");
+    }
+    let finding = second_stage(&mut bench);
+    assert_eq!((finding.id, finding.level), (found, Level::High));
+}
+
+#[test]
 fn among_old_findings_the_lowest_level_closes_first() {
     let mut bench = Bench::with(limits());
     decoy_program(&mut bench, 0, "");
@@ -622,4 +637,122 @@ fn settings_have_a_limit_of_number_and_the_removed_leave_first() {
     assert!(known(&bench, 5));
     assert!(!known(&bench, 129));
     assert_eq!(bench.engine.settings.len(), 175);
+}
+
+/// Programs that ended, of a file that is known and signed, with a path this long.
+fn ended_programs(bench: &mut Bench, from: u32, count: u32, chars: usize) {
+    let image = format!(r"C:\Program Files\{}\p.exe", "p".repeat(chars));
+    let mut signed = facts(&image);
+    if let EventKind::FileFacts { facts } = &mut signed {
+        facts.signature = Some(Signature::Microsoft);
+    }
+    bench.send(signed);
+    for pid in from..from + count {
+        bench.start(pid, None, &image, "");
+        bench.end(pid);
+    }
+}
+
+#[test]
+fn a_program_that_just_ended_waits_for_its_file() {
+    let long = format!(r"C:\Users\u\AppData\Local\Temp\{}\s.exe", "s".repeat(3_000));
+    for image in [SUSPECT, &long] {
+        for (before, after) in [(1_500, 0), (0, 1_500), (1_500, 1_500)] {
+            let mut bench = Bench::with(limits());
+            ended_programs(&mut bench, 1_000, before, 3_000);
+            bench.start(1, None, image, "");
+            bench.end(1);
+            ended_programs(&mut bench, 10_000, after, 3_000);
+            ended_programs(&mut bench, 20_000, after, 10);
+            let found = bench.send(facts(image));
+            assert_eq!(found.len(), 1, "{before} {after}");
+            assert!(bench.engine.memory.processes.bytes <= 400 * KB);
+            bench.counted_right();
+        }
+    }
+}
+
+#[test]
+fn a_program_that_ended_does_not_wait_for_ever() {
+    let mut bench = Bench::with(limits());
+    bench.start(1, None, SUSPECT, "");
+    bench.end(1);
+    bench.at += 3 * MINUTE;
+    ended_programs(&mut bench, 1_000, 150, 3_000);
+    assert_eq!(bench.command(1), None);
+}
+
+#[test]
+fn programs_that_wait_leave_before_the_running_ones() {
+    let mut bench = Bench::with(limits());
+    // One of them with a long path, of which nothing more is awaited.
+    let long = format!(r"C:\Program Files\{}\l.exe", "l".repeat(5_000));
+    bench.send(facts(&long));
+    bench.start(1, None, &long, "");
+    bench.start(2, None, TOOL, "");
+    for pid in 10..1_500 {
+        let image = format!(r"C:\{pid}\{}.exe", "x".repeat(3_000));
+        bench.start(pid, None, &image, "");
+        bench.end(pid);
+    }
+    assert!(bench.command(1).is_some());
+    assert!(bench.command(2).is_some());
+    // Now running ones that never end.
+    for pid in 2_000..3_000 {
+        let image = format!(r"C:\{pid}\{}.exe", "x".repeat(5_000));
+        bench.send(facts(&image));
+        bench.start(pid, None, &image, "");
+    }
+    assert_eq!(bench.command(1), None, "the oldest of the long ones");
+    assert!(bench.command(2).is_some(), "older, but short");
+    assert!(bench.command(2_999).is_some());
+    bench.counted_right();
+}
+
+#[test]
+fn a_line_is_cut_once() {
+    let mut bench = Bench::with(limits());
+    bench.start(1, None, TOOL, &"x".repeat(2_000));
+    bench.start(2, None, TOOL, &"è".repeat(200));
+    bench.start(3, None, TOOL, &"è".repeat(2_000));
+    let mut cut = |pid| bench.engine.shorten_line(super::tests::key(pid));
+    assert!(cut(1) && cut(3));
+    assert!(!cut(1) && !cut(2) && !cut(3));
+}
+
+#[test]
+fn a_clue_that_waits_keeps_no_room_for_what_it_lost() {
+    let mut bench = Bench::with(limits());
+    let mut hidden = hidden_value(0, 10);
+    if let EventKind::Autostart { suspects, .. } = &mut hidden {
+        suspects.extend((1..50).map(super::tests::key));
+    }
+    bench.send(hidden);
+    bench.at += 25 * 60 * MINUTE;
+    bench.start(100, None, TOOL, "");
+    bench.start(101, None, TOOL, "");
+    let entry = bench.engine.autostarts.values().next().expect("the entry");
+    let [waiting] = entry.dormant.as_slice() else {
+        panic!("one clue waits");
+    };
+    let room = [
+        waiting.suspects.capacity(),
+        waiting.members.capacity(),
+        waiting.chain.capacity(),
+    ];
+    assert_eq!(room, [0, 0, 0]);
+}
+
+#[test]
+fn programs_that_ended_leave_the_long_ones_first_and_have_a_limit_of_number() {
+    let mut bench = Bench::with(limits());
+    ended_programs(&mut bench, 1, 1, 10);
+    ended_programs(&mut bench, 1_000, 200, 5_000);
+    assert!(bench.command(1).is_some(), "the oldest, but short");
+    assert_eq!(bench.command(1_000), None);
+    bench.engine.limits.processes.bytes = 10 * MB;
+    ended_programs(&mut bench, 2_000, 2_000, 10);
+    // Two events each, and the number is looked at every thousand.
+    assert!(bench.engine.processes.len() <= 400 + 500);
+    bench.counted_right();
 }
