@@ -15,7 +15,7 @@ use tripwarden_protocol::{
 use tripwarden_service::{CheckProgress, Core, CoreConfig, Output, Reply};
 use tripwarden_win::{Baseline, CheckEnd, CheckReport};
 
-use super::actions::{Actor, Proxy};
+use super::actions::{Actions, Actor};
 use super::analysis::{Tools, Worker};
 use super::log::{Log, now};
 use super::queue::{Asked, FromSource, Message, Queue, Subscriber};
@@ -26,14 +26,14 @@ use super::updates::{Sources, Updates};
 const SUBSCRIBERS: usize = 16;
 /// How often lost events are written in the log at most.
 const LOSSES_EVERY: Duration = Duration::from_secs(10);
-/// Time given to the last news to leave.
+/// Time given to the last news and answers to leave.
 const PARTING: Duration = Duration::from_millis(100);
 
 /// The waits of the service; tests shorten them.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Limits {
     pub tick: Duration,
-    /// For one action.
+    /// For one job on the PC, before what a large file adds.
     pub action: Duration,
     /// For the whole stop.
     pub stop: Duration,
@@ -56,7 +56,7 @@ impl Default for Limits {
 }
 
 impl Limits {
-    /// An action still running this long after the stop is no longer waited for.
+    /// A job still running this long after the stop is no longer waited for.
     fn last_action(self) -> Duration {
         self.stop * 2 / 5
     }
@@ -152,15 +152,13 @@ where
     M: FnMut() -> T + Send + 'static,
     A: Actor,
 {
-    let mut system = Proxy::start(
+    let actions = Actions::start(
         parts.actor,
         limits.action,
-        limits.last_action(),
         Arc::clone(queue),
+        Arc::clone(log),
     )
     .map_err(|error| format!("the actions thread cannot start: {error}"))?;
-    let late = Arc::clone(log);
-    system.on_late(move |text| late.line(&text));
     let worker = Worker::start(
         parts.tools,
         limits.retry,
@@ -183,7 +181,7 @@ where
     });
     let mut engine = Engine {
         core,
-        system,
+        actions,
         worker,
         rules_expected: updates.is_some(),
         updates,
@@ -202,7 +200,7 @@ where
         check_number: 0,
         rules_missing: false,
         program_broken: false,
-        actions_stuck: false,
+        answered_stopping: false,
     };
     engine.act(outputs);
     // Nothing is watched until the collector says so.
@@ -231,42 +229,39 @@ where
             losses = Instant::now() + LOSSES_EVERY;
             engine.tell_losses();
         }
-        let stopped = queue.stopping_since().map(|at| at.elapsed());
-        if stopped.is_some_and(|since| since >= limits.drain()) {
+        let stopped = queue.stopping_since();
+        let last_action = stopped.map(|at| at + limits.last_action());
+        engine.expire(last_action);
+        if stopped.is_some_and(|at| at.elapsed() >= limits.drain()) {
             break;
         }
-        match queue.pop(tick) {
+        // Once the collector has said its last word, only what is already there is taken, and
+        // the job under way is waited for.
+        let last = stopped.is_some() && engine.collected;
+        let job_ends = engine.actions.deadline(last_action);
+        let until = match job_ends {
+            Some(at) => tick.min(at),
+            None if last => Instant::now(),
+            None => tick,
+        };
+        match queue.pop(until) {
             Some(message) => engine.take(message),
-            // Nothing left after the collector's last word.
-            None if stopped.is_some() && engine.collected => break,
-            None => continue,
-        }
-        if stopped.is_some() && engine.collected {
-            // Only what is already there.
-            while let Some(message) = queue.pop(Instant::now()) {
-                engine.take(message);
-                if queue
-                    .stopping_since()
-                    .is_some_and(|at| at.elapsed() >= limits.drain())
-                {
-                    break;
-                }
-            }
-            break;
+            None if last && job_ends.is_none() => break,
+            None => {}
         }
     }
     engine.close();
     Ok(collector)
 }
 
-struct Engine<A> {
+struct Engine {
     core: Core,
-    system: Proxy<A>,
+    actions: Actions,
     worker: Worker,
     updates: Option<Updates>,
     /// An update is still to be tried: having no rules is not yet a failure.
     rules_expected: bool,
-    /// Who waits for the end of the action under way, with the number of the request.
+    /// Who waits for the end of the actions under way, with the number of the request.
     waiting: Option<(u64, SyncSender<Response>)>,
     /// The settings last applied.
     settings: Option<Settings>,
@@ -289,11 +284,11 @@ struct Engine<A> {
     /// The two reasons for which the YARA rules are a failed part.
     rules_missing: bool,
     program_broken: bool,
-    /// The protocol has no part for the actions: told in the log only.
-    actions_stuck: bool,
+    /// Someone was answered while stopping: the answer needs time to leave.
+    answered_stopping: bool,
 }
 
-impl<A: Actor> Engine<A> {
+impl Engine {
     fn stopping(&self) -> bool {
         self.queue.stopping_since().is_some()
     }
@@ -304,6 +299,13 @@ impl<A: Actor> Engine<A> {
             Message::Request(asked) => return self.answer(asked),
             Message::Subscribe(subscriber) => return self.subscribe(subscriber),
             Message::Analyzed(analysis) => self.core.analyzed(analysis, now()),
+            Message::Job { number, result } => {
+                self.actions.came_back(number);
+                match result {
+                    Some(result) => self.core.job_done(*result, now()),
+                    None => self.core.job_lost(number, now()),
+                }
+            }
             Message::AnalyzerProgram { broken } => {
                 self.log.line(if broken {
                     "the analyzer program cannot work"
@@ -331,9 +333,10 @@ impl<A: Actor> Engine<A> {
                 }
                 return;
             }
+            // No step is begun from here on, also when no user asked for the stop.
             Message::Stop => {
                 self.log.line("stopping");
-                return;
+                self.core.stop(now())
             }
         };
         self.act(outputs);
@@ -359,14 +362,13 @@ impl<A: Actor> Engine<A> {
             let outputs = self.core.part_failed(Part::Analyzer, stuck);
             self.act(outputs);
         }
-        let stuck = self.system.stuck();
-        if stuck != self.actions_stuck {
-            self.actions_stuck = stuck;
-            self.log.line(if stuck {
-                "an action does not end: no other is run until it does"
-            } else {
-                "the action came back"
-            });
+    }
+
+    /// Gives up on a job whose time is over.
+    fn expire(&mut self, stop: Option<Instant>) {
+        if let Some(number) = self.actions.expired(stop) {
+            let outputs = self.core.job_lost(number, now());
+            self.act(outputs);
         }
     }
 
@@ -531,14 +533,15 @@ impl<A: Actor> Engine<A> {
         while let Some(output) = outputs.pop_front() {
             match output {
                 Output::Job(job) => {
-                    self.system.set_finding(job.finding());
-                    let result = job.run(&mut self.system);
-                    outputs.extend(self.core.job_done(result, now()));
+                    if let Some(refused) = self.actions.run(job) {
+                        outputs.extend(self.core.job_done(refused, now()));
+                    }
                 }
                 Output::Answer { request, response } => {
                     if let Some((_, reply)) = self.waiting.take_if(|(number, _)| *number == request)
                     {
                         let _ = reply.send(response);
+                        self.answered_stopping |= self.stopping();
                     }
                 }
                 Output::News(news) => self.tell(&news),
@@ -595,6 +598,13 @@ impl<A: Actor> Engine<A> {
     }
 
     fn close(mut self) {
+        // Whoever still waits for an action is answered before the pipe closes.
+        let outputs = self.core.stop(now());
+        self.act(outputs);
+        if let Some(number) = self.actions.give_up() {
+            let outputs = self.core.job_lost(number, now());
+            self.act(outputs);
+        }
         // The collector never said how the check ended.
         if std::mem::take(&mut self.checking) {
             let outputs = self.core.check(CheckProgress::ServiceStopping);
@@ -613,6 +623,8 @@ impl<A: Actor> Engine<A> {
         }
         if !self.subscribers.is_empty() {
             self.tell(&News::Closing(ClosingReason::ServiceStopping));
+        }
+        if !self.subscribers.is_empty() || self.answered_stopping {
             thread::sleep(PARTING);
         }
         if !self.core.close(now()) {

@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+mod actions;
 mod checks;
 mod commands;
 mod rules;
@@ -25,9 +26,9 @@ use tripwarden_service::CoreConfig;
 use tripwarden_win::defender_scan::DefenderScan;
 use tripwarden_win::pipe::{Handler, Limits as PipeLimits, Server};
 use tripwarden_win::{Baseline, CheckEnd, CheckReport, FactsCounts};
-use windows_sys::Win32::Foundation::{ERROR_INTERNAL_ERROR, WAIT_TIMEOUT};
+use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
 
-use super::actions::{Actor, Proxy};
+use super::actions::Actor;
 use super::analysis::{Tools, Worker, inspect};
 use super::engine::{Limits, Parts, serve};
 use super::log::{Log, date, now};
@@ -145,6 +146,13 @@ struct Analysis {
 
 struct FakeTools(Arc<Analysis>);
 
+/// The digest of a file made by [`suspect`], as its name tells it.
+fn digest_of(path: &WinPath) -> Option<Sha256> {
+    let (_, name) = path.text.rsplit_once(r"\demo")?;
+    let number = name.strip_suffix(".exe")?.parse().ok()?;
+    Some(Sha256([number; 32]))
+}
+
 impl Tools for FakeTools {
     fn apply(&mut self, settings: Settings, expected: bool) -> Vec<(Part, bool)> {
         self.0.applied.fetch_add(1, Ordering::SeqCst);
@@ -152,9 +160,8 @@ impl Tools for FakeTools {
         vec![(Part::YaraRules, settings.yara_rules && !there && !expected)]
     }
 
-    fn hash(&mut self, _: &WinPath) -> Option<Sha256> {
-        // Of the file asked for, not of one that appears while this one is being read.
-        let read = *self.0.read.lock().unwrap();
+    fn hash(&mut self, path: &WinPath) -> Option<Sha256> {
+        let read = digest_of(path).or(*self.0.read.lock().unwrap());
         self.0.started.fetch_add(1, Ordering::SeqCst);
         let next = std::mem::take(&mut *self.0.next.lock().unwrap());
         match next {
@@ -223,13 +230,17 @@ impl Tools for FakeTools {
 struct FakeSystem {
     calls: Arc<Mutex<Vec<(u64, &'static str)>>>,
     finding: u64,
-    hang: Option<Receiver<()>>,
+    /// The first call of this name waits for this.
+    hang: Option<(&'static str, Receiver<()>)>,
+    /// The first call panics.
+    panic: bool,
 }
 
 impl FakeSystem {
     fn called(&mut self, what: &'static str) -> Result<(), Failure> {
         self.calls.lock().unwrap().push((self.finding, what));
-        if let Some(release) = self.hang.take() {
+        assert!(!std::mem::take(&mut self.panic), "a test panic");
+        if let Some((_, release)) = self.hang.take_if(|(at, _)| *at == what) {
             let _ = release.recv();
         }
         Ok(())
@@ -237,8 +248,9 @@ impl FakeSystem {
 }
 
 impl System for FakeSystem {
-    fn prepare(&mut self, _: &Action) -> Result<Option<Vec<u8>>, Failure> {
-        self.called("prepare").map(|()| None)
+    fn prepare(&mut self, action: &Action) -> Result<Option<Vec<u8>>, Failure> {
+        let kept = matches!(action, Action::Quarantine { .. }).then(|| b"kept".to_vec());
+        self.called("prepare").map(|()| kept)
     }
 
     fn terminate(&mut self, _: &ProcessKey) -> Result<(), Failure> {
@@ -263,6 +275,10 @@ impl System for FakeSystem {
 
     fn undo(&mut self, _: &[u8]) -> Result<(), Failure> {
         self.called("undo")
+    }
+
+    fn held_size(&mut self, _: &[u8]) -> Result<u64, Failure> {
+        self.called("held_size").map(|()| 1)
     }
 }
 
@@ -296,6 +312,16 @@ fn start_after(
     go: Option<Receiver<()>>,
     updates: Option<Sources>,
 ) -> Running {
+    start_limited(dir, system, go, updates, LIMITS)
+}
+
+fn start_limited(
+    dir: &Path,
+    system: FakeSystem,
+    go: Option<Receiver<()>>,
+    updates: Option<Sources>,
+    limits: Limits,
+) -> Running {
     let queue = Arc::new(Queue::default());
     let collected = Arc::new(Collected::default());
     let analysis = Arc::new(Analysis::default());
@@ -322,7 +348,7 @@ fn start_after(
     };
     let log = Arc::new(Log::open(dir).unwrap());
     let served = Arc::clone(&queue);
-    let service = thread::spawn(move || serve(config, parts, served, log, LIMITS));
+    let service = thread::spawn(move || serve(config, parts, served, log, limits));
     Running {
         queue,
         collected,
@@ -425,7 +451,6 @@ fn suspect(running: &Running, number: u8) {
         },
         suspects: Vec::new(),
     });
-    *running.analysis.read.lock().unwrap() = Some(Sha256([number; 32]));
 }
 
 fn log_of(dir: &Path) -> String {
@@ -470,49 +495,6 @@ fn a_full_queue_makes_the_source_wait_and_lets_requests_through() {
 }
 
 #[test]
-fn a_hanging_action_fails_and_refuses_the_others_until_it_ends() {
-    let (release, hang) = mpsc::channel();
-    let system = FakeSystem {
-        hang: Some(hang),
-        ..FakeSystem::default()
-    };
-    let queue = Arc::new(Queue::default());
-    let mut proxy = Proxy::start(system, LIMITS.action, Duration::from_secs(1), queue).unwrap();
-    let timeout = Failure::Other(WAIT_TIMEOUT as i32);
-    assert_eq!(proxy.enable_defender(), Err(timeout));
-    let start = Instant::now();
-    assert_eq!(proxy.enable_defender(), Err(Failure::Refused));
-    assert_eq!(proxy.held_size(&[]), Err(Failure::Refused));
-    assert!(start.elapsed() < Duration::from_millis(100));
-    release.send(()).unwrap();
-    wait_for("the end of the call", || proxy.enable_defender().is_ok());
-}
-
-#[test]
-fn an_action_that_ends_after_its_limit_is_reported_with_its_item() {
-    let (release, hang) = mpsc::channel();
-    let system = FakeSystem {
-        hang: Some(hang),
-        ..FakeSystem::default()
-    };
-    let limit = Duration::from_millis(100);
-    let queue = Arc::new(Queue::default());
-    let mut proxy = Proxy::start(system, limit, limit, queue).unwrap();
-    let (late, reported) = mpsc::channel();
-    proxy.on_late(move |text| late.send(text).unwrap());
-    let path = WinPath::new(r"C:\Users\user\held.exe");
-    let timeout = Failure::Other(WAIT_TIMEOUT as i32);
-    assert_eq!(proxy.quarantine(&path, &Sha256([0; 32])), Err(timeout));
-    assert!(reported.try_recv().is_err());
-    release.send(()).unwrap();
-    let text = reported.recv_timeout(SOON).unwrap();
-    assert!(
-        text.contains("held.exe") && text.contains("succeeded"),
-        "{text}"
-    );
-}
-
-#[test]
 fn a_large_file_is_given_longer() {
     let mib = 1 << 20;
     assert_eq!(super::actions::extra_time(0), Duration::ZERO);
@@ -524,56 +506,6 @@ fn a_large_file_is_given_longer() {
         super::actions::extra_time(u64::MAX),
         Duration::from_secs(600)
     );
-}
-
-#[test]
-fn a_stop_ends_the_wait_for_an_action_and_a_panic_is_not_a_success() {
-    let (_release, hang) = mpsc::channel::<()>();
-    let system = FakeSystem {
-        hang: Some(hang),
-        ..FakeSystem::default()
-    };
-    let queue = Arc::new(Queue::default());
-    queue.stop();
-    let long = Duration::from_secs(60);
-    let last = Duration::from_millis(200);
-    let mut proxy = Proxy::start(system, long, last, Arc::clone(&queue)).unwrap();
-    let start = Instant::now();
-    let timeout = Failure::Other(WAIT_TIMEOUT as i32);
-    assert_eq!(proxy.enable_defender(), Err(timeout));
-    assert!(start.elapsed() < SOON);
-
-    struct Panics;
-    impl System for Panics {
-        fn prepare(&mut self, _: &Action) -> Result<Option<Vec<u8>>, Failure> {
-            panic!("a test panic")
-        }
-        fn terminate(&mut self, _: &ProcessKey) -> Result<(), Failure> {
-            Ok(())
-        }
-        fn quarantine(&mut self, _: &WinPath, _: &Sha256) -> Result<(), Failure> {
-            Ok(())
-        }
-        fn remove_autostart(&mut self, _: &AutostartEntry) -> Result<(), Failure> {
-            Ok(())
-        }
-        fn remove_exclusion(&mut self, _: ExclusionKind, _: &str) -> Result<(), Failure> {
-            Ok(())
-        }
-        fn enable_defender(&mut self) -> Result<(), Failure> {
-            Ok(())
-        }
-        fn undo(&mut self, _: &[u8]) -> Result<(), Failure> {
-            Ok(())
-        }
-    }
-    impl Actor for Panics {
-        fn set_finding(&mut self, _: u64) {}
-    }
-    let mut proxy = Proxy::start(Panics, long, long, Arc::new(Queue::default())).unwrap();
-    let unknown = Failure::Other(ERROR_INTERNAL_ERROR as i32);
-    assert_eq!(proxy.prepare(&Action::EnableDefender), Err(unknown));
-    assert_eq!(proxy.enable_defender(), Ok(()));
 }
 
 #[test]
@@ -589,49 +521,6 @@ fn requests_are_answered_during_a_flood_and_a_stop_ends_it() {
     }
     assert!(service.stop() < LIMITS.stop);
     flood.join().unwrap();
-}
-
-#[test]
-fn a_hanging_action_and_then_a_stop() {
-    let dir = tempfile::tempdir().unwrap();
-    let (_release, hang) = mpsc::channel::<()>();
-    let system = FakeSystem {
-        hang: Some(hang),
-        ..FakeSystem::default()
-    };
-    let mut service = start_with(dir.path(), system);
-    service.send(exclusion(Change::Added));
-    wait_for("finding", || open_findings(&service.status()) == 1);
-    let Response::Findings(page) = service.ask(Request::Findings {
-        cursor: None,
-        limit: tripwarden_protocol::PageLimit::new(10).unwrap(),
-    }) else {
-        panic!("no findings");
-    };
-    let found = &page.items[0];
-    let run = Request::RunActions {
-        finding: found.id,
-        revision: found.revision,
-        actions: vec![0],
-    };
-    // Observe only: nothing reaches the system.
-    assert_eq!(
-        service.ask(run.clone()),
-        Response::Error(ErrorCode::ObserveOnly)
-    );
-    assert!(service.calls.lock().unwrap().is_empty());
-    let off = Request::ChangeSetting(Setting::ObserveOnly(false));
-    assert_eq!(service.ask(off), Response::Done);
-
-    let Response::Ran(ran) = service.ask(run) else {
-        panic!("not run");
-    };
-    let timeout = tripwarden_protocol::Failure::Other(WAIT_TIMEOUT as i32);
-    let failed = tripwarden_protocol::Outcome::Failed(timeout);
-    assert_eq!(ran.steps[0].outcome, Some(failed));
-    assert_eq!(*service.calls.lock().unwrap(), [(found.id, "prepare")]);
-    assert_eq!(open_findings(&service.status()), 1, "never a success");
-    assert!(service.stop() < LIMITS.stop);
 }
 
 #[test]
@@ -903,18 +792,6 @@ fn the_folders_of_windows_are_not_an_ordinary_users_to_replace() {
     assert!(is(&std::env::var("USERPROFILE").unwrap(), false));
 }
 
-#[test]
-fn nothing_is_sent_to_the_actions_once_their_time_is_over() {
-    let system = FakeSystem::default();
-    let calls = Arc::clone(&system.calls);
-    let queue = Arc::new(Queue::default());
-    queue.stop();
-    let mut proxy = Proxy::start(system, LIMITS.action, Duration::ZERO, queue).unwrap();
-    assert_eq!(proxy.enable_defender(), Err(Failure::Refused));
-    thread::sleep(Duration::from_millis(100));
-    assert!(calls.lock().unwrap().is_empty());
-}
-
 fn asked(caller: Caller) -> Message {
     let (reply, _) = mpsc::sync_channel(1);
     Message::Request(Asked {
@@ -926,12 +803,14 @@ fn asked(caller: Caller) -> Message {
     })
 }
 
-/// Stands for the work of the core on one message.
-fn busy_for(time: Duration) {
+/// Stands for the work of the core on one message. Returns how long it took: a PC with other
+/// things to do may make it longer, and the queue counts that too.
+fn busy_for(time: Duration) -> Duration {
     let start = Instant::now();
     while start.elapsed() < time {
         std::hint::spin_loop();
     }
+    start.elapsed()
 }
 
 #[test]
@@ -942,24 +821,25 @@ fn events_have_the_larger_share_of_the_time_and_administrators_do_not_wait() {
     }
     let (mut events, mut users) = (Duration::ZERO, Duration::ZERO);
     let mut taken = 0;
+    let mut longest = Duration::ZERO;
     for _ in 0..300 {
         // A user who asks again as soon as there is room.
         while queue.push(asked(Caller::User), Duration::ZERO) {}
-        let cost = match queue.pop(Instant::now()).unwrap() {
+        match queue.pop(Instant::now()).unwrap() {
             Message::Source(_) => {
                 taken += 1;
-                Duration::from_micros(200)
+                events += busy_for(Duration::from_micros(200));
             }
-            _ => Duration::from_millis(2),
-        };
-        busy_for(cost);
-        match cost.as_micros() {
-            200 => events += cost,
-            _ => users += cost,
+            _ => {
+                let request = busy_for(Duration::from_millis(2));
+                longest = longest.max(request);
+                users += request;
+            }
         }
     }
+    // The longest request may be one of the last, and not made up for yet.
     assert!(
-        events >= users * 2,
+        events >= (users - longest) * 2,
         "{events:?} of events, {users:?} of users"
     );
     assert!(taken < 300, "users are answered too");

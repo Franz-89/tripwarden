@@ -440,6 +440,18 @@ impl Core {
         out
     }
 
+    /// The service is being stopped from outside, as [`Request::StopProtection`] does: no further
+    /// step is begun. The job under way can still be given its result, or be said to be lost.
+    ///
+    /// [`Request::StopProtection`]: tripwarden_protocol::Request::StopProtection
+    pub fn stop(&mut self, now: Timestamp) -> Vec<Output> {
+        let mut out = Vec::new();
+        self.stopping = true;
+        self.refuse_waiting(now, &mut out);
+        self.tell_status(&mut out);
+        out
+    }
+
     /// Events were lost before they could be observed.
     pub fn lost(&mut self, events: u64) -> Vec<Output> {
         self.lost = self.lost.saturating_add(events);

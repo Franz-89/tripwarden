@@ -181,6 +181,29 @@ impl Core {
         out
     }
 
+    /// Ends the work whose next job waits behind a measurement, when that job may not begin any
+    /// more: nothing is changed once stopping, and no action is run while only observing.
+    pub(crate) fn refuse_waiting(&mut self, now: Timestamp, out: &mut Vec<Output>) {
+        let refused = Err(Failure::Refused);
+        let answer = match &self.jobs.next {
+            Some(actions::Job::Prepare(_)) if self.stopping || self.settings.observe_only => {
+                Answer::Prepared(Err(Failure::Refused))
+            }
+            Some(actions::Job::Undo(_) | actions::Job::Discard(_)) if self.stopping => {
+                Answer::Ended(refused)
+            }
+            _ => return,
+        };
+        self.jobs.next = None;
+        if let Some(work) = self.jobs.work.take() {
+            let request = work.request;
+            if let Some(result) = self.go_on(work, Some(answer), false, now, out) {
+                let response = result.unwrap_or_else(Response::Error);
+                out.insert(0, Output::Answer { request, response });
+            }
+        }
+    }
+
     /// The next job of the work under way becomes the one to hand out.
     pub(crate) fn wait_for(&mut self, work: Work, job: actions::Job) {
         self.jobs.work = Some(work);
@@ -195,7 +218,7 @@ impl Core {
         }
         let (what, measures) = match self.jobs.next.take() {
             Some(job) => (job, None),
-            None if measure && self.jobs.work.is_none() => {
+            None if measure && self.jobs.work.is_none() && !self.stopping => {
                 let (items, undo) = self.next_to_measure();
                 if items.is_empty() {
                     return;

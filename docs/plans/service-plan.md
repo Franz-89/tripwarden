@@ -37,7 +37,8 @@ Dipende da: parte I del Mac ([terzo giro](../handoff/third-round.md)).
 - [x] Un registro di Windows che elimina i record vecchi non deve sembrare svuotato, e record persi una volta non devono far dichiarare guasta la raccolta.
 - [ ] Prova di molte ore: la memoria non deve crescere di continuo. Fatta per sei ore (`docs/bench.md`): entro il limite, ma cresce ancora piano. Da ripetere con le tabelle dimezzate.
 - [x] Un file che non si può esaminare (oltre 512 MiB, trattenuto, illeggibile) dà un indizio; quelli trattenuti si riprovano quattro volte in dieci minuti.
-- [ ] Il motore non deve aspettare la fine di un'azione: `tripwarden-service` consegna un passo alla volta e riceve l'esito più tardi. Restano in `tripwarden` l'esecuzione su un altro filo, i limiti di tempo e l'arresto.
+- [x] Il motore non aspetta la fine di un'azione: i passi vanno uno alla volta su un filo proprio, con un limite di tempo, e l'esito torna nella coda. Dopo che le azioni sono state spente, o all'arresto, non parte nessun passo nuovo.
+- [ ] Provare nella macchina virtuale un'azione lunga: quarantena e ripristino di un file grande, arresto del servizio nel mezzo.
 - [x] Eventi veri di questo PC attraverso il motore per 30 minuti, senza installare nulla: [osservazione](../observation.md).
 
 ## Compito 2: analisi dei file
