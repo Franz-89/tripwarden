@@ -2,9 +2,10 @@
 
 use tripwarden_core::{
     Browser, BrowserExtension, BrowserShortcut, Change, Clue, ExtensionSource, FileFacts, Finding,
-    HostsEntry, Level, ProxyKind, ProxySetting, RuleId, Subject, Timestamp, Weight, WinPath,
+    HostsEntry, Level, ProxyKind, ProxySetting, RuleId, Subject, Timestamp, UserScope, Weight,
+    WinPath,
 };
-use tripwarden_explain::{Context, Explanation, Language, explain};
+use tripwarden_explain::{Context, Explanation, Language, explain, request_text};
 
 fn say(subject: Subject, rule: RuleId, detail: Option<&str>, change: Change) -> [Explanation; 2] {
     say_with(subject, rule, detail, change, Vec::new())
@@ -71,6 +72,7 @@ fn owned(lines: &[(&str, &str)]) -> Vec<(String, String)> {
 fn an_extension_installed_from_outside() {
     let extension = |source, url: Option<&str>| {
         Subject::Extension(BrowserExtension {
+            scope: Default::default(),
             browser: Browser::Edge,
             id: "abcdefgh".into(),
             source,
@@ -119,9 +121,10 @@ fn an_extension_installed_from_outside() {
             ("Identifier", "abcdefgh"),
             ("Installed by", "group policy"),
             ("Updates from", "https://ext.invalid/u"),
+            ("Applies to", "the whole PC"),
         ])
     );
-    assert_eq!(section(&it, "Estensione del browser").len(), 4);
+    assert_eq!(section(&it, "Estensione del browser").len(), 5);
 }
 
 const PROXY_PROGRAM: &str = r"C:\Users\giulia\AppData\Roaming\net\proxy.exe";
@@ -130,6 +133,7 @@ const PROXY_PROGRAM: &str = r"C:\Users\giulia\AppData\Roaming\net\proxy.exe";
 fn a_proxy_on_this_pc() {
     let proxy = |kind| {
         Subject::Proxy(ProxySetting {
+            scope: Default::default(),
             kind,
             value: "localhost:8080".into(),
             local_program: Some(WinPath::new(PROXY_PROGRAM)),
@@ -182,6 +186,7 @@ fn a_proxy_on_this_pc() {
                 "Served by",
                 r"C:\Users\[user]\AppData\Roaming\net\proxy.exe"
             ),
+            ("Applies to", "the whole PC"),
         ])
     );
 }
@@ -243,6 +248,7 @@ fn a_line_of_the_hosts_file() {
 fn a_shortcut_of_a_browser() {
     let shortcut = || {
         Subject::Shortcut(BrowserShortcut {
+            scope: Default::default(),
             path: WinPath::new(r"C:\Users\giulia\Desktop\Google Chrome.lnk"),
             target: WinPath::new(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
             arguments: "--no-sandbox http://x.invalid".into(),
@@ -295,14 +301,16 @@ fn a_shortcut_of_a_browser() {
                 r"C:\Program Files\Google\Chrome\Application\chrome.exe"
             ),
             ("Command", "--no-sandbox http://x.invalid"),
+            ("Applies to", "the whole PC"),
         ])
     );
-    assert_eq!(section(&it, "Collegamento del browser").len(), 3);
+    assert_eq!(section(&it, "Collegamento del browser").len(), 4);
 }
 
 #[test]
 fn a_secret_in_an_added_address_is_not_repeated() {
     let subject = Subject::Shortcut(BrowserShortcut {
+        scope: Default::default(),
         path: WinPath::new(r"C:\Users\giulia\Desktop\a.lnk"),
         target: WinPath::new(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
         arguments: String::new(),
@@ -322,5 +330,44 @@ fn a_secret_in_an_added_address_is_not_repeated() {
             Change::Added,
         );
         assert!(!en.summary.contains(secret), "{}", en.summary);
+    }
+}
+
+#[test]
+fn whom_a_setting_is_for_is_said_without_naming_them() {
+    const SID: &str = "S-1-5-21-1111-2222-3333-1001";
+    let proxy = |scope| {
+        Subject::Proxy(ProxySetting {
+            scope,
+            kind: ProxyKind::Server,
+            value: "127.0.0.1:8080".into(),
+            local_program: None,
+        })
+    };
+    let cases = [
+        (
+            UserScope::User(SID.into()),
+            ("Vale per", "un utente di questo PC"),
+            ("Applies to", "one user of this PC"),
+        ),
+        (
+            UserScope::Machine,
+            ("Vale per", "tutto il PC"),
+            ("Applies to", "the whole PC"),
+        ),
+    ];
+    for (scope, italian, english) in cases {
+        let [it, en] = say(proxy(scope), RuleId::UnsignedProxy, None, Change::Added);
+        for (explanation, language, (label, value)) in [
+            (it, Language::Italian, italian),
+            (en, Language::English, english),
+        ] {
+            let lines = section(&explanation, "Proxy");
+            assert!(lines.contains(&(label.into(), value.into())), "{lines:?}");
+            let request = request_text(&explanation, language);
+            assert!(request.contains(value), "{request}");
+            let shown = format!("{explanation:?}{request}");
+            assert!(!shown.contains("1111-2222"), "{shown}");
+        }
     }
 }

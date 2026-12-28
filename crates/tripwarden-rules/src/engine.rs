@@ -9,7 +9,7 @@ use tripwarden_core::{
     Action, AnalysisOutcome, AutostartEntry, AutostartKind, Browser, Change, Clue, Engine, Event,
     EventKind, ExclusionKind, ExtensionSource, FileAnalysis, FileFacts, Finding, IgnoreEntry,
     Level, ProcessKey, Program, ProxyKind, ProxySetting, RuleId, Signature, Subject, Timestamp,
-    Unexamined, Weight, WinPath,
+    Unexamined, UserScope, Weight, WinPath,
 };
 
 use crate::actions::is_about_starter;
@@ -241,11 +241,11 @@ pub(crate) enum Setting {
     DefenderOff,
     Exclusion(ExclusionKind, String),
     Threat(String),
-    Extension(Browser, String, ExtensionSource),
-    Proxy(ProxyKind, String),
+    Extension(Browser, String, ExtensionSource, UserScope),
+    Proxy(ProxyKind, String, UserScope),
     /// A listed site, and whether the lines only block it.
     Hosts(&'static str, bool),
-    Shortcut(WinPath),
+    Shortcut(WinPath, UserScope),
 }
 
 /// Links something that lasts to the finding it belongs to.
@@ -2379,7 +2379,7 @@ impl Setting {
             Subject::Hosts(line) => {
                 hosts_site(line).map(|(site, blocked)| Self::Hosts(site, blocked))
             }
-            Subject::Shortcut(shortcut) => Some(Self::Shortcut(shortcut.path.clone())),
+            Subject::Shortcut(shortcut) => Some(Self::shortcut(shortcut)),
             Subject::Process(_)
             | Subject::File(_)
             | Subject::Autostart(_)

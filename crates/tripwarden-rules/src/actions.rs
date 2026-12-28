@@ -146,7 +146,7 @@ impl RulesEngine {
                         && ignored.address.trim().eq_ignore_ascii_case(&line.address)
                 }
                 (IgnoreScope::Shortcut(ignored), Subject::Shortcut(shortcut)) => {
-                    ignored.path == shortcut.path
+                    Setting::shortcut(ignored) == Setting::shortcut(shortcut)
                         && ignored.target == shortcut.target
                         && ignored.arguments.eq_ignore_ascii_case(&shortcut.arguments)
                 }

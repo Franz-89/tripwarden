@@ -54,6 +54,7 @@ const EDGE_STORE: &str = "https://edge.microsoft.com/extensionwebstorebase/v1/cr
 
 fn extension(browser: Browser, source: ExtensionSource, url: Option<&str>) -> BrowserExtension {
     BrowserExtension {
+        scope: Default::default(),
         browser,
         id: "abcdefghijklmnopabcdefghijklmnop".into(),
         source,
@@ -224,6 +225,7 @@ const TOOL: &str = r"C:\Users\u\AppData\Roaming\net\proxy.exe";
 
 fn proxy(kind: ProxyKind, value: &str, program: Option<&str>) -> ProxySetting {
     ProxySetting {
+        scope: Default::default(),
         kind,
         value: value.into(),
         local_program: program.map(WinPath::new),
@@ -618,6 +620,7 @@ const LNK: &str = r"C:\Users\u\Desktop\Google Chrome.lnk";
 
 fn shortcut(target: &str, arguments: &str) -> BrowserShortcut {
     BrowserShortcut {
+        scope: Default::default(),
         path: WinPath::new(LNK),
         target: WinPath::new(target),
         arguments: arguments.into(),

@@ -95,6 +95,8 @@ fn removes_known_names_and_identifiers() {
         ("josé.ñ@exämple.invalid", "[email]"),
         ("mailto:a@example.invalid", "mailto:[email]"),
         ("S-1-5-21-1111-2222-3333-1001_Classes", "[user]_Classes"),
+        // An account of an organisation on Entra ID.
+        (r"HKU\S-1-12-1-1111-2222-3333-4444\Run", r"HKU\[user]\Run"),
     ]);
     let redactor = redactor_for("a.b (1)+*", "Straße-İ");
     assert_eq!(redactor.redact("x A.B (1)+* y STRAẞE-i"), "x [user] y [pc]");

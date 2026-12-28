@@ -3,7 +3,7 @@
 
 use tripwarden_core::{
     BrowserExtension, BrowserShortcut, Change, HostsEntry, ProcessKey, ProxySetting, RuleId,
-    Subject, WinPath,
+    Subject, UserScope, WinPath,
 };
 
 use super::{Entry, RulesEngine, Setting, is_unexamined, is_unsigned, shorten_to};
@@ -11,15 +11,18 @@ use crate::places::{extension_weight, hosts_site, normal_host, shortcut_reason};
 
 /// Longest identifier of an extension. Those of the stores are 32 to about 80 characters.
 const MAX_ID_CHARS: usize = 128;
+/// Longest identifier of a user. Those of Windows have at most 184 characters.
+const MAX_USER_CHARS: usize = 200;
 /// Longest reason a clue names: an option or an address.
 const MAX_REASON_CHARS: usize = 200;
 /// Longest address of a line of the `hosts` file: the longest IPv6 one, with its zone.
 const MAX_ADDRESS_CHARS: usize = 64;
 /// Longest address, value or argument list kept of what was configured.
 pub(super) const MAX_VALUE_CHARS: usize = 2_048;
-/// Proxy settings remembered for the facts about their program to arrive. Windows has few; the
-/// latest are those in force.
-const MAX_PROXIES: usize = 16;
+/// Proxy settings remembered for the facts about their program to arrive. Windows has few for
+/// each user, so the latest are those in force, and one user cannot push out those of another.
+const MAX_PROXIES_PER_USER: usize = 8;
+const MAX_PROXIES: usize = 64;
 
 /// A proxy setting served from this PC.
 pub(super) struct Proxy {
@@ -46,6 +49,7 @@ impl RulesEngine {
                 .update_url
                 .as_deref()
                 .map(|url| shorten_to(url, MAX_VALUE_CHARS)),
+            scope: kept_scope(&extension.scope),
             ..*extension
         };
         let setting = Setting::extension(&extension);
@@ -70,6 +74,7 @@ impl RulesEngine {
         suspects: &[ProcessKey],
     ) {
         let proxy = ProxySetting {
+            scope: kept_scope(&proxy.scope),
             value: shorten_to(&proxy.value, MAX_VALUE_CHARS),
             local_program: proxy.local_program.clone(),
             kind: proxy.kind,
@@ -85,7 +90,11 @@ impl RulesEngine {
         let Some(program) = proxy.local_program.clone() else {
             return;
         };
-        if self.proxies.len() >= MAX_PROXIES {
+        let same_user = |known: &&Proxy| known.setting.scope == proxy.scope;
+        if self.proxies.iter().filter(same_user).count() >= MAX_PROXIES_PER_USER {
+            let oldest = self.proxies.iter().position(|known| same_user(&known));
+            self.proxies.remove(oldest.unwrap_or_default());
+        } else if self.proxies.len() >= MAX_PROXIES {
             self.proxies.remove(0);
         }
         self.proxies.push(Proxy {
@@ -129,19 +138,22 @@ impl RulesEngine {
         shortcut: &BrowserShortcut,
         suspects: &[ProcessKey],
     ) {
-        let setting = Setting::Shortcut(shortcut.path.clone());
+        let shortcut = BrowserShortcut {
+            scope: kept_scope(&shortcut.scope),
+            ..shortcut.clone()
+        };
+        let setting = Setting::shortcut(&shortcut);
         if change == Change::Removed {
             self.setting_removed(&setting);
             return;
         }
         // Judged on all the arguments, so that padding cannot push an option out of sight.
-        let Some((weight, reason)) = shortcut_reason(shortcut) else {
+        let Some((weight, reason)) = shortcut_reason(&shortcut) else {
             return;
         };
         let shortcut = BrowserShortcut {
             arguments: shorten_to(&shortcut.arguments, MAX_VALUE_CHARS),
-            path: shortcut.path.clone(),
-            target: shortcut.target.clone(),
+            ..shortcut
         };
         let subject = Subject::Shortcut(shortcut);
         let mut entry = Entry::new(RuleId::BrowserShortcut, at, subject);
@@ -209,7 +221,7 @@ impl RulesEngine {
             entries.filter(|entry| Setting::of(&entry.clue).as_ref() == Some(setting))
         };
         match setting {
-            Setting::Extension(..) | Setting::Proxy(..) | Setting::Shortcut(_) => {
+            Setting::Extension(..) | Setting::Proxy(..) | Setting::Shortcut(..) => {
                 about().any(|entry| entry.clue.subject != *subject)
             }
             // One line stands for all those about a site, but not once it is ignored.
@@ -227,16 +239,36 @@ impl RulesEngine {
     }
 }
 
+fn kept_scope(scope: &UserScope) -> UserScope {
+    match scope {
+        UserScope::Machine => UserScope::Machine,
+        UserScope::User(id) => UserScope::User(shorten_to(id, MAX_USER_CHARS)),
+    }
+}
+
+/// A user as compared: Windows ignores the case of an identifier.
+fn folded(scope: &UserScope) -> UserScope {
+    match scope {
+        UserScope::Machine => UserScope::Machine,
+        UserScope::User(id) => UserScope::User(id.to_lowercase()),
+    }
+}
+
 impl Setting {
     pub(crate) fn extension(extension: &BrowserExtension) -> Self {
         Self::Extension(
             extension.browser,
             extension.id.to_lowercase(),
             extension.source,
+            folded(&extension.scope),
         )
     }
 
     pub(crate) fn proxy(proxy: &ProxySetting) -> Self {
-        Self::Proxy(proxy.kind, proxy.value.to_lowercase())
+        Self::Proxy(proxy.kind, proxy.value.to_lowercase(), folded(&proxy.scope))
+    }
+
+    pub(crate) fn shortcut(shortcut: &BrowserShortcut) -> Self {
+        Self::Shortcut(shortcut.path.clone(), folded(&shortcut.scope))
     }
 }

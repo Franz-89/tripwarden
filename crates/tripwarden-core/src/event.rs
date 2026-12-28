@@ -362,6 +362,7 @@ mod tests {
             EventKind::BrowserExtension {
                 change: Change::Added,
                 extension: crate::BrowserExtension {
+                    scope: Default::default(),
                     browser: crate::Browser::Edge,
                     id: "abcdefghijklmnop".into(),
                     source: crate::ExtensionSource::Policy,
@@ -381,6 +382,7 @@ mod tests {
             EventKind::Shortcut {
                 change: Change::Added,
                 shortcut: crate::BrowserShortcut {
+                    scope: Default::default(),
                     path: WinPath::new(r"C:\Users\user\a.lnk"),
                     target: WinPath::new(r"C:\Users\user\app.exe"),
                     arguments: "--check".into(),
@@ -390,6 +392,7 @@ mod tests {
             EventKind::Proxy {
                 change: Change::Present,
                 proxy: crate::ProxySetting {
+                    scope: Default::default(),
                     kind: crate::ProxyKind::Script,
                     value: "http://127.0.0.1:9/a.pac".into(),
                     local_program: Some(WinPath::new(r"C:\Users\user\app.exe")),

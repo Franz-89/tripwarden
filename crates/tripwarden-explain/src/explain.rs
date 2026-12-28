@@ -6,7 +6,8 @@ use serde::Serialize;
 use tripwarden_core::{
     Action, AutostartEntry, AutostartKind, Browser, BrowserExtension, BrowserShortcut, Change,
     Clue, ExclusionKind, ExtensionSource, FileFacts, Finding, HostsEntry, Level, ProcessKey,
-    Program, ProxyKind, ProxySetting, RuleId, Signature, Subject, Timestamp, Weight, WinPath,
+    Program, ProxyKind, ProxySetting, RuleId, Signature, Subject, Timestamp, UserScope, Weight,
+    WinPath,
 };
 
 use crate::redact::{INPUT_CHARS, Placeholders, Redactor, hands_address_to_script_host};
@@ -699,6 +700,16 @@ impl Writer<'_> {
         }
     }
 
+    /// Whom a setting is for. Which user is personal data, and is not said.
+    fn scope_line(&self, scope: &UserScope) -> Line {
+        let d = &self.texts.details;
+        let whom = match scope {
+            UserScope::Machine => &d.whole_pc,
+            UserScope::User(_) => &d.one_user,
+        };
+        Self::line(&d.applies_to, whom.as_str())
+    }
+
     fn extension_section(&self, extension: &BrowserExtension) -> Section {
         let d = &self.texts.details;
         let source = match extension.source {
@@ -717,6 +728,7 @@ impl Writer<'_> {
                     &d.update_address,
                     url.map_or_else(|| d.unknown.clone(), |url| self.command(url)),
                 ),
+                self.scope_line(&extension.scope),
             ],
         }
     }
@@ -737,6 +749,7 @@ impl Writer<'_> {
                     &d.served_by,
                     program.map_or_else(|| d.unknown.clone(), |p| self.path(p)),
                 ),
+                self.scope_line(&proxy.scope),
             ],
         }
     }
@@ -760,6 +773,7 @@ impl Writer<'_> {
                 Self::line(&d.shortcut_file, self.path(&shortcut.path)),
                 Self::line(&d.autostart_target, self.path(&shortcut.target)),
                 Self::line(&d.command, self.command(&shortcut.arguments)),
+                self.scope_line(&shortcut.scope),
             ],
         }
     }
