@@ -83,6 +83,31 @@ fn every_failure_has_a_word_and_an_exit_code() {
 }
 
 #[test]
+fn a_pipe_of_another_program_is_told_with_what_to_do() {
+    let said = |line: &str, error| {
+        let fake = Fake::default();
+        fake.0.borrow_mut().connections.push_back(Err(error));
+        let (out, _) = ran(line, &fake);
+        document(&out)["error"]["message"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    for line in ["status --json", "watch --json", r"scan C:\a.exe --json"] {
+        let message = said(line, LinkError::NotTheService);
+        for words in [
+            "does not belong",
+            "may be hostile",
+            "Process Explorer",
+            "Remove",
+        ] {
+            assert!(message.contains(words), "{line}: {message}");
+        }
+        assert!(!said(line, LinkError::NotRunning).contains("hostile"));
+    }
+}
+
+#[test]
 fn wrong_use_is_told_as_json_when_json_was_asked() {
     let fake = Fake::default();
     let (out, exit) = ran("dismiss 7 --json", &fake);
