@@ -3,7 +3,7 @@
 
 use tripwarden_core::Timestamp;
 use tripwarden_protocol::{
-    Caller, CheckOutcome, CheckResult, Response, Starter, StoppedBy, UserId, Who,
+    Caller, CheckOutcome, CheckResult, ErrorCode, Response, Starter, StoppedBy, UserId, Who,
 };
 
 use crate::core::CheckProgress;
@@ -127,9 +127,13 @@ impl Checks {
         new
     }
 
-    /// `who` wants the check ended: `Ok(true)` when there is one to end, `Err` when it is not
-    /// for them to do.
-    pub fn stop(&mut self, who: &Who) -> Result<bool, ()> {
+    /// `who` wants the check ended, the one with `number` if they say which: `Ok(true)` when
+    /// there is one to end, `Err` when it is not under way or not for them to do.
+    pub fn stop(&mut self, who: &Who, number: Option<u64>) -> Result<bool, ErrorCode> {
+        let under_way = self.running.as_ref().map(|running| running.number);
+        if number.is_some() && number != under_way {
+            return Err(ErrorCode::NotFound);
+        }
         let Some(running) = &mut self.running else {
             return Ok(false);
         };
@@ -141,7 +145,7 @@ impl Checks {
         } else if who.caller == Caller::Administrator {
             StoppedBy::Administrator
         } else {
-            return Err(());
+            return Err(ErrorCode::OthersCheck);
         };
         running.stopped.get_or_insert(by);
         Ok(true)

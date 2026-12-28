@@ -335,3 +335,29 @@ fn who_comes_later_can_ask_how_the_last_check_ended() {
     let mut core = open(dir.path(), at(4));
     assert_eq!(last(&mut core, &user(1)), (None, false));
 }
+
+#[test]
+fn a_check_is_stopped_by_its_number_only_while_it_is_under_way() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    let first = started(&mut core, 1, &user(1));
+    end(&mut core, CheckProgress::Complete);
+    let second = started(&mut core, 2, &administrator(2));
+    let stop =
+        |core: &mut Core, who: &Who, number| ask(core, 3, who, Request::StopCheckNumber { number });
+    let gone = Response::Error(ErrorCode::NotFound);
+    for number in [first, second + 1, 0, u64::MAX] {
+        for who in [user(1), administrator(1)] {
+            let (response, outputs) = stop(&mut core, &who, number);
+            assert_eq!((response, outputs), (gone.clone(), Vec::new()), "{number}");
+        }
+    }
+    // The number gives no right that the caller does not have.
+    assert_eq!(stop(&mut core, &user(1), second).0, REFUSED);
+    let (response, outputs) = stop(&mut core, &administrator(2), second);
+    assert_eq!(response, Response::Done);
+    assert!(outputs.contains(&Output::StopCheck));
+    let result = end(&mut core, CheckProgress::Stopped);
+    assert_eq!(result.outcome, CheckOutcome::Stopped(StoppedBy::Author));
+    assert_eq!(stop(&mut core, &administrator(2), second).0, gone);
+}
