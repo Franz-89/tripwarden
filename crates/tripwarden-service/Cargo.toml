@@ -7,6 +7,7 @@ license.workspace = true
 version.workspace = true
 
 [dependencies]
+serde_json.workspace = true
 sha2.workspace = true
 tripwarden-actions = { path = "../tripwarden-actions" }
 tripwarden-core.workspace = true
@@ -15,7 +16,6 @@ tripwarden-rules = { path = "../tripwarden-rules" }
 tripwarden-store = { path = "../tripwarden-store" }
 
 [dev-dependencies]
-serde_json.workspace = true
 tempfile = "3"
 tripwarden-replay = { path = "../tripwarden-replay" }
 

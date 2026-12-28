@@ -612,7 +612,7 @@ fn an_ignored_finding_is_open_again_only_with_something_else() {
     let ended = EventKind::ProcessEnded {
         process: process(20),
     };
-    let outputs = see(&mut core, at(5), ended);
+    let outputs = see(&mut core, at(70), ended);
     assert_eq!(news(&outputs)[0].state, State::Ignored);
     assert!(!view(&mut core, 1).finding.actions.is_empty());
     assert_eq!(notified(&outputs), []);

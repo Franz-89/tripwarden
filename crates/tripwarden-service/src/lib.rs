@@ -8,6 +8,10 @@
 //! go on. Every action is written down before it runs, so an interruption leaves it in the
 //! history as half done, and nothing is repeated on its own.
 //!
+//! A new version of a finding that adds only details to one of less than a minute ago, as another
+//! process of the same program, waits until the minute has passed, or the end of the service.
+//! Meanwhile everybody sees the last version saved. [`Core::tick`] is what ends the wait.
+//!
 //! ```
 //! use tripwarden_core::{Event, EventKind, ExclusionKind, Change, Timestamp};
 //! use tripwarden_rules::SystemFolders;
@@ -75,6 +79,7 @@ mod inventory;
 mod jobs;
 mod lines;
 mod notify;
+mod pace;
 mod places;
 mod proxies;
 mod requests;
@@ -95,6 +100,8 @@ mod dismiss_tests;
 mod flood_tests;
 #[cfg(test)]
 mod news_tests;
+#[cfg(test)]
+mod pace_tests;
 #[cfg(test)]
 mod places_tests;
 #[cfg(test)]

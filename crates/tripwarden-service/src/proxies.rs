@@ -94,12 +94,20 @@ impl Findings {
     /// Leaves in a new version of a finding the warnings about proxies gone for less than
     /// [`KEPT_FOR`].
     pub fn keep_warnings(&mut self, finding: &mut Finding, now: Timestamp) {
+        if let Some(programs) = self.kept_warnings(finding, now) {
+            finding.proxy_programs = programs;
+        }
+    }
+
+    /// The programs that this version is to warn about, when they are not those it has. Also for
+    /// one that is held back: a proxy is gone since then, not since it is accepted.
+    pub fn kept_warnings(&mut self, finding: &Finding, now: Timestamp) -> Option<Vec<WinPath>> {
         let id = finding.id;
         let warned = self.versions(id).map_or(&[][..], |v| &v.warned);
         let left: HashSet<_> = finding.proxy_programs.iter().map(path_digest).collect();
         if warned.iter().all(|(program, _)| left.contains(program)) {
             self.fading.remove(&id);
-            return;
+            return None;
         }
         let shown: HashSet<_> = warned.iter().map(|&(program, _)| program).collect();
         let shown = &shown | &left;
@@ -109,12 +117,20 @@ impl Findings {
         });
         if fading.since.passed(now, KEPT_FOR) {
             self.fading.remove(&id);
-            return;
+            return None;
         }
         fading.left = left;
         let programs = programs_of(finding).into_iter();
         let programs = programs.filter(|program| shown.contains(&path_digest(program)));
-        finding.proxy_programs = programs.cloned().collect();
+        Some(programs.cloned().collect())
+    }
+
+    /// Whether the last version of a finding warns of all the proxies that this one does: a
+    /// warning that is missing could cost the user the internet.
+    pub fn warns_of_all(&self, finding: &Finding) -> bool {
+        let warned = self.versions(finding.id).map_or(&[][..], |v| &v.warned);
+        let mut programs = finding.proxy_programs.iter().map(path_digest);
+        programs.all(|program| warned.iter().any(|&(known, _)| known == program))
     }
 
     /// Whether what the user asks for, having seen the version `seen`, holds for the finding as
@@ -155,6 +171,12 @@ impl Core {
         let due: Vec<_> = due.collect();
         let mut results = Vec::new();
         for (id, left) in due {
+            // The version that waits knows better who serves a proxy now.
+            if let Some(finding) = self.pace.take(id) {
+                results.extend(self.accept_now(finding, now, out));
+                self.findings.fading.remove(&id);
+                continue;
+            }
             let state = self.findings.state(id);
             let stored = self.archive.finding(id);
             if let Ok(Some(StoredFinding { mut finding, .. })) = stored
@@ -162,7 +184,7 @@ impl Core {
             {
                 let serves = |program: &WinPath| left.contains(&path_digest(program));
                 finding.proxy_programs.retain(serves);
-                results.extend(self.accept(finding, now, out));
+                results.extend(self.accept_now(finding, now, out));
             }
             self.findings.fading.remove(&id);
         }

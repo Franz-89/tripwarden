@@ -259,13 +259,16 @@ impl Core {
         let plan = plan(&finding, &chosen, &self.windows).map_err(|_| ErrorCode::Internal)?;
         let refused = plan.refused().iter();
         let refused = refused.filter_map(|refusal| finding.actions.get(refusal.position));
+        let run = self.archive.start_run().map_err(|error| code(&error))?;
+        // The plan is of what the user saw. From here on the finding is compared with what is
+        // done, so it must say all that is known of it.
+        self.accept_held(id, now, out);
         let doing = Doing::Run {
             refused: refused.cloned().collect(),
             running: Running::new(plan),
             seen: self.findings.dealt_with(id),
             counted: 0,
         };
-        let run = self.archive.start_run().map_err(|error| code(&error))?;
         self.begin(run, id, doing, now, out)
     }
 

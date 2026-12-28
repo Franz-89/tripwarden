@@ -148,7 +148,7 @@ someone else under way.
 | `event` | |
 |---|---|
 | `status` | at the start, and when protection, settings or working parts change |
-| `finding` | an open finding, then every change of one already told |
+| `finding` | an open finding, then the changes of one already told: at once what is new about it, and at most once a minute more of the same, as another process of the same program |
 | `listed` | the end of a list: the first, or the one after a reconnection |
 | `check_ended` | a check ended |
 | `connection_lost`, `reconnected` | the service went away; the wait grows from 1 to 30 seconds |

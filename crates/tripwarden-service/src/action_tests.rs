@@ -424,7 +424,6 @@ fn every_action_done_resolves_the_finding_until_something_new_happens() {
     let ended = EventKind::ProcessEnded {
         process: process(10),
     };
-    let mut updates = 0;
     for kind in [
         ended,
         exclusion(Change::Removed, r"C:\"),
@@ -432,10 +431,13 @@ fn every_action_done_resolves_the_finding_until_something_new_happens() {
     ] {
         let outputs = see(&mut core, at(11), kind);
         assert_eq!(notified(&outputs), []);
-        updates += news(&outputs).len();
         assert_eq!(state(&mut core, 1), State::Resolved);
     }
-    assert_eq!(updates, 3);
+    // All of it together, a minute after the last version.
+    let outputs = core.tick(at(80));
+    assert_eq!(news(&outputs).len(), 1);
+    assert_eq!(notified(&outputs), []);
+    assert_eq!(state(&mut core, 1), State::Resolved);
     // The rules do not know that the file is gone, and still propose it.
     assert_eq!(finding(&core, 1).1.actions.len(), 1);
 
@@ -486,15 +488,14 @@ fn nothing_runs_unless_the_request_is_about_what_the_user_saw() {
         assert_eq!(code(&mut core, &mut pc, request), expected);
     }
     // The finding changes between what the user saw and the request.
-    let [start, _] = unsigned(11, "a.exe", 1);
-    let EventKind::ProcessStarted { image, .. } = start else {
+    let EventKind::ProcessStarted { image, .. } = crate::tests::hidden_powershell(11) else {
         unreachable!()
     };
     let child = EventKind::ProcessStarted {
         process: process(11),
         parent: Some(process(10)),
         image,
-        command_line: None,
+        command_line: Some("powershell -w hidden".into()),
     };
     assert_eq!(news(&see(&mut core, at(4), child)).len(), 1);
     let old = request(1, revision, vec![0]);
