@@ -322,6 +322,7 @@ fn what_is_awaited_leaves_only_when_the_rest_is_not_enough() {
             bytes,
             awaited: index >= others,
             worth: 0,
+            size: 0,
             crowd: 0,
             seen: index as i64,
         });
@@ -352,6 +353,7 @@ fn what_cannot_leave_does_not_take_all_the_room() {
             bytes: 10,
             awaited: false,
             worth: 0,
+            size: 0,
             crowd: 0,
             seen: index as i64,
         });
@@ -2018,5 +2020,74 @@ fn many_programs_above_cost_no_clue_either() {
     let id = finding_with(&bench, 1_060).expect("a finding");
     assert_eq!(clues_of(&bench, id), 30);
     assert!(bench.engine.groups[&id].members.len() <= 1_000);
+    bench.counted_right();
+}
+
+/// A finding of a program of its own that takes about three times this many bytes: its path is
+/// that long.
+fn large_program(bench: &mut Bench, index: u32, chars: usize) -> u64 {
+    let deep = "d".repeat(chars);
+    let image = format!(r"C:\Users\u\AppData\Local\Temp\{index}\{deep}\p.exe");
+    let pid = 20_000 + 2 * index;
+    bench.send(facts(&image));
+    bench.start(pid, None, &image, "");
+    finding_with(bench, pid).expect("told, and still open")
+}
+
+#[test]
+fn a_few_huge_findings_do_not_close_the_others() {
+    // Each takes a fifth of the table.
+    for (before, after) in [(8, 0), (0, 8), (4, 4)] {
+        let mut bench = Bench::with(limits());
+        let send = |bench: &mut Bench, from: u32, count: u32| {
+            for index in from..from + count {
+                let image = format!(
+                    r"C:\Users\u\AppData\Local\Temp\{index}\{}\p.exe",
+                    "d".repeat(27_000)
+                );
+                bench.send(facts(&image));
+                bench.start(20_000 + index, None, &image, "");
+                bench.at += 1_000;
+            }
+        };
+        send(&mut bench, 0, before);
+        let small: Vec<u64> = (100..110)
+            .map(|index| large_program(&mut bench, index, 100))
+            .collect();
+        let shortcut = bench.send(decoy_shortcut(1)).remove(0).id;
+        send(&mut bench, 10, after);
+        let open = |id: &u64| bench.engine.groups.contains_key(id);
+        assert!(
+            small.iter().all(open) && open(&shortcut),
+            "{before} {after}"
+        );
+        assert!(bench.engine.memory.findings.bytes <= limits().findings.bytes);
+        bench.counted_right();
+    }
+}
+
+#[test]
+fn by_bytes_the_largest_leave_and_by_number_the_size_does_not_count() {
+    let mut bench = Bench::with(limits());
+    // Within the part of the limit that is there for each, the size makes no difference.
+    let part = limits().findings.bytes / FINDINGS;
+    let first = large_program(&mut bench, 0, part / 4);
+    for index in 1..FINDINGS as u32 {
+        large_program(&mut bench, index, 100);
+    }
+    assert_eq!(bench.engine.groups.len(), FINDINGS);
+    large_program(&mut bench, 100, 100);
+    assert!(!bench.engine.groups.contains_key(&first), "the oldest");
+    // Of about the same size the oldest leaves too, though it is a little shorter.
+    let mut bench = Bench::with(limits());
+    let first = large_program(&mut bench, 0, 7_000);
+    let small = large_program(&mut bench, 1, 100);
+    let mut index = 2;
+    while bench.engine.groups.contains_key(&first) && index < 100 {
+        large_program(&mut bench, index, 7_100);
+        index += 1;
+    }
+    assert!(!bench.engine.groups.contains_key(&first));
+    assert!(bench.engine.groups.contains_key(&small));
     bench.counted_right();
 }
