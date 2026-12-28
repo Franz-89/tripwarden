@@ -110,21 +110,20 @@ impl RulesEngine {
             // listening there, or another may.
             let (gone, kept) = std::mem::take(&mut self.proxies)
                 .into_iter()
-                .partition::<Vec<_>, _>(|known| Setting::proxy(&known.setting) == setting);
+                .partition::<Vec<_>, _>(|known| {
+                    Setting::proxy(&known.setting).same_proxy(&setting)
+                });
             self.proxies = kept;
             for known in gone {
                 self.proxy_changed(known.setting.local_program.as_ref());
             }
-            self.setting_removed(&setting);
+            self.proxies_removed(|known| known.same_proxy(&setting));
             return;
         }
-        self.proxy_replaced(&proxy);
+        self.proxy_replaced(&proxy, change);
         self.proxy_changed(proxy.local_program.as_ref());
         // Elsewhere, a proxy says nothing by itself.
         let Some(program) = proxy.local_program.clone() else {
-            if change == Change::Added {
-                self.setting_removed(&setting);
-            }
             return;
         };
         self.proxies.push(Proxy {
@@ -140,8 +139,9 @@ impl RulesEngine {
     }
 
     /// Forgets what this one takes the place of: the other values of the same user and kind are
-    /// no longer in force, as if removed, and setting one again is news.
-    fn proxy_replaced(&mut self, proxy: &ProxySetting) {
+    /// no longer in force, as if removed, and setting one again is news. So is the same value
+    /// served by another program, but not one listed while nobody listens there yet.
+    fn proxy_replaced(&mut self, proxy: &ProxySetting, change: Change) {
         let scope = folded(&proxy.scope);
         let (gone, kept) = std::mem::take(&mut self.proxies)
             .into_iter()
@@ -153,18 +153,23 @@ impl RulesEngine {
             self.proxy_changed(known.setting.local_program.as_ref());
         }
         let new = Setting::proxy(proxy);
-        let others: Vec<Setting> = self
+        let waiting = proxy.local_program.is_none() && change == Change::Present;
+        self.proxies_removed(|known| {
+            matches!(known, Setting::Proxy(kind, _, other)
+                if *kind == proxy.kind && *other == scope)
+                && *known != new
+                && !(waiting && known.same_proxy(&new))
+        });
+    }
+
+    fn proxies_removed(&mut self, gone: impl Fn(&Setting) -> bool) {
+        let gone: Vec<Setting> = self
             .settings
             .iter()
-            .filter(|(setting, slot)| {
-                matches!(setting, Setting::Proxy(kind, _, other)
-                    if *kind == proxy.kind && *other == scope)
-                    && **setting != new
-                    && slot.change != Some(Change::Removed)
-            })
+            .filter(|(setting, slot)| slot.change != Some(Change::Removed) && gone(setting))
             .map(|(setting, _)| setting.clone())
             .collect();
-        for setting in others {
+        for setting in gone {
             self.setting_removed(&setting);
         }
     }
@@ -495,8 +500,26 @@ impl Setting {
         )
     }
 
+    /// The text is the program that serves it, then the address: each program has clues of its
+    /// own. A path has no line break, while whoever writes the address chooses all of it.
     pub(crate) fn proxy(proxy: &ProxySetting) -> Self {
-        Self::Proxy(proxy.kind, proxy.value.to_lowercase(), folded(&proxy.scope))
+        let program = proxy.local_program.as_ref().map_or("", |path| &path.text);
+        let program = program.to_lowercase().replace('/', "\\");
+        let text = format!("{program}\n{}", proxy.value.to_lowercase());
+        Self::Proxy(proxy.kind, text, folded(&proxy.scope))
+    }
+
+    /// Whether both are the same proxy of the same user, whichever program serves it.
+    fn same_proxy(&self, other: &Self) -> bool {
+        fn address(text: &str) -> Option<&str> {
+            Some(text.split_once('\n')?.1)
+        }
+        match (self, other) {
+            (Self::Proxy(kind, text, scope), Self::Proxy(other_kind, other, other_scope)) => {
+                kind == other_kind && scope == other_scope && address(text) == address(other)
+            }
+            _ => false,
+        }
     }
 
     pub(crate) fn shortcut(shortcut: &BrowserShortcut) -> Self {

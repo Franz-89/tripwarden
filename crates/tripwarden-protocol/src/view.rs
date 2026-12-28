@@ -202,10 +202,14 @@ pub struct Status {
 /// What reading one file on request found.
 ///
 /// Nothing found does not mean that the file is safe: it says only that it matched none of the
-/// sources that were on. Defender is asked too, but only a threat that it names is told, as
+/// sources that were used. Defender is asked too, but only a threat that it names is told, as
 /// [`known`](Self::known): its silence says nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanReport {
+    /// The path the file was read by, when it is not the one asked for: Windows gives a file a
+    /// second, short name, and the service reads it by the long one. See
+    /// [`Response::read_from`](crate::Response::read_from).
+    pub read_path: Option<String>,
     /// `None` when the file could not be read whole.
     pub sha256: Option<Sha256>,
     /// Known only for a file that a finding is about and that was examined for it.
