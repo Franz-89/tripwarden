@@ -115,7 +115,7 @@ fn a_person_reads_the_same_lines_as_findings() {
          1\tHigh\tOpen\t2023-11-14 22:14:20 UTC\tUnsignedUnusualFolder\n\
          open findings: 1\n\
          status: protecting no, observe only no, parts not working: none\n\
-         check ended: 7 items examined, 3 not examined, 2 files still to be analyzed\n\
+         check ended: 7 items examined, 3 not examined, at least 2 files still to be analyzed\n\
          1\tHigh\tResolved\t2023-11-14 22:14:20 UTC\tUnsignedUnusualFolder\n"
     );
 }
@@ -497,4 +497,17 @@ fn a_high_finding_that_still_waits_is_told_at_the_end() {
         let (out, _) = ran(line, &fake);
         assert_eq!(findings(&out).len(), 60, "{line}: {out}");
     }
+}
+
+#[test]
+fn a_pipe_that_is_not_of_the_service_is_not_tried_again() {
+    let fake = watching(&[], [lost()]);
+    fake.0.borrow_mut().connections = [Ok(()), Err(LinkError::NotTheService)].into();
+    let (out, exit) = ran("watch --json --for 600", &fake);
+    assert_eq!(exit, Exit::Unreachable);
+    assert_eq!(
+        lines(&out).last().unwrap()["error"]["code"],
+        "not_the_service"
+    );
+    assert!(fake.1.passed.get() < Duration::from_secs(5));
 }

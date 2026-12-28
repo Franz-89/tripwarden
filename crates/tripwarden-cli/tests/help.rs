@@ -170,6 +170,11 @@ fn help_is_asked_in_three_ways() {
             "{line}"
         );
     }
+    // Also about help itself.
+    for line in ["help --help", "help -h", "--help --help"] {
+        let read = parse(&args(line));
+        assert_eq!(read, Ok(Parsed::Help(Some("help"))), "{line}");
+    }
     assert_eq!(parse(&args("help watch")), Ok(Parsed::Help(Some("watch"))));
     assert_eq!(parse(&args("watch -h")), Ok(Parsed::Help(Some("watch"))));
     let error = parse(&args("help frobnicate")).unwrap_err();

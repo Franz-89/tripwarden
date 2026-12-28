@@ -880,14 +880,27 @@ fn undo(
     out: &mut Writer,
 ) -> Result<Exit, Failure> {
     let mut found = None;
-    history(link, around, |one| {
+    let cut = history(link, around, |one| {
         let past = one.run <= run;
         if one.run == run {
             found = Some(one);
         }
         past
     })?;
-    let found = found.ok_or_else(|| no_such("run", run))?;
+    let found = match found {
+        Some(found) => found,
+        // It may well be in what was not listed.
+        None if cut => {
+            return Err(Failure::new(
+                "history_cut",
+                Exit::CheckIncomplete,
+                format!(
+                    "the history could not be read to its end, and run {run} is not in what                      was read: nothing was done"
+                ),
+            ));
+        }
+        None => return Err(no_such("run", run)),
+    };
     let numbers = match which {
         Choice::Numbers(numbers) => chosen(numbers, found.steps.len(), "step")?,
         Choice::All => (1..)

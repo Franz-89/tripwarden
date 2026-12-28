@@ -218,7 +218,15 @@ const COMMANDS: &[Command] = &[
         options: &[("--all", "every step that can be undone"), YES],
         examples: &["tripwarden undo 4 --all", "tripwarden undo 4 1 --yes"],
         kind: Kind::Changes,
-        exits: CHANGES,
+        exits: &[
+            Done,
+            Failed,
+            NeedsAdministrator,
+            WrongUse,
+            Unreachable,
+            Refused,
+            CheckIncomplete,
+        ],
     },
     Command {
         name: "history",

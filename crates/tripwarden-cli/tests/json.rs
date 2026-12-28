@@ -47,7 +47,7 @@ fn every_failure_has_a_word_and_an_exit_code() {
         (LinkError::Denied, "connection_refused", 4),
         (version, "version_mismatch", 4),
         (lost(), "connection_lost", 4),
-        (LinkError::Interrupted, "interrupted", 1),
+        (LinkError::NotTheService, "not_the_service", 4),
     ] {
         let fake = Fake::default();
         fake.0.borrow_mut().connections.push_back(Err(error));
@@ -812,4 +812,22 @@ fn what_was_found_weighs_more_than_an_error_that_comes_after() {
             );
         }
     }
+}
+
+#[test]
+fn undo_does_not_deny_a_run_it_could_not_look_for() {
+    let stuck = Response::History(Page {
+        items: vec![Run {
+            run: 9,
+            finding: 7,
+            at: Timestamp(0),
+            steps: steps(),
+        }],
+        next: Some(9),
+    });
+    let fake = Fake::answering([stuck.clone(), stuck]);
+    let (out, exit) = ran("undo 4 --all --yes --json", &fake);
+    assert_eq!(document(&out)["error"]["code"], "history_cut", "{out}");
+    assert_eq!(exit, Exit::CheckIncomplete);
+    assert_eq!(fake.asked().len(), 2);
 }

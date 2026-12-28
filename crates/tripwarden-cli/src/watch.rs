@@ -195,11 +195,12 @@ pub(crate) fn watch<L: Link>(
         // Nothing to wait for at the start, nor when trying again cannot help.
         let hopeless = matches!(
             failure.code,
-            "version_mismatch" | "connection_refused" | "needs_administrator" | "unexpected_answer"
+            "version_mismatch"
+                | "connection_refused"
+                | "not_the_service"
+                | "needs_administrator"
+                | "unexpected_answer"
         );
-        if failure.code == "interrupted" {
-            break;
-        }
         if !watcher.subscribed_once || hopeless {
             if watcher.found {
                 failure.exit = Exit::Found;
@@ -446,7 +447,7 @@ impl Watcher<'_, '_> {
             return;
         }
         let line = format!(
-            "check ended: {} items examined, {} not examined, {} files still to be analyzed",
+            "check ended: {} items examined, {} not examined, at least {} files still to be analyzed",
             check.items_read, check.items_not_read, check.analyses_waiting
         );
         let check = output::check(check);

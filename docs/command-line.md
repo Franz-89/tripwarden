@@ -28,6 +28,8 @@ The same with and without `--json`.
   items could not be examined or files still wait to be analyzed: nothing found is not yet all
   clear. On a real PC some items are often left unread.
 - A `check` interrupted with Ctrl+C ends with 1.
+- `undo` of a run that is not in a history that could not be read to its end ends with 7
+  (`history_cut`): it is not said that there is no such run.
 - A list that the service does not give to its end ends with 7, with or without `--fail-on`.
   With `--json` it also says `"truncated":true`.
 - Something found weighs more than what failed afterwards: with `--fail-on`, when the error
@@ -95,6 +97,8 @@ hundred, about 40 MB a second for large ones). One file that the analyzer never 
 ```
 
 - One document on one line for each command. `check`, `watch` and `scan` write one on each line.
+- `analyses_waiting` of a check is a lower limit: at least that many files were still to be
+  analyzed.
 - Either `data` or `error`. `error.code` is a stable word; `error.message` is for people and may
   change. Errors go to standard output too, and nothing goes to standard error.
 - Only ASCII is written; anything else is escaped as `\uXXXX`.

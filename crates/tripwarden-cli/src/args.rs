@@ -268,6 +268,8 @@ pub fn parse(args: &[OsString]) -> Result<Parsed, UsageError> {
 fn help(args: &[OsString]) -> Result<Parsed, String> {
     match args {
         [] => Ok(Parsed::Help(None)),
+        // `help --help`.
+        [name] if name == "--help" || name == "-h" => Ok(Parsed::Help(Some("help"))),
         [name] => match name.to_str().and_then(topic) {
             Some(name) => Ok(Parsed::Help(Some(name))),
             None => Err(format!("there is no help for '{}'", name.display())),

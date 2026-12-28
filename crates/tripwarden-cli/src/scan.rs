@@ -274,10 +274,10 @@ impl<L: Link> Scanner<'_, '_, '_, L> {
             let request = Request::ScanFile {
                 path: path.to_owned(),
             };
-            let answer = self.link.ask(request).map_err(|error| match error {
-                LinkError::Interrupted => Stop::Interrupted,
-                error => Stop::Failed(error.into()),
-            })?;
+            let answer = self
+                .link
+                .ask(request)
+                .map_err(|error| Stop::Failed(error.into()))?;
             match answer {
                 Response::Scanned(report) => return Ok(Ok(report)),
                 Response::Error(ErrorCode::InvalidRequest) => return Ok(Err(REFUSED_PATH)),

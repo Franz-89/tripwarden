@@ -75,7 +75,10 @@ impl From<LinkError> for Failure {
                     shown(&why, COMMAND_CHARS)
                 ),
             ),
-            LinkError::Interrupted => Self::new("interrupted", Exit::Failed, "interrupted"),
+            LinkError::NotTheService => unreachable(
+                "not_the_service",
+                "the pipe does not belong to the service: nothing is sent over it".to_owned(),
+            ),
         }
     }
 }
