@@ -20,9 +20,8 @@ const MAX_REASON_CHARS: usize = 200;
 const MAX_ADDRESS_CHARS: usize = 64;
 /// Longest address, value or argument list kept of what was configured.
 pub(super) const MAX_VALUE_CHARS: usize = 2_048;
-/// Proxy settings remembered for the facts about their program to arrive. Windows has few for
-/// each user, so the latest are those in force, and one user cannot push out those of another.
-const MAX_PROXIES_PER_USER: usize = 8;
+/// Proxy settings remembered for the facts about their program to arrive: Windows has one of each
+/// kind for each user.
 const MAX_PROXIES: usize = 64;
 
 /// A proxy setting served from this PC.
@@ -102,19 +101,15 @@ impl RulesEngine {
             }
             return;
         };
-        let same_user = |known: &&Proxy| known.setting.scope == proxy.scope;
-        if self.proxies.iter().filter(same_user).count() >= MAX_PROXIES_PER_USER {
-            let oldest = self.proxies.iter().position(|known| same_user(&known));
-            self.proxies.remove(oldest.unwrap_or_default());
-        } else if self.proxies.len() >= MAX_PROXIES {
-            self.proxies.remove(0);
-        }
         self.proxies.push(Proxy {
             setting: proxy,
             at,
             change,
             suspects: suspects.to_vec(),
         });
+        if self.proxies.len() > MAX_PROXIES {
+            self.forget_one_proxy();
+        }
         self.evaluate_proxies(&program);
     }
 
@@ -139,6 +134,21 @@ impl RulesEngine {
             .collect();
         for setting in others {
             self.setting_removed(&setting);
+        }
+    }
+
+    /// Makes room taking the oldest of the user with the most, so that no user can push out the
+    /// settings of one with fewer.
+    fn forget_one_proxy(&mut self) {
+        let users: Vec<UserScope> = self
+            .proxies
+            .iter()
+            .map(|known| folded(&known.setting.scope))
+            .collect();
+        let count = |user| users.iter().filter(|other| *other == user).count();
+        let most = users.iter().map(count).max();
+        if let Some(oldest) = users.iter().position(|user| Some(count(user)) == most) {
+            self.proxies.remove(oldest);
         }
     }
 

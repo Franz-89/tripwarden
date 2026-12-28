@@ -1096,3 +1096,29 @@ fn a_proxy_replaces_only_its_own_user_and_kind() {
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].clues.len(), 2, "one of each kind");
 }
+
+#[test]
+fn a_full_table_of_proxies_takes_from_the_user_with_the_most() {
+    let program = |n: u32| format!(r"C:\Users\u\AppData\Roaming\net\{n}.exe");
+    let of = |user: u32, kind, n: u32| {
+        let mut proxy = proxy(kind, "127.0.0.1:8080", Some(&program(n)));
+        proxy.scope = UserScope::User(format!("S-1-5-21-{user}"));
+        set(proxy, Change::Present)
+    };
+    let mut bench = Bench::new();
+    // One setting of user 0, the oldest, then two of user 1, then one of 61 others.
+    bench.send(of(0, ProxyKind::Server, 0));
+    bench.send(of(1, ProxyKind::Server, 1));
+    bench.send(of(1, ProxyKind::Script, 2));
+    for user in 2..63 {
+        bench.send(of(user, ProxyKind::Server, user + 1));
+    }
+    bench.send(of(100, ProxyKind::Server, 100));
+    assert!(
+        bench.send(unsigned(&program(1))).is_empty(),
+        "user 1 had two"
+    );
+    for n in [0, 2, 3, 100] {
+        assert_eq!(bench.send(unsigned(&program(n))).len(), 1, "{n}");
+    }
+}
