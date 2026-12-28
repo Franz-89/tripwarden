@@ -857,6 +857,32 @@ mod live {
             );
         }
 
+        /// The PowerShell log is full on most PCs: starting `powershell` often enough while this
+        /// runs makes Windows drop the oldest records.
+        #[test]
+        #[ignore = "needs a full PowerShell log that is being written to"]
+        fn the_range_stays_right_while_the_oldest_records_are_dropped() {
+            let channel = wide("Microsoft-Windows-PowerShell/Operational");
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(45);
+            let (mut looks, mut drops, mut wrong) = (0, 0, Vec::new());
+            let mut before = range(&channel).unwrap().unwrap();
+            while std::time::Instant::now() < end {
+                let now = range(&channel).unwrap().unwrap();
+                looks += 1;
+                drops += usize::from(now.0 > before.0);
+                if now.1 < before.1 || now.0 < before.0 {
+                    wrong.push((before, now));
+                }
+                before = now;
+            }
+            println!(
+                "{looks} looks, {drops} drops, {} wrong: {wrong:?}",
+                wrong.len()
+            );
+            assert!(drops > 0, "nothing was dropped meanwhile");
+            assert!(wrong.is_empty());
+        }
+
         #[test]
         #[ignore = "needs administrator rights"]
         fn record_numbers_stay_within_the_range_of_the_log() {

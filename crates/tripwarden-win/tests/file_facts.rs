@@ -68,6 +68,7 @@ fn facts_of_missing_file_are_unknown() {
             signature: None,
             from_internet: None,
             hidden: None,
+            unexamined: None,
         }
     );
 }
