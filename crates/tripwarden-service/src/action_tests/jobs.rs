@@ -931,3 +931,17 @@ fn an_undo_left_half_done_opens_the_finding_at_the_next_start_and_only_then() {
     let mut core = open(dir.path(), at(40));
     assert_eq!(state(&mut core, 1), State::Resolved);
 }
+
+#[test]
+fn an_undo_left_half_done_is_found_also_in_a_store_that_comes_back() {
+    let parent = tempfile::tempdir().unwrap();
+    let (earlier, data) = (parent.path().join("earlier"), parent.path().join("data"));
+    fs::create_dir(&earlier).unwrap();
+    let (core, mut pc, job) = undo_begun(&earlier, 1);
+    job.run(&mut pc);
+    drop(core);
+    let mut core = open(&data, at(30));
+    fs::rename(&earlier, &data).unwrap();
+    core.tick(at(100));
+    assert_eq!(state(&mut core, 1), State::Open);
+}
