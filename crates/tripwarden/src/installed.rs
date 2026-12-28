@@ -46,6 +46,7 @@ pub(crate) fn run() -> Result<(), String> {
             pipe: PIPE_NAME.to_owned(),
             session: INSTALLED_SESSION.to_owned(),
             unsafe_data_folder: false,
+            update_rules: true,
         },
         stopper: Stopper::default(),
     };

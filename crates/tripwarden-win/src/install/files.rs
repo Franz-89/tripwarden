@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
+use tripwarden_intel::{CurrentError, current_rules};
 use windows_sys::Win32::Foundation::{ERROR_SUCCESS, GENERIC_ALL, GENERIC_READ, GENERIC_WRITE};
 use windows_sys::Win32::Security::Authorization::{SE_FILE_OBJECT, SetSecurityInfo};
 use windows_sys::Win32::Security::{
@@ -58,6 +59,8 @@ const CHANGES: u32 = FILE_WRITE_DATA
     | GENERIC_ALL;
 
 const RULES: &str = "rules.bin";
+/// The folder of the rules the service downloads.
+const DOWNLOADED_RULES: &str = "rules";
 const LOCK: &str = "Tripwarden.lock";
 const QUARANTINE: &str = "quarantine";
 const NEW: &str = ".new";
@@ -340,7 +343,14 @@ impl Disk for Files {
     }
 
     fn grant_rules(&mut self) -> Step {
-        grant_rules(&self.data.join(RULES)).map_err(|error| error.to_string())
+        let grant = |path: &Path| grant_rules(path).map_err(|error| error.to_string());
+        grant(&self.data.join(RULES))?;
+        match current_rules(&self.data.join(DOWNLOADED_RULES)) {
+            Ok(Some(current)) => grant(&current.path),
+            // Damaged ones are rebuilt by the service, which then grants the new file.
+            Ok(None) | Err(CurrentError::Damaged) => Ok(()),
+            Err(error) => Err(error.to_string()),
+        }
     }
 
     fn data(&mut self) -> Step<Data> {

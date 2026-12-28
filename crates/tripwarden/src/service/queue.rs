@@ -68,6 +68,8 @@ pub(crate) enum Message {
     AnalyzerProgram {
         broken: bool,
     },
+    /// There are new compiled rules, or the first attempt to get them is over.
+    RulesChanged,
     /// The service must stop; told once.
     Stop,
 }

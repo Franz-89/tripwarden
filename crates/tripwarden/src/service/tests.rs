@@ -9,6 +9,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 mod checks;
+mod rules;
 
 use tripwarden_actions::{Failure, System};
 use tripwarden_core::{
@@ -33,6 +34,7 @@ use super::pipe;
 use super::queue::{Asked, EVENTS_WAITING, FromSource, Message, Queue, Subscriber};
 use super::requests::Requests;
 use super::source::{Source, follow};
+use super::updates::Sources;
 
 const SOON: Duration = Duration::from_secs(10);
 const LIMITS: Limits = Limits {
@@ -131,6 +133,8 @@ struct Analysis {
     paused: AtomicBool,
     /// How many files were compared with the rules.
     compared: AtomicUsize,
+    /// How many times the settings were applied.
+    applied: AtomicUsize,
     /// The files of the YARA rules are there.
     rules: AtomicBool,
     repaired: AtomicBool,
@@ -141,9 +145,10 @@ struct Analysis {
 struct FakeTools(Arc<Analysis>);
 
 impl Tools for FakeTools {
-    fn apply(&mut self, settings: Settings) -> Vec<(Part, bool)> {
+    fn apply(&mut self, settings: Settings, expected: bool) -> Vec<(Part, bool)> {
+        self.0.applied.fetch_add(1, Ordering::SeqCst);
         let there = self.0.rules.load(Ordering::SeqCst);
-        vec![(Part::YaraRules, settings.yara_rules && !there)]
+        vec![(Part::YaraRules, settings.yara_rules && !there && !expected)]
     }
 
     fn hash(&mut self, _: &WinPath) -> Option<Sha256> {
@@ -279,12 +284,17 @@ fn start(dir: &Path) -> Running {
 }
 
 fn start_with(dir: &Path, system: FakeSystem) -> Running {
-    let running = start_after(dir, system, None);
+    let running = start_after(dir, system, None, None);
     wait_for("collector", || running.status().protecting);
     running
 }
 
-fn start_after(dir: &Path, system: FakeSystem, go: Option<Receiver<()>>) -> Running {
+fn start_after(
+    dir: &Path,
+    system: FakeSystem,
+    go: Option<Receiver<()>>,
+    updates: Option<Sources>,
+) -> Running {
     let queue = Arc::new(Queue::default());
     let collected = Arc::new(Collected::default());
     let analysis = Arc::new(Analysis::default());
@@ -302,6 +312,7 @@ fn start_after(dir: &Path, system: FakeSystem, go: Option<Receiver<()>>) -> Runn
         },
         tools: move || FakeTools(Arc::clone(&tools)),
         actor: system,
+        updates,
     };
     let config = CoreConfig {
         dir: dir.to_owned(),
@@ -1074,7 +1085,10 @@ fn files_met_while_the_analyzer_rests_are_compared_afterwards() {
 /// A service whose collector starts only when told to, or never.
 fn start_slowly(dir: &Path) -> (Running, Sender<()>) {
     let (go, wait) = mpsc::channel();
-    (start_after(dir, FakeSystem::default(), Some(wait)), go)
+    (
+        start_after(dir, FakeSystem::default(), Some(wait), None),
+        go,
+    )
 }
 
 #[test]
@@ -1160,6 +1174,7 @@ fn the_core_is_told_as_running_only_when_it_is_there() {
         source: |_, _| Ok(FakeSource(Arc::default())),
         tools: || FakeTools(Arc::default()),
         actor: FakeSystem::default(),
+        updates: None,
     };
     let config = CoreConfig {
         dir: dir.path().to_owned(),

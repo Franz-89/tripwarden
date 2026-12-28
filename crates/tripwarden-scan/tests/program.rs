@@ -187,6 +187,36 @@ fn rules_can_come_from_standard_input() {
 }
 
 #[test]
+fn rules_compiled_to_standard_output_are_counted_and_load() {
+    let dir = Dir::new();
+    let args: [&OsStr; 4] = [
+        "--compile".as_ref(),
+        "-".as_ref(),
+        "--output".as_ref(),
+        "-".as_ref(),
+    ];
+    let output = run(&args, RULES.as_bytes().to_vec());
+    assert_eq!(output.code, Some(0), "{}", output.stderr);
+    let end = output
+        .stdout
+        .iter()
+        .position(|&byte| byte == b'\n')
+        .unwrap();
+    assert_eq!(&output.stdout[..end], b"2");
+    let compiled = &output.stdout[end + 1..];
+    let rules = tripwarden_scan::Rules::load(compiled).unwrap();
+    assert_eq!(rules.len(), 2);
+    assert!(compiled.starts_with(b"TWRULES\0"));
+    fs::write(dir.file("rules.bin"), compiled).unwrap();
+    let output = dir.scan(request(1, "a", b"inert.invalid"));
+    assert_eq!(matched(&output.answers()[0]), ["marker"]);
+
+    let output = run(&args, b"rule broken { condition: nope }".to_vec());
+    assert_eq!(output.code, Some(1));
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
 fn failed_compilation_leaves_the_previous_rules() {
     let dir = prepared();
     let previous = fs::read(dir.file("rules.bin")).unwrap();

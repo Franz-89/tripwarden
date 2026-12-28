@@ -1,7 +1,9 @@
-//! Downloads the hash list over HTTPS with WinHTTP.
+//! Downloads the hash list and the published rules over HTTPS with WinHTTP.
 //!
-//! The address holds the user's key: it goes to WinHTTP and nowhere else, no redirect is followed
-//! and no error carries more than a kind or a status.
+//! The address of the hash list holds the user's key: it goes to WinHTTP and nowhere else, no
+//! redirect is followed and no error carries more than a kind or a status. The rules are public
+//! and their publisher redirects: each step is followed here, only to an allowed address. WinHTTP
+//! itself never follows one.
 //!
 //! WinHTTP is used asynchronously, so that one limit on the whole download holds whatever the
 //! server does: the thread waits for each step with what is left of the time, and closing the
@@ -13,7 +15,7 @@ use std::ptr;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
-use tripwarden_intel::{Download, DownloadError, ListUrl};
+use tripwarden_intel::{Download, DownloadError, Fetch, ListUrl, is_allowed_address};
 use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, GetLastError};
 use windows_sys::Win32::Networking::WinHttp::*;
 
@@ -35,8 +37,21 @@ const LIMITS: Limits = Limits {
     whole: Duration::from_secs(30 * 60),
 };
 
+/// The rules are a few megabytes.
+const RULES_LIMITS: Limits = Limits {
+    whole: Duration::from_secs(10 * 60),
+    ..LIMITS
+};
+
+/// Most redirects followed for one download.
+const MAX_REDIRECTS: usize = 5;
+/// Longest address accepted from a redirect, in UTF-16 units; the signed ones are about 1,000.
+const MAX_LOCATION: usize = 8 << 10;
+
 /// Most bytes read at once, and so most of the body held in memory.
 const BLOCK: usize = 64 << 10;
+/// Longest header read, where only short ones are of use.
+const SHORT_HEADER: usize = 63;
 
 /// Where to ask. It holds the user's key, so it has no `Debug`.
 struct Address {
@@ -54,6 +69,40 @@ impl Download for HttpsDownload {
     fn download(&mut self, url: &ListUrl, out: &mut dyn Write) -> Result<(), DownloadError> {
         get(url.expose(), out, &LIMITS)
     }
+}
+
+/// Downloads the published rules over HTTPS, following redirects to allowed addresses.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RulesDownload;
+
+impl Fetch for RulesDownload {
+    fn fetch(&mut self, url: &str, out: &mut dyn Write) -> Result<(), DownloadError> {
+        follow(url, out, &RULES_LIMITS, |address| address)
+    }
+}
+
+/// Fetches `url` and what it redirects to, each only when [`is_allowed_address`] accepts it, all
+/// within one time limit. `to` gives where to connect for an accepted address: only tests change
+/// it.
+fn follow(
+    url: &str,
+    out: &mut dyn Write,
+    limits: &Limits,
+    to: impl Fn(Address) -> Address,
+) -> Result<(), DownloadError> {
+    let deadline = Instant::now() + limits.whole;
+    let mut url = url.to_owned();
+    for _ in 0..=MAX_REDIRECTS {
+        let address = Some(url.as_str())
+            .filter(|url| is_allowed_address(url))
+            .and_then(parse)
+            .ok_or(DownloadError::Network(io::ErrorKind::InvalidInput))?;
+        match ask(&to(address), out, limits, deadline, true)? {
+            Some(next) => url = next,
+            None => return Ok(()),
+        }
+    }
+    Err(DownloadError::Network(io::ErrorKind::InvalidData))
 }
 
 /// Fetches an `https://` address; anything else is refused before any connection.
@@ -94,7 +143,18 @@ fn parse(url: &str) -> Option<Address> {
 /// Fetches an address already taken apart. Only tests ask for one without TLS.
 fn fetch(address: &Address, out: &mut dyn Write, limits: &Limits) -> Result<(), DownloadError> {
     let deadline = Instant::now() + limits.whole;
+    ask(address, out, limits, deadline, false).map(drop)
+}
 
+/// Asks for one address. With `redirects`, a redirect gives its target and writes nothing;
+/// without, it is a status like any other.
+fn ask(
+    address: &Address,
+    out: &mut dyn Write,
+    limits: &Limits,
+    deadline: Instant,
+    redirects: bool,
+) -> Result<Option<String>, DownloadError> {
     let agent = wide("Tripwarden");
     // SAFETY: a NUL-terminated name; no proxy is named.
     let session = Internet::new(unsafe {
@@ -161,7 +221,7 @@ fn fetch(address: &Address, out: &mut dyn Write, limits: &Limits) -> Result<(), 
     if address.secure {
         request.set(WINHTTP_OPTION_ENABLE_FEATURE, WINHTTP_ENABLE_SSL_REVOCATION)?;
     }
-    Request::new(request, deadline, limits.receive)?.run(out)
+    Request::new(request, deadline, limits.receive)?.run(out, redirects)
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -347,7 +407,11 @@ impl Request {
         }
     }
 
-    fn run(mut self, out: &mut dyn Write) -> Result<(), DownloadError> {
+    fn run(
+        mut self,
+        out: &mut dyn Write,
+        redirects: bool,
+    ) -> Result<Option<String>, DownloadError> {
         // SAFETY: the handle is open; there are no more headers and no body.
         check(unsafe {
             WinHttpSendRequest(self.handle, ptr::null(), 0, ptr::null(), 0, 0, self.context)
@@ -362,10 +426,17 @@ impl Request {
         };
         match self.status()? {
             200 => {}
+            301 | 302 | 303 | 307 | 308 if redirects => {
+                return self
+                    .header(WINHTTP_QUERY_LOCATION, MAX_LOCATION)?
+                    .filter(|location| !location.is_empty())
+                    .map(Some)
+                    .ok_or(DownloadError::Network(io::ErrorKind::InvalidData));
+            }
             401 | 403 => return Err(DownloadError::Rejected),
             429 => {
                 let retry_after_seconds = self
-                    .header(WINHTTP_QUERY_RETRY_AFTER)?
+                    .header(WINHTTP_QUERY_RETRY_AFTER, SHORT_HEADER)?
                     .and_then(|text| number(&text));
                 return Err(DownloadError::RateLimited {
                     retry_after_seconds,
@@ -373,19 +444,19 @@ impl Request {
             }
             status => return Err(DownloadError::Status(status)),
         }
-        self.body(out)
+        self.body(out).map(|()| None)
     }
 
     fn body(&mut self, out: &mut dyn Write) -> Result<(), DownloadError> {
         let chunked = self
-            .header(WINHTTP_QUERY_TRANSFER_ENCODING)?
+            .header(WINHTTP_QUERY_TRANSFER_ENCODING, SHORT_HEADER)?
             .is_some_and(|coding| coding.eq_ignore_ascii_case("chunked"));
         // A body that ends only when the connection does cannot be told from one that was cut.
         let expected = if chunked {
             None
         } else {
             let length = self
-                .header(WINHTTP_QUERY_CONTENT_LENGTH)?
+                .header(WINHTTP_QUERY_CONTENT_LENGTH, SHORT_HEADER)?
                 .and_then(|text| number(&text));
             Some(length.ok_or(DownloadError::Network(io::ErrorKind::InvalidData))?)
         };
@@ -443,10 +514,11 @@ impl Request {
         u16::try_from(status).map_err(|_| unexpected())
     }
 
-    /// A header of the response; one too long to be of use is empty.
-    fn header(&self, query: u32) -> Result<Option<String>, DownloadError> {
-        let mut text = [0u16; 64];
-        let mut length = size_of_val(&text) as u32;
+    /// A header of the response of at most `longest` units; a longer one is empty.
+    fn header(&self, query: u32, longest: usize) -> Result<Option<String>, DownloadError> {
+        // One more for the terminator.
+        let mut text = vec![0u16; longest + 1];
+        let mut length = size_of_val(text.as_slice()) as u32;
         // SAFETY: the buffer is as long as stated, in bytes.
         let done = unsafe {
             WinHttpQueryHeaders(
@@ -802,6 +874,165 @@ mod tests {
             listener.accept().unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
+    }
+
+    /// Answers one connection with each answer, in turn, after `pause`. Gives the request lines,
+    /// and the listener to see that nobody else has come.
+    fn chain(
+        answers: Vec<String>,
+        pause: Duration,
+    ) -> (u16, JoinHandle<(Vec<String>, TcpListener)>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let serving = thread::spawn(move || {
+            let mut asked = Vec::new();
+            // Kept open: closing with something unread would cut the answer short.
+            let mut streams = Vec::new();
+            for answer in answers {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut request = Vec::new();
+                let mut byte = [0];
+                while !request.ends_with(b"\r\n\r\n") && matches!(stream.read(&mut byte), Ok(1)) {
+                    request.push(byte[0]);
+                }
+                let request = String::from_utf8_lossy(&request);
+                asked.push(request.lines().next().unwrap_or_default().to_owned());
+                thread::sleep(pause);
+                let _ = stream.write_all(answer.as_bytes());
+                streams.push(stream);
+            }
+            (asked, listener)
+        });
+        (port, serving)
+    }
+
+    fn redirect(code: u16, location: &str) -> String {
+        format!(
+            "HTTP/1.1 {code} Moved\r\nLocation: {location}\r\nContent-Length: 4\r\n\
+             Connection: close\r\n\r\nnope"
+        )
+    }
+
+    const FOUND: &str = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nrules";
+    const FIRST: &str = "https://github.com/secret/first";
+
+    /// Follows from `first`, with the server on `port` standing in for every allowed host.
+    fn followed(port: u16, first: &str, limits: &Limits) -> (Result<(), DownloadError>, Vec<u8>) {
+        let mut body = Vec::new();
+        let result = follow(first, &mut body, limits, |address| Address {
+            path: address.path,
+            ..local(port)
+        });
+        (result, body)
+    }
+
+    /// The error of a chain that ends at the last answer: nothing was written and nothing else
+    /// was asked.
+    fn stopped(answers: Vec<String>) -> io::ErrorKind {
+        let count = answers.len();
+        let (port, serving) = chain(answers, Duration::ZERO);
+        let (result, body) = followed(port, FIRST, &QUICK);
+        let (asked, listener) = serving.join().unwrap();
+        assert_eq!(asked.len(), count);
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(body.is_empty());
+        let error = result.unwrap_err();
+        assert!(!format!("{error:?}").contains("secret"), "{error:?}");
+        match error {
+            DownloadError::Network(kind) => kind,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn follows_a_chain_of_allowed_redirects() {
+        let signed = format!("/asset?sig={}", "a%2F".repeat(500));
+        let (port, serving) = chain(
+            vec![
+                redirect(301, "https://github.com/two"),
+                redirect(
+                    302,
+                    &format!("https://release-assets.githubusercontent.com{signed}"),
+                ),
+                redirect(303, "https://objects.githubusercontent.com/four"),
+                redirect(307, "https://github.com/five"),
+                redirect(308, "https://github.com/six"),
+                FOUND.into(),
+            ],
+            Duration::ZERO,
+        );
+        let (result, body) = followed(port, FIRST, &QUICK);
+        result.unwrap();
+        assert_eq!(body, b"rules");
+        let paths = ["/secret/first", "/two", &signed, "/four", "/five", "/six"];
+        let expected = paths.map(|path| format!("GET {path} HTTP/1.1"));
+        assert_eq!(serving.join().unwrap().0, expected);
+    }
+
+    #[test]
+    fn a_chain_of_more_than_five_redirects_is_given_up() {
+        let answers = vec![redirect(302, "https://github.com/secret"); 6];
+        assert_eq!(stopped(answers), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn a_redirect_elsewhere_is_refused() {
+        for location in [
+            "http://github.com/secret",
+            "https://github.com.secret.invalid/a",
+            "https://secret@github.com/a",
+            "https://github.com:444/secret",
+            "/secret",
+            "//github.com/secret",
+        ] {
+            let answers = vec![redirect(302, location)];
+            assert_eq!(stopped(answers), io::ErrorKind::InvalidInput, "{location}");
+        }
+    }
+
+    #[test]
+    fn a_redirect_without_a_usable_address_is_an_error() {
+        let none = "HTTP/1.1 302 Moved\r\nContent-Length: 0\r\n\r\n".to_owned();
+        let long = redirect(302, &format!("https://github.com/{}", "a".repeat(20_000)));
+        for answer in [none, redirect(302, ""), long] {
+            assert_eq!(stopped(vec![answer]), io::ErrorKind::InvalidData);
+        }
+    }
+
+    #[test]
+    fn the_first_address_must_be_allowed_too() {
+        for first in ["https://secret.invalid/a", "http://github.com/secret"] {
+            let error = follow(first, &mut Vec::new(), &QUICK, |_| panic!("asked")).unwrap_err();
+            assert!(matches!(
+                error,
+                DownloadError::Network(io::ErrorKind::InvalidInput)
+            ));
+        }
+    }
+
+    #[test]
+    fn one_time_limit_holds_for_the_whole_chain() {
+        let limits = Limits {
+            whole: Duration::from_millis(1500),
+            ..QUICK
+        };
+        // Each step alone is well within it.
+        let (port, _serving) = chain(
+            vec![redirect(302, "https://github.com/next"); 4],
+            Duration::from_millis(600),
+        );
+        let begun = Instant::now();
+        let (result, _) = followed(port, FIRST, &limits);
+        assert!(begun.elapsed() < Duration::from_millis(2300));
+        assert!(matches!(
+            result,
+            Err(DownloadError::Network(io::ErrorKind::TimedOut))
+        ));
     }
 
     #[test]

@@ -268,12 +268,14 @@ pub fn start(program: &Path, args: &[&OsStr]) -> io::Result<Sandboxed> {
 
     let sid = ContainerSid::new()?;
     let job = job()?;
+    // Until the program has been created and this process has closed its ends, another program
+    // created without listing its handles would inherit them. Declared before them, so that it
+    // is let go after they are closed.
+    let _starting = crate::starting_programs();
     let (child_input, input) = pipe()?;
     let (output, child_output) = pipe()?;
     let (errors, child_errors) = pipe()?;
     drop(errors);
-    // Until they are closed below, a process that another thread creates without listing its
-    // handles would inherit these three too.
     let handles: [HANDLE; 3] = [
         child_input.as_raw_handle(),
         child_output.as_raw_handle(),
@@ -672,6 +674,17 @@ mod tests {
         let interface: JOBOBJECT_BASIC_UI_RESTRICTIONS =
             query(&child.job, JobObjectBasicUIRestrictions).expect("restrictions");
         assert_eq!(interface.UIRestrictionsClass, 0xFF);
+    }
+
+    #[test]
+    fn it_waits_to_start_while_another_program_is_being_created() {
+        let guard = crate::starting_programs();
+        let (sender, done) = std::sync::mpsc::channel();
+        let starting = std::thread::spawn(move || sender.send(waiting()).ok());
+        assert!(done.recv_timeout(Duration::from_millis(500)).is_err());
+        drop(guard);
+        done.recv_timeout(Duration::from_secs(10)).expect("started");
+        starting.join().expect("thread");
     }
 
     #[test]

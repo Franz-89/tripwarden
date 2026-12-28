@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use serde::Serialize;
-use tripwarden_scan::{End, Limits, Rules, analyze, compile, serve};
+use tripwarden_scan::{Compiled, End, Limits, Rules, analyze, compile, serve};
 
 /// Largest rules file read, compiled or not.
 const MAX_RULES_BYTES: u64 = 256 << 20;
@@ -45,7 +45,12 @@ fn main() -> ExitCode {
     let code = match args.as_slice() {
         [mode, rules] if mode == "--rules" => serve_with(Path::new(rules)),
         [mode, source, option, target] if mode == "--compile" && option == "--output" => {
-            match compile_file(Path::new(source), Path::new(target)) {
+            let done = if source == "-" && target == "-" {
+                compile_stream()
+            } else {
+                compile_file(Path::new(source), Path::new(target))
+            };
+            match done {
                 Ok(()) => 0,
                 Err(message) => {
                     report(format_args!("{message}"));
@@ -57,7 +62,8 @@ fn main() -> ExitCode {
             report(format_args!(
                 "usage: tripwarden-scan --rules <compiled rules>\n       \
                  tripwarden-scan --compile <rules.yar, or - for standard input> \
-                 --output <compiled rules>"
+                 --output <compiled rules, or - for standard output when the rules come from \
+                 standard input>"
             ));
             USAGE
         }
@@ -131,10 +137,9 @@ fn read_all(source: impl Read) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// Compiles `source` into `target`, which is replaced only by a complete file. A `source` of `-`
-/// is standard input: downloaded rules never have to be on the disk as text, where an antivirus
-/// would take them for malware.
-fn compile_file(source: &Path, target: &Path) -> Result<(), String> {
+/// Compiles the rules in `source`, or on standard input when it is `-`: downloaded rules never
+/// have to be on the disk as text, where an antivirus would take them for malware.
+fn compile_from(source: &Path) -> Result<Compiled, String> {
     let bytes = if source == Path::new("-") {
         read_all(io::stdin().lock())
     } else {
@@ -149,6 +154,33 @@ fn compile_file(source: &Path, target: &Path) -> Result<(), String> {
         }
         return Err("no rule could be compiled".into());
     }
+    Ok(compiled)
+}
+
+/// Compiles standard input to standard output: one line with the number of rules, then what
+/// [`Rules::save`] writes, after loading it back as the analyzer will. Nothing touches the disk.
+fn compile_stream() -> Result<(), String> {
+    let compiled = compile_from(Path::new("-"))?;
+    let mut bytes = Vec::new();
+    compiled
+        .rules
+        .save(&mut bytes)
+        .map_err(|error| format!("cannot write the compiled rules: {error}"))?;
+    // Not held twice while they are loaded.
+    drop(compiled);
+    let count = Rules::load(&bytes)
+        .map_err(|error| format!("the compiled rules do not load: {error}"))?
+        .len();
+    let mut output = io::stdout().lock();
+    writeln!(output, "{count}")
+        .and_then(|()| output.write_all(&bytes))
+        .and_then(|()| output.flush())
+        .map_err(|error| format!("cannot write the compiled rules: {error}"))
+}
+
+/// Compiles `source` into `target`, which is replaced only by a complete file.
+fn compile_file(source: &Path, target: &Path) -> Result<(), String> {
+    let compiled = compile_from(source)?;
 
     let mut temporary = target.as_os_str().to_owned();
     temporary.push(".tmp");

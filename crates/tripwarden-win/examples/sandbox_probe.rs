@@ -2,7 +2,8 @@
 //!
 //! `sandbox_probe <action> [value]` tries one thing and prints whether it could.
 //! `sandbox_probe --rules <file>` plays the analysis program: the stem of the requested path
-//! chooses how it answers, or misbehaves.
+//! chooses how it answers, or misbehaves. `sandbox_probe --compile ...` plays the compiler: the
+//! name under which it runs chooses how.
 
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
@@ -32,6 +33,7 @@ mod probe {
         let value = args.get(1).map_or("", String::as_str);
         match args.first().map_or("", String::as_str) {
             "--rules" => return serve(value),
+            "--compile" => return compile(),
             "connect" => connect(value),
             "read" => say(std::fs::read(value).map(|bytes| bytes.len())),
             "create" => say(std::fs::write("tripwarden-probe.txt", b"x")),
@@ -98,6 +100,47 @@ mod probe {
             )
         };
         println!("{}", if done == 0 { "refused" } else { "done" });
+    }
+
+    fn compile() -> ExitCode {
+        let program = std::env::current_exe().unwrap_or_default();
+        let behaviour = program.file_stem().and_then(|stem| stem.to_str());
+        let behaviour = behaviour.unwrap_or_default();
+        if behaviour == "silent" {
+            thread::sleep(FOREVER);
+        }
+        let mut rules = Vec::new();
+        if io::stdin().lock().read_to_end(&mut rules).is_err() {
+            return ExitCode::FAILURE;
+        }
+        let mut output = io::stdout().lock();
+        let answer: &[u8] = match behaviour {
+            "echo" => b"1234\n",
+            "lingers" | "fails" => b"1\nabc",
+            "long-number" => b"000000000000000000001\nabc",
+            "no-newline" => b"12",
+            "words" => b"many\nabc",
+            "none" => b"0\nabc",
+            "endless" => b"1\n",
+            _ => b"",
+        };
+        let mut sent = output.write_all(answer);
+        match behaviour {
+            "echo" => sent = sent.and_then(|()| output.write_all(&rules)),
+            "endless" => {
+                while sent.is_ok() {
+                    sent = output.write_all(&[b'x'; 65536]);
+                }
+            }
+            _ => {}
+        }
+        if sent.and_then(|()| output.flush()).is_err() || behaviour == "fails" {
+            return ExitCode::FAILURE;
+        }
+        if behaviour == "lingers" {
+            thread::sleep(FOREVER);
+        }
+        ExitCode::SUCCESS
     }
 
     fn serve(rules: &str) -> ExitCode {

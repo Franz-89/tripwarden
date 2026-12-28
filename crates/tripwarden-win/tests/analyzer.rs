@@ -15,7 +15,9 @@ use sha2::{Digest, Sha256};
 use tripwarden_core::event::WinPath;
 use tripwarden_core::file::{AnalysisOutcome, FileAnalysis};
 use tripwarden_core::finding::Weight;
+use tripwarden_intel::{Compile, Compiled};
 use tripwarden_win::analyzer::Analyzer;
+use tripwarden_win::rules_compiler::RulesCompiler;
 
 /// The fake program with its rules file, and a folder for the files to analyze.
 struct Setup {
@@ -289,6 +291,26 @@ fn scan_program() -> PathBuf {
         "release"
     };
     common::built(&format!("{profile}/tripwarden-scan.exe"))
+}
+
+#[test]
+fn the_real_program_compiles_rules_in_the_sandbox_that_it_then_loads() {
+    let shared = Folder::shared();
+    let program = shared.copy(&scan_program());
+    let target = shared.0.join("rules.compiled");
+    let mut compiler = RulesCompiler::new(&program).unwrap();
+    let rules = r#"
+        rule marker { strings: $a = "inert.invalid" condition: $a }
+        rule broken { condition: nope }
+        "#;
+    assert_eq!(
+        compiler.compile(rules, &target).unwrap(),
+        Compiled { rules: 1 }
+    );
+    let files = Folder::private();
+    let file = path(&files.file("sample.txt", b"see inert.invalid"));
+    let analysis = Analyzer::new(&program, &target).analyze(&file);
+    assert_eq!(matched(&analysis), ["marker"]);
 }
 
 #[test]

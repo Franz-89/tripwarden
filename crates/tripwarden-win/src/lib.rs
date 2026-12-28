@@ -50,9 +50,22 @@ pub mod pipe;
 #[cfg(windows)]
 pub mod process_trace;
 #[cfg(windows)]
+pub mod rules_compiler;
+#[cfg(windows)]
 pub mod sandbox;
 #[cfg(windows)]
 pub mod secret_key;
+
+/// Held while a program is created, never while it runs. The sandbox makes its pipes inheritable
+/// for a moment, and a program created meanwhile without a list of handles would inherit them.
+#[cfg(windows)]
+pub(crate) fn starting_programs() -> std::sync::MutexGuard<'static, ()> {
+    static STARTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // It guards no data: a panic while it was held leaves nothing half done.
+    STARTING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 #[cfg(windows)]
 pub use changes::Baseline;

@@ -1,5 +1,5 @@
-//! Looks at one file at a time, on the only thread of the service that starts programs: the
-//! hash list, then the YARA rules in the analyzer program, then Defender.
+//! Looks at one file at a time, on a thread of its own: the hash list, then the YARA rules in the
+//! analyzer program, then Defender.
 
 use std::collections::VecDeque;
 use std::fs::File;
@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256 as Hasher};
 use tripwarden_core::{
     AnalysisOutcome, FileAnalysis, KnownMalware, MalwareSource, Sha256, WinPath,
 };
-use tripwarden_intel::{HashIndex, open_latest};
+use tripwarden_intel::{HashIndex, current_rules, open_latest};
 use tripwarden_protocol::{Part, Settings};
 use tripwarden_win::analyzer::{self, Analyzer};
 use tripwarden_win::defender_scan::{DefenderScan, scan_file};
@@ -31,8 +31,9 @@ const MAX_MISSED: usize = 100;
 
 /// What the analysis of one file uses.
 pub(crate) trait Tools: 'static {
-    /// Follows the settings; returns the parts that now work, or do not.
-    fn apply(&mut self, settings: Settings) -> Vec<(Part, bool)>;
+    /// Follows the settings and takes up the rules that are there now; returns the parts that now
+    /// work, or do not. While rules are `expected`, having none is not yet a failure.
+    fn apply(&mut self, settings: Settings, expected: bool) -> Vec<(Part, bool)>;
     /// The digest of the content; `None` when it cannot be read.
     fn hash(&mut self, path: &WinPath) -> Option<Sha256>;
     /// Whether the digest is in the list of known malware, if there is one.
@@ -99,7 +100,8 @@ pub(crate) fn inspect(tools: &mut impl Tools, path: &WinPath) -> (FileAnalysis, 
 
 enum Job {
     Analyze(WinPath),
-    Apply(Settings),
+    /// The settings, and whether rules are still expected.
+    Apply(Settings, bool),
 }
 
 /// Since when the thread has been working on the job it has, if it has one.
@@ -158,8 +160,9 @@ impl Worker {
         self.give(Job::Analyze(path));
     }
 
-    pub fn apply(&self, settings: Settings) {
-        self.give(Job::Apply(settings));
+    /// Also after new rules: taken between two files, it never interrupts one.
+    pub fn apply(&self, settings: Settings, rules_expected: bool) {
+        self.give(Job::Apply(settings, rules_expected));
     }
 
     fn give(&self, job: Job) {
@@ -229,8 +232,8 @@ fn work<T: Tools>(
         *since.lock() = Some(Instant::now());
         let path = match &job {
             Job::Analyze(path) => Some(path.clone()),
-            Job::Apply(new) => {
-                settings = Some(*new);
+            Job::Apply(new, expected) => {
+                settings = Some((*new, *expected));
                 None
             }
         };
@@ -238,15 +241,15 @@ fn work<T: Tools>(
             if tools.is_none() {
                 let tools = tools.insert(make());
                 // Made anew: told what it was told before.
-                if let (Job::Analyze(_), Some(settings)) = (&job, settings) {
-                    tell(tools.apply(settings), queue);
+                if let (Job::Analyze(_), Some((settings, expected))) = (&job, settings) {
+                    tell(tools.apply(settings, expected), queue);
                 }
             }
             let tools = tools.as_mut()?;
             match &job {
                 Job::Analyze(path) => Some(inspect(tools, path)),
-                Job::Apply(settings) => {
-                    tell(tools.apply(*settings), queue);
+                Job::Apply(settings, expected) => {
+                    tell(tools.apply(*settings, *expected), queue);
                     None
                 }
             }
@@ -290,7 +293,7 @@ fn tell(parts: Vec<(Part, bool)>, queue: &Queue) {
 /// The tools of this PC.
 pub(crate) struct WindowsTools {
     program: PathBuf,
-    rules: PathBuf,
+    data: PathBuf,
     hashes: PathBuf,
     log: Arc<Log>,
     analyzer: Option<Analyzer>,
@@ -298,8 +301,8 @@ pub(crate) struct WindowsTools {
     /// The file opened for its digest, kept for the analyzer: opening it twice would let
     /// whoever holds it up do so twice.
     opened: Option<(WinPath, Result<File, String>)>,
-    /// The YARA rules are wanted and their two files are there.
-    yara: bool,
+    /// The compiled rules in use, when they are wanted and the program is there.
+    rules: Option<PathBuf>,
 }
 
 impl WindowsTools {
@@ -307,30 +310,58 @@ impl WindowsTools {
     pub fn new(program: PathBuf, data: &Path, log: Arc<Log>) -> Self {
         Self {
             program,
-            rules: data.join("rules.bin"),
+            data: data.to_owned(),
             hashes: data.join("hashes"),
             log,
             analyzer: None,
             index: None,
             opened: None,
-            yara: false,
+            rules: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn rules(&self) -> Option<&Path> {
+        self.rules.as_deref()
+    }
+
+    /// The compiled rules to use: those of the last update, or else those written by hand. The
+    /// second value says that the former are damaged.
+    fn find_rules(&self) -> (Option<PathBuf>, bool) {
+        let by_hand = || Some(self.data.join("rules.bin")).filter(|path| path.is_file());
+        match current_rules(&self.data.join("rules")) {
+            Ok(Some(current)) => (Some(current.path), false),
+            Ok(None) => (by_hand(), false),
+            Err(error) => {
+                self.log.line(&error.to_string());
+                (by_hand(), true)
+            }
         }
     }
 }
 
 impl Tools for WindowsTools {
-    fn apply(&mut self, settings: Settings) -> Vec<(Part, bool)> {
-        let there = self.program.is_file() && self.rules.is_file();
-        self.yara = settings.yara_rules && there;
+    fn apply(&mut self, settings: Settings, expected: bool) -> Vec<(Part, bool)> {
+        let program = self.program.is_file();
+        let (found, damaged) = if settings.yara_rules {
+            self.find_rules()
+        } else {
+            (None, false)
+        };
+        let missing = found.is_none() && !expected;
+        let rules_failed = settings.yara_rules && (!program || damaged || missing);
+        let rules = found.filter(|_| program);
         // Rules written since the installation are closed to the container of the analyzer.
-        if self.yara
-            && let Err(error) = install::grant_rules(&self.rules)
+        if let Some(rules) = &rules
+            && let Err(error) = install::grant_rules(rules)
         {
             self.log
                 .line(&format!("the analyzer cannot be given the rules: {error}"));
         }
-        if !self.yara {
+        // Other rules are for another analyzer.
+        if rules != self.rules {
             self.analyzer = None;
+            self.rules = rules;
         }
         let mut lists_failed = false;
         if !settings.hash_lists {
@@ -354,7 +385,7 @@ impl Tools for WindowsTools {
             }
         }
         vec![
-            (Part::YaraRules, settings.yara_rules && !there),
+            (Part::YaraRules, rules_failed),
             (Part::HashLists, lists_failed),
         ]
     }
@@ -386,12 +417,10 @@ impl Tools for WindowsTools {
     fn yara(&mut self, path: &WinPath) -> Option<FileAnalysis> {
         // Taken also when it is not wanted: nothing else has a use for it.
         let opened = self.opened.take().filter(|(of, _)| of == path);
-        if !self.yara {
-            return None;
-        }
+        let rules = self.rules.as_ref()?;
         let analyzer = self
             .analyzer
-            .get_or_insert_with(|| Analyzer::new(&self.program, &self.rules));
+            .get_or_insert_with(|| Analyzer::new(&self.program, rules));
         Some(match opened {
             Some((_, file)) => analyzer.analyze_opened(path, file),
             None => analyzer.analyze(path),

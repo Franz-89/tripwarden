@@ -9,7 +9,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use tripwarden_core::{Event, EventKind};
-use tripwarden_protocol::{Caller, ClosingReason, ErrorCode, News, Part, Request, Response};
+use tripwarden_protocol::{
+    Caller, ClosingReason, ErrorCode, News, Part, Request, Response, Settings,
+};
 use tripwarden_service::{CheckProgress, Core, CoreConfig, Output};
 use tripwarden_win::{Baseline, CheckEnd, CheckReport};
 
@@ -18,6 +20,7 @@ use super::analysis::{Tools, Worker};
 use super::log::{Log, now};
 use super::queue::{Asked, FromSource, Message, Queue, Subscriber};
 use super::source::{Source, follow};
+use super::updates::{Sources, Updates};
 
 /// Subscribers beyond the connections the pipe allows are surely gone ones.
 const SUBSCRIBERS: usize = 16;
@@ -71,6 +74,8 @@ pub(crate) struct Parts<F, M, A> {
     /// Makes the tools of the analysis.
     pub tools: M,
     pub actor: A,
+    /// What keeps the rules current; `None` downloads nothing.
+    pub updates: Option<Sources>,
 }
 
 /// Runs the service until it is told to stop through `queue`, then stops it within the limit.
@@ -163,6 +168,14 @@ where
         Arc::clone(log),
     )
     .map_err(|error| format!("the analysis thread cannot start: {error}"))?;
+    let updates = parts
+        .updates
+        .map(|sources| {
+            let folder = config.dir.join("rules");
+            Updates::start(folder, sources, Arc::clone(queue), Arc::clone(log))
+        })
+        .transpose()
+        .map_err(|error| format!("the updates thread cannot start: {error}"))?;
     let (core, outputs) = Core::open(config, now()).map_err(|error| error.to_string())?;
     let previous = core.inventory().map(|inventory| Baseline {
         entries: inventory.autostarts,
@@ -172,6 +185,9 @@ where
         core,
         system,
         worker,
+        rules_expected: updates.is_some(),
+        updates,
+        settings: None,
         subscribers: Vec::new(),
         log: Arc::clone(log),
         queue: Arc::clone(queue),
@@ -246,6 +262,11 @@ struct Engine<A> {
     core: Core,
     system: Proxy<A>,
     worker: Worker,
+    updates: Option<Updates>,
+    /// An update is still to be tried: having no rules is not yet a failure.
+    rules_expected: bool,
+    /// The settings last applied.
+    settings: Option<Settings>,
     subscribers: Vec<Box<dyn Subscriber>>,
     log: Arc<Log>,
     queue: Arc<Queue>,
@@ -299,6 +320,13 @@ impl<A: Actor> Engine<A> {
                 } else {
                     self.core.part_failed(part, failed)
                 }
+            }
+            Message::RulesChanged => {
+                self.rules_expected = false;
+                if let Some(settings) = self.settings {
+                    self.worker.apply(settings, false);
+                }
+                return;
             }
             Message::Stop => {
                 self.log.line("stopping");
@@ -505,7 +533,11 @@ impl<A: Actor> Engine<A> {
                         settings.yara_rules,
                         settings.full_script_logging
                     ));
-                    self.worker.apply(settings);
+                    self.settings = Some(settings);
+                    self.worker.apply(settings, self.rules_expected);
+                    if let Some(updates) = &self.updates {
+                        updates.want(settings.yara_rules);
+                    }
                 }
             }
         }

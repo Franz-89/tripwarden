@@ -85,13 +85,17 @@ fn scan(path: &WinPath) -> Result<DefenderScan, String> {
 /// as when it waits for a file that another holds.
 #[cfg(windows)]
 fn run(command: &mut Command, limit: Duration) -> Result<(Option<i32>, Vec<u8>), String> {
-    let mut child = command
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .map_err(|error| format!("Defender's scan program cannot be started: {error}"))?;
+        .creation_flags(CREATE_NO_WINDOW);
+    // This program inherits every inheritable handle: none of the sandbox's may be so meanwhile.
+    let starting = crate::starting_programs();
+    let spawned = command.spawn();
+    drop(starting);
+    let mut child =
+        spawned.map_err(|error| format!("Defender's scan program cannot be started: {error}"))?;
     let output = child.stdout.take();
     let (sender, received) = mpsc::channel();
     let reader = thread::Builder::new().spawn(move || {
@@ -309,6 +313,23 @@ mod tests {
         std::fs::remove_file(&file).expect("remove");
         assert_eq!(done, Err("Defender took too long.".into()));
         assert!(begun.elapsed() >= Duration::from_secs(2));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn it_waits_to_start_while_another_program_is_being_created() {
+        let guard = crate::starting_programs();
+        let (sender, done) = mpsc::channel();
+        let scan = thread::spawn(move || {
+            let mut command = Command::new("cmd");
+            command.args(["/d", "/c", "exit 0"]);
+            sender.send(run(&mut command, Duration::from_secs(10))).ok();
+        });
+        assert!(done.recv_timeout(Duration::from_millis(500)).is_err());
+        drop(guard);
+        let (code, _) = done.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+        assert_eq!(code, Some(0));
+        scan.join().unwrap();
     }
 
     #[test]

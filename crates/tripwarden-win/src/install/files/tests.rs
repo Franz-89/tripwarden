@@ -575,6 +575,39 @@ fn the_analyzer_container_reads_the_rules_and_nothing_else_of_the_data() {
 }
 
 #[test]
+fn an_installation_gives_the_analyzer_the_downloaded_rules_too() {
+    let root = Root::new();
+    let data = root.data();
+    create_folder(&data, DATA_FOLDER_SDDL).unwrap();
+    let rules = data.join("rules");
+    fs::create_dir(&rules).unwrap();
+    let name = "yara-rules-20260101-000000000.compiled";
+    let digest = Sha256::digest(b"rules")
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let manifest = format!(
+        "tripwarden-rules 1\ncreated 1\nrules 1\npackage {digest}\nfile {name}\nlength 5\n\
+         sha256 {digest}\ncompiler {digest}\n"
+    );
+    fs::write(rules.join("yara-rules.manifest"), manifest).unwrap();
+    fs::write(rules.join(name), "rules").unwrap();
+    let program = root.0.join("elsewhere/sandbox_probe.exe");
+    fs::copy(probe(), &program).unwrap();
+    let read = || {
+        let file = rules.join(name);
+        let mut child = sandbox::start(&program, &["read".as_ref(), file.as_os_str()]).unwrap();
+        let mut answer = String::new();
+        let mut output = child.stdout.take().unwrap();
+        output.read_to_string(&mut answer).unwrap();
+        answer.trim().to_owned()
+    };
+    assert!(read().starts_with("refused"));
+    root.files().grant_rules().unwrap();
+    assert_eq!(read(), "done");
+}
+
+#[test]
 fn a_folder_that_is_held_keeps_its_name() {
     let root = Root::new();
     create_folder(&root.data(), DATA_FOLDER_SDDL).unwrap();

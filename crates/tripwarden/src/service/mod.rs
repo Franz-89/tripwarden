@@ -1,9 +1,9 @@
 //! The service: the collector, the core, the analysis, the actions and the pipe joined.
 //!
 //! Threads: the core thread owns [`tripwarden_service::Core`] and takes everything from one
-//! bounded queue; one thread follows the collector; one analyzes files and is the only one that
-//! starts programs; one runs actions; the pipe has its own, and is not needed for the others to
-//! work. Nothing here is about a console.
+//! bounded queue; one thread follows the collector; one analyzes files; one keeps the rules
+//! current; one runs actions; the pipe has its own, and is not needed for the others to work.
+//! Nothing here is about a console.
 
 mod actions;
 mod analysis;
@@ -15,6 +15,7 @@ mod pipe;
 mod queue;
 mod requests;
 mod source;
+mod updates;
 
 #[cfg(test)]
 mod tests;
@@ -22,8 +23,11 @@ mod tests;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use tripwarden_intel::Compile;
 use tripwarden_service::CoreConfig;
 use tripwarden_win::actions::{Places, WindowsSystem, windows_folder};
+use tripwarden_win::download::RulesDownload;
+use tripwarden_win::rules_compiler::RulesCompiler;
 
 pub(crate) use log::{date, one_line};
 pub(crate) use source::{INSTALLED_SESSION, run_session};
@@ -32,6 +36,7 @@ use self::analysis::WindowsTools;
 use self::engine::{Limits, Parts};
 use self::log::Log;
 use self::queue::Queue;
+use self::updates::{Sources, Timing};
 
 /// Where the service works and answers.
 #[derive(Debug, Clone)]
@@ -45,6 +50,8 @@ pub(crate) struct Options {
     /// Accept a data folder below folders that others may replace, as a user's own. Unsafe:
     /// only for a run while developing.
     pub unsafe_data_folder: bool,
+    /// Download the published rules while the settings want them.
+    pub update_rules: bool,
 }
 
 /// Stops a service that is running, or is about to, and says how far it is.
@@ -95,8 +102,7 @@ pub(crate) fn run(options: &Options, stopper: &Stopper) -> Result<(), String> {
     if options.unsafe_data_folder {
         log.line("unsafe: others may replace the folders above the data folder");
     }
-    let session = options.session.clone();
-    let result = protect(data, &options.pipe, session, queue, Arc::clone(&log));
+    let result = protect(data, options, queue, Arc::clone(&log));
     if let Err(error) = &result {
         log.line(error);
     }
@@ -105,11 +111,11 @@ pub(crate) fn run(options: &Options, stopper: &Stopper) -> Result<(), String> {
 
 fn protect(
     data: PathBuf,
-    pipe: &str,
-    session: String,
+    options: &Options,
     queue: Arc<Queue>,
     log: Arc<Log>,
 ) -> Result<(), String> {
+    let (pipe, session) = (&options.pipe, options.session.clone());
     let windows = windows_folder().map_err(|error| format!("no Windows folder: {error}"))?;
     let places = Places::of_this_pc(data.join("quarantine"))
         .map_err(|error| format!("the places of this PC cannot be read: {error}"))?;
@@ -125,10 +131,20 @@ fn protect(
         separators: Vec::new(),
     };
     let (tools_data, tools_log) = (data.clone(), Arc::clone(&log));
+    let compiled_by = program.clone();
+    let updates = options.update_rules.then(|| Sources {
+        fetch: Box::new(RulesDownload),
+        compiler: Box::new(move || {
+            let compiler = RulesCompiler::new(&compiled_by)?;
+            Ok(Box::new(compiler) as Box<dyn Compile>)
+        }),
+        timing: Timing::default(),
+    });
     let parts = Parts {
         source: move |previous, events| source::collect(data, session, previous, events),
         tools: move || WindowsTools::new(program.clone(), &tools_data, Arc::clone(&tools_log)),
         actor: WindowsSystem::new(places),
+        updates,
     };
     // Requests wait in the queue until the core takes them.
     let pipe = pipe::keep_open(pipe.to_owned(), Arc::clone(&queue), Arc::clone(&log))

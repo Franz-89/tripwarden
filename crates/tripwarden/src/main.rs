@@ -67,7 +67,9 @@ mod win_cli {
         [--until-stdin-closes] [--facts]\n--seconds is required without --until-stdin-closes\n       \
         tripwarden autostarts [--count]\n       \
         tripwarden evaluate <recording> [--details]\n       \
-        tripwarden run --data <folder> [--pipe <name>] [--unsafe-data-folder]\n       \
+        tripwarden run --data <folder> [--pipe <name>] [--unsafe-data-folder] \
+        [--update-rules]\n           \
+        (only with --update-rules are the YARA rules downloaded)\n       \
         tripwarden status [--pipe <name>]\n       \
         tripwarden findings [--pipe <name>] \
         \n       \
@@ -93,6 +95,7 @@ mod win_cli {
             data: PathBuf,
             pipe: String,
             unsafe_data_folder: bool,
+            update_rules: bool,
         },
         Status {
             pipe: String,
@@ -160,7 +163,8 @@ mod win_cli {
                 data,
                 pipe,
                 unsafe_data_folder,
-            }) => run_service(&data, pipe, unsafe_data_folder),
+                update_rules,
+            }) => run_service(&data, pipe, unsafe_data_folder, update_rules),
             Ok(Command::Status { pipe }) => ask_service(&pipe, crate::client::status),
             Ok(Command::Findings { pipe }) => ask_service(&pipe, crate::client::findings),
             Ok(Command::Check { pipe, stop: true }) => {
@@ -290,6 +294,7 @@ mod win_cli {
         let mut data = None;
         let mut pipe = PIPE_NAME.to_owned();
         let mut unsafe_data_folder = false;
+        let mut update_rules = false;
         let mut stop = false;
         let mut rest = args.iter();
         while let Some(arg) = rest.next() {
@@ -305,6 +310,8 @@ mod win_cli {
                 stop = true;
             } else if arg == "--unsafe-data-folder" && subcommand == "run" {
                 unsafe_data_folder = true;
+            } else if arg == "--update-rules" && subcommand == "run" {
+                update_rules = true;
             } else if arg == "--data" && subcommand == "run" {
                 let value = rest
                     .next()
@@ -329,6 +336,7 @@ mod win_cli {
             data,
             pipe,
             unsafe_data_folder,
+            update_rules,
         })
     }
 
@@ -435,7 +443,12 @@ mod win_cli {
         1
     }
 
-    fn run_service(data: &Path, pipe: String, unsafe_data_folder: bool) -> ExitCode {
+    fn run_service(
+        data: &Path,
+        pipe: String,
+        unsafe_data_folder: bool,
+        update_rules: bool,
+    ) -> ExitCode {
         if !is_elevated() {
             eprintln!("Run this command as administrator.");
             return ExitCode::from(2);
@@ -458,6 +471,7 @@ mod win_cli {
             pipe,
             session: service::run_session(),
             unsafe_data_folder,
+            update_rules,
         };
         match service::run(&options, stopper) {
             Ok(()) => {
@@ -988,7 +1002,8 @@ mod win_cli {
                 Ok(Command::Run {
                     data: "d".into(),
                     pipe: pipe.clone(),
-                    unsafe_data_folder: false
+                    unsafe_data_folder: false,
+                    update_rules: false
                 })
             );
             assert_eq!(
@@ -996,9 +1011,18 @@ mod win_cli {
                 Ok(Command::Run {
                     data: "d".into(),
                     pipe,
-                    unsafe_data_folder: true
+                    unsafe_data_folder: true,
+                    update_rules: false
                 })
             );
+            assert!(matches!(
+                parse_args(&s(&["run", "--data", "d", "--update-rules"])),
+                Ok(Command::Run {
+                    update_rules: true,
+                    ..
+                })
+            ));
+            assert!(parse_args(&s(&["status", "--update-rules"])).is_err());
             assert!(parse_args(&s(&["status", "--unsafe-data-folder"])).is_err());
         }
 
