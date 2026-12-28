@@ -14,14 +14,16 @@ use crate::clock::Timer;
 use crate::core::{Core, Output, Reading};
 use crate::jobs::Reply;
 
-/// Requests that wait at a time at most, for all callers together.
-const MAX_ASKED: usize = 8;
+/// Requests for a file that wait at a time at most, for all callers together; the next one is
+/// answered `Busy`.
+pub const MAX_ASKED: usize = 8;
 /// A request is answered without a result, and its place is free again, this long after its
-/// reading began: longer than any reading that comes back.
-const READING_PATIENCE: i64 = 5 * 60_000;
+/// reading began: longer than any reading that comes back. In milliseconds, as a [`Timestamp`].
+pub const READING_PATIENCE: i64 = 5 * 60_000;
 /// And this long after it was made when its reading has not begun: room for the requests ahead of
-/// it, and for the files of findings that take turns with them.
-const QUEUE_PATIENCE: i64 = 30 * 60_000;
+/// it, and for the files of findings that take turns with them. In milliseconds. An answer comes
+/// at the latest after this and [`READING_PATIENCE`], and the next [`Core::tick`].
+pub const QUEUE_PATIENCE: i64 = 30 * 60_000;
 /// Longest path that Windows takes, in UTF-16 units.
 const MAX_PATH_UNITS: usize = 32_767;
 /// Characters kept of why a file was not examined.

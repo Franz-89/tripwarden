@@ -81,6 +81,7 @@ mod scan;
 
 pub use core::{CheckProgress, Core, CoreConfig, OpenError, Output, Reading};
 pub use jobs::{Job, JobResult, Reply};
+pub use scan::{MAX_ASKED, QUEUE_PATIENCE, READING_PATIENCE};
 pub use tripwarden_store::Place;
 
 #[cfg(test)]
