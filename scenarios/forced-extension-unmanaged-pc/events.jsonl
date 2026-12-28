@@ -1,0 +1,2 @@
+{"tripwarden_events":1}
+{"at":1700000000000,"kind":{"type":"browser_extension","change":"present","extension":{"browser":"chrome","id":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","source":"policy","update_url":"https://updates.example.invalid/crx"},"managed":false}}

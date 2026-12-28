@@ -1,0 +1,3 @@
+{"tripwarden_events":1}
+{"at":1700000000000,"kind":{"type":"proxy","change":"present","proxy":{"kind":"server","value":"127.0.0.1:8080","local_program":{"text":"C:\\Users\\user\\AppData\\Roaming\\netsvc\\netsvc.exe"}}}}
+{"at":1700000000100,"kind":{"type":"file_facts","facts":{"path":{"text":"C:\\Users\\user\\AppData\\Roaming\\netsvc\\netsvc.exe"},"sha256":"d500000000000000000000000000000000000000000000000000000000000002","signature":"unsigned","from_internet":false,"hidden":false}}}

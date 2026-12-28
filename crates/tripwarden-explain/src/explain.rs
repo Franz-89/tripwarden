@@ -4,8 +4,9 @@ use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 use tripwarden_core::{
-    Action, AutostartEntry, AutostartKind, Change, Clue, ExclusionKind, FileFacts, Finding, Level,
-    ProcessKey, Program, RuleId, Signature, Subject, Timestamp, Weight, WinPath,
+    Action, AutostartEntry, AutostartKind, Browser, BrowserExtension, BrowserShortcut, Change,
+    Clue, ExclusionKind, ExtensionSource, FileFacts, Finding, HostsEntry, Level, ProcessKey,
+    Program, ProxyKind, ProxySetting, RuleId, Signature, Subject, Timestamp, Weight, WinPath,
 };
 
 use crate::redact::{INPUT_CHARS, Placeholders, Redactor, hands_address_to_script_host};
@@ -138,6 +139,15 @@ pub fn explain(finding: &Finding, context: &Context) -> Explanation {
     }
 }
 
+/// A product name, the same in every language.
+fn browser_name(browser: Browser) -> &'static str {
+    match browser {
+        Browser::Chrome => "Chrome",
+        Browser::Edge => "Edge",
+        Browser::Firefox => "Firefox",
+    }
+}
+
 fn is_dated(clue: &Clue) -> bool {
     clue.change != Some(Change::Present)
 }
@@ -262,7 +272,13 @@ impl Writer<'_> {
             Subject::Process(process) => self.process_name(*process),
             Subject::File(path) => self.file_name(path),
             Subject::Autostart(entry) => self.file_name(entry.target.as_ref()?),
-            Subject::Exclusion { .. } | Subject::Defender | Subject::Tripwarden => None,
+            Subject::Exclusion { .. }
+            | Subject::Defender
+            | Subject::Tripwarden
+            | Subject::Extension(_)
+            | Subject::Hosts(_)
+            | Subject::Shortcut(_) => None,
+            Subject::Proxy(proxy) => self.file_name(proxy.local_program.as_ref()?),
         }
     }
 
@@ -273,7 +289,11 @@ impl Writer<'_> {
         let t = &self.texts.clues;
         let present = !is_dated(clue);
         let pick = |added, found| if present { found } else { added };
-        let detail = clue.detail.as_deref().map(|d| self.name(d));
+        let detail = clue.detail.as_deref().map(|d| match clue.rule {
+            // An address may carry a key.
+            RuleId::BrowserShortcut => unquote(self.redactor.safe(d, NAME_CHARS)),
+            _ => self.name(d),
+        });
         let detail = detail.filter(|d| !d.is_empty());
         let parent = match clue.subject {
             Subject::Process(process) => self
@@ -315,6 +335,32 @@ impl Writer<'_> {
             RuleId::YaraMatch => &t.yara_match,
             RuleId::UnsignedUnusualFolder => &t.unsigned_unusual_folder,
             RuleId::RecurringDetection => &t.recurring_detection,
+            RuleId::OutsideExtension => match &clue.subject {
+                Subject::Extension(extension) if extension.source == ExtensionSource::Policy => {
+                    pick(&t.extension_policy_added, &t.extension_policy_present)
+                }
+                _ => pick(&t.extension_outside_added, &t.extension_outside_present),
+            },
+            RuleId::UnsignedProxy => match &clue.subject {
+                Subject::Proxy(proxy) if proxy.kind == ProxyKind::Script => {
+                    pick(&t.proxy_script_added, &t.proxy_script_present)
+                }
+                _ => pick(&t.proxy_server_added, &t.proxy_server_present),
+            },
+            RuleId::HostsRedirect => match &clue.subject {
+                Subject::Hosts(line) if line.blocks() => {
+                    pick(&t.hosts_blocked_added, &t.hosts_blocked_present)
+                }
+                _ => pick(&t.hosts_redirect_added, &t.hosts_redirect_present),
+            },
+            // The reason is an option or an address, told apart by the dashes of the first.
+            RuleId::BrowserShortcut => {
+                if clue.detail.as_deref().is_some_and(|d| d.starts_with("--")) {
+                    pick(&t.shortcut_option_added, &t.shortcut_option_present)
+                } else {
+                    pick(&t.shortcut_address_added, &t.shortcut_address_present)
+                }
+            }
             RuleId::FindingsFlood => &t.findings_flood,
             RuleId::UnexaminedProgram => match clue.subject {
                 Subject::Autostart(_) => pick(
@@ -328,10 +374,17 @@ impl Writer<'_> {
         let program = self.subject_name(&clue.subject);
         let value = match &clue.subject {
             Subject::Exclusion { kind, value } => self.exclusion_value(*kind, value),
+            Subject::Extension(extension) => self.name(&extension.id),
+            Subject::Hosts(line) => self.name(&line.host),
             _ => String::new(),
+        };
+        let browser = match &clue.subject {
+            Subject::Extension(extension) => browser_name(extension.browser),
+            _ => "",
         };
         let name = match &clue.subject {
             Subject::Autostart(entry) => self.name(&entry.name),
+            Subject::Shortcut(shortcut) => self.file_name(&shortcut.path).unwrap_or_default(),
             _ => String::new(),
         };
 
@@ -354,6 +407,7 @@ impl Writer<'_> {
                 ("detail", &detail.unwrap_or_default()),
                 ("value", &self.or_unknown(value)),
                 ("name", &self.or_unknown(name)),
+                ("browser", browser),
             ],
         )
     }
@@ -428,6 +482,10 @@ impl Writer<'_> {
                     Subject::Exclusion { .. }
                         | Subject::Autostart(_)
                         | Subject::Defender
+                        | Subject::Extension(_)
+                        | Subject::Proxy(_)
+                        | Subject::Hosts(_)
+                        | Subject::Shortcut(_)
                         | Subject::Tripwarden
                 )
             });
@@ -641,6 +699,71 @@ impl Writer<'_> {
         }
     }
 
+    fn extension_section(&self, extension: &BrowserExtension) -> Section {
+        let d = &self.texts.details;
+        let source = match extension.source {
+            ExtensionSource::Policy => &d.source_policy,
+            ExtensionSource::Registry => &d.source_registry,
+            ExtensionSource::File => &d.source_file,
+        };
+        let url = extension.update_url.as_deref();
+        Section {
+            title: d.extension.clone(),
+            lines: vec![
+                Self::line(&d.browser, browser_name(extension.browser)),
+                Self::line(&d.identifier, self.or_unknown(self.name(&extension.id))),
+                Self::line(&d.installed_by, source.as_str()),
+                Self::line(
+                    &d.update_address,
+                    url.map_or_else(|| d.unknown.clone(), |url| self.command(url)),
+                ),
+            ],
+        }
+    }
+
+    fn proxy_section(&self, proxy: &ProxySetting) -> Section {
+        let d = &self.texts.details;
+        let kind = match proxy.kind {
+            ProxyKind::Server => &d.proxy_server,
+            ProxyKind::Script => &d.proxy_script,
+        };
+        let program = proxy.local_program.as_ref();
+        Section {
+            title: d.proxy.clone(),
+            lines: vec![
+                Self::line(&d.proxy_kind, kind.as_str()),
+                Self::line(&d.proxy_value, self.command(&proxy.value)),
+                Self::line(
+                    &d.served_by,
+                    program.map_or_else(|| d.unknown.clone(), |p| self.path(p)),
+                ),
+            ],
+        }
+    }
+
+    fn hosts_section(&self, line: &HostsEntry) -> Section {
+        let d = &self.texts.details;
+        Section {
+            title: d.hosts_line.clone(),
+            lines: vec![
+                Self::line(&d.host_name, self.or_unknown(self.name(&line.host))),
+                Self::line(&d.sent_to, self.command(&line.address)),
+            ],
+        }
+    }
+
+    fn shortcut_section(&self, shortcut: &BrowserShortcut) -> Section {
+        let d = &self.texts.details;
+        Section {
+            title: d.shortcut.clone(),
+            lines: vec![
+                Self::line(&d.shortcut_file, self.path(&shortcut.path)),
+                Self::line(&d.autostart_target, self.path(&shortcut.target)),
+                Self::line(&d.command, self.command(&shortcut.arguments)),
+            ],
+        }
+    }
+
     /// The names the sources gave to what the clues of `rule` found.
     fn source_section(&self, rule: RuleId, title: &str) -> Option<Section> {
         let mut seen = HashSet::new();
@@ -696,6 +819,10 @@ impl Writer<'_> {
                 Subject::Exclusion { kind, value } => {
                     sections.push(self.exclusion_section(*kind, value));
                 }
+                Subject::Extension(extension) => sections.push(self.extension_section(extension)),
+                Subject::Proxy(proxy) => sections.push(self.proxy_section(proxy)),
+                Subject::Hosts(line) => sections.push(self.hosts_section(line)),
+                Subject::Shortcut(shortcut) => sections.push(self.shortcut_section(shortcut)),
                 Subject::Process(_) | Subject::Defender | Subject::Tripwarden => {}
             }
         }

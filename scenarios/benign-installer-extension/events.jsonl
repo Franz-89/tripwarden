@@ -1,0 +1,4 @@
+{"tripwarden_events":1}
+{"at":1700000000000,"kind":{"type":"browser_extension","change":"present","extension":{"browser":"chrome","id":"cccccccccccccccccccccccccccccccc","source":"registry","update_url":"https://clients2.google.com/service/update2/crx"},"managed":false}}
+{"at":1700000000100,"kind":{"type":"browser_extension","change":"present","extension":{"browser":"edge","id":"dddddddddddddddddddddddddddddddd","source":"registry","update_url":"https://clients2.google.com/service/update2/crx"},"managed":false}}
+{"at":1700000000200,"kind":{"type":"browser_extension","change":"present","extension":{"browser":"firefox","id":"password@example.invalid","source":"registry"},"managed":false}}

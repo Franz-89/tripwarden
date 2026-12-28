@@ -120,7 +120,12 @@ fn an_interruption_after_any_event_changes_nothing_in_the_end() {
         for stop in 0..=scenario.events.len() {
             let dir = tempfile::tempdir().unwrap();
             let mut core = open(dir.path(), scenario.events[0].at);
-            let before = observe(&mut core, &scenario.events[..stop]);
+            let mut before = observe(&mut core, &scenario.events[..stop]);
+            if stop == scenario.events.len() {
+                // What waits for its turn is told within a minute; cut off before that, it would
+                // rightly be told after the restart.
+                before.extend(core.tick(Timestamp(end.0 + 60_000)));
+            }
             drop(core);
             let left = open_findings(dir.path(), end);
 

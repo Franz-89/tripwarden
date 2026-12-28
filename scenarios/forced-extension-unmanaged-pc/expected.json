@@ -1,0 +1,7 @@
+{
+  "max_level": "review",
+  "rules": [
+    "outside-extension"
+  ],
+  "note": "Nobody manages this PC, yet a policy forces an extension."
+}

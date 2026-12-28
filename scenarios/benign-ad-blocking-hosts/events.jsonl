@@ -1,0 +1,8 @@
+{"tripwarden_events":1}
+{"at":1700000000000,"kind":{"type":"hosts","change":"present","entry":{"address":"0.0.0.0","host":"ads.example.invalid"}}}
+{"at":1700000000100,"kind":{"type":"hosts","change":"present","entry":{"address":"0.0.0.0","host":"tracker.example.invalid"}}}
+{"at":1700000000200,"kind":{"type":"hosts","change":"present","entry":{"address":"0.0.0.0","host":"metrics.paypal.com"}}}
+{"at":1700000000300,"kind":{"type":"hosts","change":"present","entry":{"address":"0.0.0.0","host":"ad.doubleclick.net"}}}
+{"at":1700000000400,"kind":{"type":"hosts","change":"present","entry":{"address":"127.0.0.1","host":"localhost"}}}
+{"at":1700000000500,"kind":{"type":"hosts","change":"present","entry":{"address":"::1","host":"localhost"}}}
+{"at":1700000000600,"kind":{"type":"hosts","change":"present","entry":{"address":"192.168.1.20","host":"nas.home.invalid"}}}

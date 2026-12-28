@@ -6,8 +6,10 @@
 mod actions;
 mod definitions;
 mod engine;
+mod places;
 mod size;
 mod tables;
 
 pub use definitions::SystemFolders;
 pub use engine::{Config, RulesEngine};
+pub use places::hosts_entry_matters;

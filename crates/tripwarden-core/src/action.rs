@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::event::{AutostartEntry, ExclusionKind, ProcessKey, WinPath};
 use crate::file::Sha256;
 use crate::finding::RuleId;
+use crate::places::{BrowserExtension, BrowserShortcut, HostsEntry, ProxySetting};
 
 /// Tagged remediation step proposed for a finding and executed only after user confirmation.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -25,6 +26,10 @@ pub enum IgnoreScope {
     Folder(WinPath),
     Autostart(AutostartEntry),
     Exclusion { kind: ExclusionKind, value: String },
+    Extension(BrowserExtension),
+    Proxy(ProxySetting),
+    Hosts(HostsEntry),
+    Shortcut(BrowserShortcut),
 }
 
 /// User-approved suppression of one [`RuleId`] within an [`IgnoreScope`].
