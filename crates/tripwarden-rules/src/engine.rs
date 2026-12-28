@@ -2577,6 +2577,7 @@ impl RulesEngine {
         for &member in group.members.keys() {
             self.release(id, member);
         }
+        let mut waiting = Vec::new();
         for entry in group.entries {
             if let Subject::Autostart(target) = &entry.clue.subject {
                 let keeps = self.keeps(target);
@@ -2588,9 +2589,9 @@ impl RulesEngine {
                         let before = self.autostart_bytes(&key);
                         if let Some(known) = self.autostarts.get_mut(&key) {
                             known.dormant.push(Waiting::new(&entry));
-                            known.keep_excerpt();
                         }
                         self.count_autostart(&key, before);
+                        waiting.push(key);
                     }
                 }
             } else if let Some(slot) =
@@ -2599,6 +2600,14 @@ impl RulesEngine {
                 slot.group = None;
                 slot.expired = Some(id);
             }
+        }
+        // Only now: the other clues about the same entry recognise it by the whole command.
+        for key in waiting {
+            let before = self.autostart_bytes(&key);
+            if let Some(known) = self.autostarts.get_mut(&key) {
+                known.keep_excerpt();
+            }
+            self.count_autostart(&key, before);
         }
     }
 }

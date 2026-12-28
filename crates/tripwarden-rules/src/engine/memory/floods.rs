@@ -1355,3 +1355,48 @@ fn as_many_entries_can_wait_as_the_limit_of_number_says() {
         waiting.size()
     );
 }
+
+#[test]
+fn every_clue_of_a_long_entry_waits() {
+    for pad in [10, 600] {
+        let mut bench = Bench::with(limits());
+        let target = r"C:\Users\u\AppData\Local\Temp\evil\powershell.exe";
+        bench.send(facts(target));
+        let first = bench
+            .send(EventKind::Autostart {
+                change: Change::Added,
+                entry: AutostartEntry {
+                    kind: AutostartKind::RunKey,
+                    location: r"HKCU\Run".into(),
+                    name: "real".into(),
+                    command: format!("{target} -w hidden -c {}", "y".repeat(pad)),
+                    target: Some(WinPath::new(target)),
+                },
+                suspects: Vec::new(),
+            })
+            .remove(0);
+        let rules = |finding: &Finding| -> Vec<RuleId> {
+            finding.clues.iter().map(|clue| clue.rule).collect()
+        };
+        assert!(first.clues.len() > 1);
+        bench.engine.close_group(first.id);
+        bench.counted_right();
+        // Twice: what came back from an excerpt waits again.
+        for pid in [1, 2] {
+            let started = bench.send(EventKind::ProcessStarted {
+                process: super::tests::key(pid),
+                parent: None,
+                image: Some(WinPath::new(target)),
+                command_line: None,
+            });
+            let [again] = &started[..] else {
+                panic!("{} findings", started.len());
+            };
+            for rule in rules(&first) {
+                assert!(rules(again).contains(&rule), "{rule:?}, {pad}, {pid}");
+            }
+            bench.engine.close_group(again.id);
+            bench.counted_right();
+        }
+    }
+}
