@@ -19,9 +19,14 @@ Per chi lavora su `crates/tripwarden` e `crates/tripwarden-cli`. La libreria è 
 - Servizio: non segue junction né link simbolici (`actions::open_unredirected`). `service/paths.rs` scrive i nomi lunghi sul thread del pipe; il thread di analisi tiene aperto il file chiesto finché non ha finito (`hold`), così Defender e i fatti, che lo aprono per nome, arrivano allo stesso, e scarta il verdetto se il file è cambiato. Il pipe dà 12 connessioni agli amministratori e 4 agli altri (`service/pipe.rs`, `limits`).
 - Resta aperto per nome, seguendo i link, ciò che nessuno ha chiesto (file visti dagli eventi). Una cartella montata da un volume senza lettera è rifiutata come una junction.
 
+## Da collegare nel programma
+
+Funzioni pronte nei crate del Mac, che `crates/tripwarden` non chiama ancora.
+
+- `Reading::requested()`: in `service/engine.rs`, all'arrivo di `Output::Analyze`, sceglie tra `read_asked` e `analyze`. Prende il posto del confronto tra il percorso e quelli delle richieste in attesa, che sbaglia quando lo stesso file si legge per una segnalazione; il campo `Waiting::file` non serve più.
+
 ## Cosa manca nei crate del Mac
 
-- `tripwarden-service`: `Reading` non dice se la lettura è stata chiesta (`core.rs`). L'host lo deduce confrontando il percorso con quelli delle richieste in attesa: serve un `Reading::requested()`.
 - `tripwarden-service`: il rapporto ripete il percorso richiesto, non quello davvero letto.
 - `tripwarden-service/src/scan.rs`: esportare `MAX_ASKED`, `READING_PATIENCE` e `QUEUE_PATIENCE`; l'host ne tiene copie (`service/pipe.rs`, `service/requests.rs`).
 - `tripwarden-win/src/pipe/server.rs` (`ask`): chi chiude la connessione mentre aspetta una risposta tiene il suo posto finché la risposta non è pronta, fino a mezz'ora per un `ScanFile`.

@@ -614,6 +614,25 @@ fn readings(outputs: &[Output]) -> Vec<Reading> {
 }
 
 #[test]
+fn a_reading_says_whether_somebody_asked_for_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    let path = r"C:\F\1";
+    wanting(&mut core, 1, &[path]);
+    let of_finding = readings(&core.tick(at(1)))[0];
+    // Waits for the same path while the file is read for the finding.
+    let (_, outputs) = later(&mut core, 2, path);
+    assert!(readings(&outputs).is_empty());
+    assert!(!of_finding.requested());
+    let outputs = core.analyzed(read(path), of_finding, at(3));
+    let asked_for = readings(&outputs)[0];
+    assert!(asked_for.requested());
+    // Also when it goes back with more in it.
+    assert!(asked_for.with_hash_lists().requested());
+    assert!(!Reading::default().requested());
+}
+
+#[test]
 fn a_late_result_does_not_answer_a_later_request_for_the_same_file() {
     let dir = tempfile::tempdir().unwrap();
     let mut core = open(dir.path(), at(0));
