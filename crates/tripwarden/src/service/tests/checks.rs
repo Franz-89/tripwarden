@@ -164,6 +164,7 @@ fn everything(at: Timestamp) -> Vec<Event> {
         signature: Some(Signature::Unsigned),
         from_internet: Some(true),
         hidden: Some(false),
+        unexamined: None,
     };
     let kinds = [
         EventKind::Autostart {

@@ -114,6 +114,7 @@ mod tests {
                     }),
                     from_internet: Some(false),
                     hidden: Some(false),
+                    unexamined: Some(tripwarden_core::Unexamined::Unreadable),
                 };
                 let kind = ExclusionKind::Extension;
                 let subjects = [

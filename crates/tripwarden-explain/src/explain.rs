@@ -316,6 +316,13 @@ impl Writer<'_> {
             RuleId::UnsignedUnusualFolder => &t.unsigned_unusual_folder,
             RuleId::RecurringDetection => &t.recurring_detection,
             RuleId::FindingsFlood => &t.findings_flood,
+            RuleId::UnexaminedProgram => match clue.subject {
+                Subject::Autostart(_) => pick(
+                    &t.unexamined_autostart_added,
+                    &t.unexamined_autostart_present,
+                ),
+                _ => &t.unexamined_program,
+            },
         };
 
         let program = self.subject_name(&clue.subject);

@@ -55,7 +55,10 @@
     "yara_match": "the content of “{program}” matches a rule that describes suspicious programs",
     "unsigned_unusual_folder": "“{program}”, which is not signed, started from a folder that programs do not usually run from",
     "recurring_detection": "Defender detected “{detail}” at least three times in 30 days: something may be bringing it back",
-    "findings_flood": "there were so many findings that some lost their place: something may be raising them on purpose, to hide a real threat"
+    "findings_flood": "there were so many findings that some lost their place: something may be raising them on purpose, to hide a real threat",
+    "unexamined_program": "“{program}” could not be checked, because it is too large or cannot be read: whether it is signed is not known",
+    "unexamined_autostart_added": "“{program}”, which could not be checked, was set to start by itself as “{name}”",
+    "unexamined_autostart_present": "“{program}”, which could not be checked, is set to start by itself as “{name}”"
   },
   "actions": {
     "terminate": "Closes “{program}” (process {pid}). This cannot be undone: any unsaved work in that program is lost.",

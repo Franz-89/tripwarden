@@ -79,6 +79,7 @@ fn facts(file: WinPath, sha256: Option<Sha256>, signature: Option<Signature>) ->
             signature,
             from_internet: None,
             hidden: None,
+            unexamined: None,
         },
     }
 }

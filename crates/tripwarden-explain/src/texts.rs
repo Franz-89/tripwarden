@@ -82,6 +82,9 @@ texts! {
         suspicious_powershell_from: String,
         yara_match: String,
         unsigned_unusual_folder: String,
+        unexamined_program: String,
+        unexamined_autostart_added: String,
+        unexamined_autostart_present: String,
         recurring_detection: String,
         findings_flood: String,
     }

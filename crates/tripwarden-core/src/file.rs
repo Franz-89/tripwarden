@@ -87,6 +87,18 @@ pub enum Signature {
     Unsigned,
 }
 
+/// Why a file that is there was not examined, so that its signature and fingerprint are unknown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Unexamined {
+    /// Longer than the collector reads.
+    TooLarge,
+    /// Another program kept it open in a way that forbids reading it.
+    Held,
+    /// Reading it failed for another reason.
+    Unreadable,
+}
+
 /// Static facts gathered for a file; any `None` field means unknown (e.g. unreadable or vanished).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct FileFacts {
@@ -99,6 +111,10 @@ pub struct FileFacts {
     pub from_internet: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hidden: Option<bool>,
+    /// Set only for a file that exists and was not read. A file that is gone has every other
+    /// field unknown and nothing here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unexamined: Option<Unexamined>,
 }
 
 /// Origin of a known-malware match.
@@ -173,5 +189,29 @@ mod tests {
         assert!(serde_json::from_str::<Sha256>("\"abcd\"").is_err());
         assert!(serde_json::from_str::<Sha256>(&format!("\"{hex}00\"")).is_err());
         assert!(serde_json::from_str::<Sha256>(&format!("\"{}\"", "g".repeat(64))).is_err());
+    }
+
+    #[test]
+    fn why_a_file_was_not_examined_is_optional_and_old_data_still_reads() {
+        let old = r#"{"path":{"text":"C:\\a.exe"}}"#;
+        let facts: FileFacts = serde_json::from_str(old).unwrap();
+        assert_eq!(facts.unexamined, None);
+        assert_eq!(serde_json::to_string(&facts).unwrap(), old);
+        for (reason, text) in [
+            (Unexamined::TooLarge, "too_large"),
+            (Unexamined::Held, "held"),
+            (Unexamined::Unreadable, "unreadable"),
+        ] {
+            let facts = FileFacts {
+                unexamined: Some(reason),
+                ..facts.clone()
+            };
+            let json = serde_json::to_string(&facts).unwrap();
+            assert!(
+                json.ends_with(&format!(r#""unexamined":"{text}"}}"#)),
+                "{json}"
+            );
+            assert_eq!(serde_json::from_str::<FileFacts>(&json).unwrap(), facts);
+        }
     }
 }

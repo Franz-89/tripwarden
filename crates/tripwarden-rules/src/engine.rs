@@ -6,7 +6,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use tripwarden_core::{
     Action, AnalysisOutcome, AutostartEntry, AutostartKind, Change, Clue, Engine, Event, EventKind,
     ExclusionKind, FileAnalysis, FileFacts, Finding, IgnoreEntry, Level, ProcessKey, Program,
-    RuleId, Signature, Subject, Timestamp, Weight, WinPath,
+    RuleId, Signature, Subject, Timestamp, Unexamined, Weight, WinPath,
 };
 
 use crate::actions::is_about_starter;
@@ -160,19 +160,27 @@ impl Process {
 
     /// Takes facts read after the start; returns whether anything changed. With `replace` they
     /// describe the file as it was started, otherwise they only fill gaps for the same content.
-    fn learn(&mut self, new: &FileFacts, replace: bool) -> bool {
+    /// `recent` when they were read soon after the start.
+    fn learn(&mut self, new: &FileFacts, replace: bool, recent: bool) -> bool {
         let Some(old) = &mut self.facts else {
             self.facts = Some(new.clone());
             return true;
         };
         let before = old.clone();
-        if replace && new.sha256.is_some() {
+        // A file that cannot be examined now is not the one an earlier start vouched for.
+        if replace && (new.sha256.is_some() || new.unexamined.is_some()) {
             *old = new.clone();
+        } else if vouches_too_late(old, new, recent) {
+            return false;
         } else if old.sha256.is_none() || new.sha256.is_none() || old.sha256 == new.sha256 {
             old.sha256 = old.sha256.or(new.sha256);
             old.signature = old.signature.take().or_else(|| new.signature.clone());
             old.from_internet = old.from_internet.or(new.from_internet);
             old.hidden = old.hidden.or(new.hidden);
+            old.unexamined = match old.signature {
+                Some(_) => None,
+                None => new.unexamined.or(old.unexamined),
+            };
         }
         *old != before
     }
@@ -259,6 +267,9 @@ pub(crate) struct Entry {
     undecided: bool,
     /// Found to be ignored after it was raised.
     ignored: bool,
+    /// Raised because the program that started a tool could not be examined, which a signature
+    /// found later disproves.
+    presumed: bool,
     /// Processes this clue makes its finding remember.
     members: Vec<ProcessKey>,
     /// Raised by the event being processed.
@@ -284,6 +295,7 @@ impl Entry {
             file: None,
             undecided: false,
             ignored: false,
+            presumed: false,
             members: Vec::new(),
             fresh: false,
         }
@@ -713,7 +725,7 @@ impl RulesEngine {
             };
             let read_since_start = previous_read.is_some_and(|read| read >= process.at);
             let recent = at.saturating_sub(process.at) <= FACTS_DELAY;
-            if process.learn(facts, !read_since_start && recent) {
+            if process.learn(facts, !read_since_start && recent, recent) {
                 self.reconsider_process(key);
                 self.evaluate_process(key);
                 self.evaluate_watched(key);
@@ -833,6 +845,9 @@ impl RulesEngine {
         {
             rules.push(RuleId::UnsignedUnusualFolder);
         }
+        if self.runs_unexamined(image, facts) {
+            rules.push(RuleId::UnexaminedProgram);
+        }
         if self.imitates_windows(image, facts) {
             rules.push(RuleId::SystemNameImitation);
         }
@@ -840,7 +855,9 @@ impl RulesEngine {
             if is_interpreter(name) && is_document_program(parent.name()) {
                 rules.push(RuleId::DocumentSpawnsInterpreter);
             }
-            if is_abused_tool(name) && is_unsigned(parent.facts.as_ref()) {
+            if is_abused_tool(name)
+                && (is_unsigned(parent.facts.as_ref()) || self.started_unexamined(parent))
+            {
                 rules.push(RuleId::AbusedWindowsTool);
             }
         }
@@ -945,11 +962,15 @@ impl RulesEngine {
         if launches_hidden_interpreter(&entry.command, entry.target.as_ref()) {
             rules.push(RuleId::AutostartHiddenInterpreter);
         }
-        if let Some(target) = &entry.target
-            && is_unsigned(self.facts_of(target))
-            && self.config.folders.is_user_writable(target)
-        {
-            rules.push(RuleId::AutostartUnsigned);
+        if let Some(target) = &entry.target {
+            let facts = self.facts_of(target);
+            if is_unsigned(facts) && self.config.folders.is_user_writable(target) {
+                rules.push(RuleId::AutostartUnsigned);
+            }
+            // Wherever it lies: the entry runs it.
+            if is_unexamined(facts) {
+                rules.push(RuleId::UnexaminedProgram);
+            }
         }
         rules.retain(|rule| !known.raised.contains(rule));
         for rule in rules {
@@ -990,6 +1011,39 @@ impl RulesEngine {
         }
     }
 
+    /// Whether a running program counts as one that could not be examined: it lies where the
+    /// user can replace it, or starts by itself. Large programs installed elsewhere are common.
+    fn runs_unexamined(&self, image: &WinPath, facts: Option<&FileFacts>) -> bool {
+        is_unexamined(facts)
+            && (self.config.folders.is_user_writable(image) || self.by_target.contains_key(image))
+    }
+
+    fn started_unexamined(&self, process: &Process) -> bool {
+        process
+            .image
+            .as_ref()
+            .is_some_and(|image| self.runs_unexamined(image, process.facts.as_ref()))
+    }
+
+    /// Whether what a clue says was disproved by facts read later. A finding cannot be taken
+    /// back, so the clue stays in memory and counts again if the file cannot be read once more.
+    fn is_disproved(&self, entry: &Entry) -> bool {
+        match (entry.clue.rule, &entry.clue.subject) {
+            (RuleId::UnexaminedProgram, Subject::Process(key)) => self
+                .program_file(*key)
+                .is_some_and(|(_, facts)| signature(facts).is_some()),
+            (RuleId::UnexaminedProgram, Subject::Autostart(entry)) => entry
+                .target
+                .as_ref()
+                .is_some_and(|target| signature(self.facts_of(target)).is_some()),
+            (RuleId::AbusedWindowsTool, Subject::Process(key)) if entry.presumed => self
+                .parent_of(*key)
+                .and_then(|parent| self.program_file(parent))
+                .is_some_and(|(_, facts)| signature(facts).is_some() && !is_unsigned(facts)),
+            _ => false,
+        }
+    }
+
     fn imitates_windows(&self, path: &WinPath, facts: Option<&FileFacts>) -> bool {
         facts.is_some_and(|facts| facts.signature != Some(Signature::Microsoft))
             && is_windows_name(program_name(path))
@@ -1007,6 +1061,11 @@ impl RulesEngine {
         ) {
             entry.parent = self.processes.get(&key).and_then(|process| process.parent);
         }
+        entry.presumed = rule == RuleId::AbusedWindowsTool
+            && entry
+                .parent
+                .and_then(|parent| self.processes.get(&parent))
+                .is_some_and(|parent| is_unexamined(parent.facts.as_ref()));
         self.raise_entry_for_process(entry, key);
     }
 
@@ -1231,7 +1290,7 @@ impl RulesEngine {
         let mut survivors: HashMap<(RuleId, Thing), usize> = HashMap::new();
         for (index, (entry, &thing)) in entries.iter().zip(&things).enumerate() {
             *files.entry(thing).or_default() += 1;
-            if !entry.ignored {
+            if !entry.ignored && !self.is_disproved(entry) {
                 let survivor = survivors.entry((entry.clue.rule, thing)).or_insert(index);
                 if rank(index) > rank(*survivor) {
                     *survivor = index;
@@ -1544,9 +1603,10 @@ impl RulesEngine {
     }
 
     /// Whether clues about this file can be joined: never for files that everything uses, and only
-    /// once the signature is known.
+    /// once the signature is known or known to be out of reach.
     fn joins(&self, path: &WinPath, facts: Option<&FileFacts>) -> bool {
-        signature(facts).is_some_and(|signature| *signature != Signature::Microsoft)
+        (signature(facts).is_some_and(|signature| *signature != Signature::Microsoft)
+            || is_unexamined(facts))
             && !self.config.folders.in_protected_windows(path)
     }
 
@@ -1823,22 +1883,33 @@ impl RulesEngine {
         if group.entries.is_empty() {
             return None;
         }
-        // A finding cannot be taken back: one left with only ignored clues keeps them, and
-        // proposes nothing.
-        let all_ignored = group.entries.iter().all(|entry| entry.ignored);
-        let entries: Vec<&Entry> = group
+        let mut entries: Vec<&Entry> = group
             .entries
             .iter()
-            .filter(|entry| all_ignored || !entry.ignored)
+            .filter(|entry| !entry.ignored && !self.is_disproved(entry))
             .collect();
+        // A finding cannot be taken back: one left with only ignored or disproved clues keeps
+        // them, and proposes nothing.
+        let silent = entries.is_empty();
+        if silent {
+            entries = group.entries.iter().collect();
+        }
         let mut clues: Vec<Clue> = entries.iter().map(|entry| entry.clue.clone()).collect();
         clues.sort_by_key(|clue| clue.at);
         let mut programs = self.programs(&entries);
-        let mut level = level(&clues);
-        if !all_ignored {
-            level = group.level.unwrap_or(level).max(level);
-        }
-        let actions = if all_ignored {
+        let level = if silent {
+            // What was disproved weighs nothing.
+            let true_still = entries.iter().filter(|entry| !self.is_disproved(entry));
+            level(
+                &true_still
+                    .map(|entry| entry.clue.clone())
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            let now = level(&clues);
+            group.level.unwrap_or(now).max(now)
+        };
+        let actions = if silent {
             Vec::new()
         } else {
             self.actions(level, &clues, &programs)
@@ -1934,6 +2005,7 @@ impl RulesEngine {
             signature: None,
             from_internet: None,
             hidden: None,
+            unexamined: None,
         })
     }
 
@@ -2262,6 +2334,27 @@ pub(crate) fn signature(facts: Option<&FileFacts>) -> Option<&Signature> {
     facts?.signature.as_ref()
 }
 
+/// A file that is there and whose signature could not be read.
+pub(crate) fn is_unexamined(facts: Option<&FileFacts>) -> bool {
+    facts.is_some_and(|facts| facts.unexamined.is_some() && facts.signature.is_none())
+}
+
+/// Whether later facts would clear a file that could not be examined, though they are not about
+/// what was started: one too large to read was another file, and one held could have been
+/// replaced by then.
+fn vouches_too_late(old: &FileFacts, new: &FileFacts, recent: bool) -> bool {
+    let vouches = matches!(
+        new.signature,
+        Some(Signature::Microsoft | Signature::Trusted { .. })
+    );
+    vouches
+        && match old.unexamined {
+            Some(Unexamined::TooLarge) => true,
+            Some(Unexamined::Held | Unexamined::Unreadable) => !recent,
+            None => false,
+        }
+}
+
 pub(crate) fn is_unsigned(facts: Option<&FileFacts>) -> bool {
     matches!(
         signature(facts),
@@ -2288,11 +2381,17 @@ fn analysis_clues(analysis: &FileAnalysis) -> Vec<(RuleId, Weight, Option<String
     clues
 }
 
-/// Risk of a set of clues, counting each rule once.
+/// Risk of a set of clues, counting each rule once. A program that could not be examined counts
+/// as an unsigned one: large installers unpack unsigned helpers, and the two add nothing to each
+/// other.
 fn level(clues: &[Clue]) -> Level {
     let mut rules: BTreeMap<RuleId, Weight> = BTreeMap::new();
     for clue in clues {
-        let weight = rules.entry(clue.rule).or_insert(clue.weight);
+        let rule = match clue.rule {
+            RuleId::UnexaminedProgram => RuleId::UnsignedUnusualFolder,
+            rule => rule,
+        };
+        let weight = rules.entry(rule).or_insert(clue.weight);
         *weight = clue.weight.max(*weight);
     }
     match (rules.values().max(), rules.len()) {

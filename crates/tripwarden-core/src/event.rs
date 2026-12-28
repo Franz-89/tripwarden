@@ -308,6 +308,7 @@ mod tests {
                     signature: Some(Signature::Unsigned),
                     from_internet: Some(true),
                     hidden: Some(false),
+                    unexamined: None,
                 },
             },
             EventKind::FileAnalysis {

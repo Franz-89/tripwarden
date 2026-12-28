@@ -93,6 +93,7 @@ pub(crate) fn unsigned(pid: u32, name: &str, content: u8) -> [EventKind; 2] {
                 signature: Some(Signature::Unsigned),
                 from_internet: None,
                 hidden: None,
+                unexamined: None,
             },
         },
     ]

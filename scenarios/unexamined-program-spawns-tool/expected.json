@@ -1,0 +1,4 @@
+{
+  "max_level": "high",
+  "rules": ["unexamined-program", "abused-windows-tool"]
+}

@@ -242,6 +242,7 @@ fn facts(path: &str, signature: Signature) -> EventKind {
             signature: Some(signature),
             from_internet: None,
             hidden: None,
+            unexamined: None,
         },
     }
 }
@@ -371,7 +372,9 @@ fn events_of(rule: RuleId, place: &str) -> Vec<EventKind> {
                 &format!(r"C:\Users\{place}\Downloads\"),
             )]
         }
-        RuleId::RecurringDetection | RuleId::FindingsFlood => Vec::new(),
+        RuleId::RecurringDetection | RuleId::FindingsFlood | RuleId::UnexaminedProgram => {
+            Vec::new()
+        }
     }
 }
 
