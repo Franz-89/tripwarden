@@ -142,7 +142,11 @@ impl Scans {
 
 /// Whether the service reads a file that was asked for by this path: an absolute one on a disk,
 /// written as it is. Network paths and devices do not begin with a drive; the rest refuses
-/// streams, relative parts, patterns, folders and the names that Windows gives to devices.
+/// streams, relative parts, patterns, folders, and names that Windows would take for another: it
+/// drops dots and spaces at the end of a name, and gives some names to devices. Short names are
+/// for whoever hosts the service to resolve: only the disk knows them.
+///
+/// Such a path is refused, never repaired: the answer must be about the file that was named.
 fn may_read(path: &WinPath) -> bool {
     let text = &path.text;
     is_on_a_disk(path)
@@ -151,20 +155,30 @@ fn may_read(path: &WinPath) -> bool {
         && !text.contains('\u{fffd}')
         && text.get(2..).and_then(|rest| rest.strip_prefix('\\')).is_some_and(|rest| {
             rest.split('\\').all(|part| {
-                !part.trim_end_matches(['.', ' ']).is_empty()
+                !part.is_empty()
+                    && !part.ends_with(['.', ' '])
                     && !part.contains(|c: char| c.is_control() || r#"/:*?"<>|"#.contains(c))
                     && !is_device(part)
             })
         })
 }
 
-fn is_device(name: &str) -> bool {
+/// A device keeps its name with any extension, and with spaces before it.
+fn is_device(part: &str) -> bool {
+    let name = part.split('.').next().unwrap_or_default();
     let name = name.trim_end_matches(' ').to_ascii_uppercase();
-    matches!(name.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || matches!(
-            name.as_bytes(),
-            [b'C', b'O', b'M', b'1'..=b'9'] | [b'L', b'P', b'T', b'1'..=b'9']
-        )
+    let numbered = name
+        .strip_prefix("COM")
+        .or_else(|| name.strip_prefix("LPT"));
+    // Windows counts the superscripts one to three as digits here.
+    let digit = |c: char| c.is_ascii_digit() || "\u{b9}\u{b2}\u{b3}".contains(c);
+    matches!(
+        name.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || numbered.is_some_and(|rest| {
+        let mut rest = rest.chars();
+        rest.next().is_some_and(digit) && rest.next().is_none()
+    })
 }
 
 impl Core {

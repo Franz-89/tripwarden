@@ -140,6 +140,22 @@ fn a_path_that_is_not_a_plain_file_on_a_disk_is_refused_unopened() {
         r"C:\Demo\NUL",
         r"C:\Demo\con ",
         r"C:\Demo\Com1\a.exe",
+        // Windows drops these at the end of a name, and opens another file.
+        r"C:\Demo\a.exe.",
+        r"C:\Demo\a.exe ",
+        r"C:\Demo.\a.exe",
+        r"C:\Demo \a.exe",
+        r"C:\Demo\...\a.exe",
+        // A device whatever follows its name.
+        r"C:\Demo\NUL.txt",
+        r"C:\Demo\nul .tar.gz",
+        r"C:\Demo\aux.c\a.exe",
+        r"C:\Demo\COM0",
+        "C:\\Demo\\COM\u{b9}",
+        "C:\\Demo\\com\u{b2}.log",
+        "C:\\Demo\\LPT\u{b3}",
+        r"C:\Demo\CONIN$",
+        r"C:\Demo\conout$.txt",
         &long,
     ];
     for path in refused {
@@ -154,9 +170,12 @@ fn a_path_that_is_not_a_plain_file_on_a_disk_is_refused_unopened() {
     for path in [
         longest,
         r"d:\Demo dir\a.b.exe",
-        r"C:\Demo\nul.txt",
+        r"C:\Demo\null.txt",
         r"C:\Demo\console",
-        r"C:\Demo\a.exe.",
+        r"C:\Demo\a.nul",
+        r"C:\Demo\.con",
+        r"C:\Demo\ a.exe",
+        r"C:\Demo\COM10",
         r"C:\Windows\System32\notepad.exe",
     ] {
         later(&mut core, 1, path);

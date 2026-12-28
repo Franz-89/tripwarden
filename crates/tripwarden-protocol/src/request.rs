@@ -100,7 +100,9 @@ pub enum Request {
     /// Reads one file now and says what is known of it: [`Response::Scanned`], after a while.
     /// The path is an absolute one on a disk of this PC, with `\` between its parts; anything
     /// else is an [`ErrorCode::InvalidRequest`] and nothing is opened. Never a folder or a
-    /// pattern: who has a folder to look at lists it with their own rights. It changes nothing,
+    /// pattern: who has a folder to look at lists it with their own rights. A part that ends
+    /// with a dot or a space, or that has the name of a device, is refused too: Windows would
+    /// open something else. It changes nothing,
     /// but the service reads what the caller may not be allowed to.
     ///
     /// [`Response::Scanned`]: crate::Response::Scanned
