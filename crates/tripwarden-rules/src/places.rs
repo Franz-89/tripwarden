@@ -6,7 +6,7 @@ use tripwarden_core::{
     Browser, BrowserExtension, BrowserShortcut, ExtensionSource, HostsEntry, Weight,
 };
 
-use crate::definitions::{program_name, tokens};
+use crate::definitions::program_name;
 use crate::tables::{
     ADDONS_STORE, BANK_SITES, BROWSERS, CHROME_STORE, DANGEROUS_OPTIONS, EDGE_STORE, PAGE_ENDINGS,
     SECURITY_SITES, UPDATE_SITES,
@@ -91,7 +91,9 @@ pub(crate) fn shortcut_reason(shortcut: &BrowserShortcut) -> Option<(Weight, Str
     let firefox = browser == "firefox";
     let mut address = None;
     let mut profile = false;
-    for token in tokens(&shortcut.arguments) {
+    for argument in windows_arguments(&shortcut.arguments) {
+        // Browsers trim each argument before reading it.
+        let token = argument.trim();
         // What follows is the name of a profile, unless it is another option.
         if std::mem::take(&mut profile) && !token.starts_with(['-', '/']) {
             continue;
@@ -111,11 +113,70 @@ pub(crate) fn shortcut_reason(shortcut: &BrowserShortcut) -> Option<(Weight, Str
                 // Firefox takes the profile as the next word, which may look like a site.
                 profile = firefox && matches!(name.as_str(), "p" | "profile");
             }
-            None if address.is_none() && is_address(&token) => address = Some(token),
+            None if address.is_none() && is_address(token) => address = Some(token.to_owned()),
             None => {}
         }
     }
     address.map(|address| (Weight::Weak, address))
+}
+
+/// The arguments of a command line as Windows gives them to a program, that is as
+/// `CommandLineToArgvW` splits what follows the name of the program. Only spaces and tabs
+/// separate, only double quotes quote, and backslashes count only before a quote.
+fn windows_arguments(line: &str) -> Vec<String> {
+    let mut arguments = Vec::new();
+    let mut argument = String::new();
+    let mut started = false;
+    // Quotes counted since the text was last unquoted: inside quotes when 1.
+    let mut quotes = 0;
+    let mut backslashes = 0_usize;
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if matches!(ch, ' ' | '\t') && quotes == 0 {
+            if std::mem::take(&mut started) {
+                arguments.push(std::mem::take(&mut argument));
+            }
+            backslashes = 0;
+            continue;
+        }
+        started = true;
+        match ch {
+            '\\' => {
+                argument.push(ch);
+                backslashes += 1;
+            }
+            '"' => {
+                // Half of the backslashes before a quote stay; an odd one makes it text.
+                let text = backslashes % 2 == 1;
+                argument.truncate(argument.len() - backslashes.div_ceil(2));
+                backslashes = 0;
+                if text {
+                    argument.push('"');
+                } else {
+                    quotes += 1;
+                }
+                // Of the quotes that follow at once, every third is one of the text.
+                while chars.next_if_eq(&'"').is_some() {
+                    quotes += 1;
+                    if quotes == 3 {
+                        argument.push('"');
+                        quotes = 0;
+                    }
+                }
+                if quotes == 2 {
+                    quotes = 0;
+                }
+            }
+            _ => {
+                argument.push(ch);
+                backslashes = 0;
+            }
+        }
+    }
+    if started {
+        arguments.push(argument);
+    }
+    arguments
 }
 
 /// Whether a browser would open a word of its command line as something from the internet.
@@ -151,4 +212,33 @@ fn is_address(word: &str) -> bool {
         && ending.chars().count() >= 2
         && (ending.chars().all(char::is_alphabetic) || ending.starts_with("xn--"))
         && !PAGE_ENDINGS.contains(&ending)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::windows_arguments;
+
+    #[test]
+    fn arguments_are_split_as_windows_does() {
+        let cases: &[(&str, &[&str])] = &[
+            ("", &[]),
+            (" \t ", &[]),
+            ("a  b\tc", &["a", "b", "c"]),
+            (r#""a b" c"#, &["a b", "c"]),
+            (r#"a"b c"d"#, &["ab cd"]),
+            (r#""" x """#, &["", "x", ""]),
+            (r#""unclosed quote"#, &["unclosed quote"]),
+            (r"a\\b c\", &[r"a\\b", r"c\"]),
+            (r#"a\" b"#, &[r#"a""#, "b"]),
+            (r#"a\\"b c""#, &[r"a\b c"]),
+            (r#"a\\\"b"#, &[r#"a\"b"#]),
+            (r#""a""b c"#, &[r#"a"b"#, "c"]),
+            (r#""""a b""""#, &[r#""a"#, r#"b""#]),
+            ("' a'", &["'", "a'"]),
+            ("a\nb", &["a\nb"]),
+        ];
+        for (line, arguments) in cases {
+            assert_eq!(windows_arguments(line), *arguments, "{line:?}");
+        }
+    }
 }

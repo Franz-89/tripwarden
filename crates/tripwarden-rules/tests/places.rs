@@ -821,3 +821,29 @@ fn another_content_added_where_one_was_added_takes_its_place() {
         assert!(bench.send(second).is_empty());
     }
 }
+
+#[test]
+fn quoting_tricks_do_not_hide_an_option_of_a_shortcut() {
+    let hidden = [
+        r#"--x=\" --load-extension=C:\evil"#,
+        r"' --load-extension=C:\evil",
+        r#"" --load-extension=C:\evil""#,
+        "\t\"\t--load-extension=C:\\evil",
+        r#""" --load-extension=C:\evil"#,
+        // Three quotes in a row are one of the text, and leave what follows unquoted.
+        r#""x"" --load-extension=C:\evil "y"#,
+        r#"--x=\\\" --load-extension=C:\evil"#,
+        r#"a"b c"d --load-extension=C:\evil"#,
+    ];
+    for arguments in hidden {
+        let found = reason(CHROME, arguments).map(|(_, _, reason)| reason);
+        assert_eq!(found.as_deref(), Some("--load-extension"), "{arguments:?}");
+    }
+    // Inside quotes it is part of another argument, and Windows gives it as such.
+    for arguments in [
+        r#""x --load-extension=C:\evil""#,
+        r#"--app="a \" --load-extension=C:\evil""#,
+    ] {
+        assert_eq!(reason(CHROME, arguments), None, "{arguments:?}");
+    }
+}
