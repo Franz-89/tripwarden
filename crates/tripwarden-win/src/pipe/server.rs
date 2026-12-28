@@ -76,6 +76,9 @@ pub struct Limits {
     pub message: Duration,
     /// Without a request, for a connection that has not subscribed.
     pub idle: Duration,
+    /// Requests per second of one connection of a user who is not an administrator; the ones
+    /// beyond it wait their turn.
+    pub user_requests: u32,
 }
 
 impl Default for Limits {
@@ -87,6 +90,7 @@ impl Default for Limits {
             hello: Duration::from_secs(5),
             message: Duration::from_secs(10),
             idle: Duration::from_secs(60),
+            user_requests: 20,
         }
     }
 }
@@ -94,6 +98,32 @@ impl Default for Limits {
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     // Nothing is left half done under these locks.
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// How many requests of one connection are let through: as many as fit in a second at once,
+/// then at that rate.
+struct Pace {
+    free: f64,
+    last: Instant,
+}
+
+impl Pace {
+    fn new(per_second: u32, now: Instant) -> Self {
+        Self {
+            free: f64::from(per_second),
+            last: now,
+        }
+    }
+
+    /// Takes one request and says how long it has to wait.
+    fn take(&mut self, per_second: u32, now: Instant) -> Duration {
+        let rate = f64::from(per_second.max(1));
+        let rested = now.saturating_duration_since(self.last).as_secs_f64();
+        self.last = self.last.max(now);
+        // Below zero: the turns already promised.
+        self.free = (self.free + rested * rate).min(rate) - 1.0;
+        Duration::from_secs_f64((-self.free / rate).max(0.0))
+    }
 }
 
 struct Outbox {
@@ -476,6 +506,7 @@ impl<'a> Connection<'a> {
         let mut caller = client_role(self.pipe.raw())?;
 
         let mut idle_since = Instant::now();
+        let mut pace = Pace::new(limits.user_requests, idle_since);
         loop {
             self.send_news()?;
             // Also with requests already read and waiting.
@@ -497,6 +528,13 @@ impl<'a> Connection<'a> {
             else {
                 return Ok(());
             };
+            if caller == Caller::User {
+                let turn = pace.take(limits.user_requests, Instant::now());
+                // Only the stop ends the wait before its time; it is seen below.
+                if !turn.is_zero() {
+                    wait(&[self.shared.stop.raw()], Some(Instant::now() + turn))?;
+                }
+            }
             // Read again, and not remembered from the start, for what needs an administrator.
             if call.request.needs_administrator() {
                 caller = client_role(self.pipe.raw())?;
@@ -608,6 +646,26 @@ impl<'a> Connection<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn requests_beyond_the_rate_wait() {
+        let start = Instant::now();
+        let mut pace = Pace::new(10, start);
+        for _ in 0..10 {
+            assert_eq!(pace.take(10, start), Duration::ZERO);
+        }
+        let wait = pace.take(10, start);
+        assert!(wait > Duration::from_millis(99) && wait < Duration::from_millis(101));
+        // One after the other, each at its turn.
+        let wait = pace.take(10, start + wait);
+        assert!(wait > Duration::from_millis(99) && wait < Duration::from_millis(101));
+        // A rest gives back one second of them, not more.
+        let later = start + Duration::from_secs(60);
+        for _ in 0..10 {
+            assert_eq!(pace.take(10, later), Duration::ZERO);
+        }
+        assert!(pace.take(10, later) > Duration::ZERO);
+    }
 
     // Through the pipe, a run with administrator rights cannot show what a user is refused.
     #[test]

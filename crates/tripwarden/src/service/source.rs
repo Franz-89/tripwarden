@@ -106,6 +106,8 @@ fn run<S: Source>(
     queue: &Queue,
     log: &Arc<Log>,
 ) {
+    // Dropped last, when the collector has been too: a panic is not the end of it in silence.
+    let _gone = Gone(queue);
     let (sender, events) = mpsc::sync_channel(CHANNEL);
     let mut source = match start(sender) {
         Ok(source) => Some(source),
@@ -117,8 +119,16 @@ fn run<S: Source>(
         }
     };
     let mut stopping: Option<JoinHandle<()>> = None;
-    // When the core takes nothing more, the source is stopped all the same.
+    // When the core takes nothing more, the source is stopped all the same, and what it had
+    // still to say is counted.
     let mut closed = false;
+    let mut discarded = 0u64;
+    let mut hand = |event: Event, closed: &mut bool| {
+        if !queue.push_source(FromSource::Event(Box::new(event))) {
+            *closed = true;
+            discarded += 1;
+        }
+    };
     let (mut listed, mut told, mut lost) = (false, None, 0);
     let (started, mut examined) = (Instant::now(), false);
     let mut look = Instant::now();
@@ -147,7 +157,7 @@ fn run<S: Source>(
             stopping = spawned.ok();
         }
         match events.recv_timeout(Duration::from_millis(50)) {
-            Ok(event) => closed |= !queue.push_source(FromSource::Event(Box::new(event))),
+            Ok(event) => hand(event, &mut closed),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
@@ -157,7 +167,7 @@ fn run<S: Source>(
         if !listed && source.listed() {
             listed = true;
             for event in events.try_iter().take(CHANNEL) {
-                closed |= !queue.push_source(FromSource::Event(Box::new(event)));
+                hand(event, &mut closed);
             }
             closed |= !queue.push_source(FromSource::Listed);
         }
@@ -187,5 +197,19 @@ fn run<S: Source>(
     if let Some(stopping) = stopping {
         let _ = stopping.join();
     }
+    if discarded > 0 {
+        log.line(&format!("{discarded} events of the collector not examined"));
+    }
     queue.push_source(FromSource::Done);
+}
+
+/// Tells the core, when the thread of the collector panics, that nothing more will come.
+struct Gone<'a>(&'a Queue);
+
+impl Drop for Gone<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.0.push_source(FromSource::Done);
+        }
+    }
 }

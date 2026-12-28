@@ -34,6 +34,10 @@ pub(crate) struct Limits {
     pub action: Duration,
     /// For the whole stop.
     pub stop: Duration,
+    /// For one job of the analysis before it is called stuck.
+    pub analysis: Duration,
+    /// Between two attempts to get an analyzer that cannot work going again.
+    pub retry: Duration,
 }
 
 impl Default for Limits {
@@ -42,6 +46,8 @@ impl Default for Limits {
             tick: Duration::from_secs(1),
             action: Duration::from_secs(60),
             stop: Duration::from_secs(20),
+            analysis: Duration::from_secs(3 * 60),
+            retry: Duration::from_secs(30),
         }
     }
 }
@@ -148,8 +154,13 @@ where
         Arc::clone(queue),
     )
     .map_err(|error| format!("the actions thread cannot start: {error}"))?;
-    let worker = Worker::start(parts.tools, Arc::clone(queue), Arc::clone(log))
-        .map_err(|error| format!("the analysis thread cannot start: {error}"))?;
+    let worker = Worker::start(
+        parts.tools,
+        limits.retry,
+        Arc::clone(queue),
+        Arc::clone(log),
+    )
+    .map_err(|error| format!("the analysis thread cannot start: {error}"))?;
     let (core, outputs) = Core::open(config, now()).map_err(|error| error.to_string())?;
     let previous = core.inventory().map(|inventory| Baseline {
         entries: inventory.autostarts,
@@ -167,7 +178,14 @@ where
         collected: false,
         lost: 0,
         lost_told: 0,
+        stuck: false,
+        rules_missing: false,
+        program_broken: false,
+        actions_stuck: false,
     };
+    engine.act(outputs);
+    // Nothing is watched until the collector says so.
+    let outputs = engine.core.part_failed(Part::Collector, true);
     engine.act(outputs);
     let start = parts.source;
     let collector = follow(
@@ -183,6 +201,7 @@ where
     loop {
         if Instant::now() >= tick {
             tick = Instant::now() + limits.tick;
+            engine.watch(limits.analysis);
             let outputs = engine.core.tick(now());
             engine.act(outputs);
         }
@@ -232,6 +251,13 @@ struct Engine<A> {
     collected: bool,
     lost: u64,
     lost_told: u64,
+    /// One job of the analysis thread does not end.
+    stuck: bool,
+    /// The two reasons for which the YARA rules are a failed part.
+    rules_missing: bool,
+    program_broken: bool,
+    /// The protocol has no part for the actions: told in the log only.
+    actions_stuck: bool,
 }
 
 impl<A: Actor> Engine<A> {
@@ -245,11 +271,25 @@ impl<A: Actor> Engine<A> {
             Message::Request(asked) => return self.answer(asked),
             Message::Subscribe(subscriber) => return self.subscribe(subscriber),
             Message::Analyzed(analysis) => self.core.analyzed(analysis, now()),
+            Message::AnalyzerProgram { broken } => {
+                self.log.line(if broken {
+                    "the analyzer program cannot work"
+                } else {
+                    "the analyzer program works again"
+                });
+                self.program_broken = broken;
+                self.yara_state()
+            }
             Message::Part(part, failed) => {
                 if failed {
                     self.log.line(&format!("not working: {part:?}"));
                 }
-                self.core.part_failed(part, failed)
+                if part == Part::YaraRules {
+                    self.rules_missing = failed;
+                    self.yara_state()
+                } else {
+                    self.core.part_failed(part, failed)
+                }
             }
             Message::Stop => {
                 self.log.line("stopping");
@@ -257,6 +297,37 @@ impl<A: Actor> Engine<A> {
             }
         };
         self.act(outputs);
+    }
+
+    /// The program compares files with the YARA rules and does nothing else: without it the
+    /// hash lists and Defender go on.
+    fn yara_state(&mut self) -> Vec<Output> {
+        let failed = self.rules_missing || self.program_broken;
+        self.core.part_failed(Part::YaraRules, failed)
+    }
+
+    /// Looks for a thread that has not come back from what it was asked.
+    fn watch(&mut self, analysis: Duration) {
+        let stuck = self.worker.stuck(analysis);
+        if stuck != self.stuck {
+            self.stuck = stuck;
+            self.log.line(if stuck {
+                "the analysis of one file does not end"
+            } else {
+                "the analysis came back"
+            });
+            let outputs = self.core.part_failed(Part::Analyzer, stuck);
+            self.act(outputs);
+        }
+        let stuck = self.system.stuck();
+        if stuck != self.actions_stuck {
+            self.actions_stuck = stuck;
+            self.log.line(if stuck {
+                "an action does not end: no other is run until it does"
+            } else {
+                "the action came back"
+            });
+        }
     }
 
     fn heard(&mut self, from: FromSource) -> Vec<Output> {

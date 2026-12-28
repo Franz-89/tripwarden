@@ -58,3 +58,7 @@ opt-level = 3
 lto = "fat"
 codegen-units = 1
 strip = true
+
+# Hashing files is most of a first examination: unoptimized it dominates development runs.
+[profile.dev.package.sha2]
+opt-level = 3

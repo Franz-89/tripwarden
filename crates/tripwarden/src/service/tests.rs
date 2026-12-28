@@ -19,23 +19,26 @@ use tripwarden_protocol::{
 use tripwarden_rules::SystemFolders;
 use tripwarden_service::CoreConfig;
 use tripwarden_win::defender_scan::DefenderScan;
-use tripwarden_win::pipe::Handler;
+use tripwarden_win::pipe::{Handler, Limits as PipeLimits, Server};
 use tripwarden_win::{Baseline, FactsCounts};
 use windows_sys::Win32::Foundation::{ERROR_INTERNAL_ERROR, WAIT_TIMEOUT};
 
 use super::actions::{Actor, Proxy};
-use super::analysis::{Tools, inspect};
+use super::analysis::{Tools, Worker, inspect};
 use super::engine::{Limits, Parts, serve};
 use super::log::{Log, date, now};
-use super::queue::{EVENTS_WAITING, FromSource, Message, Queue, Subscriber};
+use super::pipe;
+use super::queue::{Asked, EVENTS_WAITING, FromSource, Message, Queue, Subscriber};
 use super::requests::Requests;
-use super::source::Source;
+use super::source::{Source, follow};
 
 const SOON: Duration = Duration::from_secs(10);
 const LIMITS: Limits = Limits {
     tick: Duration::from_millis(50),
     action: Duration::from_millis(300),
     stop: Duration::from_secs(5),
+    analysis: Duration::from_millis(500),
+    retry: Duration::from_millis(50),
 };
 
 fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
@@ -53,6 +56,7 @@ struct Collected {
     status: Mutex<Vec<(&'static str, Option<String>)>>,
     listed: AtomicBool,
     stopped: AtomicBool,
+    panic: AtomicBool,
     facts: Mutex<FactsCounts>,
 }
 
@@ -60,6 +64,7 @@ struct FakeSource(Arc<Collected>);
 
 impl Source for FakeSource {
     fn listed(&self) -> bool {
+        assert!(!self.0.panic.load(Ordering::SeqCst), "a test panic");
         self.0.listed.load(Ordering::SeqCst)
     }
 
@@ -98,6 +103,10 @@ struct Analysis {
     listed: AtomicBool,
     started: AtomicUsize,
     defender: AtomicUsize,
+    broken: AtomicBool,
+    /// The files of the YARA rules are there.
+    rules: AtomicBool,
+    repaired: AtomicBool,
     read: Mutex<Option<Sha256>>,
     analyzed: Mutex<Option<Sha256>>,
 }
@@ -105,11 +114,14 @@ struct Analysis {
 struct FakeTools(Arc<Analysis>);
 
 impl Tools for FakeTools {
-    fn apply(&mut self, _: Settings) -> Vec<(Part, bool)> {
-        vec![(Part::YaraRules, true)]
+    fn apply(&mut self, settings: Settings) -> Vec<(Part, bool)> {
+        let there = self.0.rules.load(Ordering::SeqCst);
+        vec![(Part::YaraRules, settings.yara_rules && !there)]
     }
 
     fn hash(&mut self, _: &WinPath) -> Option<Sha256> {
+        // Of the file asked for, not of one that appears while this one is being read.
+        let read = *self.0.read.lock().unwrap();
         self.0.started.fetch_add(1, Ordering::SeqCst);
         let next = std::mem::take(&mut *self.0.next.lock().unwrap());
         match next {
@@ -119,7 +131,7 @@ impl Tools for FakeTools {
                 let _ = release.recv();
             }
         }
-        *self.0.read.lock().unwrap()
+        read
     }
 
     fn listed(&mut self, _: &Sha256) -> bool {
@@ -134,6 +146,17 @@ impl Tools for FakeTools {
             outcome: tripwarden_core::AnalysisOutcome::Completed { yara: Vec::new() },
             known: None,
         })
+    }
+
+    fn broken(&self) -> bool {
+        self.0.broken.load(Ordering::SeqCst)
+    }
+
+    fn retry(&mut self) {
+        // As if the program could start again.
+        if self.0.repaired.load(Ordering::SeqCst) {
+            self.0.broken.store(false, Ordering::SeqCst);
+        }
     }
 
     fn defender(&mut self, _: &WinPath) -> DefenderScan {
@@ -214,6 +237,12 @@ fn start(dir: &Path) -> Running {
 }
 
 fn start_with(dir: &Path, system: FakeSystem) -> Running {
+    let running = start_after(dir, system, None);
+    wait_for("collector", || running.status().protecting);
+    running
+}
+
+fn start_after(dir: &Path, system: FakeSystem, go: Option<Receiver<()>>) -> Running {
     let queue = Arc::new(Queue::default());
     let collected = Arc::new(Collected::default());
     let analysis = Arc::new(Analysis::default());
@@ -222,6 +251,9 @@ fn start_with(dir: &Path, system: FakeSystem) -> Running {
     let tools = Arc::clone(&analysis);
     let parts = Parts {
         source: move |previous, events| {
+            if let Some(go) = go {
+                let _ = go.recv();
+            }
             *source.previous.lock().unwrap() = Some(previous);
             *source.events.lock().unwrap() = Some(events);
             Ok(FakeSource(source))
@@ -237,17 +269,13 @@ fn start_with(dir: &Path, system: FakeSystem) -> Running {
     let log = Arc::new(Log::open(dir).unwrap());
     let served = Arc::clone(&queue);
     let service = thread::spawn(move || serve(config, parts, served, log, LIMITS));
-    let running = Running {
+    Running {
         queue,
         collected,
         analysis,
         calls,
         service: Some(service),
-    };
-    wait_for("collector", || {
-        running.collected.events.lock().unwrap().is_some()
-    });
-    running
+    }
 }
 
 impl Running {
@@ -713,33 +741,301 @@ fn the_log_keeps_one_old_file_and_one_line_per_entry() {
 fn the_data_folder_is_made_closed_and_an_open_one_is_refused() {
     use super::folder::hold;
 
+    // In the user's own folder, as a run while developing.
     let dir = tempfile::tempdir().unwrap();
     let open = dir.path().join("open");
     std::fs::create_dir(&open).unwrap();
-    assert!(hold(&open).unwrap_err().contains("open to others"));
-    assert!(hold(Path::new("relative")).is_err());
-    assert!(hold(Path::new(r"\\server\share\data")).is_err());
+    assert!(hold(&open, true).unwrap_err().contains("open to others"));
+    assert!(hold(Path::new("relative"), true).is_err());
+    assert!(hold(Path::new(r"\\server\share\data"), true).is_err());
 
     let data = dir.path().join("sub").join("data");
-    let held = match hold(&data) {
+    // Refused before anything is made.
+    let refused = hold(&data, false).unwrap_err();
+    assert!(refused.contains("an ordinary user"), "{refused}");
+    assert!(!dir.path().join("sub").exists());
+    let held = match hold(&data, true) {
         Ok(held) => held,
         Err(error) => {
             println!("not an administrator, skipped: {error}");
             return;
         }
     };
-    assert!(hold(&data).unwrap_err().contains("another service"));
+    assert!(held.path().ends_with(r"sub\data"), "{:?}", held.path());
+    assert!(hold(&data, true).unwrap_err().contains("another service"));
     assert!(std::fs::rename(&data, dir.path().join("moved")).is_err());
     drop(held);
-    hold(&data).unwrap();
+    hold(&data, true).unwrap();
 
     let link = dir.path().join("link");
     let made = std::process::Command::new("cmd")
         .args(["/c", "mklink", "/J"])
-        .args([&link, &data])
+        .args([&link, &dir.path().join("sub")])
         .output()
         .unwrap();
     assert!(made.status.success());
-    assert!(hold(&link).unwrap_err().contains("is a link"));
+    assert!(hold(&link, true).unwrap_err().contains("is a link"));
+    // Also in the middle of the path.
+    let through = hold(&link.join("data"), true).unwrap_err();
+    assert!(through.contains("is a link"), "{through}");
+    assert!(hold(&link.join("new"), true).is_err());
+    assert!(!dir.path().join("sub").join("new").exists());
     std::fs::remove_dir(&link).unwrap();
+}
+
+#[test]
+fn the_folders_of_windows_are_not_an_ordinary_users_to_replace() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use tripwarden_win::access::replaceable;
+
+    let is = |path: &str, root: bool| {
+        // Backup semantics open a folder; `READ_CONTROL` and attributes only.
+        let folder = std::fs::OpenOptions::new()
+            .access_mode(0x0002_0080)
+            .custom_flags(0x0200_0000)
+            .open(path)
+            .unwrap();
+        replaceable(&folder, root).unwrap()
+    };
+    let drive = std::env::var("SystemDrive").unwrap();
+    assert!(!is(&format!(r"{drive}\"), true));
+    for path in [r"ProgramData", r"Windows", r"Program Files", r"Users"] {
+        assert!(!is(&format!(r"{drive}\{path}"), false), "{path}");
+    }
+    assert!(is(&std::env::var("USERPROFILE").unwrap(), false));
+}
+
+#[test]
+fn nothing_is_sent_to_the_actions_once_their_time_is_over() {
+    let system = FakeSystem::default();
+    let calls = Arc::clone(&system.calls);
+    let queue = Arc::new(Queue::default());
+    queue.stop();
+    let mut proxy = Proxy::start(system, LIMITS.action, Duration::ZERO, queue).unwrap();
+    assert_eq!(proxy.enable_defender(), Err(Failure::Refused));
+    thread::sleep(Duration::from_millis(100));
+    assert!(calls.lock().unwrap().is_empty());
+}
+
+fn asked(caller: Caller) -> Message {
+    let (reply, _) = mpsc::sync_channel(1);
+    Message::Request(Asked {
+        request: Request::Status,
+        caller,
+        reply,
+        claimed: Arc::new(AtomicBool::new(false)),
+    })
+}
+
+/// Stands for the work of the core on one message.
+fn busy_for(time: Duration) {
+    let start = Instant::now();
+    while start.elapsed() < time {
+        std::hint::spin_loop();
+    }
+}
+
+#[test]
+fn events_have_the_larger_share_of_the_time_and_administrators_do_not_wait() {
+    let queue = Queue::default();
+    for _ in 0..EVENTS_WAITING {
+        queue.push_source(FromSource::Lost(1));
+    }
+    let (mut events, mut users) = (Duration::ZERO, Duration::ZERO);
+    let mut taken = 0;
+    for _ in 0..300 {
+        // A user who asks again as soon as there is room.
+        while queue.push(asked(Caller::User), Duration::ZERO) {}
+        let cost = match queue.pop(Instant::now()).unwrap() {
+            Message::Source(_) => {
+                taken += 1;
+                Duration::from_micros(200)
+            }
+            _ => Duration::from_millis(2),
+        };
+        busy_for(cost);
+        match cost.as_micros() {
+            200 => events += cost,
+            _ => users += cost,
+        }
+    }
+    assert!(
+        events >= users * 2,
+        "{events:?} of events, {users:?} of users"
+    );
+    assert!(taken < 300, "users are answered too");
+
+    assert!(queue.push(asked(Caller::Administrator), Duration::ZERO));
+    let soon = (0..2).any(|_| {
+        matches!(
+            queue.pop(Instant::now()),
+            Some(Message::Request(asked)) if asked.caller == Caller::Administrator
+        )
+    });
+    assert!(soon, "the administrator waited behind users");
+}
+
+#[test]
+fn a_stuck_analysis_is_a_failed_part_until_it_comes_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut service = start(dir.path());
+    let failed = |service: &Running| service.status().failed_parts.contains(&Part::Analyzer);
+    let (release, hang) = mpsc::channel::<()>();
+    *service.analysis.next.lock().unwrap() = Behaviour::Hang(hang);
+    suspect(&service, 1);
+    wait_for("analysis", || {
+        service.analysis.started.load(Ordering::SeqCst) == 1
+    });
+    suspect(&service, 2);
+    wait_for("the failed part", || failed(&service));
+    release.send(()).unwrap();
+    wait_for("recovery", || !failed(&service));
+    // What waited is examined now.
+    wait_for("the second file", || {
+        service.analysis.started.load(Ordering::SeqCst) == 2
+    });
+    service.stop();
+}
+
+#[test]
+fn no_file_is_refused_for_want_of_room() {
+    let dir = tempfile::tempdir().unwrap();
+    let queue = Arc::new(Queue::default());
+    let analysis = Arc::new(Analysis::default());
+    let (release, hang) = mpsc::channel::<()>();
+    *analysis.next.lock().unwrap() = Behaviour::Hang(hang);
+    let tools = Arc::clone(&analysis);
+    let log = Arc::new(Log::open(dir.path()).unwrap());
+    let worker = Worker::start(
+        move || FakeTools(Arc::clone(&tools)),
+        LIMITS.retry,
+        Arc::clone(&queue),
+        log,
+    )
+    .unwrap();
+    for number in 0..40 {
+        worker.analyze(WinPath::new(format!(r"C:\Demo\{number}.exe")));
+    }
+    assert!(
+        queue.pop(Instant::now()).is_none(),
+        "answered without looking"
+    );
+    release.send(()).unwrap();
+    for _ in 0..40 {
+        assert!(matches!(
+            queue.pop(Instant::now() + SOON),
+            Some(Message::Analyzed(_))
+        ));
+    }
+}
+
+#[test]
+fn an_analyzer_program_that_cannot_work_stops_only_the_yara_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut service = start(dir.path());
+    let failed = |service: &Running| service.status().failed_parts;
+    let want = |service: &Running, wanted| {
+        let answer = service.ask(Request::ChangeSetting(Setting::YaraRules(wanted)));
+        assert_eq!(answer, Response::Done);
+    };
+    service.analysis.rules.store(true, Ordering::SeqCst);
+    want(&service, false);
+    want(&service, true);
+    wait_for("the rules", || failed(&service).is_empty());
+
+    service.analysis.broken.store(true, Ordering::SeqCst);
+    suspect(&service, 1);
+    wait_for("the failed part", || failed(&service) == [Part::YaraRules]);
+    // The hash list and Defender still look at files.
+    suspect(&service, 2);
+    wait_for("the second file", || {
+        service.analysis.defender.load(Ordering::SeqCst) == 2
+    });
+    // The files of the rules are there, but that does not make the program work.
+    want(&service, true);
+    suspect(&service, 3);
+    wait_for("the third file", || {
+        service.analysis.defender.load(Ordering::SeqCst) == 3
+    });
+    assert_eq!(failed(&service), [Part::YaraRules]);
+
+    service.analysis.repaired.store(true, Ordering::SeqCst);
+    wait_for("recovery", || failed(&service).is_empty());
+    service.stop();
+}
+
+/// A service whose collector starts only when told to, or never.
+fn start_slowly(dir: &Path) -> (Running, Sender<()>) {
+    let (go, wait) = mpsc::channel();
+    (start_after(dir, FakeSystem::default(), Some(wait)), go)
+}
+
+#[test]
+fn nothing_is_protected_before_the_collector_has_started_nor_after_its_thread_is_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut service, go) = start_slowly(dir.path());
+    assert!(!service.status().protecting);
+    go.send(()).unwrap();
+    wait_for("protection", || service.status().protecting);
+    service.collected.panic.store(true, Ordering::SeqCst);
+    wait_for("the end of protection", || !service.status().protecting);
+    service.queue.stop();
+    let ended = service.service.take().unwrap();
+    wait_for("end of the service", || ended.is_finished());
+}
+
+#[test]
+fn events_left_in_the_channel_of_the_collector_are_counted() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = Arc::new(Log::open(dir.path()).unwrap());
+    let queue = Arc::new(Queue::default());
+    queue.close();
+    let collected = Arc::new(Collected::default());
+    let source = Arc::clone(&collected);
+    let thread = follow(
+        move |events| {
+            for _ in 0..10 {
+                let process = ProcessKey {
+                    pid: 1,
+                    started: now(),
+                };
+                let kind = EventKind::ProcessEnded { process };
+                events.send(Event { at: now(), kind }).unwrap();
+            }
+            *source.events.lock().unwrap() = Some(events);
+            Ok(FakeSource(source))
+        },
+        queue,
+        log,
+    )
+    .unwrap();
+    wait_for("the end of the collector", || thread.is_finished());
+    assert!(log_of(dir.path()).contains("10 events of the collector not examined"));
+}
+
+#[test]
+fn a_pipe_name_that_is_taken_is_tried_again_and_stops_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = Arc::new(Log::open(dir.path()).unwrap());
+    let queue = Arc::new(Queue::default());
+    let name = format!(r"\\.\pipe\tripwarden-test-{}-taken", std::process::id());
+    let other = Server::start(
+        &name,
+        Requests {
+            queue: Arc::new(Queue::default()),
+            wait: SOON,
+        },
+        PipeLimits::default(),
+    )
+    .unwrap();
+    let pipe = pipe::keep_open(name, Arc::clone(&queue), Arc::clone(&log)).unwrap();
+    wait_for("the failure", || log_of(dir.path()).contains("tried again"));
+    let mut other = other;
+    other.stop();
+    drop(other);
+    wait_for("the pipe", || {
+        log_of(dir.path()).contains("the pipe is open")
+    });
+    let closing = thread::spawn(move || pipe.close());
+    wait_for("the end", || closing.is_finished());
 }

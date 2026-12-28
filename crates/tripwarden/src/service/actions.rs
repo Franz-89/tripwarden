@@ -72,11 +72,21 @@ impl<S: Actor> Proxy<S> {
         self.finding = finding;
     }
 
+    /// Whether a call that was given up on has still not come back. To be asked between calls.
+    pub fn stuck(&self) -> bool {
+        self.busy.load(Ordering::SeqCst)
+    }
+
     fn call<T: Send + 'static>(
         &mut self,
         call: impl FnOnce(&mut S) -> Result<T, Failure> + Send + 'static,
     ) -> Result<T, Failure> {
         const UNKNOWN: Failure = Failure::Other(ERROR_INTERNAL_ERROR as i32);
+        // Too late for this one: it would act with nobody to hear how it went.
+        let stopping = self.queue.stopping_since();
+        if stopping.is_some_and(|at| at.elapsed() >= self.last_wait) {
+            return Err(Failure::Refused);
+        }
         if self.busy.swap(true, Ordering::SeqCst) {
             return Err(Failure::Refused);
         }

@@ -2,12 +2,13 @@
 //! hash list, then the YARA rules in the analyzer program, then Defender.
 
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256 as Hasher};
 use tripwarden_core::{
@@ -15,14 +16,12 @@ use tripwarden_core::{
 };
 use tripwarden_intel::{HashIndex, open_latest};
 use tripwarden_protocol::{Part, Settings};
-use tripwarden_win::analyzer::Analyzer;
+use tripwarden_win::analyzer::{self, Analyzer};
 use tripwarden_win::defender_scan::{DefenderScan, scan_file};
 
 use super::log::Log;
 use super::queue::{Message, Queue};
 
-/// Jobs that may wait for the thread; the core asks for one file at a time.
-const JOBS_WAITING: usize = 8;
 /// Larger files are not read to take their digest.
 const MAX_HASHED_BYTES: u64 = 256 << 20;
 
@@ -37,6 +36,10 @@ pub(crate) trait Tools: 'static {
     /// The result of the analyzer program, if it is there and wanted.
     fn yara(&mut self, path: &WinPath) -> Option<FileAnalysis>;
     fn defender(&mut self, path: &WinPath) -> DefenderScan;
+    /// Whether the analyzer program keeps failing by itself, whatever the file.
+    fn broken(&self) -> bool;
+    /// Tries the program again while it is broken.
+    fn retry(&mut self);
 }
 
 fn not_analyzed(path: &WinPath, reason: &str) -> FileAnalysis {
@@ -93,9 +96,22 @@ enum Job {
     Apply(Settings),
 }
 
-/// The way to the analysis thread, which ends once this is dropped and it is done.
+/// Since when the thread has been working on the job it has, if it has one.
+#[derive(Clone, Default)]
+struct Since(Arc<Mutex<Option<Instant>>>);
+
+impl Since {
+    fn lock(&self) -> MutexGuard<'_, Option<Instant>> {
+        // Nothing is left half done under this lock.
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The way to the analysis thread, which ends once this is dropped and it is done. No job is
+/// refused: the core asks for one file at a time, and for none while this thread is stuck.
 pub(crate) struct Worker {
-    jobs: SyncSender<Job>,
+    jobs: Sender<Job>,
+    since: Since,
     queue: Arc<Queue>,
     log: Arc<Log>,
 }
@@ -104,38 +120,92 @@ impl Worker {
     /// `tools` makes them on the thread, at the start and again after a panic.
     pub fn start<T: Tools>(
         tools: impl FnMut() -> T + Send + 'static,
+        retry: Duration,
         queue: Arc<Queue>,
         log: Arc<Log>,
     ) -> io::Result<Self> {
-        let (jobs, incoming) = mpsc::sync_channel(JOBS_WAITING);
+        let (jobs, incoming) = mpsc::channel();
+        let since = Since::default();
         let (to_core, to_log) = (Arc::clone(&queue), Arc::clone(&log));
+        let working = since.clone();
         // Never joined: an analysis under way must not hold up the stop.
         thread::Builder::new()
             .name("tripwarden-analysis".into())
-            .spawn(move || work(tools, &incoming, &to_core, &to_log))?;
-        Ok(Self { jobs, queue, log })
+            .spawn(move || work(tools, retry, &incoming, &working, &to_core, &to_log))?;
+        Ok(Self {
+            jobs,
+            since,
+            queue,
+            log,
+        })
     }
 
-    /// The result comes back through the queue: one for every call.
+    /// Whether one job has taken longer than `limit` and is still going on.
+    pub fn stuck(&self, limit: Duration) -> bool {
+        self.since
+            .lock()
+            .is_some_and(|since| since.elapsed() >= limit)
+    }
+
+    /// The result comes back through the queue: one for every file that was looked at.
     pub fn analyze(&self, path: WinPath) {
-        if self.jobs.try_send(Job::Analyze(path.clone())).is_err() {
-            let analysis = not_analyzed(&path, "The analysis is not available.");
-            self.queue.push_result(Message::Analyzed(analysis));
-        }
+        self.give(Job::Analyze(path));
     }
 
     pub fn apply(&self, settings: Settings) {
-        if self.jobs.try_send(Job::Apply(settings)).is_err() {
-            self.log
-                .line("the settings could not be given to the analysis");
+        self.give(Job::Apply(settings));
+    }
+
+    fn give(&self, job: Job) {
+        // Only when the thread is gone. A file gets no result: it was not examined.
+        if self.jobs.send(job).is_err() {
+            self.log.line("the analysis thread is gone");
+            self.queue.push_result(Message::Part(Part::Analyzer, true));
         }
     }
 }
 
-fn work<T: Tools>(mut make: impl FnMut() -> T, jobs: &Receiver<Job>, queue: &Queue, log: &Log) {
+fn work<T: Tools>(
+    mut make: impl FnMut() -> T,
+    retry: Duration,
+    jobs: &Receiver<Job>,
+    since: &Since,
+    queue: &Queue,
+    log: &Log,
+) {
     let mut tools: Option<T> = None;
     let mut settings = None;
-    for job in jobs {
+    // What was last said of the analyzer program.
+    let mut broken = false;
+    loop {
+        // The job before this one is done.
+        *since.lock() = None;
+        let now = tools.as_ref().is_some_and(T::broken);
+        if now != broken {
+            broken = now;
+            queue.push_result(Message::AnalyzerProgram { broken });
+        }
+        let next = if broken {
+            jobs.recv_timeout(retry)
+        } else {
+            jobs.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        };
+        let job = match next {
+            Ok(job) => job,
+            Err(RecvTimeoutError::Disconnected) => return,
+            // Without a file to analyze only this can tell that it works again.
+            Err(RecvTimeoutError::Timeout) => {
+                *since.lock() = Some(Instant::now());
+                if let Some(working) = &mut tools
+                    && catch_unwind(AssertUnwindSafe(|| working.retry())).is_err()
+                {
+                    log.line("the analysis failed unexpectedly");
+                    tools = None;
+                }
+                continue;
+            }
+        };
+        *since.lock() = Some(Instant::now());
         let path = match &job {
             Job::Analyze(path) => Some(path.clone()),
             Job::Apply(new) => {
@@ -194,6 +264,9 @@ pub(crate) struct WindowsTools {
     log: Arc<Log>,
     analyzer: Option<Analyzer>,
     index: Option<HashIndex>,
+    /// The file opened for its digest, kept for the analyzer: opening it twice would let
+    /// whoever holds it up do so twice.
+    opened: Option<(WinPath, Result<File, String>)>,
     /// The YARA rules are wanted and their two files are there.
     yara: bool,
 }
@@ -208,6 +281,7 @@ impl WindowsTools {
             log,
             analyzer: None,
             index: None,
+            opened: None,
             yara: false,
         }
     }
@@ -248,8 +322,16 @@ impl Tools for WindowsTools {
     }
 
     fn hash(&mut self, path: &WinPath) -> Option<Sha256> {
-        let file = tripwarden_win::open_local_file(path)?;
-        digest(&file)
+        let mut file = analyzer::open(path);
+        let digest = file.as_ref().ok().and_then(digest);
+        // The analyzer reads it from the start.
+        if let Ok(open) = &mut file
+            && let Err(error) = open.rewind()
+        {
+            file = Err(format!("The file cannot be read: {error}"));
+        }
+        self.opened = Some((path.clone(), file));
+        digest
     }
 
     fn listed(&mut self, sha256: &Sha256) -> bool {
@@ -264,17 +346,34 @@ impl Tools for WindowsTools {
     }
 
     fn yara(&mut self, path: &WinPath) -> Option<FileAnalysis> {
+        // Taken also when it is not wanted: nothing else has a use for it.
+        let opened = self.opened.take().filter(|(of, _)| of == path);
         if !self.yara {
             return None;
         }
         let analyzer = self
             .analyzer
             .get_or_insert_with(|| Analyzer::new(&self.program, &self.rules));
-        Some(analyzer.analyze(path))
+        Some(match opened {
+            Some((_, file)) => analyzer.analyze_opened(path, file),
+            None => analyzer.analyze(path),
+        })
     }
 
     fn defender(&mut self, path: &WinPath) -> DefenderScan {
         scan_file(path)
+    }
+
+    fn broken(&self) -> bool {
+        self.analyzer.as_ref().is_some_and(Analyzer::broken)
+    }
+
+    fn retry(&mut self) {
+        // The program itself: a file that is surely there, and harmless.
+        let program = WinPath::new(self.program.to_string_lossy());
+        if let Some(analyzer) = &mut self.analyzer {
+            analyzer.analyze(&program);
+        }
     }
 }
 

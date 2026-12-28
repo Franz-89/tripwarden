@@ -31,7 +31,7 @@ Dipende da: parte I del Mac ([terzo giro](../handoff/third-round.md)).
 - [x] Ciclo del servizio: eventi, motore, archivio. Coda limitata; una perdita è un evento.
 - [x] Alla partenza: inventario precedente dall'archivio, ultimo `id`, elementi ignorati.
 - [x] Conservare i fatti sui file tra un avvio e l'altro, con le stesse verifiche di identità della memoria attuale. Su questo PC il secondo avvio legge 2 file invece di 258.
-- [ ] Correggere i punti rimasti della revisione del servizio: protezione attiva anche senza pipe, stato che dice sempre il vero, cartella dei dati sotto una cartella altrui, richieste degli utenti che rallentano gli eventi, azioni iniziate durante l'arresto.
+- [x] Correggere i punti rimasti della revisione del servizio: protezione attiva anche senza pipe, stato che dice sempre il vero, cartella dei dati sotto una cartella altrui, richieste degli utenti che rallentano gli eventi, azioni iniziate durante l'arresto.
 - [ ] Misurare il servizio completo a riposo per 30 minuti (versione ottimizzata): obiettivo 1% di CPU e 60 MB.
 - [x] Eventi veri di questo PC attraverso il motore per 30 minuti, senza installare nulla: [osservazione](../observation.md).
 
@@ -64,7 +64,7 @@ Dipende da: parti G e H del Mac.
 - [x] Defender gestito da un'organizzazione: esito `Managed`.
 - [ ] Ogni azione, il suo annullamento e un arresto a metà provati nella macchina virtuale.
 - [ ] Nella macchina virtuale: servizi, attività pianificate, WMI e preferenze di Defender reali (test ignorati in `actions/tests/machine.rs`).
-- [ ] Azioni su un thread separato con un limite di tempo: servizi, attività pianificate o file che un altro programma trattiene non devono fermare il servizio. Finché una è bloccata, le altre sono rifiutate.
+- [x] Azioni su un thread separato con un limite di tempo: servizi, attività pianificate o file che un altro programma trattiene non devono fermare il servizio. Finché una è bloccata, le altre sono rifiutate.
 
 Limiti noti: un file con più nomi (collegamenti fisici) non va in quarantena; cifratura e compressione NTFS non si conservano; un'attività o un servizio viene disattivato, mai eliminato.
 

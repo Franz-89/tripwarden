@@ -56,7 +56,7 @@ mod win_cli {
         [--until-stdin-closes] [--facts]\n--seconds is required without --until-stdin-closes\n       \
         tripwarden autostarts [--count]\n       \
         tripwarden evaluate <recording> [--details]\n       \
-        tripwarden run --data <folder> [--pipe <name>]\n       \
+        tripwarden run --data <folder> [--pipe <name>] [--unsafe-data-folder]\n       \
         tripwarden status [--pipe <name>]\n       \
         tripwarden findings [--pipe <name>]";
 
@@ -64,11 +64,24 @@ mod win_cli {
     enum Command {
         Help,
         Record(RecordArgs),
-        Autostarts { count_only: bool },
-        Evaluate { recording: PathBuf, details: bool },
-        Run { data: PathBuf, pipe: String },
-        Status { pipe: String },
-        Findings { pipe: String },
+        Autostarts {
+            count_only: bool,
+        },
+        Evaluate {
+            recording: PathBuf,
+            details: bool,
+        },
+        Run {
+            data: PathBuf,
+            pipe: String,
+            unsafe_data_folder: bool,
+        },
+        Status {
+            pipe: String,
+        },
+        Findings {
+            pipe: String,
+        },
     }
 
     #[derive(Debug, PartialEq, Eq)]
@@ -114,7 +127,11 @@ mod win_cli {
                     }
                 }
             }
-            Ok(Command::Run { data, pipe }) => run_service(&data, pipe),
+            Ok(Command::Run {
+                data,
+                pipe,
+                unsafe_data_folder,
+            }) => run_service(&data, pipe, unsafe_data_folder),
             Ok(Command::Status { pipe }) => ask_service(&pipe, crate::client::status),
             Ok(Command::Findings { pipe }) => ask_service(&pipe, crate::client::findings),
             Err(msg) => {
@@ -220,6 +237,7 @@ mod win_cli {
     fn parse_service(subcommand: &OsStr, args: &[OsString]) -> Result<Command, String> {
         let mut data = None;
         let mut pipe = PIPE_NAME.to_owned();
+        let mut unsafe_data_folder = false;
         let mut rest = args.iter();
         while let Some(arg) = rest.next() {
             if arg == "-h" || arg == "--help" {
@@ -230,6 +248,8 @@ mod win_cli {
                     .and_then(|value| value.to_str())
                     .ok_or_else(|| "missing or invalid value for --pipe".to_owned())?
                     .to_owned();
+            } else if arg == "--unsafe-data-folder" && subcommand == "run" {
+                unsafe_data_folder = true;
             } else if arg == "--data" && subcommand == "run" {
                 let value = rest
                     .next()
@@ -247,7 +267,11 @@ mod win_cli {
             return Ok(Command::Findings { pipe });
         }
         let data = data.ok_or_else(|| "missing required option --data".to_owned())?;
-        Ok(Command::Run { data, pipe })
+        Ok(Command::Run {
+            data,
+            pipe,
+            unsafe_data_folder,
+        })
     }
 
     fn ask_service(
@@ -284,7 +308,7 @@ mod win_cli {
         1
     }
 
-    fn run_service(data: &Path, pipe: String) -> ExitCode {
+    fn run_service(data: &Path, pipe: String, unsafe_data_folder: bool) -> ExitCode {
         if !is_elevated() {
             eprintln!("Run this command as administrator.");
             return ExitCode::from(2);
@@ -302,7 +326,12 @@ mod win_cli {
             eprintln!("Ctrl+C will end the service without stopping it in order.");
         }
         println!("running; Ctrl+C stops");
-        match service::run(&service::Options { data, pipe }, stopper) {
+        let options = service::Options {
+            data,
+            pipe,
+            unsafe_data_folder,
+        };
+        match service::run(&options, stopper) {
             Ok(()) => {
                 println!("stopped");
                 ExitCode::SUCCESS
@@ -830,9 +859,19 @@ mod win_cli {
                 parse_args(&s(&["run", "--data", "d"])),
                 Ok(Command::Run {
                     data: "d".into(),
-                    pipe
+                    pipe: pipe.clone(),
+                    unsafe_data_folder: false
                 })
             );
+            assert_eq!(
+                parse_args(&s(&["run", "--unsafe-data-folder", "--data", "d"])),
+                Ok(Command::Run {
+                    data: "d".into(),
+                    pipe,
+                    unsafe_data_folder: true
+                })
+            );
+            assert!(parse_args(&s(&["status", "--unsafe-data-folder"])).is_err());
         }
 
         #[test]

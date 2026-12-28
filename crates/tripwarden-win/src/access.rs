@@ -7,16 +7,17 @@ use std::io;
 use std::os::windows::io::AsRawHandle;
 use std::ptr;
 
-use windows_sys::Win32::Foundation::LocalFree;
+use windows_sys::Win32::Foundation::{GENERIC_ALL, LocalFree};
 use windows_sys::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
-    SE_FILE_OBJECT,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW, GetSecurityInfo,
+    SDDL_REVISION_1, SE_FILE_OBJECT,
 };
 use windows_sys::Win32::Security::{
-    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, GetAce, INHERIT_ONLY_ACE,
-    IsWellKnownSid, OWNER_SECURITY_INFORMATION, PSID, WinBuiltinAdministratorsSid,
-    WinLocalSystemSid,
+    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, EqualSid, GetAce,
+    INHERIT_ONLY_ACE, IsWellKnownSid, OWNER_SECURITY_INFORMATION, PSID,
+    WinBuiltinAdministratorsSid, WinLocalSystemSid,
 };
+use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_DELETE_CHILD, WRITE_DAC, WRITE_OWNER};
 
 /// A security descriptor made from text, freed when dropped.
 pub struct Descriptor(*mut c_void);
@@ -57,6 +58,47 @@ impl Drop for Descriptor {
 /// administrators and grants to others none of the rights in `forbidden`. With `u32::MAX` no
 /// entry may grant anything to others.
 pub fn trusted(object: &File, forbidden: u32) -> io::Result<bool> {
+    belongs_and_grants(object, forbidden, None)
+}
+
+/// Whether someone who is neither the system nor an administrator can delete, rename or
+/// replace this folder or what is in it, going by the folder itself; it must be opened with
+/// `READ_CONTROL`. The root of a drive (`root`) can itself not be deleted or renamed. Folders
+/// of Windows belong to its installer, which counts as the system.
+pub fn replaceable(folder: &File, root: bool) -> io::Result<bool> {
+    let mut forbidden = WRITE_DAC | WRITE_OWNER | FILE_DELETE_CHILD | GENERIC_ALL;
+    if !root {
+        forbidden |= DELETE;
+    }
+    let installer = Sid::new(TRUSTED_INSTALLER)?;
+    Ok(!belongs_and_grants(folder, forbidden, Some(&installer))?)
+}
+
+/// `NT SERVICE\TrustedInstaller`.
+const TRUSTED_INSTALLER: &str = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+
+struct Sid(PSID);
+
+impl Sid {
+    fn new(text: &str) -> io::Result<Self> {
+        let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
+        let mut sid = ptr::null_mut();
+        // SAFETY: a NUL-terminated string; `sid` receives memory freed on drop.
+        if unsafe { ConvertStringSidToSidW(text.as_ptr(), &mut sid) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(sid))
+    }
+}
+
+impl Drop for Sid {
+    fn drop(&mut self) {
+        // SAFETY: allocated by the conversion, freed once.
+        unsafe { LocalFree(self.0) };
+    }
+}
+
+fn belongs_and_grants(object: &File, forbidden: u32, also: Option<&Sid>) -> io::Result<bool> {
     let mut owner: PSID = ptr::null_mut();
     let mut dacl: *mut ACL = ptr::null_mut();
     let mut descriptor = ptr::null_mut();
@@ -81,6 +123,7 @@ pub fn trusted(object: &File, forbidden: u32) -> io::Result<bool> {
         unsafe {
             IsWellKnownSid(sid, WinLocalSystemSid) != 0
                 || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0
+                || also.is_some_and(|also| EqualSid(sid, also.0) != 0)
         }
     };
     // A missing list grants everything to everyone.

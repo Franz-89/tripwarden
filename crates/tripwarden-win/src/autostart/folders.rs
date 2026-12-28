@@ -8,7 +8,7 @@ use tripwarden_core::{AutostartKind, WinPath};
 use super::com::read_shortcut;
 use super::{Inventory, Variables, quote};
 use crate::file_facts::long_path;
-use crate::winpath::{canonical, is_local};
+use crate::winpath::{canonical, is_local, patience};
 
 /// Adds what the startup folder `folder` runs; a folder that does not exist runs nothing.
 /// The caller keeps COM started on this thread.
@@ -39,6 +39,8 @@ pub(crate) fn read_folder(folder: &Path, env: &Variables, found: &mut Inventory)
             continue;
         }
         let path = entry.path();
+        // One limit for both opens of a shortcut that another program may hold up.
+        patience::new_file();
         let text = path.to_string_lossy().into_owned();
         let is_shortcut = path
             .extension()
@@ -81,12 +83,17 @@ pub(crate) fn read_folder(folder: &Path, env: &Variables, found: &mut Inventory)
 
 /// Whether a file that is there cannot be read now, as when someone holds it open.
 fn in_use(path: &Path) -> bool {
+    use windows_sys::Win32::Foundation::ERROR_OPERATION_ABORTED;
     const SHARING_VIOLATION: i32 = 32;
     const LOCK_VIOLATION: i32 = 33;
     // Reading a little is enough: a byte range lock covers the start of so small a file.
-    let read = std::fs::File::open(path)
+    let read = patience::bounded(|| std::fs::File::open(path))
         .and_then(|file| file.take(64 * 1024).read_to_end(&mut Vec::new()));
-    read.is_err_and(|err| matches!(err.raw_os_error(), Some(SHARING_VIOLATION | LOCK_VIOLATION)))
+    read.is_err_and(|err| match err.raw_os_error() {
+        Some(SHARING_VIOLATION | LOCK_VIOLATION) => true,
+        // Cancelled: whoever has it never let go of it.
+        code => code == Some(ERROR_OPERATION_ABORTED as i32),
+    })
 }
 
 #[cfg(test)]
@@ -133,6 +140,28 @@ mod tests {
         assert_eq!(found.busy[0].1, "a.lnk");
         // A broken shortcut that can be read is not in use.
         assert!(free.busy.is_empty());
+    }
+
+    #[test]
+    fn a_shortcut_held_by_a_program_that_never_answers_is_in_use() {
+        use crate::winpath::{oplock::Oplock, oplock::held};
+        let folder = std::env::temp_dir().join(format!("tripwarden-held-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("links")).expect("create folder");
+        let link = folder.join("links").join("a.lnk");
+        {
+            let _com = Com::start();
+            create_shortcut(&link, &folder.join("a.exe"), "").expect("create shortcut");
+        }
+        let limit = std::time::Duration::from_secs(15);
+        let found = held(Oplock::file(&link), limit, || {
+            let _com = Com::start();
+            let mut found = Inventory::default();
+            read_folder(&folder.join("links"), &Variables::default(), &mut found);
+            found
+        });
+        std::fs::remove_dir_all(&folder).expect("remove folder");
+        assert_eq!(found.entries[0].target, None);
+        assert_eq!(found.busy.len(), 1);
     }
 
     #[test]

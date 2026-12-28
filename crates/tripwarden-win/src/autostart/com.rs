@@ -1,7 +1,9 @@
 //! The few COM interfaces the inventory needs, called through their method tables because
 //! `windows-sys` does not describe them.
 
+use crate::winpath::patience;
 use std::ffi::c_void;
+use std::io;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
 use std::ptr;
@@ -165,13 +167,17 @@ pub(super) fn read_shortcut(path: &Path) -> Option<(String, String)> {
     let link = Interface::create(&CLSID_SHELL_LINK, &IID_SHELL_LINK).ok()?;
     let file = link.query(&IID_PERSIST_FILE).ok()?;
     let path = wide(path);
-    // SAFETY: `IPersistFile::Load` with a NUL-terminated path.
-    let status = unsafe {
-        let load: unsafe extern "system" fn(*mut c_void, PCWSTR, u32) -> HRESULT =
-            file.method(PERSIST_FILE_LOAD);
-        load(file.0, path.as_ptr(), STGM_READ)
-    };
-    check(status).ok()?;
+    // It opens the file, which another program may hold up.
+    patience::bounded(|| {
+        // SAFETY: `IPersistFile::Load` with a NUL-terminated path.
+        let status = unsafe {
+            let load: unsafe extern "system" fn(*mut c_void, PCWSTR, u32) -> HRESULT =
+                file.method(PERSIST_FILE_LOAD);
+            load(file.0, path.as_ptr(), STGM_READ)
+        };
+        check(status).map_err(|_| io::Error::other("the shortcut cannot be loaded"))
+    })
+    .ok()?;
 
     let mut program = vec![0u16; SHORTCUT_UNITS];
     let mut arguments = vec![0u16; SHORTCUT_UNITS];

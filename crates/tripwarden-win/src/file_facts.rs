@@ -44,7 +44,7 @@ use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::core::GUID;
 
 use crate::facts_worker::FileStamp;
-use crate::winpath::is_local;
+use crate::winpath::{is_local, patience};
 
 /// `FSCTL_READ_FILE_USN_DATA`, whose module is not among those taken from `windows-sys`.
 const FSCTL_READ_FILE_USN_DATA: u32 = 0x000900EB;
@@ -139,6 +139,8 @@ pub fn file_facts(path: &Path) -> RawFileFacts {
 
 /// [`file_facts`], or `None` when `give_up` said so while the content was being read.
 pub(crate) fn file_facts_unless(path: &Path, give_up: &dyn Fn() -> bool) -> Option<RawFileFacts> {
+    // One limit for every open of this file that another program may hold up.
+    patience::new_file();
     let file_attrs = query_file_attributes(path);
     let hidden = match file_attrs {
         Some(attrs) => check_hidden(path, attrs),
@@ -159,7 +161,7 @@ pub(crate) fn file_facts_unless(path: &Path, give_up: &dyn Fn() -> bool) -> Opti
     if file_attrs.is_some_and(crate::winpath::is_online_only) {
         return Some(unread);
     }
-    let Ok(mut file) = File::open(path) else {
+    let Ok(mut file) = patience::bounded(|| File::open(path)) else {
         return Some(unread);
     };
 
@@ -186,11 +188,13 @@ pub(crate) fn hidden_now(path: &Path) -> Option<bool> {
 /// Whether nothing has the file open for writing: a later write then leaves a new record in the
 /// change journal.
 pub(crate) fn no_writer(path: &Path) -> bool {
-    std::fs::OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
-        .open(path)
-        .is_ok()
+    patience::bounded(|| {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+            .open(path)
+    })
+    .is_ok()
 }
 
 /// What the signature of an open file says; `path` is its path, which catalog checks need.
@@ -358,7 +362,7 @@ fn check_from_internet(path: &Path) -> Option<bool> {
     let mut ads_path = OsString::from(path.as_os_str());
     ads_path.push(":Zone.Identifier");
 
-    let file = match File::open(&ads_path) {
+    let file = match patience::bounded(|| File::open(&ads_path)) {
         Ok(f) => f,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Some(false),
         Err(_) => return None,
@@ -857,6 +861,37 @@ fn extract_signer_name(state_data: HANDLE) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_holder_that_never_answers_does_not_hold_up_the_facts() {
+        use crate::winpath::{oplock::Oplock, oplock::held, patience};
+        use std::time::Duration;
+        const LIMIT: Duration = Duration::from_secs(15);
+        let temp = long_path(std::env::temp_dir().to_string_lossy().into_owned());
+        let folder = Path::new(&temp).join(format!("tripwarden-held-facts-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).expect("create folder");
+        let file = folder.join("held.bin");
+        std::fs::write(&file, b"a harmless file of a test").expect("write");
+        let mut ads = file.clone().into_os_string();
+        ads.push(":Zone.Identifier");
+        let ads = std::path::PathBuf::from(ads);
+        std::fs::write(&ads, b"[ZoneTransfer]\r\nZoneId=3\r\n").expect("write mark");
+
+        let facts = held(Oplock::file(&file), LIMIT, || file_facts(&file));
+        assert_eq!((facts.sha256, facts.signature), (None, None));
+        assert_eq!(facts.hidden, Some(false));
+
+        let facts = held(Oplock::file(&ads), LIMIT, || file_facts(&file));
+        assert_eq!(facts.from_internet, None);
+        assert!(facts.sha256.is_some(), "the file itself is free");
+
+        let free = held(Oplock::file(&file), LIMIT, || {
+            patience::new_file();
+            no_writer(&file)
+        });
+        assert!(!free, "cancelled counts as written to");
+        std::fs::remove_dir_all(&folder).expect("remove folder");
+    }
 
     #[test]
     fn short_names_become_long() {

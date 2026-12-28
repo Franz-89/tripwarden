@@ -63,8 +63,19 @@ pub struct Analyzer {
     /// Files whose analysis failed, as they were then.
     failed: HashMap<String, FileStamp>,
     failures: u32,
+    /// Failures in a row that say nothing about a file: the program did not start, or could
+    /// not work.
+    program_failures: u32,
     wait_until: Option<Instant>,
     peak_memory: Option<usize>,
+}
+
+/// Opens a file to analyze it, or says why it cannot be.
+pub fn open(path: &WinPath) -> Result<File, String> {
+    open_local_file(path).map_err(|error| match error {
+        OpenError::NotAccepted(reason) => reason.to_owned(),
+        OpenError::System(error) => format!("The file cannot be opened: {error}"),
+    })
 }
 
 /// Why an exchange with the program gave no answer.
@@ -86,6 +97,7 @@ impl Analyzer {
             rules_stamp: None,
             failed: HashMap::new(),
             failures: 0,
+            program_failures: 0,
             wait_until: None,
             peak_memory: None,
         }
@@ -96,10 +108,24 @@ impl Analyzer {
         self.peak_memory
     }
 
+    /// Whether the program has failed by itself several times in a row: it cannot start, or
+    /// cannot load its rules. A file that alone makes it fail does not count.
+    pub fn broken(&self) -> bool {
+        self.program_failures >= FAILURES_BEFORE_WAITING
+    }
+
     /// Compares the file at `path` with the rules. Never executes or interprets it here.
     pub fn analyze(&mut self, path: &WinPath) -> FileAnalysis {
+        self.analyze_opened(path, open(path))
+    }
+
+    /// [`analyze`] of a file already opened by [`open`], so that whoever also wants it for
+    /// something else is held up by another program only once.
+    ///
+    /// [`analyze`]: Analyzer::analyze
+    pub fn analyze_opened(&mut self, path: &WinPath, file: Result<File, String>) -> FileAnalysis {
         let (sha256, outcome) = self
-            .run(path)
+            .run(path, file)
             .unwrap_or_else(|reason| (None, AnalysisOutcome::NotAnalyzed { reason }));
         FileAnalysis {
             path: path.clone(),
@@ -109,7 +135,11 @@ impl Analyzer {
         }
     }
 
-    fn run(&mut self, path: &WinPath) -> Result<(Option<Sha256>, AnalysisOutcome), String> {
+    fn run(
+        &mut self,
+        path: &WinPath,
+        file: Result<File, String>,
+    ) -> Result<(Option<Sha256>, AnalysisOutcome), String> {
         let deadline = Instant::now() + FILE_LIMIT;
         let Some(rules) = file_stamp(&self.rules) else {
             return Err("The rules file is missing.".into());
@@ -120,13 +150,11 @@ impl Analyzer {
             self.child = None;
             self.failed.clear();
             self.failures = 0;
+            self.program_failures = 0;
             self.wait_until = None;
         }
 
-        let file = open_local_file(path).map_err(|error| match error {
-            OpenError::NotAccepted(reason) => reason.to_owned(),
-            OpenError::System(error) => format!("The file cannot be opened: {error}"),
-        })?;
+        let file = file?;
         let Some(stamp) = stamp_of(&file) else {
             return Err("The file cannot be read.".into());
         };
@@ -154,6 +182,7 @@ impl Analyzer {
                 let args = [OsStr::new("--rules"), self.rules.as_os_str()];
                 sandbox::start(&self.program, &args).map_err(|error| {
                     self.count_failure();
+                    self.program_failures = self.program_failures.saturating_add(1);
                     format!("The analysis program could not be started: {error}")
                 })?
             }
@@ -177,6 +206,7 @@ impl Analyzer {
         match answer {
             Ok((sha256, outcome)) => {
                 self.failures = 0;
+                self.program_failures = 0;
                 self.wait_until = None;
                 if matches!(outcome, AnalysisOutcome::Completed { .. }) {
                     self.child = Some((child, Instant::now()));
@@ -191,10 +221,13 @@ impl Analyzer {
                 self.count_failure();
                 let code = child.wait(Duration::from_secs(1));
                 if code.is_some_and(|code| NOT_THE_FILE.contains(&code)) {
+                    self.program_failures = self.program_failures.saturating_add(1);
                     return Err("The analysis program could not work: \
                                 its rules or the program itself cannot be loaded."
                         .into());
                 }
+                // It got to the file, so it starts and has its rules.
+                self.program_failures = 0;
                 self.remember(path, stamp);
                 Err(reason.into())
             }

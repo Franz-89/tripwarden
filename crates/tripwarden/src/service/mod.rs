@@ -2,7 +2,8 @@
 //!
 //! Threads: the core thread owns [`tripwarden_service::Core`] and takes everything from one
 //! bounded queue; one thread follows the collector; one analyzes files and is the only one that
-//! starts programs; one runs actions; the pipe has its own. Nothing here is about a console.
+//! starts programs; one runs actions; the pipe has its own, and is not needed for the others to
+//! work. Nothing here is about a console.
 
 mod actions;
 mod analysis;
@@ -10,6 +11,7 @@ mod engine;
 mod folder;
 mod log;
 mod owner;
+mod pipe;
 mod queue;
 mod requests;
 mod source;
@@ -17,13 +19,11 @@ mod source;
 #[cfg(test)]
 mod tests;
 
-use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use tripwarden_service::CoreConfig;
 use tripwarden_win::actions::{Places, WindowsSystem, windows_folder};
-use tripwarden_win::pipe::{Limits as PipeLimits, Server};
 
 pub(crate) use log::{date, one_line};
 
@@ -31,7 +31,6 @@ use self::analysis::WindowsTools;
 use self::engine::{Limits, Parts};
 use self::log::Log;
 use self::queue::Queue;
-use self::requests::{ANSWER, Requests};
 
 /// Where the service works and answers.
 #[derive(Debug, Clone)]
@@ -40,6 +39,9 @@ pub(crate) struct Options {
     pub data: PathBuf,
     /// The name of the pipe.
     pub pipe: String,
+    /// Accept a data folder below folders that others may replace, as a user's own. Unsafe:
+    /// only for a run while developing.
+    pub unsafe_data_folder: bool,
 }
 
 /// Stops a service that is running, or is about to.
@@ -55,33 +57,29 @@ impl Stopper {
 /// Runs the service until `stopper` or a request stops it. Installs nothing.
 pub(crate) fn run(options: &Options, stopper: &Stopper) -> Result<(), String> {
     let queue = Arc::clone(&stopper.0);
-    // Before the pipe, so that `status` and `findings` can tell that it is the service's.
+    // So that `status` and `findings` can tell that the pipe is the service's.
     let owned = owner::administrators();
-    // First of all: when another program has the name, nothing else is made or touched.
-    // Requests wait in the queue until the core takes them.
-    let requests = Requests {
-        queue: Arc::clone(&queue),
-        wait: ANSWER,
-    };
-    let mut server =
-        Server::start(&options.pipe, requests, PipeLimits::default()).map_err(|error| {
-            if error.kind() == io::ErrorKind::AlreadyExists {
-                format!("another program already has the pipe name {}", options.pipe)
-            } else {
-                format!("the pipe cannot be opened: {error}")
-            }
-        })?;
-
-    let _folder = folder::hold(&options.data)?;
-    let log = Arc::new(
-        Log::open(&options.data).map_err(|error| format!("the log cannot be opened: {error}"))?,
-    );
+    // The folder, then the log in it: all that fails from here on is told there.
+    let folder = folder::hold(&options.data, options.unsafe_data_folder)?;
+    let data = folder.path().to_owned();
+    let log =
+        Arc::new(Log::open(&data).map_err(|error| format!("the log cannot be opened: {error}"))?);
     if let Err(error) = owned {
         log.line(&format!("the pipe is not owned by administrators: {error}"));
     }
+    if options.unsafe_data_folder {
+        log.line("unsafe: others may replace the folders above the data folder");
+    }
+    let result = protect(data, &options.pipe, queue, Arc::clone(&log));
+    if let Err(error) = &result {
+        log.line(error);
+    }
+    result
+}
 
+fn protect(data: PathBuf, pipe: &str, queue: Arc<Queue>, log: Arc<Log>) -> Result<(), String> {
     let windows = windows_folder().map_err(|error| format!("no Windows folder: {error}"))?;
-    let places = Places::of_this_pc(options.data.join("quarantine"))
+    let places = Places::of_this_pc(data.join("quarantine"))
         .map_err(|error| format!("the places of this PC cannot be read: {error}"))?;
     let program = std::env::current_exe()
         .map_err(|error| format!("this program cannot be found: {error}"))?
@@ -90,21 +88,22 @@ pub(crate) fn run(options: &Options, stopper: &Stopper) -> Result<(), String> {
     folders.windows = windows.to_string_lossy().into_owned();
 
     let config = CoreConfig {
-        dir: options.data.clone(),
+        dir: data.clone(),
         folders,
         separators: Vec::new(),
     };
-    let (data, tools_log) = (options.data.clone(), Arc::clone(&log));
-    let remembered = options.data.clone();
+    let (tools_data, tools_log) = (data.clone(), Arc::clone(&log));
     let parts = Parts {
-        source: move |previous, events| source::collect(remembered, previous, events),
-        tools: move || WindowsTools::new(program.clone(), &data, Arc::clone(&tools_log)),
+        source: move |previous, events| source::collect(data, previous, events),
+        tools: move || WindowsTools::new(program.clone(), &tools_data, Arc::clone(&tools_log)),
         actor: WindowsSystem::new(places),
     };
-    let result = engine::serve(config, parts, queue, Arc::clone(&log), Limits::default());
-    server.stop();
-    if let Err(error) = &result {
-        log.line(error);
-    }
+    // Requests wait in the queue until the core takes them.
+    let pipe = pipe::keep_open(pipe.to_owned(), Arc::clone(&queue), Arc::clone(&log))
+        .map_err(|error| format!("the pipe thread cannot start: {error}"))?;
+    let result = engine::serve(config, parts, Arc::clone(&queue), log, Limits::default());
+    // Also after a failure: whoever still waits for an answer is told that there is none.
+    queue.stop();
+    pipe.close();
     result
 }

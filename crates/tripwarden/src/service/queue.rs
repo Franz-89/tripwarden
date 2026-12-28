@@ -1,6 +1,8 @@
 //! The one queue of the core thread. It is bounded: a source of events waits when it is full,
-//! a request is refused. Events and everything else take turns, so that a flood of events does
-//! not keep a request or a result waiting, and a stream of requests does not hold the events.
+//! a request is refused. What the administrators ask and what the service's own threads say take
+//! turns with the rest, so that neither a flood of events nor a user keeps them waiting. The
+//! rest is shared by time between the events and the requests of users, the larger part to the
+//! events, however long a request takes.
 
 use std::collections::VecDeque;
 use std::sync::atomic::AtomicBool;
@@ -13,8 +15,15 @@ use tripwarden_protocol::{Caller, News, Part, Request, Response};
 
 /// Events that may wait for the core.
 pub(crate) const EVENTS_WAITING: usize = 4096;
-/// Requests and subscriptions that may wait; each pipe connection has at most one of each.
+/// Requests and subscriptions that may wait, of administrators and of users each; a pipe
+/// connection has at most one of each.
 const REQUESTS_WAITING: usize = 64;
+/// Time of the core for events for one of time for the requests of users, while both wait.
+const EVENTS_SHARE: i64 = 3;
+/// How far ahead, in nanoseconds, the events can get while no user asks, and the users while
+/// there are no events: what is older is forgotten.
+const EVENTS_AHEAD: i64 = 10_000_000;
+const USERS_AHEAD: i64 = 1_000_000_000;
 
 /// Someone who asked for news.
 pub(crate) trait Subscriber: Send {
@@ -52,6 +61,10 @@ pub(crate) enum Message {
     Analyzed(FileAnalysis),
     /// A part of the analysis stopped working, or works again.
     Part(Part, bool),
+    /// The analyzer program keeps failing by itself, or works again.
+    AnalyzerProgram {
+        broken: bool,
+    },
     /// The service must stop; told once.
     Stop,
 }
@@ -59,13 +72,62 @@ pub(crate) enum Message {
 #[derive(Default)]
 struct State {
     events: VecDeque<FromSource>,
+    /// Everything that is not an event or what a user asks.
     others: VecDeque<Message>,
-    /// The other lane goes first next time.
+    users: VecDeque<Message>,
+    /// `others` goes first next time.
     others_turn: bool,
+    /// What was taken last, and when: the core works on it until it takes the next.
+    working: Option<(Lane, Instant)>,
+    /// Time of the events minus [`EVENTS_SHARE`] times the time of the users, in nanoseconds.
+    balance: i64,
     stop: Option<Instant>,
     stop_told: bool,
     /// The core takes nothing more.
     closed: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Lane {
+    Others,
+    Events,
+    Users,
+}
+
+impl State {
+    fn count_work(&mut self) {
+        let Some((lane, since)) = self.working.take() else {
+            return;
+        };
+        let spent = i64::try_from(since.elapsed().as_nanos()).unwrap_or(i64::MAX);
+        let balance = match lane {
+            Lane::Others => return,
+            Lane::Events => self.balance.saturating_add(spent),
+            Lane::Users => self
+                .balance
+                .saturating_sub(spent.saturating_mul(EVENTS_SHARE)),
+        };
+        self.balance = balance.clamp(-USERS_AHEAD, EVENTS_AHEAD);
+    }
+
+    fn take(&mut self) -> Option<(Lane, Message)> {
+        let rest_is_empty = self.events.is_empty() && self.users.is_empty();
+        if !self.others.is_empty() && (self.others_turn || rest_is_empty) {
+            self.others_turn = false;
+            return self
+                .others
+                .pop_front()
+                .map(|message| (Lane::Others, message));
+        }
+        self.others_turn = true;
+        let users_turn = self.events.is_empty() || self.balance > 0;
+        if users_turn && let Some(message) = self.users.pop_front() {
+            return Some((Lane::Users, message));
+        }
+        self.events
+            .pop_front()
+            .map(|event| (Lane::Events, Message::Source(event)))
+    }
 }
 
 /// Shared by the core thread and everything that talks to it.
@@ -102,8 +164,13 @@ impl Queue {
     /// Waits at most `limit` for room; `false` when there was none.
     pub fn push(&self, message: Message, limit: Duration) -> bool {
         let deadline = Instant::now() + limit;
+        let user = matches!(&message, Message::Request(asked) if asked.caller == Caller::User);
+        let full = |state: &State| {
+            let lane = if user { &state.users } else { &state.others };
+            lane.len() >= REQUESTS_WAITING
+        };
         let mut state = self.lock();
-        while state.others.len() >= REQUESTS_WAITING && !state.closed {
+        while full(&state) && !state.closed {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return false;
@@ -117,7 +184,11 @@ impl Queue {
         if state.closed {
             return false;
         }
-        state.others.push_back(message);
+        if user {
+            state.users.push_back(message);
+        } else {
+            state.others.push_back(message);
+        }
         self.arrived.notify_one();
         true
     }
@@ -135,22 +206,16 @@ impl Queue {
     /// The next message, or `None` when there is none by `until`.
     pub fn pop(&self, until: Instant) -> Option<Message> {
         let mut state = self.lock();
+        state.count_work();
         loop {
             if state.stop.is_some() && !state.stop_told {
                 state.stop_told = true;
                 return Some(Message::Stop);
             }
-            let others_first = state.others_turn || state.events.is_empty();
-            let message = if others_first && !state.others.is_empty() {
-                state.others_turn = false;
-                state.others.pop_front()
-            } else {
-                state.others_turn = true;
-                state.events.pop_front().map(Message::Source)
-            };
-            if message.is_some() {
+            if let Some((lane, message)) = state.take() {
+                state.working = Some((lane, Instant::now()));
                 self.room.notify_all();
-                return message;
+                return Some(message);
             }
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -178,16 +243,17 @@ impl Queue {
     /// The core takes nothing more: whoever waits is released, and whoever waits for an answer
     /// sees that none will come. Returns how many events were never looked at.
     pub fn close(&self) -> usize {
-        let (events, others) = {
+        let (events, others, users) = {
             let mut state = self.lock();
             state.closed = true;
             (
                 std::mem::take(&mut state.events),
                 std::mem::take(&mut state.others),
+                std::mem::take(&mut state.users),
             )
         };
         self.room.notify_all();
-        drop(others);
+        drop((others, users));
         events
             .iter()
             .filter(|item| matches!(item, FromSource::Event(_)))

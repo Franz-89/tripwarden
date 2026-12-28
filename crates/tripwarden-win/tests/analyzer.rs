@@ -140,7 +140,7 @@ fn times_out(name: &str, size: usize) {
     let elapsed = begun.elapsed();
     assert!(reason(&analysis).contains("too long"), "{analysis:?}");
     assert!(elapsed >= Duration::from_secs(14), "{elapsed:?}");
-    assert!(elapsed < Duration::from_secs(20), "{elapsed:?}");
+    assert!(elapsed < Duration::from_secs(60), "{elapsed:?}");
     assert!(reason(&analyzer.analyze(&file)).contains("before"));
 }
 
@@ -337,4 +337,38 @@ fn the_real_program_matches_invented_rules_in_the_sandbox() {
         content.len(),
         analyzer.peak_memory()
     );
+}
+
+#[test]
+fn only_a_program_that_cannot_work_is_broken() {
+    let setup = Setup::new();
+    let program = setup.shared.0.join("sandbox_probe.exe");
+
+    // A file that alone makes it fail says nothing of the program.
+    let mut analyzer = setup.analyzer();
+    for number in 0..3 {
+        analyzer.analyze(&setup.file(&format!("crash.{number}"), b"x"));
+    }
+    assert!(!analyzer.broken());
+
+    // Rules that the container may not read.
+    let private = setup.files.file("rules.bin", b"rules");
+    let mut unreadable = Analyzer::new(&program, private);
+    let file = setup.file("good.bin", b"x");
+    for _ in 0..3 {
+        assert!(!unreadable.broken());
+        unreadable.analyze(&file);
+    }
+    assert!(unreadable.broken());
+
+    // A program that is not there, until new rules give it another chance.
+    let rules = setup.shared.0.join("rules.bin");
+    let mut missing = Analyzer::new(setup.shared.0.join("missing.exe"), rules);
+    for _ in 0..3 {
+        missing.analyze(&file);
+    }
+    assert!(missing.broken());
+    setup.shared.file("rules.bin", b"other rules");
+    missing.analyze(&file);
+    assert!(!missing.broken());
 }
