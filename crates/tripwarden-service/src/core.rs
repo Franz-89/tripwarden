@@ -224,6 +224,9 @@ impl Core {
                 self.findings
                     .add_earlier(&stored.finding, entry.state, entry.changed);
                 self.findings.forget_moved(entry.id, entry.revision, &moved);
+                if matches!(entry.state, State::Open | State::SetAside) {
+                    self.analyses.want_after_restart(&stored.finding);
+                }
             }
         }
         self.inventory.load(store.inventory().unwrap_or_default());

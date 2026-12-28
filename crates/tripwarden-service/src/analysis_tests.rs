@@ -4,12 +4,12 @@ use std::collections::BTreeSet;
 
 use tripwarden_core::{
     AnalysisOutcome, FileAnalysis, Finding, KnownMalware, Level, MalwareSource, RuleId, Sha256,
-    Weight, WinPath,
+    Subject, Weight, WinPath,
 };
 use tripwarden_store::State;
 
 use crate::room_tests::{accept, finding};
-use crate::tests::{asked, at, open, see, unsigned};
+use crate::tests::{asked, at, notified, open, see, unsigned};
 use crate::{Core, Output};
 
 fn not_analysed(path: &str) -> FileAnalysis {
@@ -165,4 +165,88 @@ fn a_file_that_left_the_queue_is_asked_again_while_any_open_finding_wants_it() {
         let times = all.iter().filter(|path| *path == shared).count();
         assert_eq!(times, 1, "{case}");
     }
+}
+
+fn downloaded(name: &str) -> String {
+    format!(r"C:\Users\user\AppData\Local\Temp\{name}")
+}
+
+/// Analyses a file and finds nothing, or that it is known malware.
+fn result(name: &str, content: u8, malware: bool) -> FileAnalysis {
+    FileAnalysis {
+        path: WinPath::new(downloaded(name)),
+        sha256: Some(Sha256([content; 32])),
+        outcome: AnalysisOutcome::Completed { yara: Vec::new() },
+        known: malware.then_some(KnownMalware {
+            name: None,
+            source: MalwareSource::HashList,
+        }),
+    }
+}
+
+#[test]
+fn the_files_of_open_findings_are_asked_for_again_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    for (pid, name, content) in [(1, "svchost.exe", 7), (2, "lsass.exe", 8)] {
+        for kind in unsigned(pid, name, content) {
+            see(&mut core, at(1), kind);
+        }
+    }
+    // Only one was looked at, and found to be malware, before the service stopped.
+    core.analyzed(result("lsass.exe", 8, true), at(2));
+    assert!(core.close(at(3)));
+
+    let mut core = open(dir.path(), at(10));
+    let outputs = core.tick(at(11));
+    assert_eq!(asked(&outputs), [downloaded("svchost.exe")]);
+    // Nothing new, so nothing to say: the one known already is not looked at again.
+    let outputs = core.analyzed(result("svchost.exe", 7, false), at(12));
+    assert_eq!(asked(&outputs), [] as [&str; 0]);
+    assert_eq!(notified(&outputs), []);
+    assert_eq!(asked(&core.tick(at(13))), [] as [&str; 0]);
+}
+
+#[test]
+fn after_a_restart_the_most_important_files_come_first_and_a_few_at_a_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    let findings = 250;
+    for id in 1..=findings {
+        let mut one = finding(id, Level::Review);
+        one.level = if id == 77 { Level::High } else { Level::Review };
+        one.clues[0].weight = Weight::Medium;
+        accept(&mut core, one, 1);
+    }
+    assert!(core.close(at(2)));
+
+    let mut core = open(dir.path(), at(10));
+    let first = core.tick(at(11));
+    let important = finding(77, Level::High).files[0].path.text.clone();
+    assert_eq!(asked(&first), [important.as_str()]);
+    // Not all are read in one go.
+    assert!(core.analyses.queued() <= 100, "{}", core.analyses.queued());
+}
+
+#[test]
+fn after_a_restart_only_the_files_not_judged_yet_are_asked_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    let mut one = finding(1, Level::Review);
+    one.clues[0].weight = Weight::Medium;
+    let mut other = finding(2, Level::Review).files.remove(0);
+    other.sha256 = Some(Sha256([2; 32]));
+    let judged = one.files[0].path.clone();
+    let mut clue = one.clues[0].clone();
+    clue.rule = RuleId::KnownMalware;
+    clue.subject = Subject::File(judged);
+    one.clues.push(clue);
+    one.files.push(other.clone());
+    accept(&mut core, one, 1);
+    assert!(core.close(at(2)));
+
+    let mut core = open(dir.path(), at(10));
+    let outputs = core.tick(at(11));
+    assert_eq!(asked(&outputs), [other.path.text.as_str()]);
+    assert_eq!(core.analyses.queued(), 1);
 }
