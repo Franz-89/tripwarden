@@ -232,7 +232,11 @@ impl Core {
             .finding(id)
             .map_err(|error| code(&error))?
             .ok_or(ErrorCode::NotFound)?;
-        if stored.entry.revision != revision {
+        let asked = chosen.iter().filter_map(|&position| {
+            let position = usize::try_from(position).ok()?;
+            stored.finding.actions.get(position)
+        });
+        if !self.findings.still_holds(&stored, revision, asked) {
             return Err(ErrorCode::Changed);
         }
         let finding = stored.finding;

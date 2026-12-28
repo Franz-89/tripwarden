@@ -216,7 +216,7 @@ impl Core {
             .finding(id)
             .map_err(|error| code(&error))?
             .ok_or(ErrorCode::NotFound)?;
-        if stored.entry.revision != revision {
+        if !self.findings.still_holds(&stored, revision, [].iter()) {
             return Err(ErrorCode::Changed);
         }
         let finding = stored.finding;
@@ -253,7 +253,7 @@ impl Core {
             .finding(id)
             .map_err(|error| code(&error))?
             .ok_or(ErrorCode::NotFound)?;
-        if stored.entry.revision != revision {
+        if !self.findings.still_holds(&stored, revision, [].iter()) {
             return Err(ErrorCode::Changed);
         }
         let state = self.findings.state(id).unwrap_or(stored.entry.state);

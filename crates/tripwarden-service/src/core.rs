@@ -385,7 +385,7 @@ impl Core {
 
     /// Gives to the rules the results known for some files, and for those of the findings that
     /// come of it.
-    fn give(
+    pub(crate) fn give(
         &mut self,
         results: Vec<FileAnalysis>,
         at: Timestamp,
@@ -558,6 +558,7 @@ impl Core {
             }
             self.save_waiting(now, &mut out);
         }
+        self.drop_warnings(now, &mut out);
         self.tell_of_flood(now, &mut out);
         if self.checks.is_overdue(now)
             && let Some(result) = self
