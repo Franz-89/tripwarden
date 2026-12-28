@@ -1,0 +1,371 @@
+use tripwarden_core::{
+    AnalysisOutcome, AutostartEntry, AutostartKind, Change, Engine, Event, EventKind,
+    ExclusionKind, FileAnalysis, FileFacts, Finding, KnownMalware, MalwareSource, ProcessKey,
+    Sha256, Signature, Timestamp, WinPath,
+};
+
+use super::*;
+use crate::Config;
+
+const T0: i64 = 1_700_000_000_000;
+
+pub(in crate::engine) struct Bench {
+    pub(in crate::engine) engine: RulesEngine,
+    pub(in crate::engine) at: i64,
+}
+
+impl Bench {
+    pub(in crate::engine) fn new() -> Self {
+        Self::with(Limits::default())
+    }
+
+    pub(in crate::engine) fn with(limits: Limits) -> Self {
+        Self {
+            engine: RulesEngine::with_limits(Config::default(), limits),
+            at: T0,
+        }
+    }
+
+    pub(in crate::engine) fn send(&mut self, kind: EventKind) -> Vec<Finding> {
+        self.at += 1;
+        let next = self.engine.next_id;
+        let found = self.engine.observe(&Event {
+            at: Timestamp(self.at),
+            kind,
+        });
+        // Whatever the event opened is told, unless it is part of another by now.
+        for id in next..self.engine.next_id {
+            assert!(
+                found.iter().any(|finding| finding.id == id)
+                    || self.engine.became.contains_key(&id),
+                "finding {id} was never returned"
+            );
+        }
+        found
+    }
+
+    pub(in crate::engine) fn start(
+        &mut self,
+        pid: u32,
+        parent: Option<u32>,
+        image: &str,
+        command: &str,
+    ) {
+        self.send(EventKind::ProcessStarted {
+            process: key(pid),
+            parent: parent.map(key),
+            image: Some(WinPath::new(image)),
+            command_line: Some(command.into()),
+        });
+    }
+
+    pub(in crate::engine) fn end(&mut self, pid: u32) {
+        self.send(EventKind::ProcessEnded { process: key(pid) });
+    }
+
+    pub(in crate::engine) fn command(&self, pid: u32) -> Option<usize> {
+        let process = self.engine.processes.get(&key(pid))?;
+        Some(process.command_line.as_ref().map_or(0, String::len))
+    }
+
+    /// Whether what each table is counted to take is what its records take.
+    pub(in crate::engine) fn counted_right(&self) {
+        let engine = &self.engine;
+        let processes: usize = engine.processes.values().map(Process::size).sum();
+        assert_eq!(engine.memory.processes.bytes, processes, "processes");
+        let files: usize = engine
+            .files
+            .iter()
+            .map(|(path, record)| record.counted(path))
+            .sum();
+        assert_eq!(engine.memory.files.bytes, files, "files");
+        let autostarts: usize = engine.autostarts.values().map(Autostart::size).sum();
+        assert_eq!(engine.memory.autostarts.bytes, autostarts, "autostarts");
+        let settings: usize = engine.settings.keys().map(setting_bytes).sum();
+        assert_eq!(engine.memory.settings.bytes, settings, "settings");
+        let findings: usize = engine.groups.values().map(|group| group.bytes).sum();
+        assert_eq!(engine.memory.findings.bytes, findings, "findings");
+    }
+}
+
+pub(in crate::engine) fn key(pid: u32) -> ProcessKey {
+    ProcessKey {
+        pid,
+        started: Timestamp(T0),
+    }
+}
+
+pub(in crate::engine) fn facts(path: &str) -> EventKind {
+    EventKind::FileFacts {
+        facts: FileFacts {
+            path: WinPath::new(path),
+            sha256: Some(Sha256([1; 32])),
+            signature: Some(Signature::Unsigned),
+            from_internet: None,
+            hidden: None,
+            unexamined: None,
+        },
+    }
+}
+
+pub(in crate::engine) fn autostart(name: u32, change: Change, command: String) -> EventKind {
+    EventKind::Autostart {
+        change,
+        entry: AutostartEntry {
+            kind: AutostartKind::RunKey,
+            location: r"HKCU\Run".into(),
+            name: format!("n{name}"),
+            command,
+            target: Some(WinPath::new(format!(r"C:\Program Files\V\{name}.exe"))),
+        },
+        suspects: Vec::new(),
+    }
+}
+
+pub(in crate::engine) fn known_malware(path: &str) -> EventKind {
+    EventKind::FileAnalysis {
+        analysis: FileAnalysis {
+            path: WinPath::new(path),
+            sha256: None,
+            outcome: AnalysisOutcome::Completed { yara: Vec::new() },
+            known: Some(KnownMalware {
+                name: None,
+                source: MalwareSource::HashList,
+            }),
+        },
+    }
+}
+
+pub(in crate::engine) fn exclusion(value: String) -> EventKind {
+    EventKind::DefenderExclusion {
+        change: Change::Added,
+        kind: ExclusionKind::Path,
+        value,
+        suspects: Vec::new(),
+    }
+}
+
+pub(in crate::engine) const TOOL: &str = r"C:\Tools\t.exe";
+pub(in crate::engine) const SUSPECT: &str = r"C:\Users\u\AppData\Local\Temp\a\s.exe";
+
+fn line() -> String {
+    "x".repeat(2_048)
+}
+
+/// Starts this many processes with long command lines, from this PID on.
+fn flood(bench: &mut Bench, from: u32, count: u32, ended: bool) {
+    let line = line();
+    for pid in from..from + count {
+        bench.start(pid, None, TOOL, &line);
+        if ended {
+            bench.end(pid);
+        }
+    }
+}
+
+#[test]
+fn what_enters_changes_and_leaves_is_counted() {
+    let mut bench = Bench::new();
+    for round in 0..3 {
+        for index in 0..200 {
+            let pid = round * 10_000 + index;
+            let image = format!(
+                r"C:\Users\u\AppData\Local\Temp\{index}\{}.exe",
+                "y".repeat(200)
+            );
+            bench.start(pid, Some(pid.saturating_sub(1)), &image, &line());
+            bench.send(facts(&image));
+            bench.send(autostart(index, Change::Added, "z".repeat(3_000)));
+            bench.send(exclusion(format!(r"C:\{index}\{}", "w".repeat(3_000))));
+            bench.send(autostart(index, Change::Removed, String::new()));
+            bench.end(pid);
+        }
+        // A day later the findings close and the old records go.
+        bench.at += 2 * 24 * 60 * 60 * 1_000;
+        bench.counted_right();
+    }
+    flood(&mut bench, 100_000, 2_000, false);
+    bench.counted_right();
+}
+
+#[test]
+fn long_lines_are_cut_before_anything_is_forgotten() {
+    let mut bench = Bench::new();
+    bench.start(1, None, TOOL, &line());
+    bench.end(1);
+    bench.send(facts(SUSPECT));
+    bench.start(2, None, SUSPECT, &line());
+    flood(&mut bench, 10, 8_000, false);
+    assert!(bench.engine.memory.processes.bytes <= Limits::default().processes.bytes);
+    // Cut, not forgotten, and the one a finding names keeps the whole line.
+    assert!(bench.command(1).is_some_and(|length| length < 300));
+    assert_eq!(bench.command(2), Some(2_048));
+    assert_eq!(bench.engine.processes.len(), 8_002);
+    bench.counted_right();
+}
+
+#[test]
+fn the_ended_leave_before_their_running_descendants_and_the_running() {
+    let mut bench = Bench::new();
+    // An ordinary program, and one ended whose child still runs.
+    bench.start(1, None, TOOL, "");
+    bench.start(2, None, TOOL, "");
+    bench.start(3, Some(2), TOOL, "");
+    bench.end(2);
+    bench.start(4, None, TOOL, "");
+    bench.end(4);
+    // More than the limit holds even with the lines cut, and none of these is a long record:
+    // among them the oldest leave first.
+    let image = format!(r"C:\Tools\{}.exe", "t".repeat(150));
+    let line = line();
+    for pid in 10..19_010 {
+        bench.start(pid, None, &image, &line);
+        bench.end(pid);
+    }
+    for pid in [100_000, 100_001] {
+        bench.start(pid, None, TOOL, "");
+    }
+    assert!(bench.engine.memory.processes.bytes <= Limits::default().processes.bytes);
+    assert!(bench.command(4).is_none(), "ended and needed by nobody");
+    for pid in [1, 2, 3] {
+        assert!(bench.command(pid).is_some(), "{pid}");
+    }
+    bench.counted_right();
+}
+
+#[test]
+fn the_suspected_stay_however_many_start_after_them() {
+    let mut bench = Bench::new();
+    bench.send(facts(SUSPECT));
+    bench.start(1, None, SUSPECT, "s.exe");
+    bench.end(1);
+    bench.start(2, None, r"C:\Office\winword.exe", "");
+    flood(&mut bench, 10, 30_000, false);
+    assert_eq!(bench.command(1), Some(5));
+    // The newest are followed too.
+    assert!(bench.command(30_009).is_some());
+    bench.counted_right();
+}
+
+#[test]
+fn many_suspected_leave_room_to_follow_the_others() {
+    let mut bench = Bench::new();
+    // What findings name takes all the room by itself.
+    let held = &mut bench.engine.memory.processes;
+    held.change(0, Limits::default().processes.bytes);
+    let kept = |bench: &Bench| -> usize {
+        let processes = bench.engine.processes.values();
+        processes.map(Process::size).sum()
+    };
+    flood(&mut bench, 10, 8_000, false);
+    // However often the table is gone through, never less than this stays.
+    for batch in 1..100 {
+        flood(&mut bench, 10_000 + batch * 100, 100, false);
+        let kept = kept(&bench);
+        let least = Limits::default().processes.bytes * 7 / 32;
+        assert!(kept >= least - 100_000, "{kept}");
+    }
+}
+
+#[test]
+fn findings_that_close_join_and_come_back_are_counted() {
+    const PAYLOAD: &str = r"C:\Users\u\AppData\Local\Temp\b\p.exe";
+    let hidden = |change| EventKind::Autostart {
+        change,
+        entry: AutostartEntry {
+            kind: AutostartKind::RunKey,
+            location: r"HKCU\Run".into(),
+            name: "Net".into(),
+            command: format!("powershell -w hidden -c {PAYLOAD}"),
+            target: Some(WinPath::new(PAYLOAD)),
+        },
+        suspects: Vec::new(),
+    };
+    let mut bench = Bench::new();
+    bench.send(hidden(Change::Added));
+    bench.counted_right();
+    // A day later it is closed, and its clues wait in the entry.
+    bench.at += 2 * 24 * 60 * 60 * 1_000;
+    bench.start(1, None, TOOL, "");
+    bench.start(2, None, TOOL, "");
+    assert!(bench.engine.groups.is_empty());
+    bench.counted_right();
+    // The file it starts runs and gets a clue of its own: they come back.
+    let mut signed = facts(PAYLOAD);
+    if let EventKind::FileFacts { facts } = &mut signed {
+        facts.signature = Some(Signature::Trusted {
+            signer: "Example".into(),
+        });
+    }
+    bench.send(signed);
+    bench.start(3, None, PAYLOAD, "");
+    bench.send(known_malware(PAYLOAD));
+    let clues = bench
+        .engine
+        .groups
+        .values()
+        .map(|group| group.entries.len());
+    assert_eq!(clues.collect::<Vec<_>>(), [2]);
+    bench.counted_right();
+    // Closed again, and then removed: what waited is dropped.
+    bench.at += 2 * 24 * 60 * 60 * 1_000;
+    bench.start(8, None, TOOL, "");
+    bench.start(9, None, TOOL, "");
+    bench.send(hidden(Change::Removed));
+    bench.counted_right();
+    // Two programs of a parent not seen yet, then the parent: one finding instead of two.
+    for pid in [5, 6] {
+        let image = format!(r"C:\Users\u\AppData\Local\Temp\{pid}\c.exe");
+        bench.send(facts(&image));
+        bench.start(pid, Some(4), &image, "");
+    }
+    assert_eq!(bench.engine.groups.len(), 2);
+    bench.start(4, None, TOOL, "");
+    assert_eq!(bench.engine.groups.len(), 1);
+    bench.counted_right();
+}
+
+#[test]
+fn a_flood_of_long_texts_pushes_out_itself() {
+    let mut limits = Limits::default();
+    limits.files.bytes = MB;
+    limits.autostarts.bytes = MB;
+    let mut bench = Bench::with(limits);
+    let short = r"C:\Program Files\App\app.dll";
+    bench.send(facts(short));
+    bench.send(autostart(1_000_000, Change::Added, "app.exe".into()));
+    bench.at += 3 * 60_000;
+    for index in 0..200 {
+        bench.send(facts(&format!(r"C:\{index}\{}", "y".repeat(10_000))));
+        bench.send(autostart(index, Change::Added, "z".repeat(10_000)));
+    }
+    assert!(bench.engine.memory.files.bytes <= MB);
+    assert!(bench.engine.memory.autostarts.bytes <= MB);
+    assert!(bench.engine.files.contains_key(&WinPath::new(short)));
+    assert!(
+        bench
+            .engine
+            .autostarts
+            .values()
+            .any(|known| known.entry.name == "n1000000")
+    );
+    bench.counted_right();
+}
+
+#[test]
+fn findings_over_the_limit_close_and_let_their_settings_go() {
+    let mut bench = Bench::new();
+    // Each exclusion of a folder is a finding with its whole text.
+    for index in 0..1_000 {
+        bench.send(exclusion(format!(r"C:\{index}\{}", "w".repeat(20_000))));
+    }
+    assert!(bench.engine.memory.findings.bytes <= Limits::default().findings.bytes);
+    // Those of open findings stay, and are no more than the findings hold.
+    let most = Limits::default().settings.bytes / 2 + Limits::default().findings.bytes;
+    assert!(bench.engine.memory.settings.bytes <= most);
+    assert!(
+        bench.engine.groups.len() > 100,
+        "no more closed than needed"
+    );
+    bench.counted_right();
+}

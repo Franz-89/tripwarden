@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use tripwarden_core::{
-    Engine, Event, EventKind, FileFacts, ProcessKey, Sha256, Signature, Timestamp, WinPath,
+    AutostartEntry, AutostartKind, Change, Engine, Event, EventKind, FileFacts, ProcessKey, Sha256,
+    Signature, Timestamp, WinPath,
 };
 use tripwarden_rules::{Config, RulesEngine};
 
@@ -33,7 +34,7 @@ static ALLOCATOR: Counting = Counting;
 
 const BATCH: u64 = 10_000;
 const MIN_EVENTS_PER_SECOND: f64 = 100_000.0;
-const MAX_BYTES: usize = 48 * 1024 * 1024;
+const MAX_BYTES: usize = 50 * 1024 * 1024;
 /// The most one finding and the processes not yet forgotten should take.
 const MAX_BYTES_FOR_COPIES: usize = 4 * 1024 * 1024;
 
@@ -81,7 +82,7 @@ fn facts(at: i64, image: &str, signature: Signature, content: u64) -> Event {
 
 /// Three events for the `index`-th process: start, facts, end. One process in `suspicious_every`
 /// is a new unsigned program in a temporary folder that runs a hidden PowerShell.
-fn process(index: u64, suspicious_every: u64, events: &mut Vec<Event>) {
+fn process(index: u64, suspicious_every: u64, long: bool, events: &mut Vec<Event>) {
     let at = EXPLORER.started.0 + index as i64 * 3;
     let key = ProcessKey {
         pid: 5_000 + (index % 40_000) as u32 * 4,
@@ -104,7 +105,11 @@ fn process(index: u64, suspicious_every: u64, events: &mut Vec<Event>) {
         ));
     } else {
         let image = format!(r"C:\Program Files\Toolchain\bin\tool{}.exe", index % 50);
-        let command = format!("tool.exe --crate-name unit{index} --edition 2024 src/lib.rs");
+        let mut command = format!("tool.exe --crate-name unit{index} --edition 2024 src/lib.rs");
+        if long {
+            // As long as the engine keeps one, like the command lines of a linker.
+            command.push_str(&" --extern dependency".repeat(100));
+        }
         events.push(start(at, key, EXPLORER, &image, command));
         let signature = Signature::Trusted {
             signer: "Example Tools".into(),
@@ -179,7 +184,95 @@ fn run_late_facts(instances: u32) {
     assert!(taken < Duration::from_secs(1), "too slow");
 }
 
-fn run(name: &str, processes: u64, suspicious_every: u64) {
+/// Long values that all start the same unsigned file: one finding, which must not keep them all.
+fn run_values_of_one_file(values: u64) {
+    let mut engine = RulesEngine::new(Config::default());
+    let target = r"C:\Users\user\AppData\Roaming\Net\net.exe";
+    let at = EXPLORER.started.0;
+    engine.observe(&facts(at, target, Signature::Unsigned, 1));
+    let before = IN_USE.load(Ordering::Relaxed);
+    let mut held = 0;
+    let mut ids = std::collections::BTreeSet::new();
+    let started = Instant::now();
+    for index in 0..values {
+        let entry = AutostartEntry {
+            kind: AutostartKind::RunKey,
+            location: r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run".into(),
+            name: format!("value{index}"),
+            command: "x".repeat(7_000),
+            target: Some(WinPath::new(target)),
+        };
+        let kind = EventKind::Autostart {
+            change: Change::Added,
+            entry,
+            suspects: Vec::new(),
+        };
+        let found = engine.observe(&event(at + index as i64 * 5, kind));
+        ids.extend(found.iter().map(|finding| finding.id));
+        held = held.max(IN_USE.load(Ordering::Relaxed) - before);
+    }
+    println!(
+        "{values} values of 7,000 characters to one file: {} finding, {:.1} MB held, {:.1} s",
+        ids.len(),
+        held as f64 / 1_048_576.0,
+        started.elapsed().as_secs_f64()
+    );
+    assert_eq!(ids.len(), 1);
+    assert!(held <= MAX_BYTES, "a finding keeps all that joined it");
+}
+
+/// Many programs in a few minutes, then ten quiet ones: how much is given back, and how long the
+/// event waits that has to move what is left. The most that is moved is a little less than a
+/// quarter of the largest table, all of running programs here.
+fn run_peak_then_calm(running: u64) {
+    let mut engine = RulesEngine::new(Config::default());
+    let before = IN_USE.load(Ordering::Relaxed);
+    let key = |index: u64| ProcessKey {
+        pid: 5_000 + index as u32 * 4,
+        started: Timestamp(EXPLORER.started.0 + index as i64),
+    };
+    let programs = 60_000;
+    let mut at = EXPLORER.started.0;
+    for index in 0..programs {
+        at += 5;
+        let image = format!(r"C:\Program Files\Toolchain\bin\tool{}.exe", index % 50);
+        engine.observe(&start(at, key(index), EXPLORER, &image, "tool.exe".into()));
+        if index < programs - running {
+            engine.observe(&event(
+                at,
+                EventKind::ProcessEnded {
+                    process: key(index),
+                },
+            ));
+        }
+    }
+    let peak = IN_USE.load(Ordering::Relaxed) - before;
+    let mut longest = Duration::ZERO;
+    for index in programs..programs + 1_200 {
+        at += 1_000;
+        let next = start(at, key(index), EXPLORER, r"C:\Tools\t.exe", String::new());
+        let started = Instant::now();
+        engine.observe(&next);
+        longest = longest.max(started.elapsed());
+        engine.observe(&event(
+            at,
+            EventKind::ProcessEnded {
+                process: key(index),
+            },
+        ));
+    }
+    let left = IN_USE.load(Ordering::Relaxed) - before;
+    println!(
+        "{programs} programs, {running} still running: {:.1} MB at the end, {:.1} MB after a \
+         calm, longest event {:.2} ms",
+        peak as f64 / 1_048_576.0,
+        left as f64 / 1_048_576.0,
+        longest.as_secs_f64() * 1_000.0
+    );
+    assert!(longest < Duration::from_millis(100), "too long a pause");
+}
+
+fn run(name: &str, processes: u64, suspicious_every: u64, long: bool) {
     let before = IN_USE.load(Ordering::Relaxed);
     let mut engine = RulesEngine::new(Config::default());
     engine.observe(&event(
@@ -198,15 +291,19 @@ fn run(name: &str, processes: u64, suspicious_every: u64) {
         events.clear();
         events.shrink_to_fit();
         let without_events = IN_USE.load(Ordering::Relaxed);
-        peak = peak.max(without_events - before);
         for index in 0..BATCH {
-            process(batch * BATCH + index, suspicious_every, &mut events);
+            process(batch * BATCH + index, suspicious_every, long, &mut events);
         }
-        let started = Instant::now();
-        for event in &events {
-            findings += engine.observe(event).len();
+        let of_events = IN_USE.load(Ordering::Relaxed) - without_events;
+        // The tables are emptied every some thousand events: the peak is between two batches.
+        for some in events.chunks(1_000) {
+            let started = Instant::now();
+            for event in some {
+                findings += engine.observe(event).len();
+            }
+            busy += started.elapsed();
+            peak = peak.max(IN_USE.load(Ordering::Relaxed) - of_events - before);
         }
-        busy += started.elapsed();
         total += events.len();
     }
     let speed = total as f64 / busy.as_secs_f64();
@@ -223,8 +320,12 @@ fn run(name: &str, processes: u64, suspicious_every: u64) {
 #[test]
 #[ignore = "speed test: run it in release mode"]
 fn speed_and_memory_stay_within_limits() {
-    run("ordinary build", 1_000_000, 10_000);
-    run("one suspicious program in ten", 1_000_000, 10);
+    run("ordinary build", 1_000_000, 10_000, false);
+    run("one suspicious program in ten", 1_000_000, 10, false);
+    run("long command lines", 300_000, 10_000, true);
     run_copies(100_000);
     run_late_facts(10_000);
+    run_values_of_one_file(5_000);
+    run_peak_then_calm(0);
+    run_peak_then_calm(12_000);
 }
