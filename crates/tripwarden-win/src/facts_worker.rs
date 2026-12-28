@@ -2134,17 +2134,21 @@ mod tests {
 
         #[test]
         fn a_file_behind_a_link_that_is_refused_is_unreadable() {
-            let link = temp("refused-link");
-            let made = std::process::Command::new("cmd")
-                .args(["/c", "mklink", "/J"])
-                .arg(&link)
-                .arg(r"\\?\GLOBALROOT\Device\HarddiskVolume1\")
-                .output()
-                .expect("mklink");
-            assert!(made.status.success(), "{made:?}");
-            let through = link.join("a.exe").to_string_lossy().into_owned();
+            // Two that lead to each other: every PC can make them.
+            let links = [temp("refused-link"), temp("refused-back")];
+            for (link, target) in [(&links[0], &links[1]), (&links[1], &links[0])] {
+                let made = std::process::Command::new("cmd")
+                    .args(["/c", "mklink", "/J"])
+                    .args([link, target])
+                    .output()
+                    .expect("mklink");
+                assert!(made.status.success(), "{made:?}");
+            }
+            let through = links[0].join("a.exe").to_string_lossy().into_owned();
             let events = facts_events(&[through]);
-            std::fs::remove_dir(&link).expect("remove the link");
+            for link in &links {
+                std::fs::remove_dir(link).expect("remove the link");
+            }
             let why: Vec<_> = events
                 .into_iter()
                 .map(|event| facts_of(event).unexamined)

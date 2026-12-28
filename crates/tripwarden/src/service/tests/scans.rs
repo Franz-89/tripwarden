@@ -1,13 +1,14 @@
 //! Files asked for, through the service with tools of its own: nothing of this PC is read.
 
 use std::fs::{File, OpenOptions};
+use std::io::Write;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tripwarden_core::{Action, Sha256, WinPath};
 use tripwarden_protocol::{
@@ -15,6 +16,7 @@ use tripwarden_protocol::{
     ServerMessage, Setting, read_frame, read_hello, write_frame, write_hello,
 };
 use tripwarden_win::pipe::Server;
+use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
 
 use super::{
     Behaviour, LIMITS, Limits, Listener, Running, SOON, start, start_limited, suspect, wait_for,
@@ -25,6 +27,7 @@ use crate::service::longest_answer;
 use crate::service::paths::final_path;
 use crate::service::pipe::limits;
 use crate::service::queue::Message;
+use crate::service::requests::Requests;
 
 fn scan(path: &str) -> Request {
     Request::ScanFile {
@@ -430,4 +433,245 @@ fn scans_that_wait_leave_a_connection_to_an_administrator() {
     }
     drop(held);
     server.stop();
+}
+
+#[test]
+fn a_file_read_for_a_finding_is_not_taken_as_asked_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut service = start(dir.path());
+    let (release, hang) = mpsc::channel::<()>();
+    *service.analysis.next.lock().unwrap() = Behaviour::Hang(hang);
+    thread::scope(|scope| {
+        let service = &service;
+        let first = scope.spawn(move || service.ask(scan(&demo(1))));
+        wait_for("analysis", || {
+            service.analysis.started.load(Ordering::SeqCst) == 1
+        });
+        suspect(service, 2);
+        thread::sleep(Duration::from_millis(200));
+        let second = scope.spawn(move || service.ask(scan(&demo(2))));
+        thread::sleep(Duration::from_millis(200));
+        release.send(()).unwrap();
+        report(first.join().unwrap());
+        report(second.join().unwrap());
+    });
+    let hashed = service.analysis.hashed.lock().unwrap().clone();
+    let expected = [(demo(1), true), (demo(2), false), (demo(2), true)];
+    assert_eq!(hashed, expected);
+    service.stop();
+}
+
+fn short(path: &str) -> Option<String> {
+    let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
+    let mut buffer = [0u16; 1024];
+    // SAFETY: `wide` is NUL-terminated and `buffer` is as long as stated.
+    let length = unsafe { GetShortPathNameW(wide.as_ptr(), buffer.as_mut_ptr(), 1024) };
+    String::from_utf16(buffer.get(..length as usize)?).ok()
+}
+
+#[test]
+fn the_report_tells_the_path_read_when_it_is_not_the_one_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let long = format!(r"{}\a long name of a program.exe", real(dir.path()));
+    std::fs::write(&long, "x").unwrap();
+    // Not every disk makes short names.
+    let Some(short) = short(&long).filter(|short| !short.eq_ignore_ascii_case(&long)) else {
+        println!("no short names on this disk: not tested");
+        return;
+    };
+    let mut service = start(dir.path());
+    assert_eq!(
+        report(service.ask(scan(&short))).read_path,
+        Some(long.clone())
+    );
+    assert_eq!(report(service.ask(scan(&long))).read_path, None);
+    service.stop();
+}
+
+/// A pipe in front of the service, with room for every connection of the test.
+fn served(service: &Running, what: &str) -> (Server, String) {
+    let name = format!(r"\\.\pipe\tripwarden-test-{}-{what}", std::process::id());
+    let requests = Requests {
+        queue: Arc::clone(&service.queue),
+        wait: SOON,
+    };
+    let limits = tripwarden_win::pipe::Limits {
+        connections: 24,
+        per_user: 24,
+        reserved: 0,
+        ..Default::default()
+    };
+    (Server::start(&name, requests, limits).unwrap(), name)
+}
+
+fn sent(pipe: &mut File, id: u64, request: Request) {
+    write_frame(pipe, &Call { id, request }, MAX_REQUEST_BYTES).unwrap();
+}
+
+fn received(pipe: &mut File) -> (u64, Response) {
+    match read_frame(pipe, MAX_RESPONSE_BYTES).unwrap() {
+        Some(ServerMessage::Reply { id, response }) => (id, response),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A connection that waits for the answer about `demo(number)`.
+fn asking(name: &str, number: u8) -> File {
+    let mut pipe = connected(name);
+    sent(&mut pipe, 1, scan(&demo(number)));
+    pipe
+}
+
+/// Runs `test` while the analysis of the first file does not end until it says so.
+fn while_analysis_hangs(what: &str, test: impl FnOnce(&Running, &str, &dyn Fn())) {
+    let dir = tempfile::tempdir().unwrap();
+    let limits = Limits {
+        analysis: Duration::from_secs(60),
+        ..LIMITS
+    };
+    let mut service = start_limited(dir.path(), Default::default(), None, None, limits);
+    wait_for("collector", || service.status().protecting);
+    let (release, hang) = mpsc::channel::<()>();
+    *service.analysis.next.lock().unwrap() = Behaviour::Hang(hang);
+    let (mut server, name) = served(&service, what);
+    test(&service, &name, &|| release.send(()).unwrap());
+    server.stop();
+    service.stop();
+}
+
+/// The answer to one more request, made while all eight places would be taken by those who left.
+fn one_more(service: &Running, release: &dyn Fn()) -> Response {
+    thread::sleep(Duration::from_millis(500));
+    thread::scope(|scope| {
+        let more = scope.spawn(|| service.ask(scan(&demo(20))));
+        thread::sleep(Duration::from_millis(200));
+        release();
+        more.join().unwrap()
+    })
+}
+
+#[test]
+fn a_client_that_leaves_frees_its_place_and_no_other() {
+    while_analysis_hangs("leaves", |service, name, release| {
+        let mut waiting = asking(name, 1);
+        wait_for("analysis", || {
+            service.analysis.started.load(Ordering::SeqCst) == 1
+        });
+        let leaving: Vec<File> = (2..=8).map(|number| asking(name, number)).collect();
+        thread::sleep(Duration::from_millis(300));
+        let full = service.ask(scan(&demo(20)));
+        assert_eq!(full, Response::Error(ErrorCode::Busy));
+        drop(leaving);
+        report(one_more(service, release));
+        // The one who stayed has its answer.
+        assert_eq!(
+            report(received(&mut waiting).1).sha256,
+            Some(Sha256([1; 32]))
+        );
+        // Of those who left nothing was read.
+        assert_eq!(service.analysis.started.load(Ordering::SeqCst), 2);
+    });
+}
+
+#[test]
+fn a_client_that_sends_more_has_not_left_and_is_still_seen_to_leave() {
+    while_analysis_hangs("more", |service, name, release| {
+        let mut staying = asking(name, 1);
+        wait_for("analysis", || {
+            service.analysis.started.load(Ordering::SeqCst) == 1
+        });
+        let mut leaving: Vec<File> = (2..=8).map(|number| asking(name, number)).collect();
+        thread::sleep(Duration::from_millis(300));
+        sent(&mut staying, 2, Request::Status);
+        for pipe in &mut leaving {
+            sent(pipe, 2, Request::Status);
+        }
+        thread::sleep(Duration::from_millis(300));
+        drop(leaving);
+        report(one_more(service, release));
+        assert!(matches!(received(&mut staying), (1, Response::Scanned(_))));
+        assert!(matches!(received(&mut staying), (2, Response::Status(_))));
+    });
+}
+
+#[test]
+fn a_client_that_floods_while_it_waits_is_cut_off() {
+    while_analysis_hangs("flood", |service, name, release| {
+        let _first = asking(name, 1);
+        wait_for("analysis", || {
+            service.analysis.started.load(Ordering::SeqCst) == 1
+        });
+        let mut floods: Vec<File> = (2..=8).map(|number| asking(name, number)).collect();
+        thread::sleep(Duration::from_millis(300));
+        let start = Instant::now();
+        for pipe in &mut floods {
+            // Fails once the other side has closed.
+            let _ = pipe.write_all(&[0; 64 * 1024]);
+        }
+        report(one_more(service, release));
+        let held = start.elapsed();
+        assert!(
+            held < Duration::from_secs(30),
+            "held until the core gave up: {held:?}"
+        );
+        for pipe in &mut floods {
+            assert!(!matches!(
+                read_frame::<ServerMessage>(pipe, MAX_RESPONSE_BYTES),
+                Ok(Some(_))
+            ));
+        }
+    });
+}
+
+#[test]
+fn leaving_as_the_answer_comes_or_after_it_does_no_harm() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut service = start(dir.path());
+    let (mut server, name) = served(&service, "race");
+    for number in 0..60 {
+        let mut pipe = asking(&name, number);
+        if number % 3 == 0 {
+            received(&mut pipe);
+        }
+    }
+    thread::sleep(Duration::from_millis(300));
+    report(service.ask(scan(&demo(70))));
+    server.stop();
+    service.stop();
+}
+
+#[test]
+fn clients_that_leave_while_the_service_stops_do_not_hold_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut service = start(dir.path());
+    let (_release, hang) = mpsc::channel::<()>();
+    *service.analysis.next.lock().unwrap() = Behaviour::Hang(hang);
+    let (mut server, name) = served(&service, "stop");
+    let leaving: Vec<File> = (1..=6).map(|number| asking(&name, number)).collect();
+    thread::sleep(Duration::from_millis(300));
+    service.queue.stop();
+    drop(leaving);
+    service.ended();
+    server.stop();
+}
+
+#[test]
+fn a_file_whose_only_client_left_is_still_read_and_what_it_finds_told() {
+    while_analysis_hangs("own", |service, name, release| {
+        service.analysis.threat.store(true, Ordering::SeqCst);
+        let gone = asking(name, 1);
+        wait_for("analysis", || {
+            service.analysis.started.load(Ordering::SeqCst) == 1
+        });
+        drop(gone);
+        thread::sleep(Duration::from_millis(500));
+        // All the places there are, the one of who left too.
+        let mut others: Vec<File> = (2..=9).map(|number| asking(name, number)).collect();
+        thread::sleep(Duration::from_millis(300));
+        release();
+        for pipe in &mut others {
+            assert!(matches!(received(pipe), (1, Response::Scanned(_))));
+        }
+        wait_for("every finding", || service.status().open_high == 9);
+    });
 }

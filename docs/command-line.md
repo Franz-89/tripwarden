@@ -71,7 +71,8 @@ tripwarden scan C:\Users\me\Downloads --recursive --fail-on found
   not examined. Hidden streams of a file (`file:stream`) are not looked at.
 - Without `--json`, at most 20 files and folders that were not examined are named.
 - Ctrl+C ends at once, with the counts so far, also while a file waits its turn. The service
-  still reads that file, and until then its connection stays taken.
+  drops the request and frees its place for others; it does the same when the command is killed.
+  A file it has begun to read is read to the end, and what is found in it is still reported.
 
 `--fail-on found` asks for a verdict. The exit code is then 6 when something was found in a file,
 also if the scan failed afterwards; otherwise 7 when something could not be examined or listed, a

@@ -65,6 +65,8 @@ pub(crate) struct Asked {
 pub(crate) enum Message {
     Source(FromSource),
     Request(Asked),
+    /// Whoever made the request that was taken with this claim is gone.
+    Left(Arc<AtomicBool>),
     Subscribe(Box<dyn Subscriber>),
     /// With the facts of the file when something was found in it.
     Analyzed(FileAnalysis, Reading, Option<Box<FileFacts>>),

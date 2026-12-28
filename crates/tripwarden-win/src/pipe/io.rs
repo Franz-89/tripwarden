@@ -140,6 +140,15 @@ fn started(done: i32) -> io::Result<()> {
     }
 }
 
+pub(super) enum Listening {
+    /// A read is under way: its event, to wait on before [`Pipe::heard`].
+    On(HANDLE),
+    /// The other side is gone.
+    Gone,
+    /// It has sent as much as is kept unasked, so its leaving can no longer be seen.
+    Full,
+}
+
 pub(super) enum Arrived {
     /// There are bytes to read.
     Data,
@@ -208,27 +217,8 @@ impl Pipe {
             if self.start < self.end {
                 return Ok(Arrived::Data);
             }
-            if !self.pending {
-                *self.overlapped = OVERLAPPED {
-                    hEvent: self.read.raw(),
-                    ..OVERLAPPED::default()
-                };
-                // SAFETY: the handle is open; the buffer and the structure live on the heap
-                // until the read has ended, which `drop` makes sure of.
-                let done = unsafe {
-                    ReadFile(
-                        self.handle.as_raw_handle(),
-                        self.buffer.as_mut_ptr(),
-                        CHUNK as u32,
-                        ptr::null_mut(),
-                        &mut *self.overlapped,
-                    )
-                };
-                match started(done) {
-                    Ok(()) => self.pending = true,
-                    Err(error) if gone(&error) => return Ok(Arrived::Closed),
-                    Err(error) => return Err(error),
-                }
+            if !self.pending && !self.begin_read()? {
+                return Ok(Arrived::Closed);
             }
             // In order of precedence: a caller that never stops sending is still stopped, and
             // does not hold back what is to be sent to it.
@@ -241,16 +231,75 @@ impl Pipe {
                 Some(index) if index + 1 < handles.len() => return Ok(Arrived::Woken),
                 Some(_) => {}
             }
-            self.pending = false;
-            // SAFETY: the read on this handle has ended.
-            match unsafe { result(self.raw(), &*self.overlapped) } {
-                Ok(count) => (self.start, self.end) = (0, count),
-                // Cancelled because the thread that started it ended: start again.
-                Err(error) if error.raw_os_error() == Some(ERROR_OPERATION_ABORTED as i32) => {}
-                Err(error) if gone(&error) => return Ok(Arrived::Closed),
-                Err(error) => return Err(error),
+            if !self.end_read()? {
+                return Ok(Arrived::Closed);
             }
         }
+    }
+
+    /// Starts reading after what waits to be taken; `false` when the other side is gone.
+    fn begin_read(&mut self) -> io::Result<bool> {
+        self.buffer.copy_within(self.start..self.end, 0);
+        (self.start, self.end) = (0, self.end - self.start);
+        *self.overlapped = OVERLAPPED {
+            hEvent: self.read.raw(),
+            ..OVERLAPPED::default()
+        };
+        // By pointer, as in `read` below, so that no reference covers what Windows writes.
+        // SAFETY: `end` is within the buffer.
+        let free = unsafe { ptr::addr_of_mut!(*self.buffer).cast::<u8>().add(self.end) };
+        let room = (CHUNK - self.end) as u32;
+        // SAFETY: the handle is open; the buffer and the structure live on the heap until the
+        // read has ended, which `drop` makes sure of, and nothing moves what is in the buffer
+        // while it is under way.
+        let done = unsafe {
+            ReadFile(
+                self.handle.as_raw_handle(),
+                free,
+                room,
+                ptr::null_mut(),
+                &mut *self.overlapped,
+            )
+        };
+        match started(done) {
+            Ok(()) => self.pending = true,
+            Err(error) if gone(&error) => return Ok(false),
+            Err(error) => return Err(error),
+        }
+        Ok(true)
+    }
+
+    /// Takes in a read that has ended; `false` when the other side is gone.
+    fn end_read(&mut self) -> io::Result<bool> {
+        self.pending = false;
+        // SAFETY: the read on this handle has ended.
+        match unsafe { result(self.raw(), &*self.overlapped) } {
+            Ok(count) => self.end += count,
+            // Cancelled because the thread that started it ended: it is started again.
+            Err(error) if error.raw_os_error() == Some(ERROR_OPERATION_ABORTED as i32) => {}
+            Err(error) if gone(&error) => return Ok(false),
+            Err(error) => return Err(error),
+        }
+        Ok(true)
+    }
+
+    /// Listens to the other side while nothing is to be taken from it, so that its leaving is
+    /// seen.
+    pub(super) fn listen(&mut self) -> io::Result<Listening> {
+        if !self.pending {
+            if self.end - self.start == CHUNK {
+                return Ok(Listening::Full);
+            }
+            if !self.begin_read()? {
+                return Ok(Listening::Gone);
+            }
+        }
+        Ok(Listening::On(self.read.raw()))
+    }
+
+    /// Takes in what came after [`Pipe::listen`]; `false` when the other side is gone.
+    pub(super) fn heard(&mut self) -> io::Result<bool> {
+        self.end_read()
     }
 
     /// One of `stop` cancels the write at once; the first of `hurry` to be set leaves it at
@@ -359,7 +408,13 @@ impl Read for Within<'_> {
             Arrived::Data => {
                 let pipe = &mut *self.pipe;
                 let count = buf.len().min(pipe.end - pipe.start);
-                buf[..count].copy_from_slice(&pipe.buffer[pipe.start..pipe.start + count]);
+                // SAFETY: `start..start + count` is within `start..end`, which was read and
+                // which a read under way, writing from `end` on, does not touch; no reference
+                // to the buffer is made, and `buf` is another allocation.
+                unsafe {
+                    let from = ptr::addr_of!(*pipe.buffer).cast::<u8>().add(pipe.start);
+                    ptr::copy_nonoverlapping(from, buf.as_mut_ptr(), count);
+                }
                 pipe.start += count;
                 Ok(count)
             }

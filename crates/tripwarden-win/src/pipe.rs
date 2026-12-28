@@ -17,7 +17,7 @@ mod security;
 mod server;
 
 pub use client::{Client, ClientError};
-pub use server::{Handler, Limits, NewsSender, Server};
+pub use server::{Handler, Leaving, Limits, NewsSender, Server};
 
 /// The name of the pipe of the service.
 pub const PIPE_NAME: &str = r"\\.\pipe\Tripwarden";

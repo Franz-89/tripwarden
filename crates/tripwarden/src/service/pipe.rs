@@ -8,6 +8,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use tripwarden_service::MAX_ASKED;
 use tripwarden_win::pipe::{Limits, Server};
 use windows_sys::Win32::System::EventLog::{
     DeregisterEventSource, EVENTLOG_WARNING_TYPE, RegisterEventSourceW, ReportEventW,
@@ -23,9 +24,6 @@ const LONGEST_WAIT: Duration = Duration::from_secs(60);
 /// How often a taken name is looked at again, at the latest.
 const LOOK: Duration = Duration::from_millis(50);
 
-/// Requests for files that the core lets wait at most; it does not export the number.
-const SCANS_WAITING: usize = 8;
-
 pub(crate) const CONNECTIONS: usize = 32;
 
 /// An administrator has room for the connections of scans that wait, and still gets through
@@ -33,7 +31,7 @@ pub(crate) const CONNECTIONS: usize = 32;
 pub(crate) fn limits() -> Limits {
     Limits {
         connections: CONNECTIONS,
-        more_for_administrators: SCANS_WAITING,
+        more_for_administrators: MAX_ASKED,
         reserved: 8,
         ..Limits::default()
     }

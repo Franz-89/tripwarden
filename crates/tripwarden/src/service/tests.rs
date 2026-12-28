@@ -143,6 +143,8 @@ struct Analysis {
     compared: AtomicUsize,
     /// How many times the settings were applied.
     applied: AtomicUsize,
+    /// Of each file hashed: its path, and whether it was taken as asked for.
+    hashed: Mutex<Vec<(String, bool)>>,
     /// The files of the YARA rules are there.
     rules: AtomicBool,
     repaired: AtomicBool,
@@ -189,7 +191,9 @@ impl Tools for FakeTools {
 
     fn done(&mut self) {}
 
-    fn hash(&mut self, path: &WinPath, _: bool) -> Result<Option<Sha256>, String> {
+    fn hash(&mut self, path: &WinPath, exact: bool) -> Result<Option<Sha256>, String> {
+        let hashed = (path.text.clone(), exact);
+        self.0.hashed.lock().unwrap().push(hashed);
         let read = digest_of(path).or(*self.0.read.lock().unwrap());
         self.0.started.fetch_add(1, Ordering::SeqCst);
         let next = std::mem::take(&mut *self.0.next.lock().unwrap());

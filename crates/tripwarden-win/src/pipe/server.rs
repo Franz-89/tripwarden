@@ -30,7 +30,7 @@ use windows_sys::Win32::System::Pipes::{
     PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 
-use super::io::{Arrived, Event, PARTING, Pipe, cancel_io, result, told_to_stop, wait};
+use super::io::{Arrived, Event, Listening, PARTING, Pipe, cancel_io, result, told_to_stop, wait};
 use super::security::{Descriptor, client_account, client_role};
 use super::wide_name;
 
@@ -38,6 +38,41 @@ use super::wide_name;
 const NEWS_WAITING: usize = 64;
 /// What Windows is asked to hold for each direction of each instance.
 const BUFFER: u32 = 4 * 1024;
+
+/// Lets a handler know that whoever asked went away before the answer.
+#[derive(Clone, Default)]
+pub struct Leaving(Arc<Mutex<Departure>>);
+
+#[derive(Default)]
+struct Departure {
+    gone: bool,
+    then: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl Leaving {
+    /// Runs `then` once if the caller leaves, at once if it already has. It runs on the thread
+    /// of the connection, which it must not hold.
+    pub fn when_left(&self, then: impl FnOnce() + Send + 'static) {
+        let mut departure = lock(&self.0);
+        if !departure.gone {
+            departure.then = Some(Box::new(then));
+            return;
+        }
+        drop(departure);
+        then();
+    }
+
+    fn leave(&self) {
+        let then = {
+            let mut departure = lock(&self.0);
+            departure.gone = true;
+            departure.then.take()
+        };
+        if let Some(then) = then {
+            then();
+        }
+    }
+}
 
 /// What answers the requests.
 ///
@@ -50,6 +85,13 @@ pub trait Handler: Send + Sync + 'static {
     /// answer depends on the user overrides this one.
     fn handle_for(&self, request: &Request, who: Who) -> Response {
         self.handle(request, who.caller)
+    }
+
+    /// [`Handler::handle_for`], told also when the caller goes away meanwhile. A handler whose
+    /// answer may be long in coming overrides this one, to give up what is waited for.
+    fn handle_leaving(&self, request: &Request, who: Who, leaving: &Leaving) -> Response {
+        let _ = leaving;
+        self.handle_for(request, who)
     }
 
     /// A connection asked for news and was not answered with an error.
@@ -605,12 +647,16 @@ impl<'a> Connection<'a> {
     /// stop does not wait for it. The connection keeps its place until the handler is done.
     fn ask(&mut self, request: Request, who: Who) -> Result<Response, FrameError> {
         let subscribes = request == Request::Subscribe && !self.subscribed;
+        // Its answer can be long in coming, and holds a place that others may want.
+        let may_be_given_up = matches!(request, Request::ScanFile { .. });
         let handler = Arc::clone(&self.shared.handler);
         let sender = subscribes.then(|| NewsSender(Arc::clone(&self.outbox)));
+        let leaving = Leaving::default();
+        let told = leaving.clone();
         let working = thread::Builder::new()
             .name("tripwarden-request".into())
             .spawn(move || {
-                let response = handler.handle_for(&request, who);
+                let response = handler.handle_leaving(&request, who, &told);
                 if let Some(sender) = sender
                     && !matches!(response, Response::Error(_))
                 {
@@ -625,8 +671,26 @@ impl<'a> Connection<'a> {
         let mut sent = Ok(());
         loop {
             let mut handles = vec![self.shared.stop.raw(), working.as_raw_handle()];
+            let mut read = None;
+            if sent.is_ok() {
+                // A read under way, not a thread or a timer, shows that the caller left.
+                match self.pipe.listen() {
+                    Ok(Listening::On(event)) => read = Some(event),
+                    // One that floods while it waits does not keep the place unseen.
+                    Ok(Listening::Full) if !may_be_given_up => {}
+                    _ => sent = Err(left()),
+                }
+            }
+            // Not once the caller is gone: news to send would hide that.
             if sent.is_ok() {
                 handles.extend([outbox.overflow.raw(), outbox.wake.raw()]);
+                handles.extend(read);
+            }
+            if sent.is_err() {
+                // Let the caller know at once; the place stays taken while the handler runs.
+                // SAFETY: the handle is open.
+                unsafe { DisconnectNamedPipe(self.pipe.raw()) };
+                leaving.leave();
             }
             match wait(&handles, None)? {
                 Some(0) | None => return Err(told_to_stop().into()),
@@ -635,12 +699,12 @@ impl<'a> Connection<'a> {
                     self.part(ClosingReason::TooMuchNews, self.parting_by());
                     sent = Err(FrameError::Io(io::ErrorKind::WouldBlock.into()));
                 }
-                Some(_) => sent = self.send_news(),
-            }
-            if sent.is_err() {
-                // Let the caller know at once; the place stays taken while the handler runs.
-                // SAFETY: the handle is open.
-                unsafe { DisconnectNamedPipe(self.pipe.raw()) };
+                Some(3) => sent = self.send_news(),
+                Some(_) => {
+                    if !self.pipe.heard().unwrap_or(false) {
+                        sent = Err(left());
+                    }
+                }
             }
         }
         // A panic in the handler ends its thread only.
@@ -655,9 +719,36 @@ impl<'a> Connection<'a> {
     }
 }
 
+fn left() -> FrameError {
+    FrameError::Io(io::ErrorKind::BrokenPipe.into())
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
     use super::*;
+
+    #[test]
+    fn what_is_to_be_done_when_a_caller_leaves_is_done_once() {
+        for leaves_first in [false, true] {
+            let (leaving, done) = (Leaving::default(), Arc::new(AtomicUsize::new(0)));
+            let count = Arc::clone(&done);
+            let then = move || {
+                count.fetch_add(1, Ordering::SeqCst);
+            };
+            if leaves_first {
+                leaving.leave();
+                leaving.when_left(then);
+            } else {
+                leaving.when_left(then);
+                assert_eq!(done.load(Ordering::SeqCst), 0);
+                leaving.leave();
+            }
+            leaving.leave();
+            assert_eq!(done.load(Ordering::SeqCst), 1);
+        }
+    }
 
     #[test]
     fn requests_beyond_the_rate_wait() {

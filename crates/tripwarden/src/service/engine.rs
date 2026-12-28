@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -257,8 +257,8 @@ where
 /// A request whose answer comes later.
 struct Waiting {
     reply: SyncSender<Response>,
-    /// The file that was asked for, when it is a scan.
-    file: Option<String>,
+    /// That of the request, by which it is found again if its caller leaves.
+    claimed: Arc<AtomicBool>,
 }
 
 struct Engine {
@@ -304,6 +304,7 @@ impl Engine {
         let outputs = match message {
             Message::Source(from) => self.heard(from),
             Message::Request(asked) => return self.answer(asked),
+            Message::Left(claimed) => return self.forget(&claimed),
             Message::Subscribe(subscriber) => return self.subscribe(subscriber),
             Message::Analyzed(analysis, reading, facts) => {
                 // Known before the result: what is found then proposes the quarantine.
@@ -520,18 +521,24 @@ impl Engine {
                 let _ = asked.reply.send(response);
             }
             Reply::Later(number) => {
-                let file = match asked.request {
-                    Request::ScanFile { path } => Some(path),
-                    _ => None,
-                };
                 let waiting = Waiting {
                     reply: asked.reply,
-                    file,
+                    claimed: asked.claimed,
                 };
                 self.waiting.insert(number, waiting);
             }
         }
         self.act(outputs);
+    }
+
+    /// Whoever asked for a file is gone. Nothing is found once it has its answer.
+    fn forget(&mut self, claimed: &Arc<AtomicBool>) {
+        let mut waiting = self.waiting.iter();
+        let found = waiting.find(|(_, waiting)| Arc::ptr_eq(&waiting.claimed, claimed));
+        if let Some((&number, _)) = found {
+            self.waiting.remove(&number);
+            self.core.cancel_scan(number);
+        }
     }
 
     fn subscribe(&mut self, subscriber: Box<dyn Subscriber>) {
@@ -584,9 +591,7 @@ impl Engine {
                 // Once stopping, no new program is started.
                 Output::Analyze { path, reading } => {
                     if !self.stopping() {
-                        // The core does not say which readings were asked for: the path does.
-                        let mut files = self.waiting.values().filter_map(|w| w.file.as_ref());
-                        if files.any(|file| *file == path.text) {
+                        if reading.requested() {
                             self.worker.read_asked(path, reading);
                         } else {
                             self.worker.analyze(path, reading);
