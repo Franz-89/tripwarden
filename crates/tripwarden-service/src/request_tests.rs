@@ -371,7 +371,7 @@ fn events_of(rule: RuleId, place: &str) -> Vec<EventKind> {
                 &format!(r"C:\Users\{place}\Downloads\"),
             )]
         }
-        RuleId::RecurringDetection => Vec::new(),
+        RuleId::RecurringDetection | RuleId::FindingsFlood => Vec::new(),
     }
 }
 

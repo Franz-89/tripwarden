@@ -109,6 +109,7 @@ impl Store {
                     changed: finding.changed,
                     superseded: Vec::new(),
                     removed: Vec::new(),
+                    untold: finding.untold,
                     finding: content,
                 };
                 add(journal, &mut new, old.entry(record))?;

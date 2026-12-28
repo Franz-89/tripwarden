@@ -231,6 +231,82 @@ fn what_was_set_aside_makes_room_and_stays_counted() {
 }
 
 #[test]
+fn what_was_set_aside_is_removed_after_what_the_user_decided() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = open(dir.path(), NOW);
+    let count = u64::try_from(MAX_FINDINGS).unwrap();
+    for id in 1..=count {
+        store.save_finding(&finding(id), NOW).unwrap();
+    }
+    let closed = [
+        (1, State::SetAside),
+        (2, State::SetAside),
+        (3, State::Resolved),
+        (4, State::Superseded),
+        (5, State::Ignored),
+        (6, State::Dismissed),
+    ];
+    for (days, (id, state)) in (1..).zip(closed) {
+        store.set_state(id, state, later(days)).unwrap();
+    }
+    for (new, removed) in (count + 1..).zip([3, 4, 5, 6, 1, 2]) {
+        assert!(state_of(&store, removed).is_some(), "{removed}");
+        store.save_finding(&finding(new), later(9)).unwrap();
+        assert_eq!(state_of(&store, removed), None, "{removed}");
+    }
+}
+
+#[test]
+fn the_reserved_finding_has_a_place_that_no_other_can_take() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = open(dir.path(), NOW);
+    let count = u64::try_from(MAX_FINDINGS).unwrap();
+    for id in 1..=count {
+        store.save_finding(&finding(id), NOW).unwrap();
+    }
+    // A full store of open findings has a place for it, and only for it.
+    store.save_finding(&finding(0), NOW).unwrap();
+    let full = store.save_finding(&finding(count + 1), NOW);
+    assert!(matches!(full, Err(Error::Full(Limit::Findings))));
+    // Closed before every other, it still makes room for none.
+    store.set_state(0, State::Resolved, NOW).unwrap();
+    store.set_state(1, State::SetAside, later(1)).unwrap();
+    store.save_finding(&finding(count + 1), later(2)).unwrap();
+    assert_eq!(state_of(&store, 1), None);
+    assert_eq!(state_of(&store, 0), Some(State::Resolved));
+    assert_eq!(store.last_id(), count + 1);
+}
+
+#[test]
+fn what_the_user_was_not_told_of_yet_is_remembered() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = open(dir.path(), NOW);
+    let review = Finding {
+        level: Level::Review,
+        ..finding(1)
+    };
+    store.save_untold(&review, NOW).unwrap();
+    for id in 2..=5 {
+        store.save_untold(&finding(id), NOW).unwrap();
+    }
+    store.save_finding(&finding(6), NOW).unwrap();
+    // A later version changes nothing about it, nor does making room; the user does.
+    store.save_finding(&finding(2), NOW).unwrap();
+    store.set_state(3, State::SetAside, NOW).unwrap();
+    store.set_state(4, State::Dismissed, NOW).unwrap();
+    let high = |id| (id, Level::High);
+    let waiting = [(1, Level::Review), high(2), high(3), high(5)];
+    assert_eq!(store.untold(), waiting);
+    drop(store);
+    let mut store = open(dir.path(), NOW);
+    assert_eq!(store.untold(), waiting);
+    store.told(Level::High).unwrap();
+    assert_eq!(store.untold(), waiting[..1]);
+    drop(store);
+    assert_eq!(open(dir.path(), NOW).untold(), waiting[..1]);
+}
+
+#[test]
 fn ignored_items_are_kept_until_removed() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = open(dir.path(), NOW);

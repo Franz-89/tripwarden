@@ -13,7 +13,7 @@ use crate::tests::{at, ids_in, news, notified, open, see, stored, unsigned};
 use crate::{Core, Output};
 
 /// A finding about a process of its own, with an action.
-fn finding(id: u64, level: Level) -> Finding {
+pub(crate) fn finding(id: u64, level: Level) -> Finding {
     let process = ProcessKey {
         pid: u32::try_from(id).unwrap(),
         started: at(0),
@@ -52,20 +52,20 @@ fn finding(id: u64, level: Level) -> Finding {
 }
 
 /// The same finding with one more clue.
-fn grown(mut finding: Finding) -> Finding {
+pub(crate) fn grown(mut finding: Finding) -> Finding {
     let mut clue = finding.clues[0].clone();
     clue.rule = RuleId::SuspiciousPowershell;
     finding.clues.push(clue);
     finding
 }
 
-fn accept(core: &mut Core, finding: Finding, seconds: i64) -> Vec<Output> {
+pub(crate) fn accept(core: &mut Core, finding: Finding, seconds: i64) -> Vec<Output> {
     let mut out = Vec::new();
     core.accept(finding, at(seconds), &mut out);
     out
 }
 
-fn count(findings: usize) -> u64 {
+pub(crate) fn count(findings: usize) -> u64 {
     u64::try_from(findings).unwrap()
 }
 
@@ -96,7 +96,8 @@ fn there_is_always_a_place_for_high_risk() {
         accept(&mut core, finding(id, Level::High), 2);
         assert!(!core.archive.is_unsaved(id), "{id}");
     }
-    assert_eq!(core.status().open_high, u32::try_from(highs).unwrap());
+    // The last one says that it was a flood.
+    assert_eq!(core.status().open_high, u32::try_from(highs + 1).unwrap());
     assert_eq!(core.status().failed_parts, []);
     let still_open = u64::from(core.status().open_review);
     // Nobody vanished without being counted.
@@ -105,9 +106,10 @@ fn there_is_always_a_place_for_high_risk() {
 
     // The latest are those that stay, and the number is not forgotten.
     let open_ids = ids_in(dir.path(), State::Open);
-    let expected: Vec<u64> = (reviews - still_open + 1..=reviews + highs).collect();
+    let mut expected = vec![crate::flood::FLOOD];
+    expected.extend(reviews - still_open + 1..=reviews + highs);
     assert_eq!(open_ids, expected);
-    assert_eq!(stored(dir.path()).len(), MAX_FINDINGS);
+    assert_eq!(stored(dir.path()).len(), MAX_FINDINGS + 1);
     let mut core = open(dir.path(), at(10));
     let caller = tripwarden_protocol::Caller::User;
     let system = &mut crate::action_tests::Pc::default();
@@ -229,7 +231,8 @@ fn an_old_version_is_set_aside_also_when_the_service_ends() {
     core.archive.fault.room = None;
     assert!(core.close(at(20)));
     assert_eq!(ids_in(dir.path(), State::SetAside), [1]);
-    assert_eq!(ids_in(dir.path(), State::Open).len(), MAX_UNSAVED);
+    // Besides the one that says that others were lost.
+    assert_eq!(ids_in(dir.path(), State::Open).len(), MAX_UNSAVED + 1);
 }
 
 #[test]
@@ -307,7 +310,7 @@ fn only_what_is_in_the_store_gives_up_its_place() {
     // One that the user has closed already takes the place of nobody that is open.
     accept(&mut core, finding(full + 1, Level::High), 3);
     let closed = finding(full + 2, Level::High);
-    core.save(&closed, State::Resolved, at(3), &mut Vec::new());
+    core.save(&closed, State::Resolved, false, at(3), &mut Vec::new());
     assert!(core.archive.is_unsaved(full + 2));
     assert_eq!(core.findings.state(4), Some(State::Open));
     accept(&mut core, finding(full + 3, Level::High), 3);

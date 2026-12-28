@@ -14,10 +14,12 @@ use crate::types::{
     ActionEntry, FindingEntry, Ignored, Inventory, Settings, State, StepEntry, StepEvent,
     StoredFinding,
 };
-use tripwarden_core::{Finding, IgnoreEntry};
+use tripwarden_core::{Finding, IgnoreEntry, Level};
 
-/// Findings kept at most; closed ones make room for new ones.
+/// Findings kept at most, besides [`RESERVED_FINDING`]; closed ones make room for new ones.
 pub const MAX_FINDINGS: usize = 2000;
+/// The id of a finding that always has a place, and gives it up for no other.
+pub const RESERVED_FINDING: u64 = 0;
 pub const MAX_IGNORED: usize = 1000;
 pub const MAX_STEPS: usize = 10_000;
 /// Largest undo data of one step.
@@ -80,6 +82,20 @@ impl Store {
     /// open again unless the user ignored it and it still proposes nothing. The findings it
     /// supersedes are marked as such.
     pub fn save_finding(&mut self, finding: &Finding, now: Timestamp) -> Result<u64, Error> {
+        self.save(finding, None, now)
+    }
+
+    /// The same, remembering until [`Store::told`] that the user has still to be told of it.
+    pub fn save_untold(&mut self, finding: &Finding, now: Timestamp) -> Result<u64, Error> {
+        self.save(finding, Some(finding.level), now)
+    }
+
+    fn save(
+        &mut self,
+        finding: &Finding,
+        untold: Option<Level>,
+        now: Timestamp,
+    ) -> Result<u64, Error> {
         self.now = self.now.max(now);
         let mut revision = self.index.revision;
         let mut superseded: Vec<(u64, u64)> = Vec::new();
@@ -100,6 +116,7 @@ impl Store {
         };
         let removed = match previous {
             Some(_) => Vec::new(),
+            None if finding.id == RESERVED_FINDING => Vec::new(),
             None => self.room_for_a_finding(&superseded)?,
         };
         revision = after(revision)?;
@@ -109,15 +126,18 @@ impl Store {
             changed: now,
             superseded,
             removed,
+            untold: untold.or(previous.and_then(|known| known.untold)),
             finding: Box::new(finding.clone()),
         };
         self.commit(revision, self.index.id.max(finding.id), record, false)?;
         Ok(revision)
     }
 
-    /// The closed findings to remove so that one more fits, oldest first.
+    /// The closed findings to remove so that one more fits, oldest first. The user has decided
+    /// nothing about those set aside: they go when there are no others.
     fn room_for_a_finding(&self, superseded: &[(u64, u64)]) -> Result<Vec<u64>, Error> {
-        let count = self.index.findings.len();
+        let reserved = self.index.findings.contains_key(&RESERVED_FINDING);
+        let count = self.index.findings.len() - usize::from(reserved);
         if count < MAX_FINDINGS {
             return Ok(Vec::new());
         }
@@ -125,21 +145,43 @@ impl Store {
             .index
             .findings
             .iter()
+            .filter(|&(&id, _)| id != RESERVED_FINDING)
             .filter(|&(&id, finding)| {
                 finding.state != State::Open || superseded.iter().any(|&(other, _)| other == id)
             })
-            .map(|(&id, finding)| (finding.changed, finding.revision, id))
+            .map(|(&id, finding)| {
+                let set_aside = finding.state == State::SetAside;
+                (set_aside, finding.changed, finding.revision, id)
+            })
             .collect();
         closed.sort_unstable();
         let needed = count - MAX_FINDINGS + 1;
         if closed.len() < needed {
             return Err(Error::Full(Limit::Findings));
         }
-        Ok(closed
-            .into_iter()
-            .take(needed)
-            .map(|(_, _, id)| id)
-            .collect())
+        Ok(closed.into_iter().take(needed).map(|(.., id)| id).collect())
+    }
+
+    /// The findings the user has still to be told of, and at which level.
+    pub fn untold(&self) -> Vec<(u64, Level)> {
+        let findings = self.index.findings.iter();
+        findings
+            .filter_map(|(&id, finding)| Some((id, finding.untold?)))
+            .collect()
+    }
+
+    /// The user was told of every finding that waited for it at this level.
+    pub fn told(&mut self, level: Level) -> Result<(), Error> {
+        if !self.untold().iter().any(|&(_, untold)| untold == level) {
+            return Ok(());
+        }
+        let revision = after(self.index.revision)?;
+        self.commit(revision, self.index.id, Record::Told(level), false)
+    }
+
+    /// How long a finding is on the disk; `None` when it is not there.
+    pub fn size_of(&self, id: u64) -> Option<usize> {
+        self.index.findings.get(&id).map(|known| known.place.len)
     }
 
     /// Returns the revision of the finding, which stays the same if it already had that state.

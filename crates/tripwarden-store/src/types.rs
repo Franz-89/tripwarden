@@ -3,7 +3,8 @@
 use serde::{Deserialize, Serialize};
 use tripwarden_core::{Action, AutostartEntry, ExclusionKind, Finding, IgnoreEntry, Timestamp};
 
-/// Where a finding stands. Only open findings are never removed to make room.
+/// Where a finding stands. Only open findings are never removed to make room; those set aside go
+/// after the others.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum State {

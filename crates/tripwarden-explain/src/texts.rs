@@ -83,6 +83,7 @@ texts! {
         yara_match: String,
         unsigned_unusual_folder: String,
         recurring_detection: String,
+        findings_flood: String,
     }
     Actions {
         terminate: String,

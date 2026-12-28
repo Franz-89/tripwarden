@@ -235,6 +235,11 @@ fn every_rule_says_what_happened() {
             "Defender ha rilevato “Trojan:Win32/Demo” almeno tre volte in 30 giorni: qualcosa potrebbe farlo tornare.",
             "Defender detected “Trojan:Win32/Demo” at least three times in 30 days: something may be bringing it back.",
         ),
+        (
+            medium(RuleId::FindingsFlood, Subject::Tripwarden),
+            "Le segnalazioni sono state così tante che alcune hanno perso il posto: qualcosa potrebbe crearle apposta, per nascondere una minaccia vera.",
+            "There were so many findings that some lost their place: something may be raising them on purpose, to hide a real threat.",
+        ),
     ];
 
     for (clue, italian, english) in cases {
@@ -739,12 +744,14 @@ fn names_of_the_user_and_the_computer_never_appear() {
         RuleId::YaraMatch,
         RuleId::UnsignedUnusualFolder,
         RuleId::RecurringDetection,
+        RuleId::FindingsFlood,
     ];
     let subjects = [
         Subject::Process(key(1)),
         Subject::File(WinPath::new(dirty)),
         Subject::Autostart(auto.clone()),
         Subject::Defender,
+        Subject::Tripwarden,
         exclusion(ExclusionKind::Path, dirty),
         exclusion(ExclusionKind::Extension, "giulia"),
         exclusion(ExclusionKind::Process, dirty),

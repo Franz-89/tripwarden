@@ -51,7 +51,7 @@ impl RulesEngine {
 
         for clue in clues {
             match &clue.subject {
-                Subject::Process(_) => {}
+                Subject::Process(_) | Subject::Tripwarden => {}
                 Subject::File(path) => {
                     let facts = self.facts_of(path);
                     if is_unsigned(facts) || is_known_malware(clues, &clue.subject) {
@@ -171,6 +171,7 @@ impl RulesEngine {
                 | RuleId::DefenderNarrowExclusion
                 | RuleId::DefenderWeakened
                 | RuleId::RecurringDetection
+                | RuleId::FindingsFlood
         ) {
             return None;
         }

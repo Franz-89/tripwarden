@@ -72,6 +72,7 @@ fn prepare(store: &mut Store) {
     for id in 1..=3 {
         store.save_finding(&finding(id), NOW).unwrap();
     }
+    store.save_untold(&finding(1), NOW).unwrap();
     store.set_state(2, State::Resolved, NOW).unwrap();
     store.add_ignored(ignore(r"C:\demo"), NOW).unwrap();
     store
@@ -95,6 +96,10 @@ fn operations() -> Vec<(&'static str, Operation)> {
             merged.supersedes = vec![1];
             s.save_finding(&merged, NOW).map(drop)
         }),
+        ("finding to tell of", |s| {
+            s.save_untold(&finding(9), NOW).map(drop)
+        }),
+        ("told", |s| s.told(Level::High)),
         ("updated finding", |s| {
             s.save_finding(&finding(3), NOW).map(drop)
         }),
@@ -129,7 +134,8 @@ fn view(store: &Store) -> String {
         .map(|step| (*step, store.step(step.run, step.step).unwrap()))
         .collect();
     format!(
-        "{findings:?}\n{:?}\n{steps:?}\n{:?}\n{:?}\n{}",
+        "{findings:?}\n{:?}\n{:?}\n{steps:?}\n{:?}\n{:?}\n{}",
+        store.untold(),
         store.ignored(),
         store.inventory().unwrap(),
         store.settings(),

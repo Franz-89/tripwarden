@@ -1,7 +1,7 @@
 //! What the lines of the store say.
 
 use serde::{Deserialize, Serialize};
-use tripwarden_core::{Finding, Timestamp};
+use tripwarden_core::{Finding, Level, Timestamp};
 
 use crate::types::{ActionEntry, Ignored, Inventory, Settings, State};
 
@@ -39,6 +39,9 @@ pub(crate) enum Record {
         superseded: Vec<(u64, u64)>,
         /// Closed findings this write removes to make room.
         removed: Vec<u64>,
+        /// The user has still to be told of it, as something of this level.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        untold: Option<Level>,
         finding: Box<Finding>,
     },
     State {
@@ -54,4 +57,6 @@ pub(crate) enum Record {
     Settings(Settings),
     /// How many findings were set aside so far, those removed since included.
     SetAside(u64),
+    /// The user was told of every finding that waited for it at this level.
+    Told(Level),
 }

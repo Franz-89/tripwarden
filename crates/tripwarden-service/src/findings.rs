@@ -9,6 +9,7 @@ use tripwarden_store::{Error, Limit, MAX_FINDINGS, State, StoredFinding};
 
 use crate::core::{Core, Output};
 use crate::facts::{self, Fact};
+use crate::flood::{FLOOD, Flood};
 use crate::ignore;
 
 /// Findings that may be remembered beyond those the store can hold, before looking for the ones
@@ -78,7 +79,8 @@ pub(crate) struct Findings {
 }
 
 impl Findings {
-    /// Adds a finding of an earlier run.
+    /// Adds a finding that does not come from the rules of this run: one of an earlier run, or the
+    /// one about a flood.
     pub fn add_earlier(&mut self, finding: &Finding, state: State, changed: Timestamp) {
         let facts = facts::remembered(facts::of(finding));
         self.index(finding.id, &facts);
@@ -143,6 +145,13 @@ impl Findings {
                 && known.changed > at
                 && facts::mentions(&known.facts, fact)
         })
+    }
+
+    /// When the user closed the finding about the flood, if it is closed. A time to come says
+    /// nothing: the clock was moved back.
+    fn flood_closed(&self, now: Timestamp) -> Option<Timestamp> {
+        let flood = self.known.get(&FLOOD)?;
+        (flood.state != State::Open && flood.changed <= now).then_some(flood.changed)
     }
 
     pub fn has(&self, id: u64) -> bool {
@@ -287,7 +296,13 @@ impl Core {
         actions.extend(proposed);
         actions.sort_unstable();
         actions.dedup();
-        let raised = finding.level > told;
+        // What the user was not told yet about another finding is told about this one.
+        let waiting = |&id: &u64| self.notifier.is_waiting(id);
+        let raised = finding.level > told || finding.supersedes.iter().any(waiting);
+        let raised = raised && state == State::Open && finding.level > Level::Info;
+        if finding.level > Level::Info && !self.findings.has(id) {
+            self.flood.count(&finding, now);
+        }
         self.findings.known.insert(
             id,
             Known {
@@ -303,17 +318,18 @@ impl Core {
                 replaces: replaces.into_iter().collect(),
             },
         );
-        let revision = self.save(&finding, state, now, out);
+        let revision = self.save(&finding, state, raised, now, out);
         for &other in &finding.supersedes {
             self.supersede(other, out);
         }
         out.push(Output::News(News::Finding(summary(
             &finding, revision, state,
         ))));
-        if state != State::Open {
+        if is_closed(state) {
             self.notifier.forget(id);
         } else if raised {
-            out.extend(self.notifier.add(id, finding.level, now));
+            let told = self.notifier.add(id, finding.level, now);
+            self.notify(told, out);
         }
         if state == State::Open && finding.level == Level::Review {
             while let Some(oldest) = self.findings.review_too_many(id) {
@@ -322,7 +338,8 @@ impl Core {
                 }
             }
         }
-        self.let_go(out);
+        self.let_go(now, out);
+        self.tell_of_flood(now, out);
         self.forget_removed();
         self.analyses.want(&finding)
     }
@@ -415,17 +432,47 @@ impl Core {
         verdict
     }
 
+    /// Says that findings are losing their place to others, when there is something new about it.
+    /// The finding that says so is told again when the user had closed it, or after a quiet day.
+    pub(crate) fn tell_of_flood(&mut self, now: Timestamp, out: &mut Vec<Output>) {
+        let Some(finding) = self.flood.next(now) else {
+            return;
+        };
+        let raised = self.findings.known.get(&FLOOD).is_none_or(|before| {
+            before.state != State::Open || Flood::is_another(before.changed, now)
+        });
+        self.findings.add_earlier(&finding, State::Open, now);
+        let revision = self.save(&finding, State::Open, raised, now, out);
+        out.push(Output::News(News::Finding(summary(
+            &finding,
+            revision,
+            State::Open,
+        ))));
+        if raised {
+            let told = self.notifier.add(FLOOD, finding.level, now);
+            self.notify(told, out);
+        }
+        self.let_go(now, out);
+    }
+
     /// Saves a finding, or keeps it in memory. Returns its revision.
     pub(crate) fn save(
         &mut self,
         finding: &Finding,
         state: State,
+        untold: bool,
         now: Timestamp,
         out: &mut Vec<Output>,
     ) -> u64 {
-        match self.try_to_save(finding, state, now, out) {
+        match self.try_to_save(finding, state, untold, now, out) {
             Ok(revision) => revision,
-            Err(error) => self.archive.keep(finding, state, now, &error),
+            Err(error) => {
+                let full = matches!(error, Error::Full(Limit::Findings));
+                if full && state == State::Open && finding.level > Level::Info {
+                    self.flood.no_room();
+                }
+                self.archive.keep(finding, state, now, &error)
+            }
         }
     }
 
@@ -433,11 +480,12 @@ impl Core {
         &mut self,
         finding: &Finding,
         state: State,
+        untold: bool,
         now: Timestamp,
         out: &mut Vec<Output>,
     ) -> Result<u64, Error> {
         loop {
-            let error = match self.archive.save(finding, state, now) {
+            let error = match self.archive.save(finding, state, untold, now) {
                 Err(error @ Error::Full(Limit::Findings)) => error,
                 other => return other,
             };
@@ -460,20 +508,30 @@ impl Core {
 
     /// Closes a finding for lack of room: the user has decided nothing about it.
     fn set_aside(&mut self, id: u64, now: Timestamp, out: &mut Vec<Output>) -> Result<(), Error> {
+        let changed = self.findings.known.get(&id).map_or(now, |k| k.changed);
         self.set_state(id, State::SetAside, now, out)?;
         self.archive.count_set_aside();
+        let closed = self.findings.flood_closed(now);
+        self.flood.set_aside(changed, now, closed);
         Ok(())
     }
 
     /// Forgets the findings that memory had no room for, and says so. What the store holds of
-    /// them is an old version: the next change is news, whatever it says.
-    pub(crate) fn let_go(&mut self, out: &mut Vec<Output>) {
+    /// them is an old version: the next change is news, whatever it says. What the user has
+    /// closed stays known: it was decided about the last version.
+    pub(crate) fn let_go(&mut self, now: Timestamp, out: &mut Vec<Output>) {
         for StoredFinding { entry, finding } in self.archive.take_dropped() {
+            if is_closed(entry.state) {
+                continue;
+            }
             self.findings.known.remove(&entry.id);
-            self.notifier.forget(entry.id);
             if entry.state == State::Open {
                 let summary = summary(&finding, entry.revision, State::SetAside);
                 out.push(Output::News(News::Finding(summary)));
+                if finding.level > Level::Info {
+                    let closed = self.findings.flood_closed(now);
+                    self.flood.set_aside(entry.changed, now, closed);
+                }
             }
         }
     }
@@ -503,8 +561,11 @@ impl Core {
             known.state = state;
             known.changed = now;
         }
-        if state != State::Open {
+        if is_closed(state) {
             self.notifier.forget(id);
+            if id == FLOOD {
+                self.flood.closed();
+            }
         }
         if state == State::Dismissed {
             self.findings.index_dismissed(id);
@@ -546,14 +607,15 @@ impl Core {
                 continue;
             };
             let state = self.findings.state(id).unwrap_or(stored.entry.state);
-            match self.try_to_save(&stored.finding, state, now, out) {
+            let untold = self.notifier.is_waiting(id);
+            match self.try_to_save(&stored.finding, state, untold, now, out) {
                 Ok(_) => self.tell_of(id, out),
                 // A finding that is in the store already needs no room.
                 Err(Error::Full(_)) => {}
                 Err(_) => return,
             }
         }
-        self.archive.set_outdated_aside(now);
+        self.archive.close_outdated(now);
     }
 
     /// Forgets the closed findings that the store removed to make room.
@@ -563,8 +625,10 @@ impl Core {
         }
         let Some(store) = self.archive.store() else {
             // Nothing says which ones matter: the open ones do, and the latest.
-            while self.findings.known.len() > MAX_FINDINGS {
-                self.findings.known.pop_first();
+            let excess = self.findings.known.len() - MAX_FINDINGS;
+            let ids = self.findings.known.keys().filter(|&&id| id != FLOOD);
+            for id in ids.take(excess).copied().collect::<Vec<_>>() {
+                self.findings.known.remove(&id);
             }
             return;
         };
@@ -583,6 +647,11 @@ impl Core {
             !ids.is_empty()
         });
     }
+}
+
+/// Whether there is nothing left to say about a finding. Setting one aside was nobody's choice.
+fn is_closed(state: State) -> bool {
+    !matches!(state, State::Open | State::SetAside)
 }
 
 /// Where a finding known in this run stands with its new version.

@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use tripwarden_core::Timestamp;
+use tripwarden_core::{Level, Timestamp};
 
 use crate::record::{Entry, Record};
 use crate::types::{Ignored, Outcome, Settings, State, StepEvent};
@@ -23,6 +23,8 @@ pub(crate) struct FindingIndex {
     pub revision: u64,
     pub state: State,
     pub changed: Timestamp,
+    /// The level at which the user has still to be told of it.
+    pub untold: Option<Level>,
     pub place: Place,
 }
 
@@ -80,12 +82,14 @@ impl Index {
                 changed,
                 superseded,
                 removed,
+                untold,
                 finding,
             } => {
                 let index = FindingIndex {
                     revision,
                     state,
                     changed,
+                    untold,
                     place,
                 };
                 self.findings.insert(finding.id, index);
@@ -127,6 +131,11 @@ impl Index {
             Record::Inventory(_) => self.inventory = Some(place),
             Record::Settings(settings) => self.settings = Some(settings),
             Record::SetAside(total) => self.set_aside = total,
+            Record::Told(level) => {
+                for finding in self.findings.values_mut() {
+                    finding.untold = finding.untold.filter(|&untold| untold != level);
+                }
+            }
         }
     }
 
@@ -135,6 +144,11 @@ impl Index {
             finding.revision = revision;
             finding.state = state;
             finding.changed = changed;
+            // Nothing is left to say about what the user has closed. Setting it aside was not
+            // the user's choice.
+            if !matches!(state, State::Open | State::SetAside) {
+                finding.untold = None;
+            }
         }
     }
 

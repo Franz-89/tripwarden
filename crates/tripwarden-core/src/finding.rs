@@ -40,6 +40,8 @@ pub enum RuleId {
     YaraMatch,
     UnsignedUnusualFolder,
     RecurringDetection,
+    /// Raised by the service and not by the rules: findings lose their place to too many others.
+    FindingsFlood,
 }
 
 /// Tagged entity that a [`Clue`] concerns.
@@ -48,9 +50,14 @@ pub enum RuleId {
 pub enum Subject {
     Process(ProcessKey),
     File(WinPath),
-    Exclusion { kind: ExclusionKind, value: String },
+    Exclusion {
+        kind: ExclusionKind,
+        value: String,
+    },
     Autostart(AutostartEntry),
     Defender,
+    /// Tripwarden itself, when something is done against it.
+    Tripwarden,
 }
 
 /// One rule firing produced from an observed event; `detail` is the name given by the source
@@ -140,6 +147,7 @@ mod tests {
             (RuleId::YaraMatch, "\"yara-match\""),
             (RuleId::UnsignedUnusualFolder, "\"unsigned-unusual-folder\""),
             (RuleId::RecurringDetection, "\"recurring-detection\""),
+            (RuleId::FindingsFlood, "\"findings-flood\""),
         ];
         for (rule, json) in cases {
             assert_eq!(serde_json::to_string(&rule).unwrap(), json);
@@ -167,6 +175,7 @@ mod tests {
                 target: None,
             }),
             Subject::Defender,
+            Subject::Tripwarden,
         ];
         for subject in subjects {
             let back: Subject =

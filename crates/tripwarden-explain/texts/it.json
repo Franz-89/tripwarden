@@ -54,7 +54,8 @@
     "suspicious_powershell_from": "“{parent}” ha avviato PowerShell, e un comando di PowerShell chiede di nascondere la finestra, è scritto in forma codificata oppure chiede di scaricare ed eseguire qualcosa",
     "yara_match": "il contenuto di “{program}” corrisponde a una regola che descrive programmi sospetti",
     "unsigned_unusual_folder": "“{program}”, che non è firmato, è partito da una cartella da cui di solito non partono programmi",
-    "recurring_detection": "Defender ha rilevato “{detail}” almeno tre volte in 30 giorni: qualcosa potrebbe farlo tornare"
+    "recurring_detection": "Defender ha rilevato “{detail}” almeno tre volte in 30 giorni: qualcosa potrebbe farlo tornare",
+    "findings_flood": "le segnalazioni sono state così tante che alcune hanno perso il posto: qualcosa potrebbe crearle apposta, per nascondere una minaccia vera"
   },
   "actions": {
     "terminate": "Chiude “{program}” (processo {pid}). Non si può annullare: eventuale lavoro non salvato in quel programma va perso.",

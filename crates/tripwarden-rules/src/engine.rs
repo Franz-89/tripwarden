@@ -2241,7 +2241,10 @@ impl Setting {
                 .as_ref()
                 .map(|threat| Self::Threat(threat.to_lowercase())),
             Subject::Defender => Some(Self::DefenderOff),
-            Subject::Process(_) | Subject::File(_) | Subject::Autostart(_) => None,
+            Subject::Process(_)
+            | Subject::File(_)
+            | Subject::Autostart(_)
+            | Subject::Tripwarden => None,
         }
     }
 }

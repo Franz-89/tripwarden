@@ -34,6 +34,7 @@ I confronti ignorano maiuscole e minuscole. `Windows`, `Program Files`, `Users` 
 | `yara-match` | Una corrispondenza in `FileAnalysis`, con il peso indicato lì |
 | `unsigned-unusual-folder` | Si avvia un programma non firmato da una cartella insolita |
 | `recurring-detection` | Terzo `DefenderDetection` con la stessa `threat` in 30 giorni |
+| `findings-flood` | La alza il servizio, non il motore: troppe segnalazioni tolgono il posto ad altre. Scatta quando se ne mette da parte una cambiata da meno di 7 giorni, quando se ne mettono da parte 100 in un giorno, o quando una nuova non trova posto. È una sola, sempre `High`, con numero 0 e un posto riservato; si aggiorna al massimo una volta al minuto e cita i programmi che ricorrono di più |
 
 Per `document-spawns-interpreter` e `abused-windows-tool` il soggetto dell'indizio è il figlio. Anche il padre diretto è citato: sta in `programs` con `suspected: false`.
 
@@ -79,7 +80,7 @@ Solo per `Review` e `High`.
 | Programma non firmato citato da un indizio | `Quarantine` e, se ancora attivo, `TerminateProcess` |
 | `known-malware` | Come sopra, anche se la firma è `Trusted` |
 | Interprete o strumento abusato nel gruppo, ancora attivo | `TerminateProcess` |
-| `recurring-detection` | Nessuna |
+| `recurring-detection`, `findings-flood` | Nessuna |
 
 Mai proposte:
 - `Quarantine` con firma `Microsoft` o sconosciuta, impronta sconosciuta, percorso in `Windows` o `lossy`;
@@ -95,6 +96,6 @@ Mai proposte:
 | `document-spawns-interpreter` | Il file del programma per documenti |
 | `autostart-unsigned`, `autostart-hidden-interpreter` | Quell'avvio automatico, con lo stesso comando |
 | `defender-narrow-exclusion`, `defender-weakened` per un'esclusione | Quell'esclusione |
-| `defender-weakened` per Defender spento, `recurring-detection` | Niente |
+| `defender-weakened` per Defender spento, `recurring-detection`, `findings-flood` | Niente |
 
 Una cartella ignorata vale solo per gli indizi deboli e medi.

@@ -38,7 +38,7 @@ mod types;
 mod interruption;
 
 pub use error::{Error, Limit, Problem};
-pub use store::{MAX_FINDINGS, MAX_IGNORED, MAX_STEPS, MAX_UNDO_BYTES, Store};
+pub use store::{MAX_FINDINGS, MAX_IGNORED, MAX_STEPS, MAX_UNDO_BYTES, RESERVED_FINDING, Store};
 pub use types::{
     ActionEntry, Failure, FindingEntry, Ignored, Inventory, Outcome, Settings, State, StepEntry,
     StepEvent, StoredFinding,

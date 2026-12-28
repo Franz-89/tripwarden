@@ -54,7 +54,8 @@
     "suspicious_powershell_from": "“{parent}” started PowerShell, and a PowerShell command asks to hide its window, is written in encoded form, or asks to download and run something",
     "yara_match": "the content of “{program}” matches a rule that describes suspicious programs",
     "unsigned_unusual_folder": "“{program}”, which is not signed, started from a folder that programs do not usually run from",
-    "recurring_detection": "Defender detected “{detail}” at least three times in 30 days: something may be bringing it back"
+    "recurring_detection": "Defender detected “{detail}” at least three times in 30 days: something may be bringing it back",
+    "findings_flood": "there were so many findings that some lost their place: something may be raising them on purpose, to hide a real threat"
   },
   "actions": {
     "terminate": "Closes “{program}” (process {pid}). This cannot be undone: any unsaved work in that program is lost.",

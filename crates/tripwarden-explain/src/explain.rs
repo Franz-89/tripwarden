@@ -262,7 +262,7 @@ impl Writer<'_> {
             Subject::Process(process) => self.process_name(*process),
             Subject::File(path) => self.file_name(path),
             Subject::Autostart(entry) => self.file_name(entry.target.as_ref()?),
-            Subject::Exclusion { .. } | Subject::Defender => None,
+            Subject::Exclusion { .. } | Subject::Defender | Subject::Tripwarden => None,
         }
     }
 
@@ -315,6 +315,7 @@ impl Writer<'_> {
             RuleId::YaraMatch => &t.yara_match,
             RuleId::UnsignedUnusualFolder => &t.unsigned_unusual_folder,
             RuleId::RecurringDetection => &t.recurring_detection,
+            RuleId::FindingsFlood => &t.findings_flood,
         };
 
         let program = self.subject_name(&clue.subject);
@@ -417,7 +418,10 @@ impl Writer<'_> {
             && clues.iter().any(|(clue, _)| {
                 matches!(
                     clue.subject,
-                    Subject::Exclusion { .. } | Subject::Autostart(_) | Subject::Defender
+                    Subject::Exclusion { .. }
+                        | Subject::Autostart(_)
+                        | Subject::Defender
+                        | Subject::Tripwarden
                 )
             });
         if unattributed {
@@ -685,7 +689,7 @@ impl Writer<'_> {
                 Subject::Exclusion { kind, value } => {
                     sections.push(self.exclusion_section(*kind, value));
                 }
-                Subject::Process(_) | Subject::Defender => {}
+                Subject::Process(_) | Subject::Defender | Subject::Tripwarden => {}
             }
         }
         sections.extend(self.source_section(RuleId::KnownMalware, &d.source));

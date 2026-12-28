@@ -13,6 +13,7 @@ use tripwarden_store::{Error, Inventory, Problem, State};
 use crate::analysis::Analyses;
 use crate::archive::Archive;
 use crate::findings::Findings;
+use crate::flood::{FLOOD, Flood};
 use crate::inventory;
 use crate::notify::Notifier;
 
@@ -108,6 +109,7 @@ pub struct Core {
     pub(crate) findings: Findings,
     pub(crate) inventory: inventory::Inventory,
     pub(crate) notifier: Notifier,
+    pub(crate) flood: Flood,
     pub(crate) analyses: Analyses,
     pub(crate) settings: Settings,
     /// The Windows folder, whose content no action touches.
@@ -154,6 +156,7 @@ impl Core {
             findings: Findings::default(),
             inventory: inventory::Inventory::default(),
             notifier: Notifier::default(),
+            flood: Flood::default(),
             analyses: Analyses::default(),
             settings: DEFAULTS,
             windows,
@@ -173,6 +176,7 @@ impl Core {
             },
         };
         core.load();
+        core.resume();
         core.told = core.status();
         let outputs = vec![Output::SettingsChanged(core.settings)];
         Ok((core, outputs))
@@ -203,6 +207,35 @@ impl Core {
         self.inventory.load(store.inventory().unwrap_or_default());
         self.settings = store.settings().map_or(DEFAULTS, from_store);
         self.apply_ignored();
+    }
+
+    /// Goes on with what an earlier run left half said: notifications not sent, and a flood.
+    fn resume(&mut self) {
+        for (id, level) in self.archive.untold() {
+            if matches!(self.findings.state(id), Some(State::Open | State::SetAside)) {
+                self.notifier.wait(id, level);
+            }
+        }
+        let set_aside = self.archive.findings().into_iter();
+        let set_aside = set_aside.filter(|entry| entry.state == State::SetAside);
+        let said = self.archive.finding(FLOOD).ok().flatten();
+        self.flood.load(
+            set_aside.map(|entry| entry.changed).collect(),
+            said.as_ref().map(|stored| &stored.finding),
+        );
+    }
+
+    /// Sends a notification, and remembers that it was sent. The finding it names may have been
+    /// removed while it waited: the one about the flood takes its place.
+    pub(crate) fn notify(&mut self, told: Option<Output>, out: &mut Vec<Output>) {
+        let Some(mut told) = told else { return };
+        if let Output::Notify { finding, level, .. } = &mut told {
+            if !self.archive.has(*finding) && self.archive.has(FLOOD) {
+                *finding = FLOOD;
+            }
+            self.archive.told(*level);
+        }
+        out.push(told);
     }
 
     /// Makes the rules follow the list of ignored items.
@@ -354,10 +387,13 @@ impl Core {
 
     /// What does not depend on events; to be called about once a second.
     pub fn tick(&mut self, now: Timestamp) -> Vec<Output> {
-        let mut out = self.notifier.tick(now);
+        let mut out = Vec::new();
+        for told in self.notifier.tick(now) {
+            self.notify(Some(told), &mut out);
+        }
         if self.archive.is_due(now) {
             let reopened = self.archive.recover(now);
-            self.let_go(&mut out);
+            self.let_go(now, &mut out);
             if reopened {
                 let before = self.settings;
                 self.load();
@@ -368,6 +404,7 @@ impl Core {
             }
             self.save_waiting(now, &mut out);
         }
+        self.tell_of_flood(now, &mut out);
         if self.inventory.is_due(now) {
             self.save_inventory(now);
         }
