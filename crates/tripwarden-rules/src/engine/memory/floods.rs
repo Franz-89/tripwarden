@@ -1528,3 +1528,105 @@ fn a_finding_that_says_the_same_is_not_returned_again_and_one_that_changes_is() 
     bench.engine.dirty.insert(first.id);
     assert_eq!(bench.send(EventKind::EventsLost { count: 1 }).len(), 1);
 }
+
+/// A program with many above it, all with long paths, that runs a hidden PowerShell. Only the
+/// last two are in what its finding shows.
+fn deep_program(bench: &mut Bench, index: u32, depth: u32, chars: usize, line: &str) -> u32 {
+    let first = 10_000 + index * 100;
+    for level in 0..depth {
+        let image = format!(r"C:\Tools\{index}\{}\{level}.exe", "d".repeat(chars));
+        let parent = level.checked_sub(1).map(|above| first + above);
+        bench.start(first + level, parent, &image, line);
+    }
+    let last = first + depth;
+    bench.start(
+        last,
+        Some(last - 1),
+        POWERSHELL,
+        "powershell -w hidden -c x",
+    );
+    last
+}
+
+/// What the processes that findings keep really take.
+fn kept_by_findings(bench: &Bench) -> usize {
+    let processes = bench.engine.processes.values();
+    let kept = processes.filter(|process| !process.groups.is_empty());
+    kept.map(Process::size).sum()
+}
+
+#[test]
+fn the_programs_above_those_of_a_finding_are_counted_in_it() {
+    let mut bench = Bench::with(limits());
+    for index in 0..60 {
+        deep_program(&mut bench, index, 20, 1_000, "");
+        // Whatever the findings keep is within their limit, and not only what they show.
+        let kept = kept_by_findings(&bench);
+        assert!(kept <= limits().findings.bytes, "{kept} with {index}");
+    }
+    assert!(bench.engine.groups.len() > 5);
+    assert!(finding_with(&bench, 10_000 + 59 * 100 + 20).is_some());
+    assert!(bench.engine.memory.processes.bytes <= 2 * limits().processes.bytes);
+    bench.counted_right();
+}
+
+#[test]
+fn the_lines_of_the_programs_above_are_cut_before_a_clue_leaves() {
+    // One finding alone, longer than one may be: with the lines cut, it is not.
+    let mut bench = Bench::new();
+    let line = "é".repeat(2_048);
+    bench.start(1, None, TOOL, "");
+    let mut last = 0;
+    for family in 0..20 {
+        let first = 1_000 + family * 100;
+        for level in 0..60 {
+            let parent = if level == 0 { 1 } else { first + level - 1 };
+            bench.start(first + level, Some(parent), TOOL, &line);
+        }
+        last = first + 60;
+        bench.start(
+            last,
+            Some(last - 1),
+            POWERSHELL,
+            &format!("powershell -w hidden -c {family}"),
+        );
+    }
+    let id = finding_with(&bench, last).expect("a finding");
+    assert_eq!(
+        bench.engine.groups[&id].entries.len(),
+        16,
+        "no more than a thousand programs"
+    );
+    assert!(kept_by_findings(&bench) < 4 * MB);
+    // Those that the finding shows are whole.
+    assert_eq!(bench.command(last - 1), Some(4_096));
+    let above = last - 10 * 100 - 2;
+    assert!(bench.command(above).is_some_and(|length| length < 1_100));
+    bench.counted_right();
+}
+
+#[test]
+fn a_line_cut_for_one_finding_is_counted_in_all_that_have_it() {
+    // A shell with a long line, from which many programs are started: each has its own finding,
+    // and all remember the shell. The PowerShells show it too.
+    for shown in [false, true] {
+        let mut bench = Bench::with(limits());
+        let shell = r"C:\Windows\System32\cmd.exe";
+        bench.start(1, None, shell, &"s".repeat(2_048));
+        for index in 0..10 {
+            if shown {
+                let line = format!("powershell -w hidden -c {index}");
+                bench.start(100 + index, Some(1), POWERSHELL, &line);
+            } else {
+                let image = format!(r"C:\Users\u\AppData\Local\Temp\{index}\p.exe");
+                bench.send(facts(&image));
+                bench.start(100 + index, Some(1), &image, "");
+            }
+        }
+        assert_eq!(bench.engine.groups.len(), 10);
+        let held = bench.engine.memory.findings.bytes;
+        bench.engine.shorten_findings(held - 1);
+        assert!(bench.command(1).is_some_and(|length| length < 300));
+        bench.counted_right();
+    }
+}

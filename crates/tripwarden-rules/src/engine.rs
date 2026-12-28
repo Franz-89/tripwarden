@@ -463,7 +463,8 @@ struct Group {
     level: Option<Level>,
     /// The level of the finding as last written.
     graded: Option<Level>,
-    /// The length of the finding as last returned or not.
+    /// The length of the finding as last written, and the bytes of the processes that it keeps
+    /// without showing them.
     bytes: usize,
 }
 
@@ -1702,6 +1703,7 @@ impl RulesEngine {
                 gone[index] = false;
                 room = room.saturating_sub(length);
                 programs.extend(self.named_programs(entry));
+                programs.extend(&entry.members);
                 files.extend(named_file(&entry.clue));
             }
         }
@@ -1720,14 +1722,21 @@ impl RulesEngine {
         }
     }
 
-    /// What a clue adds at most to a finding that has some programs and files already.
+    /// What a clue adds at most to a finding that has some programs and files already, with the
+    /// programs above its own, which are remembered and not shown.
     fn length(
         &self,
         entry: &Entry,
         programs: &HashSet<ProcessKey>,
         files: &HashSet<&WinPath>,
     ) -> usize {
-        let named = self.named_programs(entry).into_iter();
+        let named = self.named_programs(entry);
+        let above = entry
+            .members
+            .iter()
+            .filter(|key| !named.contains(key) && !programs.contains(key));
+        let above: usize = above.map(|key| self.process_bytes(*key)).sum();
+        let named = named.iter().copied();
         let programs = named.filter(|key| !programs.contains(key)).map(|key| {
             let program = self.program(key, false);
             // Its file may be put in quarantine, and the process ended.
@@ -1737,7 +1746,7 @@ impl RulesEngine {
         let file = named_file(&entry.clue).filter(|path| !files.contains(path));
         let file = file.map_or(0, |path| 2 * size::file(&self.facts_or_unknown(path)));
         // What an action undoes is written as in the clue.
-        2 * size::clue(&entry.clue) + programs.sum::<usize>() + file
+        2 * size::clue(&entry.clue) + programs.sum::<usize>() + above + file
     }
 
     /// The programs that a finding lists because of a clue.
@@ -2215,16 +2224,23 @@ impl RulesEngine {
                 continue;
             };
             let mut written = self.written(id, &finding);
-            if written.bytes > MAX_FINDING_BYTES {
+            let mut chain = self.chain_bytes(id, &finding);
+            if written.bytes + chain > MAX_FINDING_BYTES && chain > 0 {
+                // Nobody sees these lines: they go before any clue does.
+                self.shorten_chain(id, &finding);
+                chain = self.chain_bytes(id, &finding);
+            }
+            if written.bytes + chain > MAX_FINDING_BYTES {
                 self.cut(id, finding.level);
                 finding = self.finding(id).unwrap_or(finding);
                 written = self.written(id, &finding);
+                chain = self.chain_bytes(id, &finding);
             }
             let superseded = self.now_superseded(id, &finding);
             written.bytes += size::ids(superseded.len());
             finding.supersedes.extend(superseded);
             finding.supersedes.sort_unstable();
-            self.count_finding(id, written.bytes);
+            self.count_finding(id, written.bytes + chain);
             let digest = self.keys.hash_one((written.digest, &finding.supersedes));
             if let Some(group) = self.groups.get_mut(&id) {
                 group.graded = Some(finding.level);

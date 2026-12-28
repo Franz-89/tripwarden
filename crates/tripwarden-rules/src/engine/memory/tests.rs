@@ -6,7 +6,7 @@ use tripwarden_core::{
 
 use super::super::Said;
 use super::*;
-use crate::Config;
+use crate::{Config, size};
 
 const T0: i64 = 1_700_000_000_000;
 
@@ -96,6 +96,8 @@ impl Bench {
             if let Some(finding) = engine.finding(id) {
                 let written = engine.written(id, &finding);
                 assert_eq!(written.bytes, size::finding(&finding));
+                let chain = engine.chain_bytes(id, &finding);
+                assert_eq!(group.bytes, written.bytes + chain, "finding {id}");
             }
         }
     }

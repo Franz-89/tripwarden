@@ -3,19 +3,18 @@
 //! event would cost more than the events.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::hash::Hash;
 
 use tripwarden_core::{
-    AnalysisOutcome, AutostartEntry, Change, FileAnalysis, FileFacts, ProcessKey, Signature,
-    Subject, UserScope, WinPath,
+    AnalysisOutcome, AutostartEntry, Change, FileAnalysis, FileFacts, Finding, ProcessKey,
+    Signature, Subject, UserScope, WinPath,
 };
 
 use super::{
     Autostart, AutostartKey, CLUE_WINDOW, FACTS_DELAY, FileRecord, Process, RulesEngine, Setting,
     Slot, Waiting, analysis_clues, command_digest, level_of, shorten_to,
 };
-use crate::size;
 
 const MB: usize = 1 << 20;
 /// Texts longer than this in a record of a file or of an autostart entry are not ordinary.
@@ -419,6 +418,53 @@ impl RulesEngine {
         }
     }
 
+    /// The processes that a finding keeps and does not show: those above the ones of its clues,
+    /// which later clues join by. In more than one finding, they count in each.
+    pub(super) fn chain_bytes(&self, id: u64, finding: &Finding) -> usize {
+        let chain = self.chain(id, finding);
+        chain.iter().map(|&key| self.process_bytes(key)).sum()
+    }
+
+    fn chain(&self, id: u64, finding: &Finding) -> Vec<ProcessKey> {
+        let Some(group) = self.groups.get(&id) else {
+            return Vec::new();
+        };
+        let mut shown: Vec<ProcessKey> = finding
+            .programs
+            .iter()
+            .map(|program| program.process)
+            .collect();
+        shown.sort_unstable();
+        let members = group.members.keys().copied();
+        members
+            .filter(|key| shown.binary_search(key).is_err())
+            .collect()
+    }
+
+    /// Cuts the command lines of the processes that a finding keeps and does not show.
+    pub(super) fn shorten_chain(&mut self, id: u64, finding: &Finding) {
+        let chain = self.chain(id, finding);
+        self.shorten_members(&chain);
+    }
+
+    /// Cuts the command lines of these processes, and counts again every finding that has one.
+    fn shorten_members(&mut self, members: &[ProcessKey]) {
+        let mut shorter = BTreeSet::new();
+        for &member in members {
+            if self.shorten_line(member)
+                && let Some(process) = self.processes.get(&member)
+            {
+                shorter.extend(&process.groups);
+            }
+        }
+        for id in shorter {
+            if let Some(finding) = self.finding(id) {
+                let written = self.written(id, &finding);
+                self.count_finding(id, written.bytes + self.chain_bytes(id, &finding));
+            }
+        }
+    }
+
     pub(super) fn count_finding(&mut self, id: u64, length: usize) {
         if let Some(group) = self.groups.get_mut(&id) {
             self.memory.findings.change(group.bytes, length);
@@ -516,7 +562,7 @@ impl RulesEngine {
             })
     }
 
-    /// Cuts the command lines that findings show, in the order they would close, until they take
+    /// Cuts the command lines that findings show or keep, in the order they would close, until they take
     /// no more than this. The rules judged the whole lines; the values that an action undoes are
     /// left alone, because it compares them.
     fn shorten_findings(&mut self, most: usize) {
@@ -529,13 +575,7 @@ impl RulesEngine {
                 .get(&id)
                 .map(|group| group.members.keys().copied().collect())
                 .unwrap_or_default();
-            let mut shorter = false;
-            for member in members {
-                shorter |= self.shorten_line(member);
-            }
-            if shorter && let Some(finding) = self.finding(id) {
-                self.count_finding(id, size::finding(&finding));
-            }
+            self.shorten_members(&members);
         }
     }
 

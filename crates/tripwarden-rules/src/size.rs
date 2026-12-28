@@ -11,6 +11,7 @@ const ITEM: usize = 300;
 /// An id with its comma.
 const ID: usize = 21;
 
+#[cfg(test)]
 pub(crate) fn finding(finding: &Finding) -> usize {
     without_clues_and_actions(finding)
         + finding.clues.iter().map(clue).sum::<usize>()
