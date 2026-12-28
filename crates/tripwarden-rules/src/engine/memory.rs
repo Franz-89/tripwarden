@@ -3,7 +3,8 @@
 //! event would cost more than the events.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::hash::Hash;
 
 use tripwarden_core::{
     AnalysisOutcome, Change, FileAnalysis, FileFacts, ProcessKey, Signature, Subject, UserScope,
@@ -24,6 +25,8 @@ const MB: usize = 1 << 20;
 const LONG_TEXT: usize = 4_096;
 /// What the command line of a process is cut to when memory is short.
 const SHORT_COMMAND_CHARS: usize = 256;
+/// A table with fewer places than this is left as it is: it takes some hundred KB at most.
+const SMALL_TABLE: usize = 1_024;
 /// What a record takes beside itself and its texts: the slots of the tables that lead to it.
 const AROUND: usize = 64;
 
@@ -311,7 +314,39 @@ fn leaving<K>(loose: Vec<Loose<K>>, holds: Limit, limit: Limit) -> Vec<K> {
     gone
 }
 
+/// Takes away most of the free places of a table used for less than a quarter. Twice as many as
+/// it needs stay, so that the next records do not make it grow again. The capacity leaves out
+/// some places of removed records: a table that seems full because of them is cleaned by the
+/// records that come next, and gives back a minute later.
+fn give_back<K: Eq + Hash, V>(table: &mut HashMap<K, V>) {
+    if table.capacity() > SMALL_TABLE && table.len() < table.capacity() / 4 {
+        table.shrink_to(2 * table.len());
+    }
+}
+
 impl RulesEngine {
+    /// Gives back the room of the tables that a peak made grow: left alone, they keep it for as
+    /// long as the program runs. The others that grow with the PC are trees, which free what
+    /// they do not use by themselves.
+    pub(super) fn give_back(&mut self) {
+        give_back(&mut self.processes);
+        give_back(&mut self.running);
+        give_back(&mut self.by_image);
+        give_back(&mut self.encoded_children);
+        give_back(&mut self.files);
+        give_back(&mut self.autostarts);
+        give_back(&mut self.by_target);
+        give_back(&mut self.settings);
+        give_back(&mut self.threats);
+        give_back(&mut self.member_files);
+        give_back(&mut self.file_groups);
+        for processes in self.by_image.values_mut() {
+            if processes.capacity() > SMALL_TABLE && processes.len() < processes.capacity() / 4 {
+                processes.shrink_to(2 * processes.len());
+            }
+        }
+    }
+
     /// Counts again a process that may have changed, given what it took before.
     pub(super) fn count_process(&mut self, key: ProcessKey, before: usize) {
         self.memory

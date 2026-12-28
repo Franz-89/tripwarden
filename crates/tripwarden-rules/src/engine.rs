@@ -42,6 +42,8 @@ const UNKNOWN_POWERSHELL: &str = "powershell.exe";
 const CLOCK_STEP: i64 = 5 * MINUTE;
 const SWEEP_INTERVAL: i64 = 30_000;
 const SWEEP_EVENTS: u32 = 1_000;
+/// How often the tables may give back their room: each time their records are moved.
+const GIVE_BACK_INTERVAL: i64 = MINUTE;
 
 const MAX_THREATS: usize = 10_000;
 const MAX_THREAT_CHARS: usize = 200;
@@ -96,6 +98,7 @@ pub struct RulesEngine {
     stamp: i64,
     last_sweep: i64,
     events_since_sweep: u32,
+    gave_back: i64,
     processes: HashMap<ProcessKey, Process>,
     running: HashMap<u32, ProcessKey>,
     by_image: HashMap<WinPath, Vec<ProcessKey>>,
@@ -469,6 +472,7 @@ impl RulesEngine {
             stamp: i64::MIN,
             last_sweep: i64::MIN,
             events_since_sweep: 0,
+            gave_back: i64::MIN,
             processes: HashMap::new(),
             running: HashMap::new(),
             by_image: HashMap::new(),
@@ -2301,6 +2305,11 @@ impl RulesEngine {
             .map(|(name, times)| (name.clone(), times.last().copied()));
         for name in oldest(by_age, self.threats.len(), MAX_THREATS) {
             self.threats.remove(&name);
+        }
+
+        if now.saturating_sub(self.gave_back) >= GIVE_BACK_INTERVAL {
+            self.gave_back = now;
+            self.give_back();
         }
     }
 

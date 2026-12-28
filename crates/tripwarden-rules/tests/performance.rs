@@ -183,6 +183,57 @@ fn run_late_facts(instances: u32) {
     assert!(taken < Duration::from_secs(1), "too slow");
 }
 
+/// Many programs in a few minutes, then ten quiet ones: how much is given back, and how long the
+/// event waits that has to move what is left. The most that is moved is a little less than a
+/// quarter of the largest table, all of running programs here.
+fn run_peak_then_calm(running: u64) {
+    let mut engine = RulesEngine::new(Config::default());
+    let before = IN_USE.load(Ordering::Relaxed);
+    let key = |index: u64| ProcessKey {
+        pid: 5_000 + index as u32 * 4,
+        started: Timestamp(EXPLORER.started.0 + index as i64),
+    };
+    let programs = 60_000;
+    let mut at = EXPLORER.started.0;
+    for index in 0..programs {
+        at += 5;
+        let image = format!(r"C:\Program Files\Toolchain\bin\tool{}.exe", index % 50);
+        engine.observe(&start(at, key(index), EXPLORER, &image, "tool.exe".into()));
+        if index < programs - running {
+            engine.observe(&event(
+                at,
+                EventKind::ProcessEnded {
+                    process: key(index),
+                },
+            ));
+        }
+    }
+    let peak = IN_USE.load(Ordering::Relaxed) - before;
+    let mut longest = Duration::ZERO;
+    for index in programs..programs + 1_200 {
+        at += 1_000;
+        let next = start(at, key(index), EXPLORER, r"C:\Tools\t.exe", String::new());
+        let started = Instant::now();
+        engine.observe(&next);
+        longest = longest.max(started.elapsed());
+        engine.observe(&event(
+            at,
+            EventKind::ProcessEnded {
+                process: key(index),
+            },
+        ));
+    }
+    let left = IN_USE.load(Ordering::Relaxed) - before;
+    println!(
+        "{programs} programs, {running} still running: {:.1} MB at the end, {:.1} MB after a \
+         calm, longest event {:.2} ms",
+        peak as f64 / 1_048_576.0,
+        left as f64 / 1_048_576.0,
+        longest.as_secs_f64() * 1_000.0
+    );
+    assert!(longest < Duration::from_millis(100), "too long a pause");
+}
+
 fn run(name: &str, processes: u64, suspicious_every: u64, long: bool) {
     let before = IN_USE.load(Ordering::Relaxed);
     let mut engine = RulesEngine::new(Config::default());
@@ -236,4 +287,6 @@ fn speed_and_memory_stay_within_limits() {
     run("long command lines", 300_000, 10_000, true);
     run_copies(100_000);
     run_late_facts(10_000);
+    run_peak_then_calm(0);
+    run_peak_then_calm(12_000);
 }

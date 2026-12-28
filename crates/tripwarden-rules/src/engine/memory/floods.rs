@@ -756,3 +756,73 @@ fn programs_that_ended_leave_the_long_ones_first_and_have_a_limit_of_number() {
     assert!(bench.engine.processes.len() <= 400 + 500);
     bench.counted_right();
 }
+
+#[test]
+fn tables_give_back_their_room_when_few_records_are_left() {
+    let mut table: HashMap<usize, ()> = (0..10_000).map(|index| (index, ())).collect();
+    let grown = table.capacity();
+    table.retain(|index, ()| *index < grown / 4);
+    give_back(&mut table);
+    // The places of what was removed are not all counted as free.
+    let kept = table.capacity();
+    assert!(kept > grown / 2, "a quarter is still used");
+    table.retain(|index, ()| *index < 1_000);
+    give_back(&mut table);
+    assert_eq!(table.len(), 1_000);
+    assert!((2_000..kept / 2).contains(&table.capacity()));
+    // Never for the small ones.
+    let mut table: HashMap<usize, ()> = HashMap::with_capacity(500);
+    let small = table.capacity();
+    give_back(&mut table);
+    assert_eq!(table.capacity(), small);
+}
+
+#[test]
+fn tables_give_back_once_a_minute_at_most() {
+    let mut bench = Bench::new();
+    bench.start(1, None, TOOL, "");
+    bench.engine.threats.reserve(5_000);
+    bench.at += 40_000;
+    bench.start(2, None, TOOL, "");
+    assert!(bench.engine.threats.capacity() >= 5_000);
+    bench.at += 40_000;
+    bench.start(3, None, TOOL, "");
+    assert!(bench.engine.threats.capacity() < 100);
+}
+
+#[test]
+fn every_table_gives_back() {
+    let mut bench = Bench::new();
+    bench.start(1, None, TOOL, "");
+    let engine = &mut bench.engine;
+    engine.processes.reserve(5_000);
+    engine.running.reserve(5_000);
+    engine.by_image.reserve(5_000);
+    for processes in engine.by_image.values_mut() {
+        processes.reserve(5_000);
+    }
+    engine.encoded_children.reserve(5_000);
+    engine.files.reserve(5_000);
+    engine.autostarts.reserve(5_000);
+    engine.by_target.reserve(5_000);
+    engine.settings.reserve(5_000);
+    engine.threats.reserve(5_000);
+    engine.member_files.reserve(5_000);
+    engine.file_groups.reserve(5_000);
+    engine.give_back();
+    let largest = [
+        engine.processes.capacity(),
+        engine.running.capacity(),
+        engine.by_image.capacity(),
+        engine.by_image.values().map(Vec::capacity).sum(),
+        engine.encoded_children.capacity(),
+        engine.files.capacity(),
+        engine.autostarts.capacity(),
+        engine.by_target.capacity(),
+        engine.settings.capacity(),
+        engine.threats.capacity(),
+        engine.member_files.capacity(),
+        engine.file_groups.capacity(),
+    ];
+    assert!(largest.iter().all(|&places| places < 100), "{largest:?}");
+}

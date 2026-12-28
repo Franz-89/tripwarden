@@ -121,6 +121,64 @@ fn held(count: u64, event: impl Fn(u64) -> EventKind) -> usize {
     IN_USE.load(Ordering::Relaxed) - before
 }
 
+/// Bytes in use before, at the peak and after ten quiet minutes, when thousands of programs run
+/// in three minutes: as a build does, with its tools and some programs that it makes itself.
+fn after_a_build(programs: u64) -> [usize; 3] {
+    let mut engine = RulesEngine::new(Config::default());
+    let mut at = T;
+    let mut send = |engine: &mut RulesEngine, after: i64, kind: EventKind| {
+        at += after;
+        engine.observe(&Event {
+            at: Timestamp(at),
+            kind,
+        });
+    };
+    let calm = |engine: &mut RulesEngine,
+                send: &mut dyn FnMut(&mut RulesEngine, i64, EventKind),
+                from: u64| {
+        // One program every two seconds.
+        for index in from..from + 330 {
+            send(
+                engine,
+                2_000,
+                started(index, r"C:\Tools\t.exe".into(), "t.exe".into()),
+            );
+            send(
+                engine,
+                0,
+                EventKind::ProcessEnded {
+                    process: key(index),
+                },
+            );
+        }
+    };
+    calm(&mut engine, &mut send, 0);
+    let before = IN_USE.load(Ordering::Relaxed);
+    let step = 180_000 / programs as i64;
+    for index in 1_000..1_000 + programs {
+        let image = match index % 20 {
+            0 => format!(r"C:\Work\target\build\{index}\build-script.exe"),
+            tool => format!(r"C:\Program Files\Toolchain\bin\tool{tool}.exe"),
+        };
+        send(
+            &mut engine,
+            step,
+            started(index, image.clone(), long(index, 300)),
+        );
+        send(&mut engine, 0, facts(image));
+        send(
+            &mut engine,
+            0,
+            EventKind::ProcessEnded {
+                process: key(index),
+            },
+        );
+    }
+    let peak = IN_USE.load(Ordering::Relaxed);
+    calm(&mut engine, &mut send, 1_000_000);
+    [before, peak, IN_USE.load(Ordering::Relaxed)]
+}
+
 // One test only: the allocator counts the whole program.
 #[test]
 fn long_texts_do_not_grow_the_tables_past_their_limits() {
@@ -148,4 +206,10 @@ fn long_texts_do_not_grow_the_tables_past_their_limits() {
     });
     check("findings", findings, 32);
     assert!(over.is_empty(), "{over:?}");
+
+    let [before, peak, after] = after_a_build(18_000);
+    let [grown, left] = [peak - before, after.saturating_sub(before)].map(|held| held / 1_024);
+    eprintln!("a build: {grown} KB more at its peak, {left} KB ten minutes later");
+    assert!(grown > 10_000, "{grown} KB: not the peak this is about");
+    assert!(left < 1_000, "{left} KB of {grown} are not given back");
 }
