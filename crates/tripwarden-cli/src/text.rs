@@ -1,12 +1,40 @@
 //! The words for a person, one copy for this library and for `tripwarden`.
 
-use tripwarden_protocol::FindingSummary;
+use tripwarden_protocol::{ErrorCode, FindingSummary};
 
 /// The most characters shown of a name or a path, and of a command line.
 pub const NAME_CHARS: usize = 400;
 pub const COMMAND_CHARS: usize = 2_000;
 /// Longer runs of spaces are counted instead of written: they could fake new lines.
 const SPACES: usize = 8;
+
+/// What an error of the service means.
+pub fn sentence(code: ErrorCode) -> &'static str {
+    match code {
+        ErrorCode::Changed => {
+            "the finding has changed since it was shown: nothing was done; \
+             look again with `tripwarden show`"
+        }
+        ErrorCode::NotFound => "the service knows nothing with that number",
+        ErrorCode::NotAuthorized => "this needs a terminal started as administrator",
+        ErrorCode::InvalidRequest => {
+            "it cannot be done to this as it is now, for instance to a finding already closed"
+        }
+        ErrorCode::ObserveOnly => {
+            "the service only observes, so no action can be run; \
+             `tripwarden set observe-only off` allows actions"
+        }
+        ErrorCode::Busy => "the service is busy with something else: try again",
+        ErrorCode::ActionRunning => "another action is still running: try again when it has ended",
+        ErrorCode::OthersCheck => {
+            "someone else asked for the check that is running, or the service began it: \
+             stopping it needs a terminal started as administrator"
+        }
+        ErrorCode::StorageFull => "the service has no room to record it: free some disk space",
+        ErrorCode::TooLarge => "the answer is too large to be sent",
+        ErrorCode::Internal => "the service met an internal error: see its log",
+    }
+}
 
 /// The line of a finding in a list and in `watch`, without its end.
 pub fn finding_line(finding: &FindingSummary) -> String {

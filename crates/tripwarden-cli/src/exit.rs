@@ -4,7 +4,7 @@ use tripwarden_protocol::{CheckOutcome, CheckResult, ErrorCode};
 
 use crate::args::FailOn;
 use crate::link::LinkError;
-use crate::text::{COMMAND_CHARS, shown};
+use crate::text::{COMMAND_CHARS, sentence, shown};
 
 /// The exit codes. They are the same with and without `--json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,64 +85,20 @@ impl From<LinkError> for Failure {
 
 impl From<ErrorCode> for Failure {
     fn from(error: ErrorCode) -> Self {
-        let (code, exit, message) = match error {
-            ErrorCode::Changed => (
-                "changed",
-                Exit::Refused,
-                "the finding has changed since it was shown: nothing was done",
-            ),
-            ErrorCode::NotFound => (
-                "not_found",
-                Exit::Refused,
-                "the service knows nothing with that number",
-            ),
-            ErrorCode::NotAuthorized => (
-                "needs_administrator",
-                Exit::NeedsAdministrator,
-                "this needs a terminal started as administrator",
-            ),
-            ErrorCode::InvalidRequest => (
-                "invalid_request",
-                Exit::Refused,
-                "it cannot be done to this as it is now",
-            ),
-            ErrorCode::ObserveOnly => (
-                "observe_only",
-                Exit::Refused,
-                "the service only observes, so no action can be run",
-            ),
-            ErrorCode::Busy => (
-                "busy",
-                Exit::Refused,
-                "the service is busy with something else: try again",
-            ),
-            ErrorCode::ActionRunning => (
-                "action_running",
-                Exit::Refused,
-                "another action is still running: try again when it has ended",
-            ),
-            ErrorCode::OthersCheck => (
-                "others_check",
-                Exit::Refused,
-                "someone else began the running check: only an administrator stops it",
-            ),
-            ErrorCode::StorageFull => (
-                "storage_full",
-                Exit::Refused,
-                "the service has no room to record it: free some disk space",
-            ),
-            ErrorCode::TooLarge => (
-                "too_large",
-                Exit::Failed,
-                "the answer is too large to be sent",
-            ),
-            ErrorCode::Internal => (
-                "internal",
-                Exit::Failed,
-                "the service met an internal error: see its log",
-            ),
+        let (code, exit) = match error {
+            ErrorCode::Changed => ("changed", Exit::Refused),
+            ErrorCode::NotFound => ("not_found", Exit::Refused),
+            ErrorCode::NotAuthorized => ("needs_administrator", Exit::NeedsAdministrator),
+            ErrorCode::InvalidRequest => ("invalid_request", Exit::Refused),
+            ErrorCode::ObserveOnly => ("observe_only", Exit::Refused),
+            ErrorCode::Busy => ("busy", Exit::Refused),
+            ErrorCode::ActionRunning => ("action_running", Exit::Refused),
+            ErrorCode::OthersCheck => ("others_check", Exit::Refused),
+            ErrorCode::StorageFull => ("storage_full", Exit::Refused),
+            ErrorCode::TooLarge => ("too_large", Exit::Failed),
+            ErrorCode::Internal => ("internal", Exit::Failed),
         };
-        Self::new(code, exit, message)
+        Self::new(code, exit, sentence(error))
     }
 }
 

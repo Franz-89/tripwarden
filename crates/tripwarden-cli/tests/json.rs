@@ -831,3 +831,51 @@ fn undo_does_not_deny_a_run_it_could_not_look_for() {
     assert_eq!(exit, Exit::CheckIncomplete);
     assert_eq!(fake.asked().len(), 2);
 }
+
+#[test]
+fn a_program_that_writes_text_follows_a_check_the_same_way() {
+    use tripwarden_cli::{Followed, follow};
+    let ended = check(CheckOutcome::Complete, 5, 0, 0);
+    let mut fake = Fake::default();
+    fake.0.borrow_mut().news = [progress(1), progress(2), Ok(Some(News::CheckEnded(ended)))].into();
+    let clock = fake.1.clone();
+    let mut seen = Vec::new();
+    let followed = follow(&mut fake, true, 1, &*clock, &|| false, |done, total| {
+        seen.push((done, total));
+        Ok(())
+    });
+    assert_eq!(followed, Ok(Followed::Over(Some(ended))));
+    assert_eq!(seen.iter().map(|seen| seen.0).collect::<Vec<_>>(), [1, 2]);
+
+    // Interrupted while following the check of someone else.
+    let followed = follow(&mut fake, false, 1, &*clock, &|| true, |_, _| Ok(()));
+    assert_eq!(followed, Ok(Followed::Left));
+}
+
+#[test]
+fn every_error_code_has_a_sentence_of_its_own() {
+    use ErrorCode::*;
+    use tripwarden_cli::sentence;
+    let mut seen = std::collections::HashSet::new();
+    for code in [
+        Changed,
+        NotFound,
+        NotAuthorized,
+        InvalidRequest,
+        ObserveOnly,
+        Busy,
+        ActionRunning,
+        OthersCheck,
+        StorageFull,
+        TooLarge,
+        Internal,
+    ] {
+        let said = sentence(code);
+        assert!(said.split(' ').count() > 3, "{said}");
+        assert!(seen.insert(said), "{said}");
+        // The same words in the JSON.
+        let fake = Fake::answering([Response::Error(code)]);
+        let (out, _) = ran("status --json", &fake);
+        assert_eq!(document(&out)["error"]["message"], said);
+    }
+}

@@ -39,6 +39,6 @@ pub use args::{
 pub use exit::{Exit, Failure, check_exit};
 pub use help::write_help;
 pub use link::{Clock, Link, LinkError, SystemClock};
-pub use run::{Around, FORMAT, run, write_usage_error};
-pub use text::{COMMAND_CHARS, NAME_CHARS, finding_line, shown};
+pub use run::{Around, FORMAT, Followed, follow, run, write_usage_error};
+pub use text::{COMMAND_CHARS, NAME_CHARS, finding_line, sentence, shown};
 pub use tree::{Entries, Entry, NodeKind, StdTree, Tree};

@@ -581,17 +581,23 @@ fn check(
 ) -> Result<Exit, Failure> {
     let (own, number) = begin(link)?;
     out.data(&CheckEvent::Started { number, yours: own });
-    let told = match follow(link, own, number, around, out)? {
+    let mut said = None;
+    let progress = |done, total| {
+        // A line for each hundredth, not for each item.
+        let hundredth = u64::from(done) * 100 / u64::from(total);
+        if said != Some((hundredth, total)) {
+            said = Some((hundredth, total));
+            out.data(&CheckEvent::Progress { done, total });
+        }
+        Ok(())
+    };
+    let (clock, interrupted) = (around.clock, around.interrupted);
+    let told = match follow(link, own, number, clock, interrupted, progress)? {
         Followed::Left => {
             out.data(&CheckEvent::LeftRunning { number });
             return Ok(Exit::Failed);
         }
-        Followed::Told(check) => Some(check),
-        Followed::Ended => match link.ask(Request::LastCheck)? {
-            // Another may have ended meanwhile.
-            Response::LastCheck { check, .. } => check.filter(|check| check.number == number),
-            other => return Err(unexpected(other)),
-        },
+        Followed::Over(told) => told,
     };
     if told.is_some_and(|check| check.outcome == CheckOutcome::ServiceStopping) {
         out.data(&CheckEvent::Ended {
@@ -638,24 +644,25 @@ fn begin(link: &mut impl Link) -> Result<(bool, u64), Failure> {
     }
 }
 
-enum Followed {
-    /// The service told how it ended.
-    Told(CheckResult),
-    /// It ended without a word about how.
-    Ended,
+/// How following a check ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Followed {
+    /// It is over; how it ended, when the service can still tell.
+    Over(Option<CheckResult>),
     /// Interrupted, leaving the check of someone else under way.
     Left,
 }
 
-fn follow(
+/// Follows the check `number`, subscribed to, to its end, giving `progress` what was done and
+/// how much there is. Once interrupted it asks the service to stop the check, if it is its `own`.
+pub fn follow(
     link: &mut impl Link,
     own: bool,
     number: u64,
-    around: &Around,
-    out: &mut Writer,
+    clock: &dyn Clock,
+    interrupted: &dyn Fn() -> bool,
+    mut progress: impl FnMut(u32, u32) -> Result<(), Failure>,
 ) -> Result<Followed, Failure> {
-    let clock = around.clock;
-    let mut said = None;
     let mut asked_to_stop = false;
     let mut look = clock.now();
     // Set once the check is over: until when to listen.
@@ -665,17 +672,10 @@ fn follow(
         let quiet = news.is_none();
         // No catch-all arm: new news does not compile until this is decided for it.
         match news {
-            Some(News::CheckProgress { done, total }) if total > 0 => {
-                // A line for each hundredth, not for each item.
-                let hundredth = u64::from(done) * 100 / u64::from(total);
-                if said != Some((hundredth, total)) {
-                    said = Some((hundredth, total));
-                    out.data(&CheckEvent::Progress { done, total });
-                }
-            }
+            Some(News::CheckProgress { done, total }) if total > 0 => progress(done, total)?,
             // A service that stops says no more after this.
             Some(News::CheckEnded(check)) if check.number == number => {
-                return Ok(Followed::Told(check));
+                return Ok(Followed::Over(Some(check)));
             }
             Some(
                 News::CheckProgress { .. }
@@ -686,9 +686,9 @@ fn follow(
             )
             | None => {}
         }
-        if (around.interrupted)() && !asked_to_stop {
+        if interrupted() && !asked_to_stop {
             if ended.is_some() {
-                return Ok(Followed::Ended);
+                break;
             }
             if !own {
                 return Ok(Followed::Left);
@@ -703,7 +703,7 @@ fn follow(
         }
         match ended {
             // Findings that keep changing would never leave it quiet.
-            Some(until) if quiet || clock.now() >= until => return Ok(Followed::Ended),
+            Some(until) if quiet || clock.now() >= until => break,
             Some(_) => {}
             None if clock.now() >= look => {
                 look = clock.now() + LOOK_EVERY;
@@ -713,6 +713,13 @@ fn follow(
             }
             None => {}
         }
+    }
+    match link.ask(Request::LastCheck)? {
+        // Another may have ended meanwhile.
+        Response::LastCheck { check, .. } => {
+            Ok(Followed::Over(check.filter(|check| check.number == number)))
+        }
+        other => Err(unexpected(other)),
     }
 }
 
