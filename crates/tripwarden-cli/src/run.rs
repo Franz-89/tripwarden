@@ -160,7 +160,12 @@ impl<'a> Writer<'a> {
     }
 
     pub(crate) fn ended(&self, exit: Exit) -> Exit {
-        if self.failed { Exit::Failed } else { exit }
+        // That something was found weighs more than what could not be written of it.
+        if self.failed && exit != Exit::Found {
+            Exit::Failed
+        } else {
+            exit
+        }
     }
 }
 
@@ -208,7 +213,7 @@ fn script<L: Link>(
                 items: runs,
                 truncated,
             });
-            Ok(Exit::Done)
+            Ok(list_exit(truncated))
         }
         Task::Quarantine => {
             let mut items = Vec::new();
@@ -226,7 +231,7 @@ fn script<L: Link>(
                 },
             )?;
             out.data(&List { items, truncated });
-            Ok(Exit::Done)
+            Ok(list_exit(truncated))
         }
         Task::Ignored => {
             let mut items = Vec::new();
@@ -244,7 +249,7 @@ fn script<L: Link>(
                 },
             )?;
             out.data(&List { items, truncated });
-            Ok(Exit::Done)
+            Ok(list_exit(truncated))
         }
         Task::Restore { item, .. } => restore(link, item, out),
         Task::Delete { item, .. } => {
@@ -432,13 +437,23 @@ pub(crate) fn pages<T>(
     Ok(true)
 }
 
-/// The findings, without those merged into a later one, which tells them.
+/// The code of a list that was written: one cut before its end does not say all there is.
+fn list_exit(truncated: bool) -> Exit {
+    if truncated {
+        Exit::CheckIncomplete
+    } else {
+        Exit::Done
+    }
+}
+
+/// Adds to `found` the findings, without those merged into a later one, which tells them.
+/// Returns whether the list was cut. What came before an error stays in `found`.
 pub(crate) fn listed(
     link: &mut impl Link,
     around: &Around,
-) -> Result<(Vec<FindingSummary>, bool), Failure> {
-    let mut found = Vec::new();
-    let truncated = pages(
+    found: &mut Vec<FindingSummary>,
+) -> Result<bool, Failure> {
+    pages(
         link,
         around,
         |cursor, limit| Request::Findings { cursor, limit },
@@ -452,8 +467,30 @@ pub(crate) fn listed(
             }
             false
         },
-    )?;
-    Ok((found, truncated))
+    )
+}
+
+fn counts(fail_on: Option<FailOn>, findings: &[FindingSummary]) -> bool {
+    fail_on.is_some_and(|fail_on| findings.iter().any(|finding| fail_on.counts(finding)))
+}
+
+/// The findings for a verdict: when the list fails after something that counts, the code still
+/// says that it was found.
+fn listed_weighed(
+    link: &mut impl Link,
+    around: &Around,
+    fail_on: Option<FailOn>,
+) -> Result<(Vec<FindingSummary>, bool), Failure> {
+    let mut found = Vec::new();
+    match listed(link, around, &mut found) {
+        Ok(truncated) => Ok((found, truncated)),
+        Err(mut failure) => {
+            if counts(fail_on, &found) {
+                failure.exit = Exit::Found;
+            }
+            Err(failure)
+        }
+    }
 }
 
 fn status(link: &mut impl Link, out: &mut Writer) -> Result<Exit, Failure> {
@@ -475,12 +512,11 @@ fn findings(
     around: &Around,
     out: &mut Writer,
 ) -> Result<Exit, Failure> {
-    let (found, truncated) = listed(link, around)?;
-    let exit = match fail_on {
-        Some(fail_on) if found.iter().any(|finding| fail_on.counts(finding)) => Exit::Found,
-        // What was not listed could be what was looked for.
-        Some(_) if truncated => Exit::CheckIncomplete,
-        _ => Exit::Done,
+    let (found, truncated) = listed_weighed(link, around, fail_on)?;
+    let exit = if counts(fail_on, &found) {
+        Exit::Found
+    } else {
+        list_exit(truncated)
     };
     out.data(&List {
         items: found.into_iter().map(output::summary).collect(),
@@ -564,9 +600,9 @@ fn check(
             "the findings cannot be listed: the service is stopping",
         ));
     }
-    let (mut found, truncated) = listed(link, around)?;
+    let (mut found, truncated) = listed_weighed(link, around, fail_on)?;
+    let any = counts(fail_on, &found);
     found.retain(|finding| finding.state == State::Open || finding.state == State::SetAside);
-    let any = fail_on.is_some_and(|fail_on| found.iter().any(|finding| fail_on.counts(finding)));
     // An interrupted check ends as it always has.
     let exit = if (around.interrupted)() {
         Exit::Failed

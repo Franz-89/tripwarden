@@ -220,7 +220,7 @@ fn a_list_that_cannot_be_followed_to_its_end_says_so() {
     let fake = Fake::answering([stuck.clone(), stuck.clone()]);
     let (out, exit) = ran("findings --json", &fake);
     assert_eq!(document(&out)["data"]["truncated"], true);
-    assert_eq!(exit, Exit::Done);
+    assert_eq!(exit, Exit::CheckIncomplete);
     // Nothing found in what was listed is not all clear.
     let fake = Fake::answering([stuck.clone(), stuck]);
     let (_, exit) = ran("findings --json --fail-on high", &fake);
@@ -719,4 +719,97 @@ fn an_action_on_a_proxy_program_says_that_the_browser_stops() {
     let shown = Response::Finding(Box::new(view.clone()));
     let said = document(&ran("show 7 --json", &Fake::answering([shown])).0);
     assert_eq!(said["data"]["actions"][0].get("breaks_proxy"), None);
+}
+
+#[test]
+fn every_list_that_is_cut_ends_saying_so() {
+    let run = Run {
+        run: 4,
+        finding: 7,
+        at: Timestamp(0),
+        steps: steps(),
+    };
+    let ignored = IgnoredItem {
+        item: 4,
+        added: Timestamp(0),
+        entry: ignored_extension(),
+    };
+    for (line, stuck) in [
+        (
+            "history --json",
+            Response::History(Page {
+                items: vec![run],
+                next: Some(4),
+            }),
+        ),
+        (
+            "quarantine --json",
+            Response::QuarantineList(Page {
+                items: vec![held()],
+                next: Some(4),
+            }),
+        ),
+        (
+            "ignored --json",
+            Response::IgnoredItems(Page {
+                items: vec![ignored],
+                next: Some(4),
+            }),
+        ),
+    ] {
+        let fake = Fake::answering([stuck.clone(), stuck]);
+        let (out, exit) = ran(line, &fake);
+        assert_eq!(document(&out)["data"]["truncated"], true, "{line}");
+        assert_eq!(exit, Exit::CheckIncomplete, "{line}");
+    }
+    // `check` too, also when no verdict was asked for.
+    let fake = Fake::answering([
+        Response::Done,
+        Response::CheckStarted { number: 1 },
+        Response::Findings(Page {
+            items: Vec::new(),
+            next: Some(5),
+        }),
+        Response::Findings(Page {
+            items: Vec::new(),
+            next: Some(5),
+        }),
+    ]);
+    fake.0.borrow_mut().news = [Ok(Some(News::CheckEnded(check(
+        CheckOutcome::Complete,
+        5,
+        0,
+        0,
+    ))))]
+    .into();
+    assert_eq!(ran("check --json", &fake).1, Exit::CheckIncomplete);
+}
+
+#[test]
+fn what_was_found_weighs_more_than_an_error_that_comes_after() {
+    let first = || {
+        Ok(Response::Findings(Page {
+            items: vec![summary(5, Level::High, State::Open)],
+            next: Some(5),
+        }))
+    };
+    let lost = || Err(LinkError::Lost("gone".to_owned()));
+    let checking = [Ok(Response::Done), Ok(Response::CheckStarted { number: 1 })];
+    let ended = News::CheckEnded(check(CheckOutcome::Complete, 5, 0, 0));
+    for (line, before) in [("findings", Vec::new()), ("check", checking.to_vec())] {
+        for (asked, wanted) in [(" --fail-on high", Exit::Found), ("", Exit::Unreachable)] {
+            let fake = Fake::default();
+            let answers = before.clone().into_iter().chain([first(), lost()]);
+            fake.0.borrow_mut().answers = answers.collect();
+            fake.0.borrow_mut().news = [Ok(Some(ended.clone()))].into();
+            let (out, exit) = ran(&format!("{line}{asked} --json"), &fake);
+            assert_eq!(exit, wanted, "{line}{asked}: {out}");
+            let said = lines(&out);
+            assert_eq!(
+                said.last().unwrap()["error"]["code"],
+                "connection_lost",
+                "{out}"
+            );
+        }
+    }
 }

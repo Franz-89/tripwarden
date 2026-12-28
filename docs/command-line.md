@@ -27,8 +27,10 @@ The same with and without `--json`.
   items could not be examined or files still wait to be analyzed: nothing found is not yet all
   clear. On a real PC some items are often left unread.
 - A `check` interrupted with Ctrl+C ends with 1.
-- A list that the service does not give to its end ends with 7 without `--json`. With `--json`
-  it says `"truncated":true`, and the code is 7 only with `--fail-on`.
+- A list that the service does not give to its end ends with 7, with or without `--fail-on`.
+  With `--json` it also says `"truncated":true`.
+- Something found weighs more than what failed afterwards: with `--fail-on`, when the error
+  comes after it, the error is told and the code is 6.
 - `findings` tells what the service has recorded. Whether it is still watching the PC is told by
   `status` (`protecting`).
 
@@ -46,13 +48,15 @@ tripwarden scan C:\Users\me\Downloads --recursive --fail-on found
 ```
 
 - A folder without `--recursive` gives only the files in it.
+- Before a folder is opened and before each of its files is read, it and the folders that lead to
+  it from the one you named are looked at again: one replaced by a link meanwhile is left out.
 - For each file with something in it: what, by whom, and `tripwarden show <n>` when there is a
   finding about it. At the end, what was examined, what was not and why, and which sources were
   on. **"Nothing found" does not mean that the files are safe**: only that none of them matched
   the sources that were on, and Microsoft Defender named no threat.
 - `--all` writes also the files in which nothing was found.
 - `--limit <n>` stops after `n` files (10000 when not given), and says so. A scan also stops
-  after entering 100000 folders.
+  after entering 100000 folders, and does not enter a folder more than 256 below the one named.
 - Symbolic links and junctions are not followed; they are counted. Other folders that Windows
   marks as reparse points, as those of cloud drives (OneDrive), are **not listed** either, and
   count as not examined.
@@ -62,11 +66,17 @@ tripwarden scan C:\Users\me\Downloads --recursive --fail-on found
 - Ctrl+C ends after the file under way, with the counts so far.
 
 `--fail-on found` asks for a verdict. The exit code is then 6 when something was found in a file,
-otherwise 7 when something could not be examined or listed, a limit was reached or no list and no
-rule was on, otherwise 0. While the YARA rules are off the service counts every file as not
-examined in full, so the verdict is 7. An interrupted scan ends with 1 (6 if something had been
-found). Without `--fail-on`, a path you named that could not be looked at at all gives 1; what is
-missed inside a folder does not change the code.
+also if the scan failed afterwards; otherwise 7 when something could not be examined or listed, a
+limit was reached, no list and no rule was on, or no file at all was examined; otherwise 0. While
+the YARA rules are off the service counts every file as not examined in full, so the verdict is
+7. An interrupted scan ends with 1 (6 if something had been found).
+
+Without `--fail-on`:
+
+- 1 when a file or a folder you named could not be examined, or when the service met an error
+  with some file (the scan goes on with the others);
+- otherwise 7 when a limit of files or folders was reached: the rest was not looked at;
+- otherwise 0. What is missed inside a folder does not change the code.
 
 How long it takes is an estimate, not measured from end to end: for 1,000 small files on a PC
 with nothing else to do, about 1 to 5 minutes. The service asks Defender about each file (some

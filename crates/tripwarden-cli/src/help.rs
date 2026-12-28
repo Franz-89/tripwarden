@@ -54,6 +54,14 @@ const CHANGES: &[Exit] = &[
     Unreachable,
     Refused,
 ];
+const LISTS: &[Exit] = &[
+    Done,
+    Failed,
+    WrongUse,
+    Unreachable,
+    Refused,
+    CheckIncomplete,
+];
 const PLAIN: &[Exit] = &[Done, Failed, WrongUse];
 const ELEVATED: &[Exit] = &[Done, Failed, NeedsAdministrator, WrongUse];
 
@@ -211,7 +219,7 @@ const COMMANDS: &[Command] = &[
         options: &[],
         examples: &["tripwarden history", "tripwarden history --json"],
         kind: Kind::Reads,
-        exits: READS,
+        exits: LISTS,
     },
     Command {
         name: "quarantine",
@@ -220,7 +228,7 @@ const COMMANDS: &[Command] = &[
         options: &[],
         examples: &["tripwarden quarantine", "tripwarden quarantine --json"],
         kind: Kind::Reads,
-        exits: READS,
+        exits: LISTS,
     },
     Command {
         name: "restore",
@@ -259,7 +267,7 @@ const COMMANDS: &[Command] = &[
         options: &[],
         examples: &["tripwarden ignored", "tripwarden ignored --json"],
         kind: Kind::Reads,
-        exits: READS,
+        exits: LISTS,
     },
     Command {
         name: "unignore",

@@ -59,6 +59,10 @@ struct Counts {
     named: u64,
     /// Something named on the command line could not be looked at.
     missed_named: bool,
+    /// A folder was left out because a limit was reached.
+    cut: bool,
+    /// The service met an error with a file.
+    service_errors: u64,
     /// For the lists of known malware and for the YARA rules: whether they were on for some
     /// file, and for every file. `None` before the first answer.
     sources: Option<[(bool, bool); 2]>,
@@ -126,7 +130,11 @@ impl<L: Link> Scanner<'_, '_, '_, L> {
                 continue;
             }
             match self.around.tree.kind(&path) {
-                Ok(NodeKind::File) => self.file(WinPath::new(path))?,
+                Ok(NodeKind::File) => {
+                    let before = self.counts.not_examined;
+                    self.file(WinPath::new(path))?;
+                    self.counts.missed_named |= self.counts.not_examined > before;
+                }
                 Ok(NodeKind::Folder) => self.folder(path)?,
                 Ok(NodeKind::Link) => {
                     let reason = "it is a link, and links are not followed".to_owned();
@@ -209,9 +217,11 @@ impl<L: Link> Scanner<'_, '_, '_, L> {
                         if let Err(why) = paths::sendable(&path) {
                             self.not_listed(path, why);
                         } else if below == DEPTH {
+                            self.counts.cut = true;
                             let why = ("too_deep", "it is too many folders down");
                             self.not_listed(path, why);
                         } else if bytes + path.text.len() > WAITING {
+                            self.counts.cut = true;
                             let why = ("too_many_folders", "too many folders wait to be listed");
                             self.not_listed(path, why);
                         } else {
@@ -249,18 +259,16 @@ impl<L: Link> Scanner<'_, '_, '_, L> {
             return Ok(());
         }
         match self.ask(&path.text)? {
-            Some(report) => self.report(path, *report),
-            None => {
-                let reason = "the service does not read a path written like this".to_owned();
-                self.not_examined(path, "refused_path", reason);
-            }
+            Ok(report) => self.report(path, *report),
+            Err((why, reason)) => self.not_examined(path, why, reason.to_owned()),
         }
         Ok(())
     }
 
-    /// What the service says of a file, asking again while it is busy; `None` when it does not
-    /// take the path.
-    fn ask(&mut self, path: &str) -> Result<Option<Box<ScanReport>>, Stop> {
+    /// What the service says of a file, asking again while it is busy, or why it says nothing
+    /// of this one. An error about one file does not end the scan: a file made to cause one
+    /// would hide all that comes after it.
+    fn ask(&mut self, path: &str) -> Result<Result<Box<ScanReport>, paths::Refusal>, Stop> {
         let (mut wait, mut waited) = (FIRST_WAIT, Duration::ZERO);
         loop {
             let request = Request::ScanFile {
@@ -271,8 +279,16 @@ impl<L: Link> Scanner<'_, '_, '_, L> {
                 error => Stop::Failed(error.into()),
             })?;
             match answer {
-                Response::Scanned(report) => return Ok(Some(report)),
-                Response::Error(ErrorCode::InvalidRequest) => return Ok(None),
+                Response::Scanned(report) => return Ok(Ok(report)),
+                Response::Error(ErrorCode::InvalidRequest) => return Ok(Err(REFUSED_PATH)),
+                Response::Error(ErrorCode::Internal) => {
+                    self.counts.service_errors += 1;
+                    return Ok(Err(INTERNAL));
+                }
+                Response::Error(ErrorCode::TooLarge) => {
+                    self.counts.service_errors += 1;
+                    return Ok(Err(TOO_LARGE));
+                }
                 Response::Error(ErrorCode::Busy) if waited < PATIENCE => {
                     self.look_for_ctrl_c()?;
                     self.around.clock.sleep(wait);
@@ -390,7 +406,13 @@ impl<L: Link> Scanner<'_, '_, '_, L> {
             self.summary(&stop);
         }
         match stop {
-            Some(Stop::Failed(failure)) => Err(failure),
+            Some(Stop::Failed(mut failure)) => {
+                // The error is still told: the code says what was found before it.
+                if exit == Exit::Found {
+                    failure.exit = Exit::Found;
+                }
+                Err(failure)
+            }
             _ => Ok(exit),
         }
     }
@@ -401,19 +423,25 @@ impl<L: Link> Scanner<'_, '_, '_, L> {
         let nothing_compared = counts
             .sources
             .is_some_and(|sources| sources.iter().all(|&(some, _)| !some));
+        let limit_reached = counts.cut || matches!(stop, Some(Stop::Limit));
         let incomplete = counts.not_examined > 0
             || counts.folders_not_listed > 0
-            || matches!(stop, Some(Stop::Limit))
-            || nothing_compared;
+            || limit_reached
+            || nothing_compared
+            || counts.examined == 0;
         if self.options.fail_on_found && counts.found > 0 {
             Exit::Found
         } else if matches!(stop, Some(Stop::Interrupted)) {
             Exit::Failed
         } else if self.options.fail_on_found && incomplete {
             Exit::CheckIncomplete
-        } else if !self.options.fail_on_found && counts.missed_named {
+        } else if !self.options.fail_on_found && (counts.missed_named || counts.service_errors > 0)
+        {
             // Without a verdict, what was named and not looked at is still not done.
             Exit::Failed
+        } else if limit_reached {
+            // Asked for or not, the rest was not looked at.
+            Exit::CheckIncomplete
         } else {
             Exit::Done
         }
@@ -571,6 +599,18 @@ fn named(text: &str) -> String {
 const REPARSE: paths::Refusal = (
     "reparse_point",
     "Windows marks it as leading elsewhere or as kept elsewhere",
+);
+const REFUSED_PATH: paths::Refusal = (
+    "refused_path",
+    "the service does not read a path written like this",
+);
+const INTERNAL: paths::Refusal = (
+    "internal_error",
+    "the service met an internal error with it: see its log",
+);
+const TOO_LARGE: paths::Refusal = (
+    "too_large_answer",
+    "what the service has to say of it is too large to be sent",
 );
 const CANNOT_LIST: paths::Refusal = ("cannot_list", "it cannot be listed");
 const CHANGED: paths::Refusal = (

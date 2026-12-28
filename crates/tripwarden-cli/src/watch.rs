@@ -283,7 +283,8 @@ impl Watcher<'_, '_> {
 
     /// The first time the open findings; after a reconnection what changed since.
     fn list(&mut self, link: &mut impl Link) -> Result<(), Failure> {
-        let (findings, truncated) = listed(link, self.around)?;
+        let mut findings = Vec::new();
+        let truncated = listed(link, self.around, &mut findings)?;
         let first = !self.listed;
         let mut count = 0;
         for finding in findings {

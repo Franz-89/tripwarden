@@ -202,7 +202,7 @@ fn links_are_counted_and_never_followed() {
     assert_eq!(fake.2.listed.borrow().len(), 1);
     assert!(out.contains("Links not followed: 2\n"), "{out}");
     assert!(out.ends_with("Nothing was examined.\n"), "{out}");
-    assert_eq!(exit, Exit::Done);
+    assert_eq!(exit, Exit::CheckIncomplete);
 
     // One that is named is something that was asked for and not done.
     let fake = Fake::default();
@@ -727,4 +727,133 @@ fn a_folder_too_far_down_is_not_entered() {
     let (out, _) = ran(r"scan C:\d --recursive --json", &fake);
     assert_eq!(fake.2.listed.borrow().len(), 257, "{out}");
     assert!(out.contains("too_deep"), "{out}");
+}
+
+#[test]
+fn a_limit_reached_is_never_a_success() {
+    for line in [
+        r"scan C:\d --recursive --limit 2",
+        r"scan C:\d --recursive --limit 2 --json",
+    ] {
+        assert_eq!(ran(line, &some_tree()).1, Exit::CheckIncomplete, "{line}");
+    }
+    // Of folders: too many waiting, too many entered, too far down.
+    for (count, name) in [(10_000, "n".repeat(250)), (100_001, String::new())] {
+        let fake = Fake::default();
+        let names: Vec<String> = (0..count).map(|n| format!("{name}{n}")).collect();
+        let entries: Vec<(&str, NodeKind)> =
+            names.iter().map(|name| (name.as_str(), Folder)).collect();
+        fake.2.folder(r"C:\d", &entries);
+        for name in &names {
+            fake.2.folder(&format!(r"C:\d\{name}"), &[]);
+        }
+        let (_, exit) = ran(r"scan C:\d --recursive --json", &fake);
+        assert_eq!(exit, Exit::CheckIncomplete, "{count}");
+    }
+    let fake = Fake::default();
+    let mut folder = r"C:\d".to_owned();
+    for _ in 0..300 {
+        fake.2.folder(&folder, &[("n", Folder)]);
+        folder.push_str(r"\n");
+    }
+    let (_, exit) = ran(r"scan C:\d --recursive", &fake);
+    assert_eq!(exit, Exit::CheckIncomplete);
+}
+
+#[test]
+fn a_file_named_and_not_examined_is_not_a_success() {
+    let long = format!(r"C:\{}", "n".repeat(40_000));
+    for (path, answer) in [
+        (r"C:\a.exe", Some(failed("in use"))),
+        (
+            r"C:\a.exe",
+            Some(Response::Error(ErrorCode::InvalidRequest)),
+        ),
+        (long.as_str(), None),
+    ] {
+        let fake = Fake::default();
+        fake.2.node(path, File);
+        if let Some(answer) = answer {
+            says(&fake, path, answer);
+        }
+        let (out, exit) = ran(&format!("scan {path}"), &fake);
+        assert_eq!(exit, Exit::Failed, "{out}");
+    }
+    // Inside a folder it does not change the code.
+    let fake = some_tree();
+    says(&fake, r"C:\d\a.exe", failed("in use"));
+    assert_eq!(ran(r"scan C:\d", &fake).1, Exit::Done);
+}
+
+#[test]
+fn a_verdict_about_no_file_is_not_all_clear() {
+    let fake = Fake::default();
+    fake.2.folder(r"C:\d", &[]);
+    let (_, exit) = ran(r"scan C:\d --fail-on found", &fake);
+    assert_eq!(exit, Exit::CheckIncomplete);
+    assert_eq!(ran(r"scan C:\d", &fake).1, Exit::Done);
+}
+
+#[test]
+fn what_was_found_weighs_more_than_an_error_that_comes_after() {
+    for (line, wanted) in [
+        (r"scan C:\d --fail-on found", Exit::Found),
+        (r"scan C:\d --fail-on found --json", Exit::Found),
+        (r"scan C:\d --json", Exit::Unreachable),
+    ] {
+        let fake = some_tree();
+        fake.0.borrow_mut().answers =
+            [Ok(report(known())), Err(LinkError::Lost("gone".into()))].into();
+        let (out, exit) = ran(line, &fake);
+        assert_eq!(exit, wanted, "{line}: {out}");
+        assert!(out.contains("connection to the service was lost"), "{out}");
+    }
+}
+
+#[test]
+fn an_internal_error_on_one_file_does_not_stop_the_scan() {
+    for (code, why) in [
+        (ErrorCode::Internal, "internal_error"),
+        (ErrorCode::TooLarge, "too_large_answer"),
+    ] {
+        for (line, wanted) in [
+            (r"scan C:\d --json", Exit::Failed),
+            (r"scan C:\d --json --fail-on found", Exit::CheckIncomplete),
+        ] {
+            let fake = some_tree();
+            says(&fake, r"C:\d\a.exe", Response::Error(code));
+            let (out, exit) = ran(line, &fake);
+            assert_eq!(sent(&fake).len(), 2, "{out}");
+            assert_eq!(lines(&out)[0]["data"]["not_examined"]["why"], why, "{out}");
+            assert_eq!(ended(&out)["examined"], 1, "{out}");
+            assert_eq!(exit, wanted, "{line}");
+        }
+    }
+}
+
+#[test]
+fn what_was_found_is_told_by_the_code_even_when_it_cannot_be_written() {
+    use tripwarden_cli::{Around, Parsed, parse, run};
+    struct Full;
+    impl std::io::Write for Full {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::StorageFull.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let fake = some_tree();
+    says(&fake, r"C:\d\a.exe", report(known()));
+    let Ok(Parsed::Run(invocation)) = parse(&args(r"scan C:\d --fail-on found")) else {
+        panic!("a command");
+    };
+    let around = Around {
+        elevated: true,
+        clock: &*fake.1,
+        interrupted: &|| false,
+        tree: &*fake.2,
+    };
+    let exit = run(&invocation, || fake.connect(), &around, &mut Full);
+    assert_eq!(exit, Some(Ok(Exit::Found)));
 }

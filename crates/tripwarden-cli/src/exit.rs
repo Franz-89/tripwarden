@@ -22,7 +22,8 @@ pub enum Exit {
     /// Something open was found, or something in the files of `scan`; only when asked with
     /// `--fail-on` or `--until-finding`.
     Found = 6,
-    /// A check or a scan did not examine everything: never taken for all clear.
+    /// A check or a scan did not examine everything, or a list was cut before its end: never
+    /// taken for all clear.
     CheckIncomplete = 7,
 }
 
@@ -146,8 +147,9 @@ impl From<ErrorCode> for Failure {
 /// `fail_on`, `truncated` that not all findings could be listed, and `check` is `None` when how
 /// the check ended is not known.
 ///
-/// A check that did not complete is never a success. What was left out of a complete one (items
-/// not read, files still to be analyzed) counts when a verdict was asked for with `--fail-on`.
+/// A check that did not complete, or whose findings could not all be listed, is never a success.
+/// What was left out of a complete one (items not read, files still to be analyzed) counts when
+/// a verdict was asked for with `--fail-on`.
 pub fn check_exit(
     fail_on: Option<FailOn>,
     check: Option<&CheckResult>,
@@ -159,10 +161,9 @@ pub fn check_exit(
     }
     let complete = check.is_some_and(|check| {
         check.outcome == CheckOutcome::Complete
-            && (fail_on.is_none()
-                || (check.items_not_read == 0 && check.analyses_waiting == 0 && !truncated))
+            && (fail_on.is_none() || (check.items_not_read == 0 && check.analyses_waiting == 0))
     });
-    if complete {
+    if complete && !truncated {
         Exit::Done
     } else {
         Exit::CheckIncomplete
