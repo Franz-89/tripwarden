@@ -34,6 +34,8 @@ mod join;
 #[cfg(windows)]
 mod monitor;
 #[cfg(any(windows, test))]
+mod places;
+#[cfg(any(windows, test))]
 pub mod process_table;
 #[cfg(any(windows, test))]
 mod suspects;
@@ -77,6 +79,8 @@ pub use collector::{Collector, CollectorCounters, CollectorOptions, CollectorSta
 pub use facts_worker::FactsCounts;
 #[cfg(windows)]
 pub use file_facts::{RawFileFacts, RawSignature, file_facts, map_signature, to_file_facts};
+#[cfg(windows)]
+pub use places::Place;
 #[cfg(windows)]
 pub use process_table::{ProcessTable, snapshot_processes};
 #[cfg(windows)]

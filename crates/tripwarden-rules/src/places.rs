@@ -3,7 +3,7 @@
 use std::net::Ipv4Addr;
 
 use tripwarden_core::{
-    Browser, BrowserExtension, BrowserShortcut, ExtensionSource, HostsEntry, Weight,
+    Browser, BrowserExtension, BrowserShortcut, ExtensionSource, HostsEntry, Weight, WinPath,
 };
 
 use crate::definitions::program_name;
@@ -90,12 +90,25 @@ pub(crate) fn normal_host(host: &str) -> String {
     host.trim().trim_end_matches('.').to_ascii_lowercase()
 }
 
+/// The browser that the program `path` is, also under its short name: Windows calls
+/// `chrome_proxy.exe` `CHROME~1.EXE`, the first six characters and a number.
+pub fn browser_of(path: &WinPath) -> Option<&'static str> {
+    let name = program_name(path).to_ascii_lowercase();
+    let stem = name.split_once('~').and_then(|(stem, number)| {
+        let numbered = !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit());
+        (stem.len() == 6 && numbered).then_some(stem)
+    });
+    let is = |browser: &&&str| match stem {
+        // A name of at most eight characters is its own short name.
+        Some(stem) => browser.len() > 8 && browser.starts_with(stem),
+        None => **browser == name,
+    };
+    BROWSERS.iter().find(is).copied()
+}
+
 /// What a shortcut adds to a browser and how much it says: a dangerous option, else an address.
-pub(crate) fn shortcut_reason(shortcut: &BrowserShortcut) -> Option<(Weight, String)> {
-    let browser = program_name(&shortcut.target).to_ascii_lowercase();
-    if !BROWSERS.contains(&browser.as_str()) {
-        return None;
-    }
+pub fn shortcut_reason(shortcut: &BrowserShortcut) -> Option<(Weight, String)> {
+    let browser = browser_of(&shortcut.target)?;
     let firefox = browser == "firefox";
     let mut address = None;
     let mut profile = false;

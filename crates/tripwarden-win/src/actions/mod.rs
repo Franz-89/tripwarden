@@ -13,7 +13,7 @@ mod process;
 mod protected;
 mod quarantine;
 mod registry;
-mod relative;
+pub(crate) mod relative;
 mod service;
 mod startup;
 mod task;

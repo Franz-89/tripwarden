@@ -83,13 +83,16 @@ Limiti noti: un file con più nomi (collegamenti fisici) non va in quarantena; c
 - [x] Inventario completo di avvii automatici, attività, servizi, WMI, esclusioni e processi attivi, con i file riletti da capo.
 - [x] Interrompibile, bassa priorità, avanzamento. Su questo PC: 25 s, un quarto di un core, 15 MB, 881 elementi esaminati su 1.007, nessun avviso ripetuto ([codice](../../crates/tripwarden-win/src/check.rs)).
 - [x] Estensioni dei browser installate dall'esterno, proxy, file `hosts` e collegamenti dei browser: tipi, regole, testi, comandi e voci ignorate.
-- [ ] Le stesse quattro posizioni: lettura da Windows, all'avvio e a ogni cambiamento.
+- [x] Le stesse quattro posizioni: lettura da Windows, all'avvio e a ogni cambiamento.
 - [ ] Capire perché la memoria del servizio sale su un PC che compila e non scende dopo.
 - [x] Protocollo: numero e autore del controllo, cinque minuti tra due controlli dello stesso utente, messaggio di fine con esito, elementi non letti e analisi in attesa.
 - [ ] Provare i messaggi del controllo sulla pipe vera, con e senza privilegi, e con due utenti.
 - [x] Collegare `tripwarden-cli` al programma: JSON, codici di uscita, `watch`, aiuto (`docs/handoff/command-line.md`). Usare `Finding::breaks_proxy` al posto della funzione in `commands.rs`.
 - [ ] Collegare `scan`: più risposte in attesa nel motore, tempi più lunghi sulla pipe, dati del file prima del risultato. Solo dopo la sezione A del sesto giro.
-- [ ] Chiamare `places_listed` dopo ogni lettura completa delle nuove posizioni.
+- [x] Chiamare `places_listed` dopo ogni lettura completa delle nuove posizioni.
+- [ ] Una cartella di collegamenti con più di 4.000 voci non è letta oltre il limite: voci vuote messe prima nascondono quella vera, e lo dice solo lo stato. Leggere a turno, oppure farne una segnalazione.
+- [ ] Provare le nuove posizioni con il servizio come sistema: cartelle e registro degli altri utenti, collegati e scollegati, chiavi negate, disconnessione durante una lettura.
+- [ ] La messa in ascolto delle cartelle avviene ancora sul thread che sorveglia: fino a circa 10 secondi se un utente trattiene le sue cartelle.
 - [ ] Falsi allarmi di Defender sui nostri programmi: il 28 dicembre 2026 ha messo in quarantena un programma dei test (`Bearfoos.A!ml`, giudizio automatico su un file senza firma). Prima di pubblicare: firma del codice, prova dei programmi finali con Defender e segnalazione a Microsoft dei falsi allarmi.
 - [ ] Riconoscere il programma delle attività pianificate che avviano un oggetto COM (124 su questo PC).
 

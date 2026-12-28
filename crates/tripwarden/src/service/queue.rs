@@ -10,9 +10,9 @@ use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use tripwarden_core::{Event, FileAnalysis};
+use tripwarden_core::{Event, FileAnalysis, UserScope};
 use tripwarden_protocol::{Caller, News, Part, Request, Response, UserId};
-use tripwarden_service::JobResult;
+use tripwarden_service::{JobResult, Place};
 use tripwarden_win::CheckReport;
 
 /// Events that may wait for the core.
@@ -39,6 +39,8 @@ pub(crate) enum FromSource {
     Event(Box<Event>),
     /// Everything that existed at the start has been handed over.
     Listed,
+    /// Everything of this place for this user has been handed over.
+    PlaceListed(Place, UserScope),
     /// Each source, with why it does not work.
     Status(Vec<(&'static str, Option<String>)>),
     /// Events lost that no event tells.

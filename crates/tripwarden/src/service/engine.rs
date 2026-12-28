@@ -388,6 +388,10 @@ impl Engine {
                 }
                 Vec::new()
             }
+            FromSource::PlaceListed(place, scope) => {
+                self.core.places_listed(place, &scope);
+                Vec::new()
+            }
             FromSource::Status(status) => self.sources(status),
             FromSource::Lost(count) => {
                 self.lost = self.lost.saturating_add(count);

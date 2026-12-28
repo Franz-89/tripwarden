@@ -15,14 +15,14 @@ mod rules;
 
 use tripwarden_actions::{Failure, System};
 use tripwarden_core::{
-    Action, AutostartEntry, AutostartKind, Change, Event, EventKind, ExclusionKind, FileFacts,
-    ProcessKey, Sha256, Signature, WinPath,
+    Action, AutostartEntry, AutostartKind, BrowserShortcut, Change, Event, EventKind,
+    ExclusionKind, FileFacts, ProcessKey, Sha256, Signature, UserScope, WinPath,
 };
 use tripwarden_protocol::{
-    Caller, ErrorCode, News, Part, Request, Response, Setting, Settings, Status,
+    Caller, ErrorCode, News, PageLimit, Part, Request, Response, Setting, Settings, Status,
 };
 use tripwarden_rules::SystemFolders;
-use tripwarden_service::CoreConfig;
+use tripwarden_service::{CoreConfig, Place};
 use tripwarden_win::defender_scan::DefenderScan;
 use tripwarden_win::pipe::{Handler, Limits as PipeLimits, Server};
 use tripwarden_win::{Baseline, CheckEnd, CheckReport, FactsCounts};
@@ -61,6 +61,7 @@ struct Collected {
     previous: Mutex<Option<Option<Baseline>>>,
     status: Mutex<Vec<(&'static str, Option<String>)>>,
     listed: AtomicBool,
+    places: Mutex<Vec<(Place, UserScope)>>,
     stopped: AtomicBool,
     panic: AtomicBool,
     facts: Mutex<FactsCounts>,
@@ -75,6 +76,10 @@ impl Source for FakeSource {
     fn listed(&self) -> bool {
         assert!(!self.0.panic.load(Ordering::SeqCst), "a test panic");
         self.0.listed.load(Ordering::SeqCst)
+    }
+
+    fn places_listed(&mut self) -> Vec<(Place, UserScope)> {
+        std::mem::take(&mut *self.0.places.lock().unwrap())
     }
 
     fn status(&self) -> Vec<(&'static str, Option<String>)> {
@@ -594,6 +599,54 @@ fn a_restart_keeps_what_it_knew_and_tells_nothing_twice() {
     service.stop();
     assert_eq!(notified(dir.path()), 1);
     assert!(!log_of(dir.path()).contains("not examined"));
+}
+
+#[test]
+fn a_shortcut_changed_while_the_service_was_stopped_was_added() {
+    let user = UserScope::User("S-1-5-21-1111-2222-3333-1001".into());
+    let opens = |address: &str| EventKind::Shortcut {
+        change: Change::Present,
+        shortcut: BrowserShortcut {
+            path: WinPath::new(r"C:\Users\user\Desktop\Browser.lnk"),
+            target: WinPath::new(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+            arguments: address.into(),
+            scope: user.clone(),
+        },
+        suspects: Vec::new(),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let run = |address: &str, times| {
+        let mut service = start(dir.path());
+        service.send(opens(address));
+        let places = vec![(Place::Shortcuts, user.clone())];
+        *service.collected.places.lock().unwrap() = places;
+        wait_for("the places to be asked for", || {
+            service.collected.places.lock().unwrap().is_empty()
+        });
+        service.collected.listed.store(true, Ordering::SeqCst);
+        wait_for("the list", || {
+            log_of(dir.path()).matches("listed once").count() == times
+        });
+        let request = Request::Findings {
+            cursor: None,
+            limit: PageLimit::new(10).unwrap(),
+        };
+        let Response::Findings(page) = service.ask(request) else {
+            panic!("no findings");
+        };
+        let mut told = Vec::new();
+        for summary in page.items {
+            let Response::Finding(view) = service.ask(Request::Finding { id: summary.id }) else {
+                panic!("no finding");
+            };
+            told.extend(view.finding.clues.iter().map(|clue| clue.change));
+        }
+        service.stop();
+        told
+    };
+    assert_eq!(run("http://one.invalid", 1), [Some(Change::Present)]);
+    let told = run("http://two.invalid", 2);
+    assert!(told.contains(&Some(Change::Added)), "{told:?}");
 }
 
 #[test]

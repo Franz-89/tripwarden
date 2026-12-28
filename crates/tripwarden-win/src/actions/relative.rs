@@ -57,7 +57,7 @@ fn units(name: &str) -> io::Result<Vec<u16>> {
 }
 
 /// What to open and how.
-pub(super) struct Open {
+pub(crate) struct Open {
     pub access: u32,
     pub share: FILE_SHARE_MODE,
     pub disposition: NTCREATEFILE_CREATE_DISPOSITION,
@@ -65,7 +65,7 @@ pub(super) struct Open {
 }
 
 /// Opens or creates `name` inside the open `folder`. A link of that name is opened itself.
-pub(super) fn open_in(folder: &File, name: &str, how: &Open) -> io::Result<File> {
+pub(crate) fn open_in(folder: &File, name: &str, how: &Open) -> io::Result<File> {
     open_with(folder, name, how, ptr::null())
 }
 
@@ -141,7 +141,7 @@ fn open_with(
 
 /// Whether the open file or folder is a junction, a symbolic link or anything else that stands
 /// for another path. Other reparse points, as those of files kept online, are not.
-pub(super) fn redirects(file: &File) -> Result<bool, Failure> {
+pub(crate) fn redirects(file: &File) -> Result<bool, Failure> {
     let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
     // SAFETY: the handle is open and the structure has the size of this class.
     let done = unsafe {

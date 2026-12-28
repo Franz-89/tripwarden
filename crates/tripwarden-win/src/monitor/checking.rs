@@ -8,14 +8,18 @@ use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::mpsc::TrySendError;
 
-use tripwarden_core::{Change, Event, EventKind, ExclusionKind};
+use tripwarden_core::{
+    BrowserExtension, BrowserShortcut, Change, Event, EventKind, ExclusionKind, HostsEntry,
+    ProxySetting,
+};
 
-use super::{EVERY_SOURCE, Item, State};
+use super::{EVERY_SOURCE, Item, State, Who};
 use crate::autostart::{Inventory, process_command_lines};
 use crate::changes::{Known, under};
 use crate::check::{CheckRun, Listed};
 use crate::collector::{Running, add_command_lines, announced_again, now_timestamp};
 use crate::facts_worker::FactsJob;
+use crate::places::Place;
 use crate::process_table::running_processes_counting;
 
 /// The pid of `System`: it and its own processes have no file.
@@ -26,6 +30,8 @@ pub(super) struct Checking {
     run: Arc<CheckRun>,
     /// The sources still to be read.
     sources: VecDeque<Item>,
+    /// The place whose readings have been asked for and have not all come.
+    awaiting: Option<(Place, u64)>,
     found: Listed,
     /// The files to read, each once, by lowercase path.
     files: BTreeMap<String, String>,
@@ -60,7 +66,7 @@ impl State {
     pub(super) fn check_is_reading(&self) -> bool {
         self.checking
             .as_ref()
-            .is_some_and(|checking| !checking.sources.is_empty())
+            .is_some_and(|checking| !checking.sources.is_empty() && checking.awaiting.is_none())
     }
 
     /// Does the next part of a check: one source at a time, so that changes are followed
@@ -71,6 +77,7 @@ impl State {
             self.checking = Some(Checking {
                 run,
                 sources: EVERY_SOURCE.into(),
+                awaiting: None,
                 found: Listed::default(),
                 files: BTreeMap::new(),
                 failed: BTreeSet::new(),
@@ -86,6 +93,15 @@ impl State {
         if first_listing_over {
             if checking.job.is_some() {
                 // Taken below.
+            } else if let Some((place, round)) = checking.awaiting {
+                if !self.reads.pending(Some(place), round) {
+                    checking.awaiting = None;
+                    let seen = Seen {
+                        failed: self.places.failed(place),
+                        ..Seen::default()
+                    };
+                    self.tell_source(Item::Place(place, Who::All), seen, &mut checking);
+                }
             } else if let Some(source) = checking.sources.pop_front() {
                 self.check_source(source, &mut checking);
             } else {
@@ -118,6 +134,13 @@ impl State {
             self.debounce.forget(item);
         }
         self.seen = Some(Seen::default());
+        // The answers of a place come later: all of it is told then.
+        if let Item::Place(place, _) = source {
+            self.read(source, None, Some(now_timestamp()));
+            self.seen = None;
+            checking.awaiting = Some((place, self.reads.asked()));
+            return;
+        }
         let held = self.held.len();
         // What this reading finds changed may have a notification still on its way, which
         // would then find nothing new: the reading stands for it, with a time, so that
@@ -150,7 +173,7 @@ impl State {
             Item::Tasks => &[&self.tasks],
             Item::Services => &[&self.services],
             Item::Wmi => &[&self.wmi],
-            Item::Defender => &[],
+            Item::Defender | Item::Place(..) => &[],
         };
         let busy: HashSet<(&str, &str)> = seen
             .busy
@@ -208,6 +231,9 @@ impl State {
                 );
             }
         }
+        if let Item::Place(place, _) = source {
+            self.tell_place(place, checking);
+        }
         for (kind, value) in seen.exclusions {
             checking.found.items += 1;
             let held = self.held.iter().any(|held| {
@@ -228,7 +254,34 @@ impl State {
         }
     }
 
-    fn tell_present(&self, checking: &mut Checking, kind: EventKind) {
+    /// Says all that is known of a place just read; what waits for its suspects is told by
+    /// that change.
+    fn tell_place(&mut self, place: Place, checking: &mut Checking) {
+        let held: HashSet<Subject> = self
+            .held
+            .iter()
+            .filter_map(|held| Subject::of(&held.kind))
+            .collect();
+        let mut told = self.places.present(place);
+        told.retain(|kind| Subject::of(kind).is_none_or(|subject| !held.contains(&subject)));
+        drop(held);
+        for kind in told {
+            checking.found.items += 1;
+            if let EventKind::Proxy { proxy, .. } = &kind
+                && let Some(program) = proxy.local_program.as_ref().filter(|path| !path.lossy)
+            {
+                add_file(&mut checking.files, &program.text);
+            }
+            self.tell_present(checking, kind);
+        }
+        let whole: Vec<_> = self.places.whole(place).cloned().collect();
+        for scope in whole {
+            self.mark(place, scope);
+        }
+    }
+
+    fn tell_present(&mut self, checking: &mut Checking, kind: EventKind) {
+        let key = super::key_of(&kind);
         let event = Event {
             at: now_timestamp(),
             kind,
@@ -236,6 +289,7 @@ impl State {
         if !self.outbox.send_waiting(event, checking.run.cancelled()) {
             // Lost, and counted as such: the check is not complete.
             checking.failed.insert("event channel".to_owned());
+            self.dropped.extend(key);
         }
     }
 
@@ -300,6 +354,29 @@ impl State {
     }
 }
 
+/// What an event about a place is about, apart from what happened to it.
+#[derive(PartialEq, Eq, Hash)]
+enum Subject<'a> {
+    Extension(&'a BrowserExtension),
+    Proxy(&'a ProxySetting),
+    Hosts(&'a HostsEntry),
+    HostsUnread,
+    Shortcut(&'a BrowserShortcut),
+}
+
+impl<'a> Subject<'a> {
+    fn of(kind: &'a EventKind) -> Option<Self> {
+        Some(match kind {
+            EventKind::BrowserExtension { extension, .. } => Self::Extension(extension),
+            EventKind::Proxy { proxy, .. } => Self::Proxy(proxy),
+            EventKind::Hosts { entry, .. } => Self::Hosts(entry),
+            EventKind::HostsUnread { .. } => Self::HostsUnread,
+            EventKind::Shortcut { shortcut, .. } => Self::Shortcut(shortcut),
+            _ => return None,
+        })
+    }
+}
+
 fn add_file(files: &mut BTreeMap<String, String>, path: &str) {
     files
         .entry(path.to_lowercase())
@@ -310,14 +387,17 @@ fn add_file(files: &mut BTreeMap<String, String>, path: &str) {
 mod tests {
     use std::sync::mpsc::{self, Receiver};
     use std::sync::{Arc, Mutex};
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
-    use tripwarden_core::{AutostartEntry, AutostartKind, ProcessKey, Timestamp, WinPath};
+    use tripwarden_core::{
+        AutostartEntry, AutostartKind, ProcessKey, Timestamp, UserScope, WinPath,
+    };
 
-    use super::super::{INBOX_CAPACITY, Setup};
+    use super::super::{INBOX_CAPACITY, Message, Setup};
     use super::*;
     use crate::autostart::SourceError;
     use crate::collector::Outbox;
+    use crate::places::{GIVE_UP, awake};
     use crate::process_table::ProcessTable;
 
     fn state() -> (State, Receiver<Event>) {
@@ -337,6 +417,7 @@ mod tests {
         Checking {
             run: Arc::default(),
             sources: VecDeque::new(),
+            awaiting: None,
             found: Listed::default(),
             files: BTreeMap::new(),
             failed: BTreeSet::new(),
@@ -411,6 +492,100 @@ mod tests {
         assert_eq!(checking.found.items, 1);
         // Three shortcuts in use and one folder.
         assert_eq!(checking.failed.len(), 4);
+    }
+
+    /// Only reads the system.
+    #[test]
+    fn an_answer_that_waits_in_the_inbox_is_not_given_up() {
+        let (events, _received) = mpsc::sync_channel(100_000);
+        let (sender, inbox) = mpsc::sync_channel(INBOX_CAPACITY);
+        let setup = Setup {
+            outbox: Arc::new(Outbox::new(events)),
+            facts: Arc::default(),
+            table: Arc::new(Mutex::new(ProcessTable::default())),
+            previous: None,
+            shared: Arc::default(),
+        };
+        let mut state = State::new(setup, sender.clone());
+        state.read(Item::Place(Place::Hosts, Who::All), None, None);
+        state.read_next(awake());
+        let answer = loop {
+            let message = inbox.recv_timeout(Duration::from_secs(60)).expect("answer");
+            if matches!(message, Message::PlaceRead(..)) {
+                break message;
+            }
+        };
+        sender.send(answer).expect("back in the inbox");
+        state.judge(&inbox, awake() + 2 * GIVE_UP);
+        assert_eq!(state.places.error(Place::Hosts), None);
+        assert!(!state.reads.pending(None, state.reads.asked()));
+    }
+
+    /// Only reads the system.
+    #[test]
+    fn no_scope_is_listed_when_one_of_its_events_was_lost() {
+        let (events, received) = mpsc::sync_channel(1);
+        let (sender, _inbox) = mpsc::sync_channel(INBOX_CAPACITY);
+        let shared = Arc::new(super::super::Shared::default());
+        let setup = Setup {
+            outbox: Arc::new(Outbox::new(events)),
+            facts: Arc::default(),
+            table: Arc::new(Mutex::new(ProcessTable::default())),
+            previous: None,
+            shared: Arc::clone(&shared),
+        };
+        let mut state = State::new(setup, sender);
+        drop(received);
+        let event = EventKind::HostsUnread {
+            change: Change::Added,
+            reason: tripwarden_core::Unexamined::TooLarge,
+            suspects: Vec::new(),
+        };
+        state.queue(event, None);
+        state.mark(Place::Hosts, UserScope::Machine);
+        state.mark(Place::Proxy, UserScope::Machine);
+        state.release(Instant::now(), true);
+        let listed = std::mem::take(&mut *shared.places_listed.lock().expect("lock"));
+        assert_eq!(listed, [(Place::Proxy, UserScope::Machine)]);
+    }
+
+    /// Only reads the system.
+    #[test]
+    fn a_check_waits_for_the_answers_of_a_place() {
+        let (events, _received) = mpsc::sync_channel(100_000);
+        let (sender, inbox) = mpsc::sync_channel(INBOX_CAPACITY);
+        let setup = Setup {
+            outbox: Arc::new(Outbox::new(events)),
+            facts: Arc::default(),
+            table: Arc::new(Mutex::new(ProcessTable::default())),
+            previous: None,
+            shared: Arc::default(),
+        };
+        let shared = Arc::clone(&setup.shared);
+        let mut state = State::new(setup, sender);
+        let mut checking = checking();
+        checking.sources = VecDeque::from([Item::Place(Place::Hosts, Who::All)]);
+        state.checking = Some(checking);
+        state.check_step(true);
+        assert!(!state.check_is_reading());
+        state.check_step(true);
+        let left = state.checking.as_ref().expect("still under way");
+        assert!(matches!(left.awaiting, Some((Place::Hosts, _))));
+        state.read_next(awake());
+        let answer = loop {
+            let message = inbox.recv_timeout(Duration::from_secs(60)).expect("answer");
+            if matches!(message, Message::PlaceRead(..)) {
+                break message;
+            }
+        };
+        state.take(answer);
+        state.check_step(true);
+        let left = state.checking.as_ref().expect("still under way");
+        assert_eq!(left.awaiting, None);
+        // Told only once what was queued before it has been sent.
+        state.release(Instant::now(), true);
+        let listed = std::mem::take(&mut *shared.places_listed.lock().expect("lock"));
+        assert_eq!(listed, [(Place::Hosts, UserScope::Machine)]);
     }
 
     #[test]

@@ -507,7 +507,8 @@ pub(crate) mod oplock {
 
     use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, GENERIC_READ, WAIT_OBJECT_0};
     use windows_sys::Win32::Storage::FileSystem::{
-        DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED,
+        DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
     use windows_sys::Win32::System::IO::{
         CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED,
@@ -568,9 +569,21 @@ pub(crate) mod oplock {
             Self::take(path, DELETE, CACHE_READ | CACHE_HANDLE)
         }
 
+        /// On a folder shared with nobody, as its owner can hold it: whoever opens it to list
+        /// it, or anything in it, waits.
+        pub(crate) fn closed_folder(path: &Path) -> Self {
+            Self::sharing(path, GENERIC_READ, 0, CACHE_READ | CACHE_HANDLE)
+        }
+
         fn take(path: &Path, access: u32, level: u32) -> Self {
+            let all = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+            Self::sharing(path, access, all, level)
+        }
+
+        fn sharing(path: &Path, access: u32, share: u32, level: u32) -> Self {
             let file = OpenOptions::new()
                 .access_mode(access)
+                .share_mode(share)
                 .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED)
                 .open(path)
                 .expect("open to lock");
