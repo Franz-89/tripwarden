@@ -1,0 +1,108 @@
+# Using Tripwarden from a terminal or a script
+
+> What is below (`--json`, `watch`, `--fail-on`, the exit codes and the help) is in the
+> `tripwarden-cli` library and not yet connected to the `tripwarden` program.
+
+`tripwarden help` lists the commands; `tripwarden help <command>` (or `<command> --help`) says
+what one does, its options, examples and how it can end.
+
+## Exit codes
+
+The same with and without `--json`.
+
+| Code | Meaning |
+|---|---|
+| 0 | done |
+| 1 | failed, or not everything asked for was done |
+| 2 | needs a terminal started as administrator |
+| 3 | the command line makes no sense |
+| 4 | the service is not running, or cannot be reached |
+| 5 | refused as things stand: changed meanwhile, busy, only observing, nothing with that number |
+| 6 | something open was found; only with `--fail-on` or `--until-finding` |
+| 7 | a check did not examine everything, or a list could not be read to its end: not all clear |
+
+- `findings --fail-on review|high` and `check --fail-on review|high` end with 6 when an open
+  finding (also one set aside for lack of room) is at that level or above.
+- `check` ends with 7 when the check did not complete. With `--fail-on` it ends with 7 also when
+  items could not be examined or files still wait to be analyzed: nothing found is not yet all
+  clear. On a real PC some items are often left unread.
+- A `check` interrupted with Ctrl+C ends with 1.
+- `findings` tells what the service has recorded. Whether it is still watching the PC is told by
+  `status` (`protecting`).
+
+## JSON
+
+`--json` works with every command that asks the service something. Format version: 1.
+
+```json
+{"format":1,"command":"status","data":{"protecting":true,"check_running":false,"open_review":0,"open_high":1,"set_aside":0,"lost_events":0,"failed_parts":[],"settings":{"observe_only":true,"full_script_logging":false,"hash_lists":true,"yara_rules":true}}}
+{"format":1,"command":"show","error":{"code":"not_found","message":"the service knows nothing with that number"}}
+```
+
+- One document on one line for each command. `check` and `watch` write one on each line.
+- Either `data` or `error`. `error.code` is a stable word; `error.message` is for people and may
+  change. Errors go to standard output too, and nothing goes to standard error.
+- Only ASCII is written; anything else is escaped as `\uXXXX`.
+- Times are `{"utc":"2026-01-31T12:00:00.000Z","ms":1769860800000}`, UTC; `utc` is `null` for a
+  time that has no date.
+- Paths are `{"text":...,"lossy":false}`; `lossy` means the name holds characters that could not
+  be represented.
+- Lists are `{"items":[...],"truncated":false}`. Nothing is cut without saying so.
+- `null` means unknown, never "no".
+- Numbers of clues, actions and steps start at 1, as `ignore`, `act` and `undo` take them.
+- Nothing is ever asked: `dismiss`, `act`, `ignore` need `--yes --revision <n>` (the `revision`
+  of `show --json`); `undo`, `restore`, `delete` need `--yes`.
+- `act` and `undo` can run only in part: `all_done` is `false` and the exit code 1. When the
+  answer to a change is lost, `error.code` is `outcome_unknown`: look with `history` and `show`.
+
+New fields, events and error codes can be added without changing `format`: ignore what you do
+not know. A field that changes meaning or disappears changes `format`.
+
+### Lines of `check --json`
+
+`data.event` is `started` (`number`, `yours`), `progress` (`done`, `total`), then `ended`
+(`check`, the open `findings`, `truncated`), or `left_running` when Ctrl+C leaves the check of
+someone else under way.
+
+### Lines of `watch --json`
+
+| `event` | |
+|---|---|
+| `status` | at the start, and when protection, settings or working parts change |
+| `finding` | an open finding, then every change of one already told |
+| `listed` | the end of a list: the first, or the one after a reconnection |
+| `check_ended` | a check ended |
+| `connection_lost`, `reconnected` | the service went away; the wait grows from 1 to 30 seconds |
+| `left_out` | how many updates of each level were not written because too many came at once |
+
+`watch` needs the service when it starts (else 4). Ending while the connection is lost also gives
+4: what happened meanwhile is not known. Without `--json` it writes the same lines as `findings`.
+When standard output is closed it ends at the next line it tries to write.
+
+## Personal data
+
+The output holds paths, command lines and names from your PC. The technical part of a finding
+(`show`: the `user.id` of a clue) holds the identifier Windows gives to a user; registry
+locations may hold it too. Look before you share any of it.
+
+## PowerShell
+
+```powershell
+tripwarden findings --json --fail-on high | Out-Null
+if ($LASTEXITCODE -eq 6) { "something serious is open" }
+elseif ($LASTEXITCODE -ne 0) { "could not tell: exit $LASTEXITCODE" }
+
+$status = (tripwarden status --json | ConvertFrom-Json).data
+$status.protecting
+
+$finding = (tripwarden show 12 --json | ConvertFrom-Json).data
+$finding.actions | Format-Table number, type
+
+# In a terminal started as administrator, after reading what will be done.
+tripwarden act 12 --all --yes --revision $finding.revision --json
+
+tripwarden watch --json --level review | ForEach-Object {
+    $line = $_ | ConvertFrom-Json
+    if ($line.data.event -eq "finding") { "finding $($line.data.finding.id)" }
+}
+```
