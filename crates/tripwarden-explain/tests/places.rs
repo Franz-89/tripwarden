@@ -1,8 +1,8 @@
 //! What the other places where a program can settle do to the reader.
 
 use tripwarden_core::{
-    Browser, BrowserExtension, Change, Clue, ExtensionSource, FileFacts, Finding, HostsEntry,
-    Level, ProxyKind, ProxySetting, RuleId, Subject, Timestamp, Weight, WinPath,
+    Browser, BrowserExtension, BrowserShortcut, Change, Clue, ExtensionSource, FileFacts, Finding,
+    HostsEntry, Level, ProxyKind, ProxySetting, RuleId, Subject, Timestamp, Weight, WinPath,
 };
 use tripwarden_explain::{Context, Explanation, Language, explain};
 
@@ -237,4 +237,90 @@ fn a_line_of_the_hosts_file() {
         owned(&[("Name", "paypal.com"), ("Sent to", "203.0.113.7")])
     );
     assert_eq!(section(&it, "Riga del file hosts").len(), 2);
+}
+
+#[test]
+fn a_shortcut_of_a_browser() {
+    let shortcut = || {
+        Subject::Shortcut(BrowserShortcut {
+            path: WinPath::new(r"C:\Users\giulia\Desktop\Google Chrome.lnk"),
+            target: WinPath::new(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+            arguments: "--no-sandbox http://x.invalid".into(),
+        })
+    };
+    let cases = [
+        (
+            "--no-sandbox",
+            Change::Added,
+            "È stato creato o cambiato il collegamento “Google Chrome.lnk”, che apre il browser con un'opzione che ne toglie le difese o lo fa controllare da altri: “--no-sandbox”.",
+            "The shortcut “Google Chrome.lnk” was created or changed to start the browser with an option that removes its defences or lets others control it: “--no-sandbox”.",
+        ),
+        (
+            "--no-sandbox",
+            Change::Present,
+            "Il collegamento “Google Chrome.lnk” apre il browser con un'opzione che ne toglie le difese o lo fa controllare da altri: “--no-sandbox”.",
+            "The shortcut “Google Chrome.lnk” starts the browser with an option that removes its defences or lets others control it: “--no-sandbox”.",
+        ),
+        (
+            "http://x.invalid",
+            Change::Added,
+            "È stato creato o cambiato il collegamento “Google Chrome.lnk”, che insieme al browser apre l'indirizzo “http://x.invalid”.",
+            "The shortcut “Google Chrome.lnk” was created or changed to open the address “http://x.invalid” along with the browser.",
+        ),
+        (
+            "http://x.invalid",
+            Change::Present,
+            "Il collegamento “Google Chrome.lnk” insieme al browser apre l'indirizzo “http://x.invalid”.",
+            "The shortcut “Google Chrome.lnk” opens the address “http://x.invalid” along with the browser.",
+        ),
+    ];
+    for (reason, change, italian, english) in cases {
+        let [it, en] = say(shortcut(), RuleId::BrowserShortcut, Some(reason), change);
+        assert_eq!(it.summary, italian);
+        assert_eq!(en.summary, english);
+    }
+
+    let [it, en] = say(
+        shortcut(),
+        RuleId::BrowserShortcut,
+        Some("--no-sandbox"),
+        Change::Added,
+    );
+    assert_eq!(
+        section(&en, "Browser shortcut"),
+        owned(&[
+            ("Shortcut", r"C:\Users\[user]\Desktop\Google Chrome.lnk"),
+            (
+                "Program started",
+                r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+            ),
+            ("Command", "--no-sandbox http://x.invalid"),
+        ])
+    );
+    assert_eq!(section(&it, "Collegamento del browser").len(), 3);
+}
+
+#[test]
+fn a_secret_in_an_added_address_is_not_repeated() {
+    let subject = Subject::Shortcut(BrowserShortcut {
+        path: WinPath::new(r"C:\Users\giulia\Desktop\a.lnk"),
+        target: WinPath::new(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+        arguments: String::new(),
+    });
+    for (address, secret) in [
+        ("https://giulia:hunter2secret@x.invalid/", "hunter2secret"),
+        (
+            "http://x.invalid/?k=Zq8vN2pLxR7tYw4mB9sD1fGhJ3cK6aE0",
+            "Zq8vN2pLxR7tYw4mB9sD1fGhJ3cK6aE0",
+        ),
+    ] {
+        let detail = Some(address);
+        let [_, en] = say(
+            subject.clone(),
+            RuleId::BrowserShortcut,
+            detail,
+            Change::Added,
+        );
+        assert!(!en.summary.contains(secret), "{}", en.summary);
+    }
 }

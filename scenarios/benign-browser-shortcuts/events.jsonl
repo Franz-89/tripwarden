@@ -1,0 +1,4 @@
+{"tripwarden_events":1}
+{"at":1700000000000,"kind":{"type":"shortcut","change":"present","shortcut":{"path":{"text":"C:\\Users\\user\\Desktop\\Work.lnk"},"target":{"text":"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"},"arguments":"--profile-directory=\"Profile 1\""}}}
+{"at":1700000000100,"kind":{"type":"shortcut","change":"present","shortcut":{"path":{"text":"C:\\Users\\user\\Desktop\\Mail.lnk"},"target":{"text":"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"},"arguments":"--app=https://mail.example.invalid"}}}
+{"at":1700000000200,"kind":{"type":"shortcut","change":"present","shortcut":{"path":{"text":"C:\\Users\\user\\Desktop\\Chrome.lnk"},"target":{"text":"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"},"arguments":""}}}

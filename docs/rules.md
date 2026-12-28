@@ -37,6 +37,7 @@ I confronti ignorano maiuscole e minuscole. `Windows`, `Program Files`, `Users` 
 | `outside-extension` | Estensione di Chrome, Edge o Firefox installata da un criterio di gruppo su un PC che nessuna organizzazione gestisce: **media**. Installata da registro o file con un indirizzo di aggiornamento che non è il negozio di quel browser (Edge accetta anche quello di Chrome): **debole**. Se non si sa se il PC è gestito, il criterio non conta |
 | `unsigned-proxy` | Il proxy di Windows, o il suo script di configurazione, è servito da un programma su questo PC non firmato o non esaminato. Che il proxy sia locale lo dice chi raccoglie gli eventi. Un proxy altrove, o di un programma firmato, da solo non è nulla. L'indizio si unisce, senza limite di tempo, agli altri sullo stesso file |
 | `hosts-redirect` | Riga del file `hosts` che riguarda un sito di sicurezza, di aggiornamento o di una banca (il nome o un nome sotto di esso, a etichette intere). Le righe che bloccano (indirizzo di questo PC o nullo) contano solo per sicurezza e aggiornamenti: gli elenchi che bloccano la pubblicità sono comuni. Un indizio solo per ogni sito dell'elenco e per tipo (bloccato o deviato), anche con migliaia di righe. Gli elenchi stanno in `tables.rs` e non sono completi |
+| `browser-shortcut` | Collegamento di un browser (`chrome`, `msedge`, `firefox`, `brave`, `opera`, `vivaldi`, `chromium`, `iexplore` e i loro `_proxy`) con un'opzione pericolosa (estensione caricata da una cartella, difese spente, proxy o nomi deviati, comando a distanza, programmi eseguiti dentro il browser; l'elenco è in `tables.rs`): **media**. Con un indirizzo aggiunto: **debole**. Profilo e modalità applicazione mai. Si giudica tutta la riga, anche se molto lunga |
 | `unexamined-program` | Un file che c'è ma non si è potuto esaminare (troppo grande, trattenuto, illeggibile: firma sconosciuta): si avvia da una cartella scrivibile dall'utente, oppure lo esegue un avvio automatico. **Debole** |
 
 **Programmi non esaminati.** Sono comuni i giochi e i programmi di installazione grandi e legittimi: l'indizio da solo, o ripetuto, resta `Info`. Nel livello conta come la stessa regola di `unsigned-unusual-folder` (un grande installatore estrae spesso aiutanti non firmati: insieme restano `Info`); con un indizio di un'altra regola si somma, e un programma non esaminato vale come non firmato per `abused-windows-tool` (se sta in una cartella scrivibile o ha un avvio automatico) e per unire gli indizi sullo stesso file. Un file che non c'è più non ha un motivo e non fa scattare nulla. Se la firma viene letta dopo, ciò che si era presunto non conta più: se resta solo quello, la segnalazione rimane, `Info` e senza azioni. Una firma `Microsoft` o `Trusted` letta dopo non vale per ciò che era partito se il file era troppo grande (è un altro file) o se arriva oltre 2 minuti dopo l'avvio.
@@ -86,7 +87,7 @@ Solo per `Review` e `High`.
 | `known-malware` | Come sopra, anche se la firma è `Trusted` |
 | Interprete o strumento abusato nel gruppo, ancora attivo | `TerminateProcess` |
 | `recurring-detection` | Nessuna |
-| Estensione di un browser, proxy, riga di `hosts` | Nessuna: non si sa ancora annullare |
+| Estensione di un browser, proxy, riga di `hosts`, collegamento | Nessuna: non si sa ancora annullare |
 
 Mai proposte:
 - `Quarantine` con firma `Microsoft` o sconosciuta, impronta sconosciuta, percorso in `Windows` o `lossy`;
@@ -107,5 +108,6 @@ Mai proposte:
 | `outside-extension` | Quell'estensione, dalla stessa origine e con lo stesso indirizzo |
 | `unsigned-proxy` | Quell'impostazione del proxy, servita dallo stesso programma |
 | `hosts-redirect` | Quella riga: lo stesso nome allo stesso indirizzo |
+| `browser-shortcut` | Quel collegamento, con lo stesso programma e le stesse opzioni |
 
 Una cartella ignorata vale solo per gli indizi deboli e medi.

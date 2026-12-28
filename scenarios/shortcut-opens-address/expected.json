@@ -1,0 +1,7 @@
+{
+  "max_level": "info",
+  "rules": [
+    "browser-shortcut"
+  ],
+  "note": "An address added to the shortcut: kept in history, no notification."
+}

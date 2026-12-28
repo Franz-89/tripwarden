@@ -69,7 +69,11 @@
     "hosts_redirect_added": "the Windows hosts file was changed so that “{value}” leads to another address: opening it from this PC you can end up on a site that is not the real one",
     "hosts_redirect_present": "the Windows hosts file makes “{value}” lead to another address: opening it from this PC you can end up on a site that is not the real one",
     "hosts_blocked_added": "the Windows hosts file was changed so that this PC no longer reaches “{value}”: protection or updates may stop working",
-    "hosts_blocked_present": "the Windows hosts file keeps this PC from reaching “{value}”: protection or updates may stop working"
+    "hosts_blocked_present": "the Windows hosts file keeps this PC from reaching “{value}”: protection or updates may stop working",
+    "shortcut_option_added": "the shortcut “{name}” was created or changed to start the browser with an option that removes its defences or lets others control it: “{detail}”",
+    "shortcut_option_present": "the shortcut “{name}” starts the browser with an option that removes its defences or lets others control it: “{detail}”",
+    "shortcut_address_added": "the shortcut “{name}” was created or changed to open the address “{detail}” along with the browser",
+    "shortcut_address_present": "the shortcut “{name}” opens the address “{detail}” along with the browser"
   },
   "actions": {
     "terminate": "Closes “{program}” (process {pid}). This cannot be undone: any unsaved work in that program is lost.",
@@ -128,6 +132,8 @@
     "hosts_line": "Line of the hosts file",
     "host_name": "Name",
     "sent_to": "Sent to",
+    "shortcut": "Browser shortcut",
+    "shortcut_file": "Shortcut",
     "omitted": { "one": "1 more item not shown", "many": "{count} more items not shown" }
   },
   "request": {

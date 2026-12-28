@@ -85,3 +85,13 @@ impl HostsEntry {
         })
     }
 }
+
+/// A shortcut whose program is a browser: what clicking it really starts.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct BrowserShortcut {
+    /// The shortcut file.
+    pub path: WinPath,
+    pub target: WinPath,
+    /// Everything after the program, as Windows gives it.
+    pub arguments: String,
+}

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::action::Action;
 use crate::event::{AutostartEntry, Change, Event, ExclusionKind, ProcessKey, Timestamp, WinPath};
 use crate::file::FileFacts;
-use crate::places::{BrowserExtension, HostsEntry, ProxySetting};
+use crate::places::{BrowserExtension, BrowserShortcut, HostsEntry, ProxySetting};
 
 /// Strength of a single detection clue (`Weak < Medium < Strong`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -45,6 +45,7 @@ pub enum RuleId {
     OutsideExtension,
     UnsignedProxy,
     HostsRedirect,
+    BrowserShortcut,
 }
 
 /// Tagged entity that a [`Clue`] concerns.
@@ -59,6 +60,7 @@ pub enum Subject {
     Extension(BrowserExtension),
     Proxy(ProxySetting),
     Hosts(HostsEntry),
+    Shortcut(BrowserShortcut),
 }
 
 /// One rule firing produced from an observed event; `detail` is the name given by the source
@@ -72,7 +74,7 @@ pub struct Clue {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     /// Set for what stays configured: exclusions, autostart entries, extensions, proxies,
-    /// lines of the `hosts` file.
+    /// lines of the `hosts` file, shortcuts.
     /// `None` for every other clue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change: Option<Change>,
@@ -154,6 +156,7 @@ mod tests {
             (RuleId::OutsideExtension, "\"outside-extension\""),
             (RuleId::UnsignedProxy, "\"unsigned-proxy\""),
             (RuleId::HostsRedirect, "\"hosts-redirect\""),
+            (RuleId::BrowserShortcut, "\"browser-shortcut\""),
         ];
         for (rule, json) in cases {
             assert_eq!(serde_json::to_string(&rule).unwrap(), json);

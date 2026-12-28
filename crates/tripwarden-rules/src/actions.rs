@@ -56,7 +56,8 @@ impl RulesEngine {
                 Subject::Process(_)
                 | Subject::Extension(_)
                 | Subject::Proxy(_)
-                | Subject::Hosts(_) => {}
+                | Subject::Hosts(_)
+                | Subject::Shortcut(_) => {}
                 Subject::File(path) => {
                     let facts = self.facts_of(path);
                     if is_unsigned(facts) || is_known_malware(clues, &clue.subject) {
@@ -142,6 +143,11 @@ impl RulesEngine {
                 (IgnoreScope::Hosts(ignored), Subject::Hosts(line)) => {
                     normal_host(&ignored.host) == normal_host(&line.host)
                         && ignored.address.trim().eq_ignore_ascii_case(&line.address)
+                }
+                (IgnoreScope::Shortcut(ignored), Subject::Shortcut(shortcut)) => {
+                    ignored.path == shortcut.path
+                        && ignored.target == shortcut.target
+                        && ignored.arguments.eq_ignore_ascii_case(&shortcut.arguments)
                 }
                 (IgnoreScope::File { path, sha256 }, _) => {
                     self.responsible_file(clue).is_some_and(|(image, facts)| {

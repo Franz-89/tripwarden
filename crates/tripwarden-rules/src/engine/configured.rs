@@ -2,14 +2,17 @@
 //! something configured: listed at every start, changed, removed.
 
 use tripwarden_core::{
-    BrowserExtension, Change, HostsEntry, ProcessKey, ProxySetting, RuleId, Subject, WinPath,
+    BrowserExtension, BrowserShortcut, Change, HostsEntry, ProcessKey, ProxySetting, RuleId,
+    Subject, WinPath,
 };
 
 use super::{Entry, RulesEngine, Setting, is_unexamined, is_unsigned, shorten_to};
-use crate::places::{extension_weight, hosts_site, normal_host};
+use crate::places::{extension_weight, hosts_site, normal_host, shortcut_reason};
 
 /// Longest identifier of an extension. Those of the stores are 32 to about 80 characters.
 const MAX_ID_CHARS: usize = 128;
+/// Longest reason a clue names: an option or an address.
+const MAX_REASON_CHARS: usize = 200;
 /// Longest address of a line of the `hosts` file: the longest IPv6 one, with its zone.
 const MAX_ADDRESS_CHARS: usize = 64;
 /// Longest address, value or argument list kept of what was configured.
@@ -119,6 +122,34 @@ impl RulesEngine {
         self.raise_configured(setting, change, entry, suspects);
     }
 
+    pub(super) fn shortcut(
+        &mut self,
+        at: i64,
+        change: Change,
+        shortcut: &BrowserShortcut,
+        suspects: &[ProcessKey],
+    ) {
+        let setting = Setting::Shortcut(shortcut.path.clone());
+        if change == Change::Removed {
+            self.setting_removed(&setting);
+            return;
+        }
+        // Judged on all the arguments, so that padding cannot push an option out of sight.
+        let Some((weight, reason)) = shortcut_reason(shortcut) else {
+            return;
+        };
+        let shortcut = BrowserShortcut {
+            arguments: shorten_to(&shortcut.arguments, MAX_VALUE_CHARS),
+            path: shortcut.path.clone(),
+            target: shortcut.target.clone(),
+        };
+        let subject = Subject::Shortcut(shortcut);
+        let mut entry = Entry::new(RuleId::BrowserShortcut, at, subject);
+        entry.clue.weight = weight;
+        entry.clue.detail = Some(shorten_to(&reason, MAX_REASON_CHARS));
+        self.raise_configured(setting, change, entry, suspects);
+    }
+
     /// Raises the clues about the proxies that a program serves, given what is known of it.
     pub(super) fn evaluate_proxies(&mut self, program: &WinPath) {
         // Findings already there say something else once more is known.
@@ -178,7 +209,7 @@ impl RulesEngine {
             entries.filter(|entry| Setting::of(&entry.clue).as_ref() == Some(setting))
         };
         match setting {
-            Setting::Extension(..) | Setting::Proxy(..) => {
+            Setting::Extension(..) | Setting::Proxy(..) | Setting::Shortcut(_) => {
                 about().any(|entry| entry.clue.subject != *subject)
             }
             // One line stands for all those about a site, but not once it is ignored.

@@ -2,10 +2,10 @@
 
 use tripwarden_core::Level::{High, Info, Review};
 use tripwarden_core::{
-    AutostartEntry, AutostartKind, Browser, BrowserExtension, Change, Engine, Event, EventKind,
-    ExtensionSource, FileFacts, Finding, HostsEntry, IgnoreEntry, IgnoreScope, Level, ProcessKey,
-    ProxyKind, ProxySetting, RuleId, Sha256, Signature, Subject, Timestamp, Unexamined, Weight,
-    WinPath,
+    AutostartEntry, AutostartKind, Browser, BrowserExtension, BrowserShortcut, Change, Engine,
+    Event, EventKind, ExtensionSource, FileFacts, Finding, HostsEntry, IgnoreEntry, IgnoreScope,
+    Level, ProcessKey, ProxyKind, ProxySetting, RuleId, Sha256, Signature, Subject, Timestamp,
+    Unexamined, Weight, WinPath,
 };
 use tripwarden_rules::{Config, RulesEngine, hosts_entry_matters};
 
@@ -608,4 +608,170 @@ fn a_line_is_followed_and_ignored_as_one_item() {
     assert_eq!(shown.len(), 1);
     assert_eq!(shown[0].clues.len(), 1);
     assert_eq!(shown[0].clues[0].subject, Subject::Hosts(second));
+}
+
+// --- Browser shortcuts --------------------------------------------------------------------------
+
+const CHROME: &str = r"C:\Program Files\Google\Chrome\Application\chrome.exe";
+const FIREFOX: &str = r"C:\Program Files\Mozilla Firefox\firefox.exe";
+const LNK: &str = r"C:\Users\u\Desktop\Google Chrome.lnk";
+
+fn shortcut(target: &str, arguments: &str) -> BrowserShortcut {
+    BrowserShortcut {
+        path: WinPath::new(LNK),
+        target: WinPath::new(target),
+        arguments: arguments.into(),
+    }
+}
+
+fn saved(shortcut: BrowserShortcut, change: Change) -> EventKind {
+    EventKind::Shortcut {
+        change,
+        shortcut,
+        suspects: Vec::new(),
+    }
+}
+
+/// The level, the weight and the reason a shortcut gives.
+fn reason(target: &str, arguments: &str) -> Option<(Level, Weight, String)> {
+    let event = saved(shortcut(target, arguments), Change::Present);
+    let found = Bench::new().send(event);
+    judged(&found).map(|(level, clues)| {
+        assert_eq!(clues[0].0, RuleId::BrowserShortcut);
+        (level, clues[0].1, found[0].clues[0].detail.clone().unwrap())
+    })
+}
+
+#[test]
+fn an_option_that_takes_the_defences_away_is_a_medium_clue() {
+    for (arguments, option) in [
+        (
+            r#"--load-extension="C:\Users\u\AppData\x y""#,
+            "--load-extension",
+        ),
+        (r#""--Load-Extension=C:\x""#, "--load-extension"),
+        ("-load-extension=x", "--load-extension"),
+        ("/load-extension=x", "--load-extension"),
+        (
+            "--profile-directory=Default --disable-web-security",
+            "--disable-web-security",
+        ),
+        ("--proxy-server=203.0.113.7:8080", "--proxy-server"),
+        ("--proxy-pac-url=http://x.invalid/a.pac", "--proxy-pac-url"),
+        (
+            r#"--host-resolver-rules="MAP * 203.0.113.7""#,
+            "--host-resolver-rules",
+        ),
+        ("--remote-debugging-port=9222", "--remote-debugging-port"),
+        ("--ignore-certificate-errors", "--ignore-certificate-errors"),
+        ("--no-sandbox", "--no-sandbox"),
+        ("http://x.invalid/ --no-sandbox", "--no-sandbox"),
+    ] {
+        let expected = Some((Review, Weight::Medium, option.to_owned()));
+        assert_eq!(reason(CHROME, arguments), expected, "{arguments}");
+    }
+    // A profile option without a name does not swallow the option after it.
+    let found = reason(FIREFOX, "-P -start-debugger-server 6000").unwrap();
+    assert_eq!(found.2, "--start-debugger-server");
+}
+
+#[test]
+fn an_address_added_to_a_browser_is_a_weak_clue() {
+    for (target, arguments, address) in [
+        (CHROME, "http://x.invalid/start", "http://x.invalid/start"),
+        (
+            CHROME,
+            r#"--profile-directory=Default "HTTPS://x.invalid""#,
+            "HTTPS://x.invalid",
+        ),
+        (CHROME, "www.x.invalid", "www.x.invalid"),
+        (CHROME, "x.invalid/landing?a=1", "x.invalid/landing?a=1"),
+        (CHROME, "data:text/html,hello", "data:text/html,hello"),
+        // What a browser still opens.
+        (CHROME, "x.invalid.", "x.invalid."),
+        (CHROME, "203.0.113.7/landing", "203.0.113.7/landing"),
+        (CHROME, "x.xn--p1ai", "x.xn--p1ai"),
+        (FIREFOX, "-url x.invalid", "x.invalid"),
+        (FIREFOX, "-new-tab https://x.invalid", "https://x.invalid"),
+        (
+            r"C:\Program Files\Internet Explorer\iexplore.exe",
+            "x.invalid:80",
+            "x.invalid:80",
+        ),
+    ] {
+        let expected = Some((Info, Weight::Weak, address.to_owned()));
+        assert_eq!(reason(target, arguments), expected, "{arguments}");
+    }
+}
+
+#[test]
+fn ordinary_options_and_other_programs_say_nothing() {
+    for (target, arguments) in [
+        (CHROME, ""),
+        (CHROME, r#"--profile-directory="Profile 1""#),
+        (CHROME, "--app=https://mail.example.invalid"),
+        (CHROME, "--profile-directory=Default --app-id=abcdefgh"),
+        (
+            CHROME,
+            r#"--incognito --start-maximized --user-data-dir="C:\dev\a.b""#,
+        ),
+        (CHROME, "%1"),
+        (CHROME, r"C:\Users\u\Documents\report.html"),
+        (CHROME, "C:/Users/u/page.html"),
+        (CHROME, "report.pdf"),
+        (CHROME, "file:///C:/docs/index.html"),
+        (FIREFOX, "-P john.smith -no-remote"),
+        (FIREFOX, r#"-profile "D:\firefox.profile""#),
+        (FIREFOX, "-private-window"),
+        (r"C:\Tools\notes.exe", "--no-sandbox http://x.invalid"),
+    ] {
+        assert_eq!(reason(target, arguments), None, "{arguments}");
+    }
+}
+
+#[test]
+fn a_shortcut_is_judged_whole_then_followed_and_ignored_as_one_item() {
+    let padded = format!("--a={} --load-extension=x", "a".repeat(100_000));
+    let found = play(vec![saved(shortcut(CHROME, &padded), Change::Added)]);
+    assert_eq!(
+        found[0].clues[0].detail.as_deref(),
+        Some("--load-extension")
+    );
+    let Subject::Shortcut(kept) = &found[0].clues[0].subject else {
+        panic!("{found:?}");
+    };
+    assert!(kept.arguments.chars().count() <= 2_049);
+    let long = format!("http://x.invalid/{}", "a".repeat(100_000));
+    let found = play(vec![saved(shortcut(CHROME, &long), Change::Added)]);
+    assert!(found[0].clues[0].detail.as_ref().unwrap().chars().count() <= 201);
+
+    let first = shortcut(CHROME, "http://a.invalid");
+    let second = shortcut(CHROME, "--no-sandbox");
+    let mut bench = Bench::new();
+    let send = |bench: &mut Bench, shortcut: &BrowserShortcut, change| {
+        bench.send(saved(shortcut.clone(), change))
+    };
+    let shown = send(&mut bench, &first, Change::Present);
+    assert_eq!(shown[0].clues[0].subject, Subject::Shortcut(first.clone()));
+    assert!(send(&mut bench, &first, Change::Present).is_empty());
+    let changed = send(&mut bench, &second, Change::Added);
+    assert_eq!(changed[0].id, shown[0].id);
+    assert_eq!(changed[0].clues.len(), 1);
+    assert_eq!(
+        changed[0].clues[0].subject,
+        Subject::Shortcut(second.clone())
+    );
+    assert!(send(&mut bench, &second, Change::Removed).is_empty());
+    assert_eq!(send(&mut bench, &second, Change::Added).len(), 1);
+
+    let config = Config {
+        ignored: vec![IgnoreEntry {
+            rule: RuleId::BrowserShortcut,
+            scope: IgnoreScope::Shortcut(first.clone()),
+        }],
+        ..Config::default()
+    };
+    let mut bench = Bench::with(config);
+    assert!(send(&mut bench, &first, Change::Added).is_empty());
+    assert_eq!(send(&mut bench, &second, Change::Added).len(), 1);
 }

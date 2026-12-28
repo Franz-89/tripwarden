@@ -38,6 +38,9 @@ pub(crate) fn clue(clue: &Clue) -> usize {
         }
         Subject::Proxy(proxy) => text(&proxy.value) + path(proxy.local_program.as_ref()),
         Subject::Hosts(entry) => text(&entry.address) + text(&entry.host),
+        Subject::Shortcut(shortcut) => {
+            text(&shortcut.path.text) + text(&shortcut.target.text) + text(&shortcut.arguments)
+        }
     };
     ITEM + subject + clue.detail.as_deref().map_or(0, text)
 }

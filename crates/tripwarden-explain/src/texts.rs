@@ -98,6 +98,10 @@ texts! {
         hosts_redirect_present: String,
         hosts_blocked_added: String,
         hosts_blocked_present: String,
+        shortcut_option_added: String,
+        shortcut_option_present: String,
+        shortcut_address_added: String,
+        shortcut_address_present: String,
     }
     Actions {
         terminate: String,
@@ -156,6 +160,8 @@ texts! {
         hosts_line: String,
         host_name: String,
         sent_to: String,
+        shortcut: String,
+        shortcut_file: String,
         omitted: Counted,
     }
 }

@@ -245,6 +245,7 @@ pub(crate) enum Setting {
     Proxy(ProxyKind, String),
     /// A listed site, and whether the lines only block it.
     Hosts(&'static str, bool),
+    Shortcut(WinPath),
 }
 
 /// Links something that lasts to the finding it belongs to.
@@ -415,6 +416,11 @@ impl Engine for RulesEngine {
                 entry,
                 suspects,
             } => self.hosts_line(at, *change, entry, suspects),
+            EventKind::Shortcut {
+                change,
+                shortcut,
+                suspects,
+            } => self.shortcut(at, *change, shortcut, suspects),
             EventKind::FileFacts { facts } => self.file_facts(at, facts),
             EventKind::FileAnalysis { analysis } => self.file_analysis(at, analysis),
             EventKind::EventsLost { .. } => {}
@@ -2373,6 +2379,7 @@ impl Setting {
             Subject::Hosts(line) => {
                 hosts_site(line).map(|(site, blocked)| Self::Hosts(site, blocked))
             }
+            Subject::Shortcut(shortcut) => Some(Self::Shortcut(shortcut.path.clone())),
             Subject::Process(_) | Subject::File(_) | Subject::Autostart(_) => None,
         }
     }

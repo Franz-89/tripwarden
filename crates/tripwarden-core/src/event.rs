@@ -5,7 +5,7 @@ use std::hash::{Hash, Hasher};
 use serde::{Deserialize, Serialize};
 
 use crate::file::{FileAnalysis, FileFacts};
-use crate::places::{BrowserExtension, HostsEntry, ProxySetting};
+use crate::places::{BrowserExtension, BrowserShortcut, HostsEntry, ProxySetting};
 
 /// Milliseconds since the Unix epoch (1970-01-01T00:00:00Z, UTC).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -256,6 +256,13 @@ pub enum EventKind {
         #[serde(default)]
         suspects: Vec<ProcessKey>,
     },
+    /// Added again with other arguments or another program when it changes.
+    Shortcut {
+        change: Change,
+        shortcut: BrowserShortcut,
+        #[serde(default)]
+        suspects: Vec<ProcessKey>,
+    },
     FileFacts {
         facts: FileFacts,
     },
@@ -368,6 +375,15 @@ mod tests {
                 entry: crate::HostsEntry {
                     address: "0.0.0.0".into(),
                     host: "example.invalid".into(),
+                },
+                suspects: vec![p],
+            },
+            EventKind::Shortcut {
+                change: Change::Added,
+                shortcut: crate::BrowserShortcut {
+                    path: WinPath::new(r"C:\Users\user\a.lnk"),
+                    target: WinPath::new(r"C:\Users\user\app.exe"),
+                    arguments: "--check".into(),
                 },
                 suspects: vec![p],
             },

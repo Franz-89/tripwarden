@@ -69,7 +69,11 @@
     "hosts_redirect_added": "il file hosts di Windows è stato cambiato perché “{value}” porti a un altro indirizzo: aprendolo da questo PC puoi finire su un sito che non è quello vero",
     "hosts_redirect_present": "il file hosts di Windows fa portare “{value}” a un altro indirizzo: aprendolo da questo PC puoi finire su un sito che non è quello vero",
     "hosts_blocked_added": "il file hosts di Windows è stato cambiato perché questo PC non raggiunga più “{value}”: protezione o aggiornamenti possono smettere di funzionare",
-    "hosts_blocked_present": "il file hosts di Windows impedisce a questo PC di raggiungere “{value}”: protezione o aggiornamenti possono smettere di funzionare"
+    "hosts_blocked_present": "il file hosts di Windows impedisce a questo PC di raggiungere “{value}”: protezione o aggiornamenti possono smettere di funzionare",
+    "shortcut_option_added": "è stato creato o cambiato il collegamento “{name}”, che apre il browser con un'opzione che ne toglie le difese o lo fa controllare da altri: “{detail}”",
+    "shortcut_option_present": "il collegamento “{name}” apre il browser con un'opzione che ne toglie le difese o lo fa controllare da altri: “{detail}”",
+    "shortcut_address_added": "è stato creato o cambiato il collegamento “{name}”, che insieme al browser apre l'indirizzo “{detail}”",
+    "shortcut_address_present": "il collegamento “{name}” insieme al browser apre l'indirizzo “{detail}”"
   },
   "actions": {
     "terminate": "Chiude “{program}” (processo {pid}). Non si può annullare: eventuale lavoro non salvato in quel programma va perso.",
@@ -128,6 +132,8 @@
     "hosts_line": "Riga del file hosts",
     "host_name": "Nome",
     "sent_to": "Mandato a",
+    "shortcut": "Collegamento del browser",
+    "shortcut_file": "Collegamento",
     "omitted": { "one": "1 altro elemento non mostrato", "many": "altri {count} elementi non mostrati" }
   },
   "request": {

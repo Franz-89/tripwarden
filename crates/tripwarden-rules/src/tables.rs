@@ -20,12 +20,55 @@ pub(crate) const RULES: &[(RuleId, Weight)] = &[
     (RuleId::OutsideExtension, Weight::Medium),
     (RuleId::UnsignedProxy, Weight::Medium),
     (RuleId::HostsRedirect, Weight::Medium),
+    (RuleId::BrowserShortcut, Weight::Medium),
 ];
 
 /// Host of each browser's store of extensions, and how the path of its update address starts.
 pub(crate) const CHROME_STORE: (&str, &str) = ("clients2.google.com", "/service/update2/crx");
 pub(crate) const EDGE_STORE: (&str, &str) = ("edge.microsoft.com", "/extensionwebstorebase/v1/crx");
 pub(crate) const ADDONS_STORE: (&str, &str) = ("addons.mozilla.org", "/");
+
+/// Browsers whose shortcuts are read.
+pub(crate) const BROWSERS: &[&str] = &[
+    "chrome",
+    "chrome_proxy",
+    "chromium",
+    "msedge",
+    "msedge_proxy",
+    "firefox",
+    "brave",
+    "opera",
+    "vivaldi",
+    "iexplore",
+];
+
+/// Options of a browser that take its defences away, send its traffic elsewhere, let another
+/// program drive it or run a program inside it. Profiles and app mode are ordinary.
+pub(crate) const DANGEROUS_OPTIONS: &[&str] = &[
+    "load-extension",
+    "disable-extensions-except",
+    "disable-web-security",
+    "ignore-certificate-errors",
+    "no-sandbox",
+    "proxy-server",
+    "proxy-pac-url",
+    "host-resolver-rules",
+    "host-rules",
+    "remote-debugging-port",
+    "remote-debugging-pipe",
+    "remote-debugging-address",
+    "start-debugger-server",
+    "browser-subprocess-path",
+    "renderer-cmd-prefix",
+    "utility-cmd-prefix",
+    "gpu-launcher",
+];
+
+/// Endings of file names that a name of a site is not mistaken for.
+pub(crate) const PAGE_ENDINGS: &[&str] = &[
+    "htm", "html", "xhtml", "mht", "mhtml", "shtml", "pdf", "svg", "xml", "txt", "json", "jpg",
+    "jpeg", "png", "gif", "webp", "bmp", "ico", "mp3", "mp4", "webm", "url", "lnk", "js", "css",
+];
 
 // Sites a line of the `hosts` file is judged by: the name itself and every name under it. Few and
 // certain rather than many; none of these lists is complete.
@@ -243,7 +286,7 @@ mod tests {
             assert!(RULES[index + 1..].iter().all(|(other, _)| other != rule));
             assert_eq!(weight(*rule), *expected);
         }
-        assert_eq!(RULES.len(), 16);
+        assert_eq!(RULES.len(), 17);
         assert_eq!(weight(RuleId::DefenderNarrowExclusion), Weight::Weak);
         assert_eq!(weight(RuleId::YaraMatch), Weight::Medium);
         assert_eq!(weight(RuleId::RecurringDetection), Weight::Strong);
