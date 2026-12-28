@@ -116,6 +116,17 @@ I punti G6-G9, e questi:
 8. **Una segnalazione che resta aperta per sempre.** Se si chiude anche la più nuova su una voce prima che la voce sia tolta, `withdraw()` non raggiunge quella ancora più vecchia attraverso `closed[..].follows`.
 9. **Costo di molte voci lunghe verso lo stesso file.** 5.000 valori da 7.000 caratteri costano circa 13 secondi di calcolo, 2,6 ms ciascuno (misurato su Windows; era così anche prima della 43): chiunque può scriverli e tenere occupato il motore. Trovare che cosa si ricalcola o si copia a ogni evento e farlo solo per ciò che cambia.
 
+## J. Revisione della richiesta 48
+
+La 48 si può unire: nessun difetto la blocca. Questi punti vanno su un ramo nuovo che parte da `findings-and-real-paths`. Il primo serve prima che il programma per Windows riempia `real_path`: comincia da lì. Per ogni punto, prima un test che fallisce.
+
+1. **Un collegamento non deve far proporre la quarantena del file di un altro.** Un utente senza diritti crea una giunzione `C:\Users\io\j` verso la cartella di un altro utente o di un programma, e fa partire dal proprio avvio automatico `j\tool.exe`, non firmato. `autostart-unsigned` giudica il percorso scrivibile e propone la quarantena dell'**altro** file (`tripwarden-rules/src/actions.rs:114-133`). Quando `real_path` c'è, proporre la quarantena solo per indizi sul contenuto: programma malevolo noto o regola YARA. Togliere la voce di avvio resta proposto.
+2. **Una catena nascosta può far perdere indizi e azioni** (sospetto, da confermare con il test). Ora le catene contano nei byte: con circa 64 programmi uno dentro l'altro e percorsi di oltre 16.000 caratteri, `cut()` in `engine.rs` tiene solo il primo indizio. Prima di qualunque indizio si devono lasciare i testi della catena, poi i suoi programmi.
+3. **Poche segnalazioni enormi fanno chiudere quelle vere.** Il prezzo scritto in `docs/rules.md` (2.000 programmi, oppure 800-1.000 con i collegamenti) non vale per i byte: ne bastano circa cinque vicine a 4 MB, perché escono prima le più vecchie, non le più grandi (`engine/memory.rs`, `by_crowd`). Dare a ogni segnalazione una parte del limite, così escono prima quelle che la superano, e correggere il testo.
+4. **Il file di prova EICAR non è una minaccia.** Tre rilevamenti di `EICAR_Test_File` nella storia di Defender danno `RecurringDetection` di livello alto. Un file di prova deve restare al livello informativo. Vale solo per i nomi con cui Defender chiama i file di prova, confrontati per intero: un nome che li contiene soltanto non basta.
+5. **Una riga di comando accorciata deve dirlo.** Oltre 2.048 byte si vedono solo l'inizio e la fine: il testo e il JSON devono dire quanti caratteri mancano, anche senza pressione sulla memoria. Se è già così, basta un test.
+6. **Il margine di memoria è finito:** 49,5 MB su 50 nella prova di `performance.rs`. Trovare che cosa si può ridurre in `FileFacts` e nei processi, senza alzare il limite.
+
 ## Consegna
 
 Come i giri precedenti: contesto, prove eseguite sul Mac, che cosa verificare su Windows, che cosa resta aperto.
