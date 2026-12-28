@@ -69,6 +69,7 @@ fn facts(at: i64, image: &str, signature: Signature, content: u64) -> Event {
         at,
         EventKind::FileFacts {
             facts: FileFacts {
+                real_path: None,
                 path: WinPath::new(image),
                 sha256: Some(Sha256(hash)),
                 signature: Some(signature),

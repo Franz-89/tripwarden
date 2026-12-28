@@ -12,9 +12,16 @@ use crate::places::{BrowserExtension, BrowserShortcut, HostsEntry, ProxySetting}
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Action {
     TerminateProcess(ProcessKey),
-    Quarantine { path: WinPath, sha256: Sha256 },
+    /// `path` is where the file is: see [`FileFacts::on_disk`](crate::FileFacts::on_disk).
+    Quarantine {
+        path: WinPath,
+        sha256: Sha256,
+    },
     RemoveAutostart(AutostartEntry),
-    RemoveExclusion { kind: ExclusionKind, value: String },
+    RemoveExclusion {
+        kind: ExclusionKind,
+        value: String,
+    },
     EnableDefender,
 }
 

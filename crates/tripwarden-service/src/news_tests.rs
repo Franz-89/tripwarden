@@ -23,6 +23,7 @@ pub(crate) fn malware(content: u8) -> [EventKind; 2] {
     [
         EventKind::FileFacts {
             facts: FileFacts {
+                real_path: None,
                 path: path.clone(),
                 sha256,
                 signature: Some(Signature::Unsigned),
@@ -96,6 +97,7 @@ pub(crate) fn about_a_file(id: u64, seconds: i64, content: Option<u8>) -> Findin
         }],
         programs: Vec::new(),
         files: vec![FileFacts {
+            real_path: None,
             path,
             sha256: content.map(|content| Sha256([content; 32])),
             signature: None,

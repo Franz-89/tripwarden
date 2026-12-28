@@ -130,6 +130,7 @@ texts! {
         signature_invalid: String,
         signature_unsigned: String,
         hash: String,
+        real_path: String,
         from_internet: String,
         hidden: String,
         yes: String,

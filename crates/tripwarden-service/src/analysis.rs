@@ -719,6 +719,7 @@ mod tests {
 
     fn facts(path: &str, content: u8) -> FileFacts {
         FileFacts {
+            real_path: None,
             path: WinPath::new(path),
             sha256: Some(Sha256([content; 32])),
             signature: Some(Signature::Unsigned),

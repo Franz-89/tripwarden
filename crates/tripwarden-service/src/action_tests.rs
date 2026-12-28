@@ -586,6 +586,7 @@ fn what_was_done_before_a_new_clue_does_not_count() {
 /// A finding made by hand, as a damaged or tampered store could hold it.
 fn made_up(actions: Vec<Action>) -> Finding {
     let facts = |path: &str| FileFacts {
+        real_path: None,
         path: WinPath::new(path),
         sha256: Some(Sha256([1; 32])),
         signature: Some(Signature::Unsigned),

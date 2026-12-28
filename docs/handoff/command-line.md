@@ -20,6 +20,12 @@ Per chi lavora su `crates/tripwarden` e `crates/tripwarden-cli`. La libreria è 
 - I file visti dagli eventi, che nessuno ha chiesto, si leggono seguendo i link uno per uno e solo verso dischi di questo PC; il risultato porta il percorso dell'evento, non quello reale. Un disco locale montato in una cartella viene letto solo per questi file: `scan` lo tratta come una junction (un utente può crearne una uguale), e il suo contenuto si scansiona dalla lettera del disco.
 - Chi chiede un file e se ne va (connessione chiusa, Ctrl+C) perde la richiesta: il pipe tiene una lettura aperta mentre aspetta la risposta (`Handler::handle_leaving`, `Leaving`) e il thread del core chiama `cancel_scan`. Chi manda altri 4 KB senza aspettare la risposta di uno `ScanFile` viene scollegato.
 
+## Da collegare nel programma
+
+Pronto nei crate del Mac; `crates/tripwarden` e `crates/tripwarden-win` compilano ma non lo usano ancora.
+
+- `FileFacts::real_path`: in `tripwarden-win/src/file_facts.rs` (`to_file_facts`), il percorso finale dell'handle da cui si leggono impronta e firma, senza `\\?\` davanti alla lettera del disco, solo se è diverso da quello dell'evento (maiuscole a parte). Un volume senza lettera resta `\\?\Volume{...}`: la quarantena non viene proposta. Finché il campo è vuoto tutto resta come prima.
+
 ## Da provare su Windows
 
 - `tripwarden status --json` e `show --json` in PowerShell 5.1, PowerShell 7 e cmd, con percorsi non ASCII: con la console in qualsiasi codepage l'uscita è ASCII.

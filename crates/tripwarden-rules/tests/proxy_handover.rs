@@ -83,6 +83,7 @@ fn facts(path: &str, signature: Option<Signature>) -> EventKind {
     let unexamined = signature.is_none().then_some(Unexamined::Unreadable);
     EventKind::FileFacts {
         facts: FileFacts {
+            real_path: None,
             path: WinPath::new(path),
             sha256: signature.is_some().then_some(Sha256([7; 32])),
             signature,

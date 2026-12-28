@@ -22,7 +22,7 @@ pub(crate) struct Fact {
     at: Timestamp,
     /// The content of the file the clue is about, when known.
     content: Option<NonZeroU64>,
-    /// That file, as [`path_digest`].
+    /// Where that file is, as [`path_digest`]: a quarantine names it so.
     file: Option<NonZeroU64>,
 }
 
@@ -32,7 +32,7 @@ pub(crate) fn of(finding: &Finding) -> Vec<Fact> {
         pair: pair(clue),
         at: clue.at,
         content: content(finding, clue),
-        file: file_of(clue).map(path_digest),
+        file: file_of(clue).map(|file| path_digest(on_disk(finding, file))),
     };
     finding.clues.iter().map(fact).collect()
 }
@@ -172,6 +172,13 @@ fn was_moved(fact: &Fact, finding: u64, revision: u64, moved: &[MovedFile]) -> b
     let same = moved[start..].iter().take_while(|moved| moved.file == file);
     same.into_iter()
         .any(|moved| moved.finding == finding || moved.run > revision || moved.at >= fact.at)
+}
+
+fn on_disk<'a>(finding: &'a Finding, path: &'a WinPath) -> &'a WinPath {
+    let mut facts = finding.facts().filter(|facts| facts.path == *path);
+    facts
+        .find_map(|facts| facts.real_path.as_ref())
+        .unwrap_or(path)
 }
 
 fn content_of(finding: &Finding, path: &WinPath) -> Option<Sha256> {

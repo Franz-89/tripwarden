@@ -164,6 +164,11 @@ comes after; also when the command ends. At most 20,000 wait: the first ones sta
 When standard output is closed, or cannot be written, it ends at the next line it tries to
 write. It ends with 7 when some list it asked for was cut and nothing else tells how it ended.
 
+### Files behind a link
+
+In `show --json`, the `facts` of a file have a `real_path` when a folder on the way is a link to
+another: it is where the file is. The path of a `quarantine` action is that one.
+
 ## Personal data
 
 The output holds paths, command lines and names from your PC. The technical part of a finding

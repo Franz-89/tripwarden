@@ -584,6 +584,12 @@ impl Writer<'_> {
         }
     }
 
+    /// Where a file behind a link is: an action takes it from there.
+    fn real_path_line(&self, facts: Option<&FileFacts>) -> Option<Line> {
+        let real = facts?.real_path.as_ref()?;
+        Some(Self::line(&self.texts.details.real_path, self.path(real)))
+    }
+
     fn fact_lines(&self, facts: Option<&FileFacts>) -> [Line; 4] {
         let d = &self.texts.details;
         let yes_no = |known: Option<bool>| match known {
@@ -642,6 +648,7 @@ impl Writer<'_> {
             Self::line(&d.process, program.process.pid.to_string()),
             Self::line(&d.parent, parent),
         ];
+        lines.extend(self.real_path_line(program.facts.as_ref()));
         lines.extend(self.fact_lines(program.facts.as_ref()));
         let title = if program.suspected {
             &d.program_suspected
@@ -657,6 +664,7 @@ impl Writer<'_> {
     fn file_section(&self, path: &WinPath, facts: Option<&FileFacts>) -> Section {
         let d = &self.texts.details;
         let mut lines = vec![Self::line(&d.path, self.path(path))];
+        lines.extend(self.real_path_line(facts));
         lines.extend(self.fact_lines(facts));
         Section {
             title: d.file.clone(),

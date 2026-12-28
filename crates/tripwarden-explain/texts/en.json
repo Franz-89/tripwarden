@@ -102,6 +102,7 @@
     "signature_invalid": "not valid",
     "signature_unsigned": "none",
     "hash": "SHA-256 fingerprint",
+    "real_path": "Where the file really is",
     "from_internet": "Downloaded from the internet",
     "hidden": "Hidden",
     "yes": "yes",

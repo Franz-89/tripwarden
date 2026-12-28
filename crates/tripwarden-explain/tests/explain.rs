@@ -51,6 +51,7 @@ fn program(pid: u32, parent: Option<u32>, image: &str) -> Program {
 
 fn facts(path: &str, signature: Signature) -> FileFacts {
     FileFacts {
+        real_path: None,
         path: WinPath::new(path),
         sha256: Some(Sha256([0xab; 32])),
         signature: Some(signature),
@@ -781,6 +782,7 @@ fn names_of_the_user_and_the_computer_never_appear() {
                 vec![full.clone(), program(2, None, dirty)],
             );
             one.files = vec![facts(dirty, Signature::Invalid)];
+            one.files[0].real_path = Some(WinPath::new(dirty));
             one.actions = vec![
                 Action::TerminateProcess(key(1)),
                 Action::Quarantine {
@@ -972,4 +974,37 @@ fn the_name_of_the_parent_of_powershell_is_cleaned_like_any_other() {
     assert!(!out.summary.contains(['\u{202e}', '\n']), "{}", out.summary);
     assert_eq!(out.summary.matches('”').count(), 1, "{}", out.summary);
     assert!(!out.summary.contains("powershell.exe"), "{}", out.summary);
+}
+
+#[test]
+fn the_place_of_a_file_behind_a_link_is_said() {
+    for (language, label) in [
+        (Language::English, "Where the file really is"),
+        (Language::Italian, "Dove si trova davvero"),
+    ] {
+        let said = |real: Option<&str>| {
+            let mut one = design_example();
+            for facts in one
+                .files
+                .iter_mut()
+                .chain(one.programs.iter_mut().filter_map(|p| p.facts.as_mut()))
+            {
+                facts.real_path = real.map(WinPath::new);
+            }
+            let explained = explain(&one, &context(language));
+            let lines = explained.details.iter().flat_map(|section| &section.lines);
+            lines
+                .filter(|line| line.label == label)
+                .map(|line| line.value.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(said(None), [""; 0]);
+        // Escaped like every path.
+        let values = said(Some("D:\\Store\\a\u{202e}b.exe"));
+        assert!(!values.is_empty());
+        for value in values {
+            assert!(value.starts_with(r"D:\Store\a"), "{value}");
+            assert!(!value.contains('\u{202e}'), "{value}");
+        }
+    }
 }

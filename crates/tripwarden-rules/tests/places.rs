@@ -246,6 +246,7 @@ fn set(proxy: ProxySetting, change: Change) -> EventKind {
 fn facts(path: &str, signature: Option<Signature>, unexamined: Option<Unexamined>) -> EventKind {
     EventKind::FileFacts {
         facts: FileFacts {
+            real_path: None,
             path: WinPath::new(path),
             sha256: unexamined.is_none().then_some(Sha256([7; 32])),
             signature,
@@ -1411,4 +1412,57 @@ fn a_proxy_pushed_out_of_the_table_no_longer_warns() {
         last.extend(bench.send(set(other, Change::Present)));
     }
     assert!(broken(&last).iter().all(|(_, breaks)| !breaks));
+}
+
+#[test]
+fn an_action_on_a_file_behind_a_link_warns_of_the_proxy_it_serves() {
+    let real = r"D:\Store\proxy.exe";
+    let behind = |path: &str, real: &str| {
+        let mut read = signed(path);
+        if let EventKind::FileFacts { facts } = &mut read {
+            facts.real_path = Some(WinPath::new(real));
+        }
+        read
+    };
+    let mut bench = Bench::new();
+    bench.send(behind(TOOL, real));
+    bench.send(set(local(), Change::Present));
+    bench.send(start(7, TOOL));
+    let found = bench.send(known_malware(TOOL));
+    assert_eq!(broken(&found), ALL_BROKEN);
+
+    // The proxy is known by the link and the finding by the real path, or the other way.
+    for (served, found) in [(TOOL, real), (real, TOOL)] {
+        let mut bench = Bench::new();
+        for path in [TOOL, real] {
+            bench.send(if path == real {
+                signed(path)
+            } else {
+                behind(path, real)
+            });
+        }
+        let proxy = proxy(ProxyKind::Server, "127.0.0.1:8080", Some(served));
+        bench.send(set(proxy, Change::Present));
+        bench.send(start(7, found));
+        let finding = bench.send(known_malware(found));
+        assert_eq!(broken(&finding), ALL_BROKEN, "{served}");
+    }
+    // Set once the finding by the real path is there.
+    let mut bench = Bench::new();
+    bench.send(behind(TOOL, real));
+    bench.send(signed(real));
+    bench.send(start(7, real));
+    let found = bench.send(known_malware(real));
+    assert!(broken(&found).iter().all(|(_, breaks)| !breaks));
+    let found = bench.send(set(local(), Change::Present));
+    assert_eq!(broken(&found), ALL_BROKEN);
+    // Another file behind the same folder is not served.
+    let mut bench = Bench::new();
+    bench.send(behind(TOOL, real));
+    bench.send(set(local(), Change::Present));
+    let other = r"C:\Users\u\AppData\Roaming\net\other.exe";
+    bench.send(behind(other, r"D:\Store\other.exe"));
+    bench.send(start(7, other));
+    let found = bench.send(known_malware(other));
+    assert!(broken(&found).iter().all(|(_, breaks)| !breaks));
 }

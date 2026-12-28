@@ -60,6 +60,7 @@ fn started(index: u64, image: String, command: String) -> EventKind {
 fn facts(path: String) -> EventKind {
     EventKind::FileFacts {
         facts: FileFacts {
+            real_path: None,
             path: WinPath::new(path),
             sha256: Some(Sha256([1; 32])),
             signature: Some(Signature::Unsigned),

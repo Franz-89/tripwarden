@@ -76,7 +76,10 @@ fn terminate(finding: &Finding, process: ProcessKey, windows: &str) -> Option<Re
     let entries = || finding.programs.iter().filter(|p| p.process == process);
     let runs_one_of = |names: &[&str]| {
         entries()
-            .filter_map(|program| program.image.as_ref())
+            .flat_map(|program| {
+                let real = program.facts.as_ref().and_then(|f| f.real_path.as_ref());
+                program.image.iter().chain(real)
+            })
             .any(|image| is_windows_program(image, names, windows))
     };
     if entries().any(|program| program.suspected) {
@@ -126,7 +129,11 @@ fn quarantine(
     if !is_plain_absolute(&path.text) {
         return Some(Refusal::AmbiguousPath);
     }
-    if path.starts_with_folder(windows) {
+    // The path of the action is where the file is; events may name it by another, through a link.
+    let of_file = || finding.facts().filter(|facts| facts.on_disk() == path);
+    if path.starts_with_folder(windows)
+        || of_file().any(|facts| facts.path.starts_with_folder(windows))
+    {
         return Some(Refusal::InWindows);
     }
     if only_suspected(finding, path, sha256) {
@@ -134,16 +141,7 @@ fn quarantine(
     }
 
     // Facts of unknown content may be about this very content, so they count against it.
-    let facts = || {
-        finding
-            .programs
-            .iter()
-            .filter_map(|program| program.facts.as_ref())
-            .chain(&finding.files)
-            .filter(|facts: &&FileFacts| {
-                facts.path == *path && facts.sha256.is_none_or(|known| known == *sha256)
-            })
-    };
+    let facts = || of_file().filter(|facts| facts.sha256.is_none_or(|known| known == *sha256));
     if facts().any(|facts| facts.signature == Some(Signature::Microsoft)) {
         Some(Refusal::MicrosoftSigned)
     } else if facts().any(|facts| facts.signature.is_none()) {
@@ -159,19 +157,21 @@ fn quarantine(
 /// Facts about another or an unread content of the file cannot lift the suspicion; a clue can,
 /// because it names the path and no content.
 fn only_suspected(finding: &Finding, path: &WinPath, sha256: &Sha256) -> bool {
+    let is_file = |facts: &FileFacts| facts.on_disk() == path;
     let of_file = |program: &&Program| {
-        program.image.as_ref() == Some(path)
-            || program.facts.as_ref().is_some_and(|f| f.path == *path)
+        program.image.as_ref() == Some(path) || program.facts.as_ref().is_some_and(is_file)
     };
-    let same = |facts: &FileFacts| facts.path == *path && facts.sha256 == Some(*sha256);
+    let same = |facts: &FileFacts| is_file(facts) && facts.sha256 == Some(*sha256);
+    let named =
+        |file: &WinPath| file == path || finding.facts().any(|f| f.path == *file && is_file(f));
     let cited = finding.files.iter().any(same)
         || finding
             .programs
             .iter()
             .any(|program| !program.suspected && program.facts.as_ref().is_some_and(same))
         || finding.clues.iter().any(|clue| match &clue.subject {
-            Subject::File(file) => file == path,
-            Subject::Autostart(entry) => entry.target.as_ref() == Some(path),
+            Subject::File(file) => named(file),
+            Subject::Autostart(entry) => entry.target.as_ref().is_some_and(named),
             _ => false,
         });
     !cited

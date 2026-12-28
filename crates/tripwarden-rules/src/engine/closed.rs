@@ -14,20 +14,34 @@ const MAX_OFFERS: usize = 100;
 const MAX_PATH: usize = 1_000;
 
 /// An action, without the texts that it compares.
-#[derive(PartialEq, Eq)]
 enum Offer {
     Terminate(ProcessKey),
-    Quarantine(WinPath, Sha256),
+    Quarantine {
+        path: WinPath,
+        content: Sha256,
+        /// The path that events name the file by, when a link leads from there to `path`.
+        seen: Option<WinPath>,
+    },
     /// The entry, and the digest of the command to remove.
     Remove(AutostartKey, [u8; 32]),
     Restore(Setting),
 }
 
 impl Offer {
-    fn of(action: &Action) -> Self {
+    fn of(action: &Action, finding: &Finding) -> Self {
         match action {
             Action::TerminateProcess(key) => Self::Terminate(*key),
-            Action::Quarantine { path, sha256 } => Self::Quarantine(path.clone(), *sha256),
+            Action::Quarantine { path, sha256 } => {
+                let mut facts = finding.facts();
+                let behind = facts.find(|facts| facts.real_path.as_ref() == Some(path));
+                Self::Quarantine {
+                    path: path.clone(),
+                    content: *sha256,
+                    seen: behind
+                        .map(|facts| facts.path.clone())
+                        .filter(|seen| seen.text.len() <= MAX_PATH),
+                }
+            }
             Action::RemoveAutostart(entry) => {
                 Self::Remove(AutostartKey::new(entry), command_digest(&entry.command))
             }
@@ -38,9 +52,31 @@ impl Offer {
         }
     }
 
+    /// Whether both do the same.
+    fn does(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Terminate(one), Self::Terminate(other)) => one == other,
+            (
+                Self::Quarantine { path, content, .. },
+                Self::Quarantine {
+                    path: other,
+                    content: other_content,
+                    ..
+                },
+            ) => path == other && content == other_content,
+            (Self::Remove(one, command), Self::Remove(other, other_command)) => {
+                one == other && command == other_command
+            }
+            (Self::Restore(one), Self::Restore(other)) => one == other,
+            _ => false,
+        }
+    }
+
     fn size(&self) -> usize {
         let text = match self {
-            Self::Quarantine(path, _) => path.text.len(),
+            Self::Quarantine { path, seen, .. } => {
+                path.text.len() + seen.as_ref().map_or(0, |seen| seen.text.len())
+            }
             Self::Restore(Setting::Exclusion(_, value)) => value.len(),
             Self::Terminate(_) | Self::Remove(..) | Self::Restore(_) => 0,
         };
@@ -75,13 +111,15 @@ impl RulesEngine {
         if !group.entries.iter().any(leads) {
             return;
         }
-        let actions = self
-            .finding(id)
-            .map_or(Vec::new(), |finding| finding.actions);
+        let finding = self.finding(id);
+        let actions = finding.as_ref().map_or(&[][..], |finding| &finding.actions);
+        let offers = finding
+            .iter()
+            .flat_map(|finding| actions.iter().map(|action| Offer::of(action, finding)));
         let long = |action: &Action| matches!(action, Action::Quarantine { path, .. } if path.text.len() > MAX_PATH);
         let too_much = actions.len() > MAX_OFFERS || actions.iter().any(long);
         let mut closed = Closed {
-            offers: (!too_much).then(|| actions.iter().map(Offer::of).collect()),
+            offers: (!too_much).then(|| offers.collect()),
             follows: group.follows.iter().copied().collect(),
         };
         // However many programs somebody puts in findings, this takes no more than a quarter of
@@ -115,9 +153,10 @@ impl RulesEngine {
         else {
             return Vec::new();
         };
-        let offered: Vec<Offer> = finding.actions.iter().map(Offer::of).collect();
+        let actions = finding.actions.iter();
+        let offered: Vec<Offer> = actions.map(|action| Offer::of(action, finding)).collect();
         let settled = |offer: &Offer| {
-            offered.contains(offer)
+            offered.iter().any(|offered| offered.does(offer))
                 || !self.is_possible(offer)
                 // The clue is here, and was found not to hold: nothing has to be done.
                 || group.entries.iter().any(|entry| {
@@ -149,10 +188,18 @@ impl RulesEngine {
     fn is_possible(&self, offer: &Offer) -> bool {
         match offer {
             Offer::Terminate(key) => self.is_alive(*key),
-            Offer::Quarantine(path, content) => self
-                .facts_of(path)
-                .and_then(|facts| facts.sha256)
-                .is_none_or(|now| now == *content),
+            // What is read by a link that leads elsewhere by now says nothing of this file.
+            Offer::Quarantine {
+                path,
+                content,
+                seen,
+            } => [Some(path), seen.as_ref()]
+                .into_iter()
+                .flatten()
+                .filter_map(|name| self.facts_of(name))
+                .filter(|facts| facts.on_disk() == path)
+                .filter_map(|facts| facts.sha256)
+                .all(|now| now == *content),
             Offer::Remove(key, command) => self.autostarts.get(key).is_none_or(|known| {
                 let digest = known
                     .cut
@@ -169,10 +216,13 @@ impl RulesEngine {
     fn is_about(&self, entry: &Entry, offer: &Offer) -> bool {
         match (offer, &entry.clue.subject) {
             (Offer::Terminate(key), Subject::Process(of)) => key == of,
-            (Offer::Quarantine(path, _), Subject::Process(of)) => self
-                .program_file(*of)
-                .is_some_and(|(image, _)| image == path),
-            (Offer::Quarantine(path, _), _) => named_file(&entry.clue) == Some(path),
+            (Offer::Quarantine { path, seen, .. }, subject) => {
+                let file = match subject {
+                    Subject::Process(of) => self.program_file(*of).map(|(image, _)| image),
+                    _ => named_file(&entry.clue),
+                };
+                file.is_some_and(|file| file == path || seen.as_ref() == Some(file))
+            }
             (Offer::Remove(key, _), Subject::Autostart(of)) => *key == AutostartKey::new(of),
             (Offer::Restore(setting), _) => Setting::of(&entry.clue).as_ref() == Some(setting),
             _ => false,

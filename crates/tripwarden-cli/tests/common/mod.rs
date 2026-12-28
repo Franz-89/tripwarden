@@ -249,7 +249,10 @@ pub fn view() -> FindingView {
         started: Timestamp(1_700_000_000_000),
     };
     let file = path(r"C:\Users\user\a.exe");
+    // Behind a folder that is a link to another.
+    let real = path(r"D:\Store\a.exe");
     let facts = FileFacts {
+        real_path: Some(real.clone()),
         path: file.clone(),
         sha256: Some(Sha256([0xab; 32])),
         signature: Some(Signature::Unsigned),
@@ -304,13 +307,13 @@ pub fn view() -> FindingView {
             actions: vec![
                 Action::TerminateProcess(process),
                 Action::Quarantine {
-                    path: file.clone(),
+                    path: real.clone(),
                     sha256: Sha256([0xab; 32]),
                 },
                 Action::RemoveAutostart(autostart()),
             ],
             supersedes: vec![5],
-            proxy_programs: vec![file],
+            proxy_programs: vec![file, real],
         },
     }
 }

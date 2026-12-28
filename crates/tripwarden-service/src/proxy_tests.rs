@@ -52,6 +52,7 @@ fn signed(core: &mut Core) {
         },
         EventKind::FileFacts {
             facts: FileFacts {
+                real_path: None,
                 path: path.clone(),
                 sha256,
                 signature: Some(Signature::Trusted {

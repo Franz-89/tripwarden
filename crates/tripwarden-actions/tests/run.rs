@@ -214,6 +214,7 @@ fn actions() -> [Action; STEPS] {
 
 fn full_plan() -> Plan {
     let facts = FileFacts {
+        real_path: None,
         path: WinPath::new(PATH),
         sha256: Some(Sha256([1; 32])),
         signature: Some(Signature::Unsigned),

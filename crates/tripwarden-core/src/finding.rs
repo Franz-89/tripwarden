@@ -134,8 +134,15 @@ pub struct Finding {
 }
 
 impl Finding {
+    /// What is known of the files that the finding names, whether they ran or not.
+    pub fn facts(&self) -> impl Iterator<Item = &FileFacts> {
+        let run = self.programs.iter().filter_map(|run| run.facts.as_ref());
+        self.files.iter().chain(run)
+    }
+
     /// The file whose program an action ends, moves away or stops from starting, when there is
-    /// one and it is known.
+    /// one and it is known. For a file behind a link, a quarantine says where it is and the other
+    /// actions the path it was seen by.
     pub fn program_of<'a>(&'a self, action: &'a Action) -> Option<&'a WinPath> {
         match action {
             Action::TerminateProcess(process) => self

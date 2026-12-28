@@ -102,6 +102,7 @@
     "signature_invalid": "non valida",
     "signature_unsigned": "nessuna",
     "hash": "Impronta SHA-256",
+    "real_path": "Dove si trova davvero",
     "from_internet": "Scaricato da Internet",
     "hidden": "Nascosto",
     "yes": "sì",

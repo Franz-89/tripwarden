@@ -30,6 +30,7 @@ fn finding(actions: Vec<Action>) -> Finding {
 
 fn facts(path: &str, sha256: Option<Sha256>, signature: Option<Signature>) -> FileFacts {
     FileFacts {
+        real_path: None,
         path: WinPath::new(path),
         sha256,
         signature,
@@ -554,4 +555,72 @@ fn a_refused_action_does_not_stop_the_others() {
     let plan = plan(&finding, &[0, 1], WINDOWS).unwrap();
     assert_eq!(plan.steps().len(), 1);
     assert_eq!(plan.refused()[0].position, 0);
+}
+
+#[test]
+fn a_file_behind_a_link_is_judged_by_both_its_paths() {
+    const REAL: &str = r"D:\Store\tool.exe";
+    let behind = |path: &str, real: &str| FileFacts {
+        real_path: Some(WinPath::new(real)),
+        ..unsigned(path)
+    };
+    // What the event saw, where the file is, and the clue that names it.
+    let with = |facts: FileFacts| {
+        let mut finding = finding(vec![quarantine(REAL)]);
+        finding.files.push(facts);
+        refusals(&finding)
+    };
+    assert_eq!(with(behind(PATH, REAL)), []);
+    // The facts of the path itself say that its file is elsewhere.
+    assert_eq!(
+        with(behind(REAL, r"D:\Other\tool.exe")),
+        [Refusal::UnknownFile]
+    );
+    assert_eq!(
+        with(behind(r"C:\Windows\Temp\tool.exe", REAL)),
+        [Refusal::InWindows]
+    );
+    let microsoft = FileFacts {
+        signature: Some(Signature::Microsoft),
+        ..behind(PATH, REAL)
+    };
+    assert_eq!(with(microsoft), [Refusal::MicrosoftSigned]);
+
+    // The file of a suspect, until a clue names it by the path it was seen by.
+    let mut suspected = program(100, Some(PATH));
+    suspected.suspected = true;
+    suspected.facts = Some(behind(PATH, REAL));
+    let mut finding = finding(vec![quarantine(REAL)]);
+    finding.programs.push(suspected);
+    assert_eq!(refusals(&finding), [Refusal::Suspected]);
+    finding.clues.push(Clue {
+        rule: RuleId::KnownMalware,
+        weight: Weight::Strong,
+        at: Timestamp(0),
+        subject: Subject::File(WinPath::new(PATH)),
+        detail: None,
+        change: None,
+    });
+    assert_eq!(refusals(&finding), []);
+}
+
+#[test]
+fn a_critical_process_run_through_a_link_is_not_terminated() {
+    for (real, expected) in [
+        (
+            r"C:\Windows\System32\lsass.exe",
+            vec![Refusal::CriticalProcess],
+        ),
+        (r"D:\Store\lsass.exe", vec![]),
+    ] {
+        let link = r"C:\Users\user\Links\lsass.exe";
+        let mut run = program(100, Some(link));
+        run.facts = Some(FileFacts {
+            real_path: Some(WinPath::new(real)),
+            ..unsigned(link)
+        });
+        let mut finding = finding(vec![Action::TerminateProcess(key(100))]);
+        finding.programs.push(run);
+        assert_eq!(refusals(&finding), expected, "{real}");
+    }
 }

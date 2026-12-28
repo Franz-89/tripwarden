@@ -613,7 +613,7 @@ fn by_rule(id: u64, rule: RuleId, seconds: i64) -> Finding {
 /// Moves the file of a finding to quarantine.
 fn quarantine(core: &mut Core, seconds: i64, id: u64) {
     let file = finding(core, id).1.files[0].clone();
-    let mut pc = Pc::holding(&file.path.text, file.sha256.unwrap());
+    let mut pc = Pc::holding(&file.on_disk().text, file.sha256.unwrap());
     let (response, _) = run_some(core, &mut pc, at(seconds), id, vec![0]);
     let Response::Ran(run) = response else {
         panic!("{response:?}");
@@ -750,4 +750,36 @@ fn a_later_resolution_counts_more_than_an_earlier_dismissal() {
     // there now is news.
     let seen = accept(&mut core, about_a_file(3, 101, Some(1)), 101);
     assert_eq!(seen, (State::Open, true));
+}
+
+#[test]
+fn a_file_quarantined_behind_a_link_is_news_when_it_is_back() {
+    use RuleId::{KnownMalware, YaraMatch};
+    const REAL: &str = r"D:\Store\demo.exe";
+    let behind = |id, rule, seconds| {
+        let mut finding = by_rule(id, rule, seconds);
+        let sha256 = finding.files[0].sha256.unwrap();
+        finding.files[0].real_path = Some(WinPath::new(REAL));
+        finding.actions = vec![Action::Quarantine {
+            path: WinPath::new(REAL),
+            sha256,
+        }];
+        finding
+    };
+    for restarted in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = open(dir.path(), at(0));
+        allow(&mut core);
+        accept(&mut core, behind(1, KnownMalware, 1), 1);
+        dismissed(&mut core, 2, 1);
+        accept(&mut core, behind(2, YaraMatch, 3), 3);
+        quarantine(&mut core, 4, 2);
+        core.tick(at(70));
+        if restarted {
+            assert!(core.close(at(71)));
+            core = open(dir.path(), at(80));
+        }
+        let seen = accept(&mut core, behind(3, KnownMalware, 150), 150);
+        assert_eq!(seen, (State::Open, true), "restarted {restarted}");
+    }
 }

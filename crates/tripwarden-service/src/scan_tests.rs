@@ -372,6 +372,7 @@ fn with_the_facts_of_the_file_the_finding_proposes_the_quarantine() {
     let path = r"C:\Demo\bad.exe";
     let (_, _) = later(&mut core, 1, path);
     let facts = FileFacts {
+        real_path: None,
         path: WinPath::new(path),
         sha256: read(path).sha256,
         signature: Some(Signature::Unsigned),

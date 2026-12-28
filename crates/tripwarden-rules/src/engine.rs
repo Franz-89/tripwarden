@@ -194,6 +194,11 @@ impl Process {
         } else if vouches_too_late(old, new, recent) {
             return false;
         } else if old.sha256.is_none() || new.sha256.is_none() || old.sha256 == new.sha256 {
+            // The same content: where it is taken from is where the path leads now.
+            old.real_path = match new.sha256 {
+                Some(_) => new.real_path.clone(),
+                None => old.real_path.take().or_else(|| new.real_path.clone()),
+            };
             old.sha256 = old.sha256.or(new.sha256);
             old.signature = old.signature.take().or_else(|| new.signature.clone());
             old.from_internet = old.from_internet.or(new.from_internet);
@@ -2331,6 +2336,7 @@ impl RulesEngine {
 
     fn facts_or_unknown(&self, path: &WinPath) -> FileFacts {
         self.facts_of(path).cloned().unwrap_or_else(|| FileFacts {
+            real_path: None,
             path: path.clone(),
             sha256: None,
             signature: None,

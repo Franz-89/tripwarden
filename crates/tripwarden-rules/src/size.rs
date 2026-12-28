@@ -78,7 +78,8 @@ pub(crate) fn file(facts: &FileFacts) -> usize {
         Some(Signature::Trusted { signer }) => text(signer),
         _ => 0,
     };
-    ITEM + text(&facts.path.text) + signer
+    let real = facts.real_path.as_ref();
+    ITEM + text(&facts.path.text) + real.map_or(0, |real| ITEM + text(&real.text)) + signer
 }
 
 pub(crate) fn action(action: &Action) -> usize {
@@ -137,6 +138,7 @@ mod tests {
                     target: Some(path.clone()),
                 };
                 let facts = FileFacts {
+                    real_path: Some(path.clone()),
                     path: path.clone(),
                     sha256: Some(Sha256([255; 32])),
                     signature: Some(Signature::Trusted {

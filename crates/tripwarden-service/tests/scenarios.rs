@@ -369,6 +369,7 @@ fn with_the_value_found() -> Pc {
     let mut pc = Pc::new();
     pc.see(EventKind::FileFacts {
         facts: FileFacts {
+            real_path: None,
             path: WinPath::new(COPY),
             sha256: Some(Sha256([7; 32])),
             signature: Some(Signature::Unsigned),

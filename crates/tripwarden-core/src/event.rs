@@ -346,6 +346,7 @@ mod tests {
             },
             EventKind::FileFacts {
                 facts: FileFacts {
+                    real_path: None,
                     path,
                     sha256: Some(h),
                     signature: Some(Signature::Unsigned),

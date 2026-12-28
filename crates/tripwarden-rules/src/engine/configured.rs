@@ -1,6 +1,8 @@
 //! Events about the other places where a program can settle. Like an exclusion, each is
 //! something configured: listed at every start, changed, removed.
 
+use std::collections::HashSet;
+
 use sha2::Digest;
 use tripwarden_core::{
     Action, BrowserExtension, BrowserShortcut, Change, ExtensionSource, Finding, HostsEntry,
@@ -196,26 +198,36 @@ impl RulesEngine {
         let Some(program) = program else {
             return;
         };
-        let running = self.member_files.get(program).into_iter().flatten();
-        self.dirty.extend(running.map(|(id, _)| *id));
-        self.dirty
-            .extend(self.file_groups.get(program).into_iter().flatten());
-        let starting = self.by_target.get(program).into_iter().flatten();
-        self.dirty
-            .extend(starting.filter_map(|key| self.autostarts.get(key)?.slot.group));
+        let real = self.on_disk(program).clone();
+        for file in [program, &real] {
+            let running = self.member_files.get(file).into_iter().flatten();
+            self.dirty.extend(running.map(|(id, _)| *id));
+            self.dirty
+                .extend(self.file_groups.get(file).into_iter().flatten());
+            let starting = self.by_target.get(file).into_iter().flatten();
+            self.dirty
+                .extend(starting.filter_map(|key| self.autostarts.get(key)?.slot.group));
+        }
     }
 
-    /// The files served by the proxies in use that the actions of a finding would stop.
+    /// Where a file is, as far as is known.
+    fn on_disk<'a>(&'a self, path: &'a WinPath) -> &'a WinPath {
+        self.facts_of(path).map_or(path, |facts| facts.on_disk())
+    }
+
+    /// The files served by the proxies in use that the actions of a finding would stop, each as
+    /// the action names it: a link can give one file more than one path.
     pub(super) fn proxies_broken_by(&self, finding: &Finding) -> Vec<WinPath> {
         let mut files: Vec<WinPath> = Vec::new();
         if self.proxies.is_empty() {
             return files;
         }
-        let serves = |file: &&WinPath| {
-            self.proxies
-                .iter()
-                .any(|known| known.setting.local_program.as_ref() == Some(*file))
-        };
+        let programs = self
+            .proxies
+            .iter()
+            .filter_map(|known| known.setting.local_program.as_ref());
+        let served: HashSet<&WinPath> = programs.map(|path| self.on_disk(path)).collect();
+        let serves = |file: &&WinPath| served.contains(self.on_disk(file));
         for action in &finding.actions {
             // Looked up by its key: a finding can have a thousand processes to end.
             let file = match action {

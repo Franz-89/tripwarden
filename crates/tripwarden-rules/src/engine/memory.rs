@@ -130,7 +130,8 @@ fn facts_bytes(facts: &FileFacts) -> usize {
         Some(Signature::Trusted { signer }) => signer.len(),
         _ => 0,
     };
-    facts.path.text.len() + signer
+    let real = facts.real_path.as_ref().map_or(0, |real| real.text.len());
+    facts.path.text.len() + real + signer
 }
 
 fn analysis_bytes(analysis: &FileAnalysis) -> usize {

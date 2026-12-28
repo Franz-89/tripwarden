@@ -506,6 +506,8 @@ fn signature(signature: core::Signature) -> Signature {
 #[derive(Serialize)]
 struct Facts {
     path: Path,
+    /// Where the file is, when a link leads there from `path`. An action is done there.
+    real_path: Option<Path>,
     sha256: Option<String>,
     signature: Option<Signature>,
     from_internet: Option<bool>,
@@ -516,6 +518,7 @@ struct Facts {
 fn facts(facts: core::FileFacts) -> Facts {
     let core::FileFacts {
         path: file,
+        real_path,
         sha256,
         signature: signed,
         from_internet,
@@ -524,6 +527,7 @@ fn facts(facts: core::FileFacts) -> Facts {
     } = facts;
     Facts {
         path: path(file),
+        real_path: real_path.map(path),
         sha256: sha256.map(|digest| digest.to_string()),
         signature: signed.map(signature),
         from_internet,

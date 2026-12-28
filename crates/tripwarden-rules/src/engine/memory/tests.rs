@@ -98,6 +98,7 @@ pub(in crate::engine) fn key(pid: u32) -> ProcessKey {
 pub(in crate::engine) fn facts(path: &str) -> EventKind {
     EventKind::FileFacts {
         facts: FileFacts {
+            real_path: None,
             path: WinPath::new(path),
             sha256: Some(Sha256([1; 32])),
             signature: Some(Signature::Unsigned),
@@ -186,6 +187,17 @@ fn what_enters_changes_and_leaves_is_counted() {
     }
     flood(&mut bench, 100_000, 2_000, false);
     bench.counted_right();
+}
+
+#[test]
+fn the_real_path_of_a_file_is_counted() {
+    let mut read = facts(TOOL);
+    let EventKind::FileFacts { facts } = &mut read else {
+        unreachable!()
+    };
+    let before = facts_bytes(facts);
+    facts.real_path = Some(WinPath::new(r"D:\Store\tool.exe"));
+    assert_eq!(facts_bytes(facts) - before, 17);
 }
 
 #[test]

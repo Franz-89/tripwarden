@@ -28,6 +28,7 @@ fn send(engine: &mut RulesEngine, at: i64, kind: EventKind) -> Vec<Finding> {
 fn facts() -> EventKind {
     EventKind::FileFacts {
         facts: FileFacts {
+            real_path: None,
             path: WinPath::new(SAMPLE),
             sha256: Some(Sha256([1; 32])),
             signature: Some(Signature::Unsigned),

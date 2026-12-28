@@ -88,6 +88,7 @@ pub(crate) fn unsigned(pid: u32, name: &str, content: u8) -> [EventKind; 2] {
         },
         EventKind::FileFacts {
             facts: FileFacts {
+                real_path: None,
                 path,
                 sha256: Some(Sha256([content; 32])),
                 signature: Some(Signature::Unsigned),

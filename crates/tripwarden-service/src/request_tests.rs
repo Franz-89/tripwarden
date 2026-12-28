@@ -214,6 +214,7 @@ fn content_of(path: &str) -> Sha256 {
 fn facts(path: &str, signature: Signature) -> EventKind {
     EventKind::FileFacts {
         facts: FileFacts {
+            real_path: None,
             path: WinPath::new(path),
             sha256: Some(content_of(path)),
             signature: Some(signature),
