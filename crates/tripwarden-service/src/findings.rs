@@ -17,7 +17,7 @@ const SPARE: usize = 200;
 
 /// Open findings to review at most: the other places of the store are for those of high risk.
 /// Beyond them the service closes the one that has not changed for longest.
-const MAX_OPEN_REVIEW: usize = 1_500;
+pub(crate) const MAX_OPEN_REVIEW: usize = 1_500;
 
 /// What is remembered of a finding; its content is read from the store.
 pub(crate) struct Known {

@@ -165,6 +165,29 @@ fn a_threat_resolved_long_ago_is_told_when_defender_finds_it_again() {
 }
 
 #[test]
+fn a_threat_found_again_is_told_even_if_the_clock_went_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(1_000));
+    detections(&mut core, 1_000, 1_003);
+    resolve(&mut core, 1, 1_004);
+    assert!(core.close(at(1_005)));
+    let mut core = open(dir.path(), at(500));
+    let outputs = detections(&mut core, 500, 503);
+    assert_eq!(notified(&outputs), [(2, Level::High)]);
+}
+
+#[test]
+fn a_file_still_there_is_told_again_when_its_content_cannot_be_compared() {
+    for (content, told) in [(Some(1), false), (None, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        leave(dir.path(), &[(about_a_file(1, 1, content), State::Open)]);
+        let mut core = open(dir.path(), at(100));
+        let seen = accept(&mut core, about_a_file(2, 101, content), 101);
+        assert_eq!(seen, (State::Open, told), "content {content:?}");
+    }
+}
+
+#[test]
 fn one_open_finding_keeps_open_the_one_that_takes_its_place() {
     for states in [
         [State::Open, State::Resolved],
@@ -253,12 +276,15 @@ fn a_closed_finding_with_many_clues_stays_closed_when_they_come_back_one_by_one(
         other.rule = RuleId::YaraMatch;
         finding.clues.push(other);
         finding.clues.truncate(clues);
+        if clues == 1 {
+            finding.level = Level::Review;
+        }
         finding
     };
     let dir = tempfile::tempdir().unwrap();
     leave(dir.path(), &[(both(1, 2), State::Resolved)]);
     let mut core = open(dir.path(), at(100));
-    for clues in [1, 2] {
+    for clues in [1, 2, 1, 2] {
         let seen = accept(&mut core, both(2, clues), 101);
         assert_eq!(seen, (State::Resolved, false), "{clues} clues");
     }

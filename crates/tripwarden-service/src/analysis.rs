@@ -53,7 +53,8 @@ struct Place {
 
 #[derive(Default)]
 struct Content {
-    result: Option<FileAnalysis>,
+    /// In a box, because most of those that wait have none.
+    result: Option<Box<FileAnalysis>>,
     /// Every place where it was found.
     paths: Vec<Place>,
     /// Places for which nothing was asked, because another one was waiting already.
@@ -127,6 +128,10 @@ impl Analyses {
             let gone = content.paths.remove(gone.unwrap_or(0)).path;
             content.copies.retain(|copy| *copy != gone);
         }
+        if content.paths.is_empty() {
+            // Most contents are in one place only.
+            content.paths.reserve_exact(1);
+        }
         content.paths.push(Place {
             path: path.clone(),
             autostart,
@@ -142,8 +147,7 @@ impl Analyses {
         None
     }
 
-    /// When the queue is full the least important file leaves it, so that a hundred harmless
-    /// ones cannot hide the one that matters. It can be asked for again.
+    /// When the queue is full the least important file leaves it. It can be asked for again.
     fn enqueue(&mut self, key: Key, path: WinPath, importance: Importance) {
         self.asked += 1;
         if let Some(content) = self.contents.get_mut(&key) {
@@ -220,7 +224,7 @@ impl Analyses {
         let known = content.result.as_ref().is_some_and(|result| {
             result.outcome == analysis.outcome && result.known == analysis.known
         });
-        content.result = Some(analysis.clone());
+        content.result = Some(Box::new(analysis.clone()));
         let paths = content.paths.iter().map(|place| &place.path);
         let known_place = paths.clone().any(|path| *path == analysis.path);
         let others = paths.filter(|&path| *path != analysis.path);
@@ -514,6 +518,9 @@ mod tests {
             for number in copies {
                 analyses.want(&medium(vec![facts(&format!(r"C:\Demo\{number}.exe"), 1)]));
             }
+            // The last one of those that were kept.
+            let last = format!(r"C:\Demo\{}.exe", MAX_COPIES - 1);
+            analyses.want(&started_by_itself(facts(&last, 1)));
             assert!(analyses.next(NOW).is_some());
             let result = answer(r"C:\Demo\0.exe", Some(1));
             let mut told = Vec::new();
@@ -526,6 +533,7 @@ mod tests {
                 told = analyses.answer(&result);
             }
             assert!(told.contains(&answer(r"C:\Demo\copy.exe", Some(1))));
+            assert!(told.contains(&answer(&last, Some(1))));
             assert_eq!(analyses.want(&copy), [], "told once");
             let paths = analyses.contents.values().map(|c| c.paths.len()).max();
             assert_eq!(paths, Some(MAX_COPIES));

@@ -8,6 +8,7 @@ use tripwarden_protocol::{Part, Request, Response};
 use tripwarden_store::{MAX_FINDINGS, State};
 
 use crate::archive::MAX_UNSAVED;
+use crate::findings::MAX_OPEN_REVIEW;
 use crate::tests::{at, ids_in, news, notified, open, see, stored, unsigned};
 use crate::{Core, Output};
 
@@ -287,4 +288,70 @@ fn a_finding_with_very_long_text_is_saved_and_can_be_read() {
     let limit = tripwarden_protocol::MAX_RESPONSE_BYTES;
     tripwarden_protocol::write_frame(&mut Vec::new(), &message, limit).unwrap();
     assert!(core.close(at(3)));
+}
+
+#[test]
+fn only_what_is_in_the_store_gives_up_its_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    core.archive.fault.room = Some(0);
+    accept(&mut core, finding(1, Level::Info), 1);
+    accept(&mut core, finding(2, Level::Review), 1);
+    core.archive.fault.room = None;
+    accept(&mut core, finding(3, Level::Info), 2);
+    accept(&mut core, finding(4, Level::Review), 2);
+    let full = count(MAX_FINDINGS) + 2;
+    for id in 5..=full {
+        accept(&mut core, finding(id, Level::High), 2);
+    }
+    // One that the user has closed already takes the place of nobody that is open.
+    accept(&mut core, finding(full + 1, Level::High), 3);
+    let closed = finding(full + 2, Level::High);
+    core.save(&closed, State::Resolved, at(3), &mut Vec::new());
+    assert!(core.archive.is_unsaved(full + 2));
+    assert_eq!(core.findings.state(4), Some(State::Open));
+    accept(&mut core, finding(full + 3, Level::High), 3);
+    let states = [1, 2, 3, 4].map(|id| core.findings.state(id).unwrap());
+    let expected = [State::Open, State::Open, State::Resolved, State::SetAside];
+    assert_eq!(states, expected);
+    assert_eq!(core.archive.set_aside(), 1);
+}
+
+#[test]
+fn memory_gives_up_closed_findings_before_open_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    core.archive.fault.room = Some(0);
+    let last = count(MAX_UNSAVED);
+    for id in 1..=last {
+        accept(&mut core, finding(id, Level::Review), 1);
+    }
+    accept(&mut core, grown(finding(last, Level::High)), 1);
+    core.set_state(last, State::Resolved, at(2), &mut Vec::new())
+        .unwrap();
+    accept(&mut core, finding(last + 1, Level::Review), 3);
+    assert!(!core.archive.is_unsaved(last));
+    assert!(core.archive.is_unsaved(1));
+    assert_eq!(core.archive.set_aside(), 0);
+}
+
+#[test]
+fn a_count_that_could_not_be_written_is_written_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    let full = count(MAX_OPEN_REVIEW);
+    for id in 1..=full {
+        accept(&mut core, finding(id, Level::Review), 1);
+    }
+    // Room to save the new one and to close the first, and not to count it.
+    core.archive.fault.room = Some(3);
+    accept(&mut core, finding(full + 1, Level::Review), 2);
+    core.archive.fault.room = None;
+    assert_eq!(core.findings.state(1), Some(State::SetAside));
+    assert_eq!(core.archive.set_aside(), 1);
+    // A write that succeeds does not make the other one forgotten.
+    accept(&mut core, grown(finding(full, Level::High)), 3);
+    core.tick(at(20));
+    drop(core);
+    assert_eq!(open(dir.path(), at(30)).archive.set_aside(), 1);
 }
