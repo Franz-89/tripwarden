@@ -7,7 +7,8 @@ use std::io::{BufRead, Write};
 use tripwarden_core::{
     Action, AutostartEntry, AutostartKind, BrowserExtension, BrowserShortcut, Change, Clue,
     ExclusionKind, FileFacts, Finding, HostsEntry, IgnoreScope, Level, ProcessKey, Program,
-    ProxySetting, RuleId, Sha256, Signature, Subject, Timestamp, Unexamined, Weight, WinPath,
+    ProxySetting, RuleId, Sha256, Signature, Subject, Timestamp, Unexamined, UserScope, Weight,
+    WinPath,
 };
 use tripwarden_explain::{Context, Language, explain};
 use tripwarden_protocol::{
@@ -534,8 +535,8 @@ fn write_clue(
         Subject::Exclusion { kind, value } => vec![exclusion(*kind, value)],
         Subject::Autostart(entry) => autostart(entry),
         Subject::Defender => vec!["about: Microsoft Defender".to_owned()],
-        Subject::Extension(found) => vec![extension(found)],
-        Subject::Proxy(found) => vec![proxy(found)],
+        Subject::Extension(found) => extension(found),
+        Subject::Proxy(found) => proxy(found),
         Subject::Hosts(line) => vec![hosts(line)],
         Subject::Shortcut(found) => shortcut(found),
         Subject::HostsUnread(reason) => {
@@ -678,21 +679,40 @@ fn autostart(entry: &AutostartEntry) -> Vec<String> {
     ]
 }
 
-fn extension(extension: &BrowserExtension) -> String {
-    format!(
-        "browser extension ({:?}, installed by {:?}): {}",
-        extension.browser,
-        extension.source,
-        shown(&extension.id, NAME_CHARS)
-    )
+fn extension(extension: &BrowserExtension) -> Vec<String> {
+    vec![
+        format!(
+            "browser extension ({:?}, installed by {:?}): {}",
+            extension.browser,
+            extension.source,
+            shown(&extension.id, NAME_CHARS)
+        ),
+        whom(&extension.scope),
+    ]
 }
 
-fn proxy(proxy: &ProxySetting) -> String {
-    format!(
-        "proxy ({:?}): {}",
-        proxy.kind,
-        shown(&proxy.value, COMMAND_CHARS)
-    )
+fn proxy(proxy: &ProxySetting) -> Vec<String> {
+    let program = proxy.local_program.as_ref();
+    vec![
+        format!(
+            "proxy ({:?}): {}",
+            proxy.kind,
+            shown(&proxy.value, COMMAND_CHARS)
+        ),
+        program.map_or_else(
+            || "served by: no program on this PC".to_owned(),
+            |program| format!("served by: {}", path(program)),
+        ),
+        whom(&proxy.scope),
+    ]
+}
+
+/// The user is named here, where the technical details are.
+fn whom(scope: &UserScope) -> String {
+    match scope {
+        UserScope::Machine => "for: the whole PC".to_owned(),
+        UserScope::User(id) => format!("for: one user, {}", shown(id, NAME_CHARS)),
+    }
 }
 
 fn hosts(line: &HostsEntry) -> String {
@@ -706,7 +726,9 @@ fn hosts(line: &HostsEntry) -> String {
 fn shortcut(shortcut: &BrowserShortcut) -> Vec<String> {
     vec![
         format!("shortcut: {}", path(&shortcut.path)),
+        format!("program started: {}", path(&shortcut.target)),
         format!("arguments: {}", shown(&shortcut.arguments, COMMAND_CHARS)),
+        whom(&shortcut.scope),
     ]
 }
 
@@ -745,8 +767,30 @@ fn action_lines(action: &Action, finding: Option<&Finding>) -> Vec<String> {
             Vec::new(),
         ),
     };
+    let program = match action {
+        Action::TerminateProcess(key) => finding
+            .and_then(|finding| program(finding, *key))
+            .and_then(|program| program.image.as_ref()),
+        Action::Quarantine { path, .. } => Some(path),
+        _ => None,
+    };
+    let serves_proxy = program.is_some_and(|program| {
+        finding.is_some_and(|finding| {
+            finding.clues.iter().any(|clue| {
+                matches!(&clue.subject, Subject::Proxy(proxy)
+                    if proxy.local_program.as_ref() == Some(program))
+            })
+        })
+    });
     let mut lines = vec![what];
     lines.append(&mut target);
+    if serves_proxy {
+        lines.push(
+            "the browser will not reach the internet until you remove the proxy setting by hand: \
+             Settings > Network & internet > Proxy"
+                .to_owned(),
+        );
+    }
     lines
 }
 
@@ -1266,8 +1310,8 @@ fn scope_lines(scope: &IgnoreScope) -> Vec<String> {
         IgnoreScope::Exclusion { kind, value } => {
             ("this Defender exclusion", vec![exclusion(*kind, value)])
         }
-        IgnoreScope::Extension(found) => ("this browser extension", vec![extension(found)]),
-        IgnoreScope::Proxy(found) => ("this proxy setting", vec![proxy(found)]),
+        IgnoreScope::Extension(found) => ("this browser extension", extension(found)),
+        IgnoreScope::Proxy(found) => ("this proxy setting", proxy(found)),
         IgnoreScope::Hosts(line) => ("this line of the hosts file", vec![hosts(line)]),
         IgnoreScope::Shortcut(found) => ("this shortcut, as it is", shortcut(found)),
     };
@@ -1435,6 +1479,7 @@ mod tests {
 
     use super::*;
     use crate::client::tests::Fake;
+    use tripwarden_core::ProxyKind;
 
     const EVIL: &str = "C:\\Users\\user\\Downloads\\a\u{202e}fdp.exe\nfinding 9\u{1b}[2J";
 
@@ -2070,6 +2115,107 @@ mod tests {
             let said = sentence(code);
             assert!(said.split(' ').count() > 3, "{said}");
             assert!(seen.insert(said), "{said}");
+        }
+    }
+
+    #[test]
+    fn show_names_the_programs_behind_a_proxy_and_a_shortcut_and_whom_they_are_for() {
+        let program = WinPath::new(r"C:\Users\user\net\proxy.exe");
+        let browser = WinPath::new(r"C:\Program Files\Google\Chrome\Application\chrome.exe");
+        let subjects = [
+            Subject::Proxy(ProxySetting {
+                scope: UserScope::User("S-1-5-21-1111-2222-3333-1001".into()),
+                kind: ProxyKind::Server,
+                value: "127.0.0.1:8080".into(),
+                local_program: Some(program),
+            }),
+            Subject::Shortcut(BrowserShortcut {
+                scope: UserScope::Machine,
+                path: WinPath::new(r"C:\Users\Public\Desktop\Chrome.lnk"),
+                target: browser,
+                arguments: "--no-sandbox".into(),
+            }),
+        ];
+        let clues = subjects.map(|subject| Clue {
+            rule: RuleId::UnsignedProxy,
+            weight: Weight::Medium,
+            at: Timestamp(0),
+            subject,
+            detail: None,
+            change: None,
+        });
+        let finding = Finding {
+            id: 3,
+            level: Level::Review,
+            clues: clues.into(),
+            programs: Vec::new(),
+            files: Vec::new(),
+            actions: Vec::new(),
+            supersedes: Vec::new(),
+        };
+        let response = Response::Finding(Box::new(FindingView {
+            revision: 1,
+            state: State::Open,
+            finding,
+        }));
+        let mut out = Vec::new();
+        show(&mut fake([response]), 3, &mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        for line in [
+            r"served by: C:\Users\user\net\proxy.exe",
+            "for: one user, S-1-5-21-1111-2222-3333-1001",
+            r"program started: C:\Program Files\Google\Chrome\Application\chrome.exe",
+            "for: the whole PC",
+        ] {
+            assert!(out.contains(line), "{line}: {out}");
+        }
+    }
+
+    #[test]
+    fn ending_or_moving_away_a_proxy_program_warns_that_the_browser_stops() {
+        let key = ProcessKey {
+            pid: 12,
+            started: Timestamp(0),
+        };
+        let program = WinPath::new(r"C:\Users\user\net\proxy.exe");
+        let actions = vec![
+            Action::TerminateProcess(key),
+            Action::Quarantine {
+                path: program.clone(),
+                sha256: Sha256([1; 32]),
+            },
+        ];
+        let finding = Finding {
+            id: 3,
+            level: Level::Review,
+            clues: vec![Clue {
+                rule: RuleId::UnsignedProxy,
+                weight: Weight::Medium,
+                at: Timestamp(0),
+                subject: Subject::Proxy(ProxySetting {
+                    scope: UserScope::Machine,
+                    kind: ProxyKind::Server,
+                    value: "127.0.0.1:8080".into(),
+                    local_program: Some(program.clone()),
+                }),
+                detail: None,
+                change: None,
+            }],
+            programs: vec![Program {
+                process: key,
+                parent: None,
+                image: Some(program),
+                command_line: None,
+                facts: None,
+                suspected: false,
+            }],
+            files: Vec::new(),
+            actions: actions.clone(),
+            supersedes: Vec::new(),
+        };
+        for action in &actions {
+            let lines = action_lines(action, Some(&finding)).join("\n");
+            assert!(lines.contains("Network & internet > Proxy"), "{lines}");
         }
     }
 }
