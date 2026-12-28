@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use tripwarden_actions::plan;
 use tripwarden_core::{Engine, Event, EventKind, FileAnalysis, Finding, Level, Timestamp, WinPath};
-use tripwarden_protocol::{News, Part, Settings, Status};
+use tripwarden_protocol::{News, Part, Response, Settings, Status};
 use tripwarden_rules::{Config, RulesEngine, SystemFolders};
 use tripwarden_store::{Error, FindingEntry, Inventory, Problem, State};
 
@@ -16,6 +16,7 @@ use crate::archive::Archive;
 use crate::findings::Findings;
 use crate::flood::{FLOOD, Flood};
 use crate::inventory;
+use crate::jobs::{Job, Jobs};
 use crate::notify::Notifier;
 
 /// How the service behaves until the user changes it.
@@ -85,6 +86,13 @@ pub enum Output {
     /// Analyse a file and give the result to [`Core::analyzed`], also when it could not be
     /// analysed: the next file is asked for only then.
     Analyze { path: WinPath },
+    /// Do this on the PC and give the result to [`Core::job_done`]. There is only one at a time.
+    Job(Job),
+    /// The answer to a request that had to wait for its jobs: see [`Reply::Later`]. Who asked may
+    /// be gone.
+    ///
+    /// [`Reply::Later`]: crate::Reply::Later
+    Answer { request: u64, response: Response },
     /// Begin a full check of the PC and follow it with [`Core::check`]; when it cannot begin,
     /// say that it stopped.
     StartCheck,
@@ -117,6 +125,7 @@ pub struct Core {
     pub(crate) notifier: Notifier,
     pub(crate) flood: Flood,
     pub(crate) analyses: Analyses,
+    pub(crate) jobs: Jobs,
     pub(crate) settings: Settings,
     /// The Windows folder, whose content no action touches.
     pub(crate) windows: String,
@@ -164,6 +173,7 @@ impl Core {
             notifier: Notifier::default(),
             flood: Flood::default(),
             analyses: Analyses::default(),
+            jobs: Jobs::default(),
             settings: DEFAULTS,
             windows,
             stopping: false,
@@ -215,6 +225,7 @@ impl Core {
         self.inventory.load(store.inventory().unwrap_or_default());
         self.settings = store.settings().map_or(DEFAULTS, from_store);
         self.apply_ignored();
+        self.measure_all();
     }
 
     /// Makes a store just opened again say what everyone was told: a line that was refused, and
@@ -495,6 +506,7 @@ impl Core {
         self.ask_again(now, &mut out);
         self.ask_for_analysis(now, &mut out);
         self.tell_status(&mut out);
+        self.hand_out(true, &mut out);
         out
     }
 
@@ -513,6 +525,9 @@ impl Core {
     }
 
     /// Saves what is still in memory; `false` when something could not be saved.
+    ///
+    /// If a job has not come back, its step is on the disk as half done: the next start finds it
+    /// so, and repeats nothing. Who asked for it gets no answer.
     pub fn close(mut self, now: Timestamp) -> bool {
         self.save_waiting(now, &mut Vec::new());
         if self.inventory.is_unsaved() {

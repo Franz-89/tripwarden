@@ -9,7 +9,7 @@ use tripwarden_store::{MAX_FINDINGS, State};
 use crate::archive::MAX_UNSAVED;
 use crate::findings::MAX_OPEN_REVIEW;
 use crate::room_tests::{accept, count, finding, grown};
-use crate::tests::{DAY, SECOND, at, ids_in, news, notified, open, stored};
+use crate::tests::{DAY, SECOND, answer, at, ids_in, news, notified, open, stored};
 use crate::{Core, Output};
 
 /// The finding that says so.
@@ -51,9 +51,7 @@ fn close(core: &mut Core, id: u64, seconds: i64) -> Response {
         finding: id,
         revision,
     };
-    let system = &mut crate::action_tests::Pc::default();
-    core.handle(&request, Caller::Administrator, system, at(seconds))
-        .0
+    answer(core, at(seconds), &request, Caller::Administrator).0
 }
 
 #[test]
@@ -237,8 +235,7 @@ fn a_flood_cannot_be_ignored() {
             clue: 0,
             target,
         };
-        let system = &mut crate::action_tests::Pc::default();
-        let (response, _) = core.handle(&request, Caller::Administrator, system, at(2));
+        let (response, _) = answer(&mut core, at(2), &request, Caller::Administrator);
         assert_eq!(response, Response::Error(ErrorCode::InvalidRequest));
     }
 }

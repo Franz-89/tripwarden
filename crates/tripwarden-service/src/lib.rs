@@ -2,10 +2,11 @@
 //! already known and told to the user.
 //!
 //! [`Core`] is used by one thread. What must be done outside comes back as a list of [`Output`];
-//! what a program asks of the service is answered by [`Core::handle`], which reaches the PC only
-//! through the [`System`](tripwarden_actions::System) it is given. Every action is written down
-//! before it runs, so an interruption leaves it in the history as half done, and nothing is
-//! repeated on its own.
+//! what a program asks of the service is answered by [`Core::handle`]. The core never waits for
+//! the PC: what an administrator wants done there comes out as a [`Job`], which may run on
+//! another thread, and its result goes back to [`Core::job_done`]; meanwhile events and requests
+//! go on. Every action is written down before it runs, so an interruption leaves it in the
+//! history as half done, and nothing is repeated on its own.
 //!
 //! ```
 //! use tripwarden_core::{Event, EventKind, ExclusionKind, Change, Timestamp};
@@ -35,6 +36,26 @@
 //! # Ok::<(), tripwarden_service::OpenError>(())
 //! ```
 
+//!
+//! Doing what the core asks for, for a caller that has nothing better to do meanwhile:
+//!
+//! ```
+//! use tripwarden_actions::System;
+//! use tripwarden_core::Timestamp;
+//! use tripwarden_service::{Core, Output};
+//!
+//! fn act(core: &mut Core, outputs: Vec<Output>, system: &mut impl System, now: Timestamp) {
+//!     let mut outputs = std::collections::VecDeque::from(outputs);
+//!     while let Some(output) = outputs.pop_front() {
+//!         match output {
+//!             Output::Job(job) => outputs.extend(core.job_done(job.run(system), now)),
+//!             Output::Answer { request, response } => println!("{request}: {response:?}"),
+//!             _ => {}
+//!         }
+//!     }
+//! }
+//! ```
+
 #![forbid(unsafe_code)]
 
 mod actions;
@@ -48,10 +69,12 @@ mod flood;
 mod history;
 mod ignore;
 mod inventory;
+mod jobs;
 mod notify;
 mod requests;
 
 pub use core::{CheckProgress, Core, CoreConfig, OpenError, Output};
+pub use jobs::{Job, JobResult, Reply};
 
 #[cfg(test)]
 mod action_tests;

@@ -76,6 +76,8 @@ pub enum ErrorCode {
     /// Actions are off while the service only observes.
     ObserveOnly,
     Busy,
+    /// An action, an undo or a deletion asked for before is still under way: one at a time.
+    ActionRunning,
     StorageFull,
     /// The answer does not fit in one message.
     TooLarge,
