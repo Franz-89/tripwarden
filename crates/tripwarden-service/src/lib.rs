@@ -42,6 +42,7 @@ mod analysis;
 mod archive;
 mod clock;
 mod core;
+mod facts;
 mod findings;
 mod history;
 mod ignore;
@@ -53,6 +54,8 @@ pub use core::{CheckProgress, Core, CoreConfig, OpenError, Output};
 
 #[cfg(test)]
 mod action_tests;
+#[cfg(test)]
+mod news_tests;
 #[cfg(test)]
 mod request_tests;
 #[cfg(test)]

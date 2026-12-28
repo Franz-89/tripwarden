@@ -3,11 +3,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-use tripwarden_core::{Action, Change, FileAnalysis, Finding, Level, RuleId, Subject, Timestamp};
+use tripwarden_core::{Action, Clue, FileAnalysis, Finding, Level, RuleId, Timestamp};
 use tripwarden_protocol::{FindingSummary, News};
 use tripwarden_store::{Error, Limit, MAX_FINDINGS, State};
 
 use crate::core::{Core, Output};
+use crate::facts::{self, Fact};
 use crate::ignore;
 
 /// Findings that may be remembered beyond those the store can hold, before looking for the ones
@@ -21,16 +22,36 @@ pub(crate) struct Known {
     /// When it changed last.
     changed: Timestamp,
     content: u64,
-    /// Its rules and what they are about, as sorted digests.
-    pairs: Vec<u64>,
-    /// When its latest clue was raised.
-    latest: Timestamp,
+    /// What its clues say, sorted.
+    facts: Vec<Fact>,
+    /// What the user knew already from findings of earlier runs, when it was raised.
+    before: Vec<Fact>,
+    /// The highest level those findings had.
+    level_before: Level,
     /// Digests of the actions it proposes; all done, when it is resolved.
     actions: Vec<u64>,
     /// The highest level the user was told about, or knows from an earlier run.
     told: Level,
     /// Findings of earlier runs it takes the place of.
     replaces: Vec<u64>,
+}
+
+impl Known {
+    /// Whether the user has closed it.
+    fn is_closed(&self) -> bool {
+        matches!(self.state, State::Resolved | State::Ignored)
+    }
+
+    fn knows(&self, clue: &Clue, fact: &Fact, now: Timestamp) -> bool {
+        [&self.facts, &self.before]
+            .into_iter()
+            .any(|known| facts::is_known(clue, fact, known, self.is_closed(), now))
+    }
+
+    /// Whether it has something about everything `facts` are about.
+    fn covers(&self, facts: &[Fact]) -> bool {
+        facts.iter().all(|fact| facts::mentions(&self.facts, fact))
+    }
 }
 
 #[derive(Default)]
@@ -43,8 +64,10 @@ pub(crate) struct Findings {
 impl Findings {
     /// Adds a finding of an earlier run.
     pub fn add_earlier(&mut self, finding: &Finding, state: State, changed: Timestamp) {
-        let pairs = pairs(finding);
-        for &pair in &pairs {
+        let facts = facts::remembered(facts::of(finding));
+        let mut pairs: Vec<u64> = facts.iter().map(|fact| fact.pair).collect();
+        pairs.dedup();
+        for pair in pairs {
             self.earlier.entry(pair).or_default().push(finding.id);
         }
         self.known.insert(
@@ -54,8 +77,9 @@ impl Findings {
                 level: finding.level,
                 changed,
                 content: content(finding),
-                pairs,
-                latest: latest(finding),
+                facts,
+                before: Vec::new(),
+                level_before: Level::Info,
                 actions: digests(&finding.actions),
                 told: finding.level,
                 replaces: Vec::new(),
@@ -92,29 +116,24 @@ impl Findings {
         (count(Level::Review), count(Level::High))
     }
 
-    /// Findings of earlier runs that already said everything `pairs` say.
-    fn saying(&self, pairs: &[u64]) -> impl Iterator<Item = &Known> {
-        pairs
-            .first()
-            .and_then(|first| self.earlier.get(first))
-            .into_iter()
-            .flatten()
-            .filter_map(|id| self.known.get(id))
-            .filter(|known| known.state != State::Superseded && includes(&known.pairs, pairs))
+    /// Findings of earlier runs about something that `facts` are about too.
+    fn sharing(&self, facts: &[Fact]) -> BTreeMap<u64, &Known> {
+        let ids = facts.iter().filter_map(|fact| self.earlier.get(&fact.pair));
+        ids.flatten()
+            .filter_map(|&id| Some((id, self.known.get(&id)?)))
+            .filter(|(_, known)| known.state != State::Superseded)
+            .collect()
     }
 
-    /// Open findings of earlier runs that say nothing more than `pairs`.
-    fn said_by(&self, pairs: &[u64]) -> BTreeSet<u64> {
-        pairs
-            .iter()
-            .filter_map(|pair| self.earlier.get(pair))
-            .flatten()
-            .copied()
-            .filter(|id| {
-                self.known.get(id).is_some_and(|known| {
-                    known.state == State::Open && includes(pairs, &known.pairs)
-                })
+    /// Open findings of earlier runs about nothing more than `facts`, which are sorted.
+    fn said_by(&self, facts: &[Fact]) -> BTreeSet<u64> {
+        self.sharing(facts)
+            .into_iter()
+            .filter(|(_, known)| {
+                let mut said = known.facts.iter();
+                known.state == State::Open && said.all(|fact| facts::mentions(facts, fact))
             })
+            .map(|(id, _)| id)
             .collect()
     }
 
@@ -138,6 +157,20 @@ fn includes(all: &[u64], some: &[u64]) -> bool {
 struct Verdict {
     state: State,
     told: Level,
+    /// For a finding raised for the first time, what the user knew already and at which level.
+    before: Vec<Fact>,
+    level_before: Level,
+}
+
+impl Verdict {
+    fn new(state: State, told: Level) -> Self {
+        Self {
+            state,
+            told,
+            before: Vec::new(),
+            level_before: Level::Info,
+        }
+    }
 }
 
 impl Core {
@@ -150,11 +183,14 @@ impl Core {
         out: &mut Vec<Output>,
     ) -> Vec<FileAnalysis> {
         let id = finding.id;
-        let pairs = pairs(&finding);
-        let mut replaces = self.findings.said_by(&pairs);
+        let facts = facts::of(&finding);
+        let sorted = facts::remembered(facts.clone());
+        let mut replaces = self.findings.said_by(&sorted);
         if let Some(before) = self.findings.known.get(&id) {
             replaces.extend(&before.replaces);
         }
+        // Those that the rules themselves have merged.
+        let merged = finding.supersedes.clone();
         finding.supersedes.extend(&replaces);
         finding.supersedes.sort_unstable();
         finding.supersedes.dedup();
@@ -168,7 +204,12 @@ impl Core {
             return Vec::new();
         }
 
-        let Verdict { state, told } = self.judge(&finding, &pairs);
+        let Verdict {
+            state,
+            told,
+            before,
+            level_before,
+        } = self.judge(&finding, &facts, &merged, now);
         let raised = finding.level > told;
         self.findings.known.insert(
             id,
@@ -177,8 +218,9 @@ impl Core {
                 level: finding.level,
                 changed: now,
                 content,
-                pairs,
-                latest: latest(&finding),
+                facts: sorted,
+                before,
+                level_before,
                 actions: digests(&finding.actions),
                 told: told.max(finding.level),
                 replaces: replaces.into_iter().collect(),
@@ -200,63 +242,71 @@ impl Core {
         self.analyses.want(&finding)
     }
 
-    fn judge(&self, finding: &Finding, pairs: &[u64]) -> Verdict {
+    fn judge(&self, finding: &Finding, facts: &[Fact], merged: &[u64], now: Timestamp) -> Verdict {
+        let mut verdict = match self.findings.known.get(&finding.id) {
+            Some(before) => Verdict {
+                before: before.before.clone(),
+                level_before: before.level_before,
+                ..judge_again(finding, facts, before, now)
+            },
+            None => self.judge_new(finding, facts, merged, now),
+        };
         // The user has decided already, whatever the rules still propose.
         if ignore::covers_all(self.archive.ignored(), finding) {
             let before = self.findings.known.get(&finding.id);
-            return Verdict {
-                state: State::Ignored,
-                told: before.map_or(Level::Info, |before| before.told),
-            };
+            verdict.state = State::Ignored;
+            verdict.told = before.map_or(Level::Info, |before| before.told);
         }
-        let nothing_to_do = finding.actions.is_empty();
-        if let Some(before) = self.findings.known.get(&finding.id) {
-            // The same clue raised later says that the thing was there again.
-            let nothing_new = includes(&before.pairs, pairs) && latest(finding) <= before.latest;
-            let closed = matches!(before.state, State::Resolved | State::Ignored);
-            if !closed {
-                return Verdict {
-                    state: State::Open,
-                    told: before.told,
-                };
-            }
-            // The rules may still propose what the user has done already.
-            let nothing_to_do = includes(&before.actions, &digests(&finding.actions));
-            if nothing_new && nothing_to_do && finding.level <= before.level {
-                return Verdict {
-                    state: before.state,
-                    told: before.told,
-                };
-            }
-            // What the user had closed is back, or something was added to it.
-            let silent = nothing_new && before.state == State::Ignored;
-            return Verdict {
-                state: State::Open,
-                told: if silent { before.told } else { Level::Info },
-            };
-        }
+        verdict
+    }
 
-        // After a restart the rules find again what is still there, one clue after the other.
-        let mut state = State::Open;
-        let mut told = Level::Info;
-        for known in self.findings.saying(pairs) {
-            if known.state == State::Resolved && is_back(finding, known.changed) {
-                continue;
+    /// After a restart the rules find again what is still there, one clue after the other.
+    fn judge_new(
+        &self,
+        finding: &Finding,
+        facts: &[Fact],
+        merged: &[u64],
+        now: Timestamp,
+    ) -> Verdict {
+        let sharing = self.findings.sharing(facts);
+        let mut verdict = Verdict::new(State::Open, Level::Info);
+        let mut sources = BTreeSet::new();
+        let mut clues = finding.clues.iter().zip(facts);
+        let all_known = clues.all(|(clue, fact)| {
+            let knowing = sharing.iter().filter(|(_, k)| k.knows(clue, fact, now));
+            let mut ids = knowing.map(|(&id, _)| id).peekable();
+            let known = ids.peek().is_some();
+            sources.extend(ids);
+            known
+        });
+        // One fact that nobody knew is enough to tell the user.
+        if all_known {
+            let sources = || sources.iter().filter_map(|id| sharing.get(id));
+            for known in sources() {
+                verdict.told = verdict.told.max(known.told);
+                verdict.level_before = verdict.level_before.max(known.level);
+                verdict.before.extend(&known.facts);
             }
-            told = told.max(known.level);
-            if nothing_to_do && known.state != State::Open && finding.level <= known.level {
-                state = known.state;
+            verdict.before = facts::remembered(verdict.before);
+            // One that is open is enough: nobody has dealt with it.
+            let open = sharing.values().any(|known| !known.is_closed());
+            let closed = sources()
+                .filter(|known| known.covers(facts) && finding.level <= known.level)
+                .max_by_key(|known| known.changed);
+            if let Some(closed) = closed
+                && !open
+                && finding.actions.is_empty()
+            {
+                verdict.state = closed.state;
             }
         }
         // What the user was told about a finding holds for the one it became part of.
-        for id in &finding.supersedes {
-            if let Some(known) = self.findings.known.get(id)
-                && known.state == State::Open
-            {
-                told = told.max(known.told);
+        for known in merged.iter().filter_map(|id| self.findings.known.get(id)) {
+            if known.state == State::Open {
+                verdict.told = verdict.told.max(known.told);
             }
         }
-        Verdict { state, told }
+        verdict
     }
 
     /// Saves a finding, or keeps it in memory. Returns its revision.
@@ -386,12 +436,21 @@ impl Core {
     }
 }
 
-/// Whether something in the finding was set up again after `closed`.
-fn is_back(finding: &Finding, closed: Timestamp) -> bool {
-    finding
-        .clues
-        .iter()
-        .any(|clue| clue.change == Some(Change::Added) && clue.at > closed)
+/// Where a finding known in this run stands with its new version.
+fn judge_again(finding: &Finding, facts: &[Fact], before: &Known, now: Timestamp) -> Verdict {
+    if !before.is_closed() {
+        return Verdict::new(State::Open, before.told);
+    }
+    let mut clues = finding.clues.iter().zip(facts);
+    let nothing_new = clues.all(|(clue, fact)| before.knows(clue, fact, now));
+    // The rules may still propose what the user has done already.
+    let nothing_to_do = includes(&before.actions, &digests(&finding.actions));
+    if nothing_new && nothing_to_do && finding.level <= before.level.max(before.level_before) {
+        return Verdict::new(before.state, before.told);
+    }
+    // What the user had closed is back, or something was added to it.
+    let silent = nothing_new && before.state == State::Ignored;
+    Verdict::new(State::Open, if silent { before.told } else { Level::Info })
 }
 
 pub(crate) fn summary(finding: &Finding, revision: u64, state: State) -> FindingSummary {
@@ -418,11 +477,6 @@ pub(crate) fn shown(state: State) -> tripwarden_protocol::State {
     }
 }
 
-fn latest(finding: &Finding) -> Timestamp {
-    let times = finding.clues.iter().map(|clue| clue.at);
-    times.max().unwrap_or(Timestamp(i64::MIN))
-}
-
 /// Sorted digests, to tell whether a list holds what another one does.
 fn digests(actions: &[Action]) -> Vec<u64> {
     let mut digests: Vec<u64> = actions
@@ -435,30 +489,6 @@ fn digests(actions: &[Action]) -> Vec<u64> {
         .collect();
     digests.sort_unstable();
     digests
-}
-
-/// Which rules fired and on what: two findings with the same pairs are about the same thing.
-fn pairs(finding: &Finding) -> Vec<u64> {
-    let mut pairs: Vec<u64> = finding
-        .clues
-        .iter()
-        .map(|clue| {
-            let mut hasher = DefaultHasher::new();
-            clue.rule.hash(&mut hasher);
-            match &clue.subject {
-                Subject::Exclusion { kind, value } => {
-                    (kind, value.to_lowercase()).hash(&mut hasher)
-                }
-                // The same subject for every threat.
-                Subject::Defender => clue.detail.hash(&mut hasher),
-                subject => subject.hash(&mut hasher),
-            }
-            hasher.finish()
-        })
-        .collect();
-    pairs.sort_unstable();
-    pairs.dedup();
-    pairs
 }
 
 fn content(finding: &Finding) -> u64 {
