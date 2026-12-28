@@ -46,7 +46,7 @@ I confronti ignorano maiuscole e minuscole. `Windows`, `Program Files`, `Users` 
 
 **Un solo proxy.** Per ogni utente e tipo (server, script) Windows ne ha uno: un valore nuovo, `added` o `present`, prende il posto degli altri dello stesso utente e tipo, che contano come rimossi. Se uno di essi torna, è una novità.
 
-**Un indizio per ogni programma che serve il proxy.** Se un programma lascia l'indirizzo a un altro, ciò che si è detto del primo resta, con le sue azioni, e il secondo ha una segnalazione sua. Le segnalazioni aperte di programmi noti solo perché hanno servito lo stesso indirizzo sono al massimo quattro: poi quella del programma nuovo prende il posto dell'ultima, che va in `supersedes`. Restano sempre le prime, e quelle che dicono altro.
+**Un indizio per ogni programma che serve il proxy.** Se un programma lascia l'indirizzo a un altro, ciò che si è detto del primo resta, con le sue azioni, e il secondo ha una segnalazione sua. Anche molti programmi che si danno il cambio non tolgono nulla l'uno all'altro: quante segnalazioni restano aperte lo decide il limite di tutte.
 
 **Tornare innocuo.** Un'estensione, un proxy o un collegamento che arriva `added` con un contenuto che le regole non guardano più (negozio del browser, nessun programma locale o programma firmato, nessuna opzione né indirizzo) conta come rimosso. Un criterio su un PC che non si sa se è gestito non conta come tale.
 

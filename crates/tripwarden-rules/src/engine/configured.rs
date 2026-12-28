@@ -1,8 +1,6 @@
 //! Events about the other places where a program can settle. Like an exclusion, each is
 //! something configured: listed at every start, changed, removed.
 
-use std::collections::BTreeSet;
-
 use sha2::Digest;
 use tripwarden_core::{
     Action, BrowserExtension, BrowserShortcut, Change, ExtensionSource, Finding, HostsEntry,
@@ -27,9 +25,6 @@ pub(super) const MAX_VALUE_CHARS: usize = 2_048;
 /// Proxy settings remembered for the facts about their program to arrive: Windows has one of each
 /// kind for each user.
 const MAX_PROXIES: usize = 64;
-/// Open findings about one address of a proxy, each of a program of which nothing else is known.
-/// Whoever can start programs chooses how many serve it in turn.
-const MAX_PORT_FINDINGS: usize = 4;
 /// Failed readings of the `hosts` file, each a minute or more after the one counted before, from
 /// which holding it weighs more. Whoever only has it open for a moment is gone by the next one,
 /// and a jump of the clock adds one reading, not the time it spans.
@@ -421,48 +416,7 @@ impl RulesEngine {
             let setting = Setting::proxy(&proxy);
             let mut entry = Entry::new(RuleId::UnsignedProxy, at, Subject::Proxy(proxy));
             entry.presumed = unexamined;
-            self.raise_configured(setting.clone(), change, entry, &suspects);
-            self.limit_port_findings(&setting);
-        }
-    }
-
-    /// Each program that serves a proxy has its own finding, so that the next one takes nothing
-    /// from it. When too many are known only for that, the new finding takes the place of the
-    /// latest: the first stay, and so does any finding that says something else.
-    fn limit_port_findings(&mut self, setting: &Setting) {
-        let Setting::Proxy(_, _, user) = setting else {
-            return;
-        };
-        let Some(id) = self.settings.get(setting).and_then(|slot| slot.group) else {
-            return;
-        };
-        let only = |id: u64, said: &dyn Fn(&Entry) -> bool| {
-            let group = self.groups.get(&id);
-            group.is_some_and(|group| group.entries.iter().all(said))
-        };
-        if !only(id, &|entry| entry.clue.rule == RuleId::UnsignedProxy) {
-            return;
-        }
-        // Neither the clues about another user nor one still in force can be given up.
-        let given_up = |entry: &Entry| {
-            matches!(&entry.clue.subject, Subject::Proxy(proxy) if folded(&proxy.scope) == *user)
-                && !self.is_set(&entry.clue)
-        };
-        let past: BTreeSet<u64> = self
-            .settings
-            .iter()
-            .filter(|(known, _)| known.same_proxy(setting))
-            .filter_map(|(_, slot)| slot.group)
-            .filter(|&other| other != id && only(other, &given_up))
-            .collect();
-        if past.len() < MAX_PORT_FINDINGS {
-            return;
-        }
-        if let Some(&latest) = past.last()
-            && let Some(group) = self.groups.get_mut(&id)
-        {
-            group.supersedes.insert(latest);
-            self.close_group(latest);
+            self.raise_configured(setting, change, entry, &suspects);
         }
     }
 

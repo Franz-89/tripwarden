@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use tripwarden_core::{
     Action, AutostartEntry, AutostartKind, Change, Engine, Event, EventKind, FileFacts, Finding,
     Level, ProxyKind, ProxySetting, RuleId, Sha256, Signature, Subject, Timestamp, Unexamined,
-    UserScope, WinPath,
+    WinPath,
 };
 use tripwarden_rules::{Config, RulesEngine};
 
@@ -186,65 +186,23 @@ fn many_successors_do_not_push_out_the_first() {
 }
 
 #[test]
-fn programs_known_only_for_the_port_share_a_few_findings_and_the_first_stay() {
+fn whoever_takes_turns_hides_nobody_whenever_each_came() {
+    // Known only for the port, and neither the first nor the last to take it.
     let mut bench = Bench::new();
     let program = |n: usize| format!(r"C:\Users\u\AppData\Roaming\{n}\next.exe");
     for n in 0..50 {
         bench.send(unsigned(&program(n)));
         bench.send(set(Some(&program(n)), Change::Added));
     }
-    let expected: Vec<[String; 1]> = [0, 1, 2, 49].map(|n| [program(n)]).into();
-    assert_eq!(bench.servers(), expected);
-    // One of those left out is news when it is back.
+    for n in 0..50 {
+        let path = program(n);
+        let its_own = |finding: &&Finding| servers_of(finding).eq([path.as_str()]);
+        let finding = bench.live.values().find(its_own).expect("it stays");
+        assert_eq!(finding.level, Level::Review);
+    }
+    // One of them back at the port warns again, in its own finding.
     assert_eq!(bench.send(set(Some(&program(20)), Change::Added)), 1);
-    assert_eq!(bench.servers()[3], [program(20)]);
-}
-
-/// Programs that take the port of the whole PC one after the other, each known only for that.
-fn take_turns(bench: &mut Bench) {
-    for n in 0..20 {
-        let next = format!(r"C:\Users\u\AppData\Roaming\{n}\next.exe");
-        bench.send(unsigned(&next));
-        bench.send(set(Some(&next), Change::Added));
-    }
-}
-
-#[test]
-fn taking_turns_gives_up_no_clue_of_another_user_or_still_in_force() {
-    let user = UserScope::User("S-1-5-21-1001".into());
-    for (kind, scope, in_force) in [
-        (ProxyKind::Script, UserScope::Machine, true),
-        (ProxyKind::Server, user, false),
-    ] {
-        let mut bench = Bench::new();
-        // The latest finding when the turns begin to share one.
-        for program in [r"C:\x\a.exe", r"C:\x\b.exe", r"C:\x\c.exe", FIRST] {
-            bench.send(unsigned(program));
-            bench.send(set(Some(program), Change::Added));
-        }
-        let other = ProxySetting {
-            kind,
-            scope,
-            ..served_by(Some(FIRST))
-        };
-        bench.send(EventKind::Proxy {
-            change: Change::Added,
-            proxy: other.clone(),
-            suspects: Vec::new(),
-        });
-        if !in_force {
-            bench.send(EventKind::Proxy {
-                change: Change::Removed,
-                proxy: other.clone(),
-                suspects: Vec::new(),
-            });
-        }
-        take_turns(&mut bench);
-        let subject = Subject::Proxy(other);
-        let mut clues = bench.live.values().flat_map(|finding| &finding.clues);
-        assert!(clues.any(|clue| clue.subject == subject), "{kind:?}");
-        assert_eq!(bench.live.len(), 5, "{kind:?}");
-    }
+    assert_eq!(bench.live.len(), 50);
 }
 
 #[test]
