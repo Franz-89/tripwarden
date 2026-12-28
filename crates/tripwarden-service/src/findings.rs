@@ -58,16 +58,13 @@ impl Known {
             .any(|known| facts::is_known(clue, fact, known, dealt_with, now))
     }
 
-    /// Forgets what it knew about some things.
-    fn forget(&mut self, pairs: &[u64]) {
+    /// Forgets what it knew about something; `false` when it knew nothing.
+    fn forget(&mut self, pair: u64) -> bool {
+        let before = self.facts.len() + self.before.len();
         for facts in [&mut self.facts, &mut self.before] {
-            facts.retain(|fact| !pairs.contains(&fact.pair));
+            facts.retain(|fact| fact.pair != pair);
         }
-    }
-
-    /// Whether it has something about everything `facts` are about.
-    fn covers(&self, facts: &[Fact]) -> bool {
-        facts.iter().all(|fact| facts::mentions(&self.facts, fact))
+        self.facts.len() + self.before.len() < before
     }
 }
 
@@ -119,12 +116,13 @@ impl Findings {
         }
     }
 
-    /// Defender was on again: finding it off is news, also where the user had left it so.
+    /// Defender was on again: finding it off is news, also where the user had left it so, or was
+    /// told of the time before and has done nothing yet.
     pub fn defender_turned_off(&mut self) {
         let pair = facts::defender_off();
         for known in self.known.values_mut() {
-            if known.state == State::Dismissed {
-                known.forget(&[pair]);
+            if known.forget(pair) && !is_closed(known.state) {
+                known.told = Level::Info;
             }
         }
     }
@@ -357,11 +355,21 @@ impl Core {
 
     fn judge(&self, finding: &Finding, facts: &[Fact], merged: &[u64], now: Timestamp) -> Verdict {
         let mut verdict = match self.findings.known.get(&finding.id) {
-            Some(before) => Verdict {
-                before: before.before.clone(),
-                level_before: before.level_before,
-                ..judge_again(finding, facts, before, now)
-            },
+            Some(before) => {
+                // What the user closed under another number, before a restart, may come back as
+                // part of this one.
+                let mut clues = finding.clues.iter().zip(facts);
+                let of_others =
+                    before.is_closed() && !clues.all(|(clue, fact)| before.knows(clue, fact, now));
+                let shared =
+                    of_others.then(|| self.judge_shared(finding, facts, Some(before), now));
+                let own = || Verdict {
+                    before: before.before.clone(),
+                    level_before: before.level_before,
+                    ..judge_again(finding, facts, before, now)
+                };
+                shared.flatten().unwrap_or_else(own)
+            }
             None => self.judge_new(finding, facts, merged, now),
         };
         // The user has decided already, whatever the rules still propose.
@@ -381,59 +389,9 @@ impl Core {
         merged: &[u64],
         now: Timestamp,
     ) -> Verdict {
-        let sharing = self.findings.sharing(facts);
-        let mut verdict = Verdict::new(State::Open, Level::Info);
-        let mut sources = BTreeSet::new();
-        let mut clues = finding.clues.iter().zip(facts);
-        let all_known = clues.all(|(clue, fact)| {
-            let knowing = sharing.iter().filter(|(_, k)| {
-                let outdated =
-                    k.state == State::Dismissed && self.findings.resolved_since(fact, k.changed);
-                !outdated && k.knows(clue, fact, now)
-            });
-            let mut ids = knowing.map(|(&id, _)| id).peekable();
-            let known = ids.peek().is_some();
-            sources.extend(ids);
-            known
-        });
+        let shared = self.judge_shared(finding, facts, None, now);
         // One fact that nobody knew is enough to tell the user.
-        if all_known {
-            let sources = || sources.iter().filter_map(|id| sharing.get(id));
-            for known in sources() {
-                verdict.told = verdict.told.max(known.told);
-                verdict.level_before = verdict.level_before.max(known.level);
-                verdict.before.extend(&known.facts);
-            }
-            verdict.before = facts::remembered(verdict.before);
-            // One that is open is enough: nobody has dealt with it.
-            let open = sharing.values().any(|known| !known.is_closed());
-            let closed = sources()
-                .filter(|known| known.covers(facts) && finding.level <= known.level)
-                .max_by_key(|known| known.changed);
-            let dismissed = sources().any(|known| known.state == State::Dismissed);
-            let proposed: Vec<u64> = {
-                let mut all: Vec<u64> = sources().flat_map(|k| &k.actions).copied().collect();
-                all.sort_unstable();
-                all
-            };
-            // An action that was not there when the user chose to run none is news.
-            let new_action = dismissed && !includes(&proposed, &digests(&finding.actions));
-            if new_action && !open {
-                verdict.told = Level::Info;
-            }
-            if let Some(closed) = closed
-                && !open
-                && !new_action
-            {
-                // Dismissed with its actions; closed otherwise only when it proposes none.
-                if closed.state == State::Dismissed {
-                    verdict.state = State::Dismissed;
-                    verdict.proposed = proposed;
-                } else if finding.actions.is_empty() {
-                    verdict.state = closed.state;
-                }
-            }
-        }
+        let mut verdict = shared.unwrap_or(Verdict::new(State::Open, Level::Info));
         // What the user was told about a finding holds for the one it became part of.
         for known in merged.iter().filter_map(|id| self.findings.known.get(id)) {
             if known.state == State::Open {
@@ -441,6 +399,97 @@ impl Core {
             }
         }
         verdict
+    }
+
+    /// Where a finding stands when the findings of earlier runs, those dismissed, and its own last
+    /// version know everything it says; `None` when they do not.
+    fn judge_shared(
+        &self,
+        finding: &Finding,
+        facts: &[Fact],
+        own: Option<&Known>,
+        now: Timestamp,
+    ) -> Option<Verdict> {
+        let sharing = self.findings.sharing(facts);
+        let mut sources: BTreeMap<u64, &Known> = BTreeMap::new();
+        // Whether everything is among what the user left where it was.
+        let mut left_there = true;
+        for (clue, fact) in finding.clues.iter().zip(facts) {
+            let knowing = sharing.iter().filter(|(_, k)| {
+                let outdated =
+                    k.state == State::Dismissed && self.findings.resolved_since(fact, k.changed);
+                !outdated && k.knows(clue, fact, now)
+            });
+            let own = own.filter(|own| own.knows(clue, fact, now));
+            let mut known = false;
+            let mut left = false;
+            for (id, source) in knowing
+                .map(|(&id, &source)| (id, source))
+                .chain(own.map(|own| (finding.id, own)))
+            {
+                known = true;
+                left |= source.state == State::Dismissed;
+                sources.insert(id, source);
+            }
+            if !known {
+                return None;
+            }
+            left_there &= left;
+        }
+
+        if sources.is_empty() {
+            return None;
+        }
+        let sources = || sources.values().copied();
+        let mut verdict = Verdict::new(State::Open, Level::Info);
+        for known in sources() {
+            verdict.told = verdict.told.max(known.told);
+            verdict.level_before = verdict
+                .level_before
+                .max(known.level)
+                .max(known.level_before);
+            verdict.before.extend(&known.facts);
+        }
+        verdict
+            .before
+            .extend(own.iter().flat_map(|own| &own.before));
+        verdict.before = facts::remembered(verdict.before);
+        let sorted = |actions: Vec<u64>| {
+            let mut actions = actions;
+            actions.sort_unstable();
+            actions
+        };
+        let actions = digests(&finding.actions);
+        let proposed = sorted(sources().flat_map(|k| &k.actions).copied().collect());
+        // An action that was not there when the user chose to run none is news, whatever else
+        // is still open.
+        if sources().any(|k| k.state == State::Dismissed) && !includes(&proposed, &actions) {
+            verdict.told = Level::Info;
+            return Some(verdict);
+        }
+        // One that is open is enough: nobody has dealt with it.
+        if sharing.values().any(|known| !known.is_closed()) || finding.level > verdict.level_before
+        {
+            return Some(verdict);
+        }
+        // The user knows of the actions of what was dismissed, and of those of this finding; what
+        // was closed otherwise proposes none any more.
+        let settled = sources().filter(|k| k.state == State::Dismissed).chain(own);
+        let settled = sorted(settled.flat_map(|k| &k.actions).copied().collect());
+        if includes(&settled, &actions) {
+            let mut states = sources().map(|known| known.state);
+            let first = states.next().unwrap_or(State::Resolved);
+            verdict.state = if left_there {
+                State::Dismissed
+            } else if first != State::Dismissed && states.all(|state| state == first) {
+                first
+            } else {
+                // Part of it was not left there: finding that part again is news.
+                State::Resolved
+            };
+            verdict.proposed = settled;
+        }
+        Some(verdict)
     }
 
     /// Says that findings are losing their place to others, when there is something new about it.
