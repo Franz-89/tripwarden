@@ -483,17 +483,16 @@ fn a_request_without_a_result_is_given_up_and_frees_its_place() {
     for number in 0..8 {
         later(&mut core, 2, &format!(r"C:\S\{number}"));
     }
-    assert!(reports(&core.tick(at(301))).is_empty());
+    assert!(given_up(&mut core, 301).is_empty());
+    // Only the one being read: the others have not begun, and the next of them does now.
     let outputs = core.tick(at(302));
-    let why: Vec<_> = reports(&outputs)
-        .iter()
-        .map(|(_, report)| report.not_examined.clone())
-        .collect();
-    assert_eq!(why, vec![Some(NotExamined::GaveUp); 8]);
-    // Nothing is waiting for the next file, and what comes late still counts.
-    assert!(asked(&outputs).is_empty());
-    let (request, outputs) = later(&mut core, 303, r"C:\S\next");
-    assert_eq!(asked(&outputs), [r"C:\S\next"]);
+    assert_eq!(reports(&outputs).len(), 1);
+    assert_eq!(asked(&outputs), [r"C:\S\1"]);
+    let (request, _) = later(&mut core, 303, r"C:\S\next");
+    core.result(read(r"C:\S\1"), at(304));
+    for number in 2..8 {
+        core.result(read(&format!(r"C:\S\{number}")), at(304));
+    }
     let outputs = core.result(read(r"C:\S\next"), at(304));
     assert_eq!(reports(&outputs)[0].0, request);
 }
@@ -504,13 +503,13 @@ fn a_late_result_of_a_request_given_up_still_raises_its_finding() {
     let mut core = open(dir.path(), at(0));
     wanting(&mut core, 1, &[r"C:\F\1"]);
     core.tick(at(1));
-    // Waits behind the file of the finding, then is read with little of its time left.
+    // Waits behind the file of the finding, then is read.
     later(&mut core, 2, r"C:\S\bad");
     let outputs = core.result(read(r"C:\F\1"), at(290));
     let reading = readings(&outputs)[0];
-    let outputs = core.tick(at(302));
+    let outputs = core.tick(at(590));
     assert_eq!(reports(&outputs).len(), 1);
-    let outputs = core.analyzed(malware(r"C:\S\bad"), reading, at(303));
+    let outputs = core.analyzed(malware(r"C:\S\bad"), reading, at(591));
     assert!(reports(&outputs).is_empty());
     assert_eq!(notified(&outputs).len(), 1);
 }
@@ -738,4 +737,58 @@ fn what_the_list_said_of_a_file_that_then_changed_is_told() {
     assert_eq!(report.known, changed.known);
     assert!(report.not_examined.is_some());
     assert!(report.finding.is_some());
+}
+
+/// The requests given up by a tick at this second.
+fn given_up(core: &mut Core, seconds: i64) -> Vec<u64> {
+    let outputs = core.tick(at(seconds));
+    let all = reports(&outputs).into_iter();
+    all.map(|(request, report)| {
+        assert_eq!(report.not_examined, Some(NotExamined::GaveUp));
+        request
+    })
+    .collect()
+}
+
+#[test]
+fn the_wait_for_a_reading_begins_when_the_reading_can() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    wanting(&mut core, 1, &[r"C:\F\1"]);
+    core.tick(at(1));
+    let (request, _) = later(&mut core, 2, r"C:\S\a");
+    // Long behind the file of a finding, then read.
+    core.result(read(r"C:\F\1"), at(600));
+    assert!(given_up(&mut core, 899).is_empty());
+    assert_eq!(given_up(&mut core, 900), [request]);
+}
+
+#[test]
+fn a_request_whose_reading_never_begins_is_given_up_in_the_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    let files: Vec<String> = (0..8).map(|number| format!(r"C:\F\{number}")).collect();
+    let files: Vec<&str> = files.iter().map(String::as_str).collect();
+    wanting(&mut core, 1, &files);
+    core.tick(at(1));
+    let (request, _) = later(&mut core, 2, r"C:\S\a");
+    // No file of the finding comes back, and each one given up makes room for the next.
+    for seconds in [301, 601, 901, 1_201, 1_501, 1_801] {
+        assert!(given_up(&mut core, seconds).is_empty(), "{seconds}");
+    }
+    assert_eq!(given_up(&mut core, 1_802), [request]);
+}
+
+#[test]
+fn a_clock_that_goes_back_does_not_lengthen_a_wait_beyond_its_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(10_000));
+    let (read_now, _) = later(&mut core, 10_000, r"C:\S\a");
+    let (queued, _) = later(&mut core, 10_000, r"C:\S\b");
+    assert!(given_up(&mut core, 100).is_empty());
+    assert!(given_up(&mut core, 399).is_empty());
+    assert_eq!(given_up(&mut core, 400), [read_now]);
+    // `b` is being read since then.
+    assert!(given_up(&mut core, 699).is_empty());
+    assert_eq!(given_up(&mut core, 700), [queued]);
 }

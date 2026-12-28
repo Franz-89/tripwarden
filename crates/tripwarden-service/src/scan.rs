@@ -16,8 +16,12 @@ use crate::jobs::Reply;
 
 /// Requests that wait at a time at most, for all callers together.
 const MAX_ASKED: usize = 8;
-/// After this long a request is answered without a result, and its place is free again.
-const PATIENCE: i64 = 5 * 60_000;
+/// A request is answered without a result, and its place is free again, this long after its
+/// reading began: longer than any reading that comes back.
+const READING_PATIENCE: i64 = 5 * 60_000;
+/// And this long after it was made when its reading has not begun: room for the requests ahead of
+/// it, and for the files of findings that take turns with them.
+const QUEUE_PATIENCE: i64 = 30 * 60_000;
 /// Longest path that Windows takes, in UTF-16 units.
 const MAX_PATH_UNITS: usize = 32_767;
 /// Characters kept of why a file was not examined.
@@ -29,6 +33,7 @@ const MAX_FOUND: usize = 5_000;
 struct Asked {
     request: u64,
     path: WinPath,
+    /// Since it was made, and then since its reading began.
     since: Timer,
     /// The reading that will answer it has begun.
     reading: bool,
@@ -69,7 +74,10 @@ impl Scans {
     pub fn next(&mut self, number: u64, now: Timestamp) -> Option<WinPath> {
         let path = self.asked.iter().find(|asked| !asked.reading)?.path.clone();
         for asked in &mut self.asked {
-            asked.reading |= asked.path.text == path.text;
+            if !asked.reading && asked.path.text == path.text {
+                asked.reading = true;
+                asked.since = Timer::started(now);
+            }
         }
         self.had_turn = true;
         self.running = Some((path.clone(), number, Timer::started(now)));
@@ -93,11 +101,18 @@ impl Scans {
     /// The requests that waited too long. A reading that does not come back leaves its place.
     pub fn expired(&mut self, now: Timestamp) -> Vec<u64> {
         if let Some((_, _, since)) = &mut self.running
-            && since.passed(now, PATIENCE)
+            && since.passed(now, READING_PATIENCE)
         {
             self.running = None;
         }
-        self.remove(|asked| asked.since.passed(now, PATIENCE))
+        self.remove(|asked| {
+            let patience = if asked.reading {
+                READING_PATIENCE
+            } else {
+                QUEUE_PATIENCE
+            };
+            asked.since.passed(now, patience)
+        })
     }
 
     /// Every request. The reading under way stays: the next one still waits for it.
