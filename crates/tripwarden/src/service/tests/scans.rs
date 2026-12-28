@@ -125,13 +125,18 @@ fn a_file_that_changed_keeps_its_digest_and_what_the_list_said() {
     service.stop();
 }
 
-fn rules_on_and_paused(service: &Running) {
+/// The rules are compared, and the file is found to be the one with digest 1.
+fn rules_on(service: &Running) {
     service.analysis.rules.store(true, Ordering::SeqCst);
     for wanted in [false, true] {
         let change = Request::ChangeSetting(Setting::YaraRules(wanted));
         assert_eq!(service.ask(change), Response::Done);
     }
     *service.analysis.analyzed.lock().unwrap() = Some(Sha256([1; 32]));
+}
+
+fn rules_on_and_paused(service: &Running) {
+    rules_on(service);
     service.analysis.paused.store(true, Ordering::SeqCst);
 }
 
@@ -257,6 +262,29 @@ fn a_verdict_on_a_file_that_changed_meanwhile_is_dropped() {
     service.stop();
 }
 
+#[test]
+fn a_file_nobody_asked_for_that_changed_meanwhile_is_looked_at_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut service = start(dir.path());
+    service.analysis.swaps.store(1, Ordering::SeqCst);
+    suspect(&service, 1);
+    wait_for("a second look", || {
+        service.analysis.started.load(Ordering::SeqCst) == 2
+    });
+    service.stop();
+}
+
+#[test]
+fn a_file_that_defender_cannot_be_given_is_not_told_as_clean() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut service = start(dir.path());
+    rules_on(&service);
+    service.analysis.unseen.store(true, Ordering::SeqCst);
+    let why = format!("{:?}", report(service.ask(scan(&demo(1)))).not_examined);
+    assert!(why.contains("Defender did not look"), "{why}");
+    service.stop();
+}
+
 /// The tools of this PC, on files of a folder of the test.
 #[test]
 fn a_file_asked_for_is_held_until_it_is_done_with_and_a_write_is_told() {
@@ -291,6 +319,40 @@ fn a_file_asked_for_is_held_until_it_is_done_with_and_a_write_is_told() {
 }
 
 #[test]
+fn a_file_nobody_asked_for_is_followed_through_a_junction_and_held_where_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = real(dir.path());
+    let log = Arc::new(Log::open(dir.path()).unwrap());
+    let mut tools = WindowsTools::new(dir.path().join("none.exe"), dir.path(), log);
+    let (folder, link) = (format!(r"{root}\folder"), format!(r"{root}\link"));
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(format!(r"{folder}\a.txt"), "x").unwrap();
+    junction(&link, &folder);
+
+    let through = WinPath::new(format!(r"{link}\a.txt"));
+    assert!(tools.hash(&through, false).unwrap().is_some());
+    let moved = format!(r"{root}\moved");
+    assert!(std::fs::rename(&folder, &moved).is_err(), "it must be held");
+    // Everything is read where the file really is: where the junction leads now is nothing to it.
+    let other = format!(r"{root}\other");
+    std::fs::create_dir(&other).unwrap();
+    std::fs::write(format!(r"{other}\a.txt"), "another").unwrap();
+    std::fs::remove_dir(&link).unwrap();
+    junction(&link, &other);
+    assert!(!tools.changed());
+    tools.done();
+    std::fs::rename(&folder, &moved).unwrap();
+}
+
+fn junction(from: &str, to: &str) {
+    let made = Command::new("cmd")
+        .args(["/c", "mklink", "/J", from, to])
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+}
+
+#[test]
 fn a_file_behind_a_junction_is_not_read_and_the_report_says_why() {
     let dir = tempfile::tempdir().unwrap();
     let root = real(dir.path());
@@ -299,11 +361,7 @@ fn a_file_behind_a_junction_is_not_read_and_the_report_says_why() {
     let (folder, link) = (format!(r"{root}\folder"), format!(r"{root}\link"));
     std::fs::create_dir(&folder).unwrap();
     std::fs::write(format!(r"{folder}\a.txt"), "x").unwrap();
-    let made = Command::new("cmd")
-        .args(["/c", "mklink", "/J", &link, &folder])
-        .output()
-        .unwrap();
-    assert!(made.status.success(), "{made:?}");
+    junction(&link, &folder);
 
     let through = WinPath::new(format!(r"{link}\a.txt"));
     let why = tools.hash(&through, true).unwrap_err();

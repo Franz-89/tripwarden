@@ -2,12 +2,16 @@
 //! protection goes on without it until the name is free.
 
 use std::io;
+use std::ptr;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use tripwarden_win::pipe::{Limits, Server};
+use windows_sys::Win32::System::EventLog::{
+    DeregisterEventSource, EVENTLOG_WARNING_TYPE, RegisterEventSourceW, ReportEventW,
+};
 
 use super::log::Log;
 use super::queue::Queue;
@@ -50,17 +54,51 @@ impl OpenPipe {
 }
 
 /// Opens the pipe `name` on a thread of its own, trying again until it can.
-pub(crate) fn keep_open(name: String, queue: Arc<Queue>, log: Arc<Log>) -> io::Result<OpenPipe> {
+pub(crate) fn keep_open(
+    name: String,
+    queue: Arc<Queue>,
+    log: Arc<Log>,
+    tell: impl Fn(&str) + Send + 'static,
+) -> io::Result<OpenPipe> {
     let (close, closed) = mpsc::channel();
     let thread = thread::Builder::new()
         .name("tripwarden-pipe-open".into())
-        .spawn(move || serve(&name, &queue, &log, &closed))?;
+        .spawn(move || serve(&name, &queue, &log, &tell, &closed))?;
     Ok(OpenPipe { close, thread })
 }
 
-fn serve(name: &str, queue: &Arc<Queue>, log: &Log, closed: &Receiver<()>) {
+/// One warning in the Application event log of Windows: a user who cannot reach the service
+/// may not be allowed to read its own log.
+pub(crate) fn warn_in_windows(message: &str) {
+    let source: Vec<u16> = "Tripwarden".encode_utf16().chain([0]).collect();
+    let text: Vec<u16> = message.encode_utf16().take(30_000).chain([0]).collect();
+    // SAFETY: the local computer and a NUL-terminated source name.
+    let source = unsafe { RegisterEventSourceW(ptr::null(), source.as_ptr()) };
+    if source.is_null() {
+        return;
+    }
+    let strings = [text.as_ptr()];
+    // SAFETY: the source is open; one NUL-terminated string, no identifier and no data.
+    unsafe {
+        ReportEventW(
+            source,
+            EVENTLOG_WARNING_TYPE,
+            0,
+            0,
+            ptr::null_mut(),
+            1,
+            0,
+            strings.as_ptr(),
+            ptr::null(),
+        );
+        DeregisterEventSource(source);
+    }
+}
+
+fn serve(name: &str, queue: &Arc<Queue>, log: &Log, tell: &dyn Fn(&str), closed: &Receiver<()>) {
     let mut wait = FIRST_WAIT;
     let mut told = None;
+    let mut warned = false;
     loop {
         let requests = Requests {
             queue: Arc::clone(queue),
@@ -75,6 +113,13 @@ fn serve(name: &str, queue: &Arc<Queue>, log: &Log, closed: &Receiver<()>) {
                 return;
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                if !warned {
+                    warned = true;
+                    tell(&format!(
+                        "another program already has the pipe name {name}, so no command reaches \
+                         the service. Protection goes on; the name is taken as soon as it is free."
+                    ));
+                }
                 format!("another program already has the pipe name {name}")
             }
             Err(error) => format!("the pipe cannot be opened: {error}"),

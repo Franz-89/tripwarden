@@ -17,7 +17,7 @@ Per chi lavora su `crates/tripwarden` e `crates/tripwarden-cli`. La libreria è 
 - `main.rs`: `help` e i comandi di `handles` vanno a `parse`; `run` scrive il JSON, `watch` e `scan`, il resto è testo (`commands::perform`).
 - `src/host.rs`: il `Tree` di `scan` (`on_network` con `winpath::is_local`; la cartella è tenuta solo mentre se ne leggono i nomi, i primi 100.000) e `real_paths`: il comando segue le junction con i diritti di chi lo lancia e scrive i percorsi per esteso.
 - Servizio: non segue junction né link simbolici (`actions::open_unredirected`). `service/paths.rs` scrive i nomi lunghi sul thread del pipe; il thread di analisi tiene aperto il file chiesto finché non ha finito (`hold`), così Defender e i fatti, che lo aprono per nome, arrivano allo stesso, e scarta il verdetto se il file è cambiato. Il pipe dà 12 connessioni agli amministratori e 4 agli altri (`service/pipe.rs`, `limits`).
-- Resta aperto per nome, seguendo i link, ciò che nessuno ha chiesto (file visti dagli eventi). Una cartella montata da un volume senza lettera è rifiutata come una junction.
+- I file visti dagli eventi, che nessuno ha chiesto, si leggono seguendo i link uno per uno e solo verso dischi di questo PC; il risultato porta il percorso dell'evento, non quello reale. Un disco locale montato in una cartella viene letto solo per questi file: `scan` lo tratta come una junction (un utente può crearne una uguale), e il suo contenuto si scansiona dalla lettera del disco.
 
 ## Cosa manca nei crate del Mac
 

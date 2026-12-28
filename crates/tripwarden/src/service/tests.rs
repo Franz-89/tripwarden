@@ -152,6 +152,10 @@ struct Analysis {
     examined: AtomicUsize,
     /// The file is found to be another after it was looked at.
     swapped: AtomicBool,
+    /// How many of the next files are found to be another.
+    swaps: AtomicUsize,
+    /// Defender cannot be given the file.
+    unseen: AtomicBool,
 }
 
 struct FakeTools(Arc<Analysis>);
@@ -171,7 +175,16 @@ impl Tools for FakeTools {
     }
 
     fn changed(&mut self) -> bool {
-        self.0.swapped.load(Ordering::SeqCst)
+        let less = |left: usize| left.checked_sub(1);
+        let once = self
+            .0
+            .swaps
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, less);
+        once.is_ok() || self.0.swapped.load(Ordering::SeqCst)
+    }
+
+    fn unseen_by_defender(&self) -> bool {
+        self.0.unseen.load(Ordering::SeqCst)
     }
 
     fn done(&mut self) {}
@@ -1109,8 +1122,13 @@ fn a_pipe_name_that_is_taken_is_tried_again_and_stops_nothing() {
         PipeLimits::default(),
     )
     .unwrap();
-    let pipe = pipe::keep_open(name, Arc::clone(&queue), Arc::clone(&log)).unwrap();
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let hear = Arc::clone(&told);
+    let tell = move |message: &str| hear.lock().unwrap().push(message.to_owned());
+    let pipe = pipe::keep_open(name, Arc::clone(&queue), Arc::clone(&log), tell).unwrap();
     wait_for("the failure", || log_of(dir.path()).contains("tried again"));
+    // Long enough for more than one try: Windows is told once.
+    thread::sleep(Duration::from_millis(1200));
     let mut other = other;
     other.stop();
     drop(other);
@@ -1119,6 +1137,9 @@ fn a_pipe_name_that_is_taken_is_tried_again_and_stops_nothing() {
     });
     let closing = thread::spawn(move || pipe.close());
     wait_for("the end", || closing.is_finished());
+    let told = told.lock().unwrap();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("another program"), "{told:?}");
 }
 
 #[test]

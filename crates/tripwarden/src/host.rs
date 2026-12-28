@@ -130,6 +130,29 @@ mod tests {
     }
 
     #[test]
+    fn a_junction_to_the_root_of_a_volume_is_neither_listed_nor_entered() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        let listed = Command::new("mountvol")
+            .args([&root[..3], "/L"])
+            .output()
+            .unwrap();
+        let volume = String::from_utf8_lossy(&listed.stdout).trim().to_owned();
+        let link = format!(r"{root}\z");
+        let made = Command::new("cmd")
+            .args(["/c", "mklink", "/J", &link, &volume])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+
+        let kind = HostTree.kind(&link).unwrap();
+        let listed = HostTree.list(&link).is_ok();
+        fs::remove_dir(&link).unwrap();
+        assert_eq!(kind, NodeKind::Link);
+        assert!(!listed);
+    }
+
+    #[test]
     fn a_typed_path_is_followed_to_where_it_leads_but_not_through_a_named_link() {
         let dir = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(dir.path()).unwrap();

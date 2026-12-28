@@ -60,7 +60,8 @@ Dipende da: parte F del Mac.
 - [ ] Provarle nella macchina virtuale. Il file delle regole YARA deve essere leggibile dal contenitore (`sandbox::container_sid`). Provare l'analizzatore avviato dal sistema, nella macchina virtuale. Cartella dei dati accessibile solo a sistema e amministratori.
 - Cartella della quarantena: la cartella che la contiene deve appartenere a SYSTEM o agli amministratori e nessun altro deve potervi eliminare o rinominare (il servizio la crea così se manca). Se esiste già ed è di qualcun altro, il servizio la rifiuta: prenderne possesso spetta all'installazione.
 - [x] Named pipe: solo locale, ruolo letto dal token di chi si collega, numero di connessioni limitato, un'altra applicazione che ha già il nome viene riconosciuta.
-- [ ] Segnalare all'utente se il nome della pipe è già occupato: il servizio non può partire. Provare la pipe con il servizio come sistema.
+- [x] Segnalare all'utente se il nome della pipe è già occupato: il servizio continua a proteggere e riprova, lo scrive nel registro eventi di Windows, e i comandi dicono che cosa fare.
+- [ ] Provare la pipe con il servizio come sistema, e la scrittura vera nel registro eventi.
 - [x] Comandi `tripwarden status` e `check`.
 - [x] Comandi per decidere su una segnalazione: `show`, `act`, `dismiss`, `undo`, `history`, `quarantine`, `restore`, `delete`, `ignore`, `ignored`, `unignore`, `set`. Quelli che cambiano qualcosa chiedono un terminale di amministratore.
 - [ ] Per l'interfaccia: piccolo processo con conferma di amministratore.
@@ -90,8 +91,10 @@ Limiti noti: un file con più nomi (collegamenti fisici) non va in quarantena; c
 - [x] Collegare `tripwarden-cli` al programma: JSON, codici di uscita, `watch`, aiuto (`docs/handoff/command-line.md`). Usare `Finding::breaks_proxy` al posto della funzione in `commands.rs`.
 - [x] Collegare `scan`: più risposte in attesa nel motore, tempi più lunghi sulla pipe, dati del file prima del risultato.
 - [ ] Provare `scan` con il servizio installato, nella macchina virtuale: file EICAR, nomi brevi, collegamenti tra cartelle, unità di rete, Ctrl+C durante un'attesa.
-- [ ] Un disco montato in una cartella, senza lettera, non viene esaminato da `scan`: lo dice, ma andrebbe letto.
-- [ ] I file letti senza richiesta si aprono ancora per nome, seguendo i collegamenti tra cartelle: usare `open_unredirected` anche lì, se non toglie file legittimi.
+- [ ] Provare con un disco vero montato in una cartella, con e senza lettera: i file degli eventi vengono letti, `scan` non entra dalla cartella (il codice c'è, manca la prova).
+- [x] I file letti senza richiesta si aprono seguendo i collegamenti uno per uno, solo verso dischi di questo PC.
+- [ ] Quarantena di un file che sta dietro un collegamento tra cartelle: oggi è proposta ma fallisce alla conferma, e un malware può usarlo per restare. Portare il percorso reale fino all'azione e mostrarlo nella conferma.
+- [ ] Registrare la sorgente `Tripwarden` nel registro eventi all'installazione, e toglierla alla disinstallazione: senza, Windows aggiunge una riga di avviso al messaggio.
 - [x] Chiamare `places_listed` dopo ogni lettura completa delle nuove posizioni.
 - [ ] Una cartella di collegamenti con più di 4.000 voci non è letta oltre il limite: voci vuote messe prima nascondono quella vera, e lo dice solo lo stato. Leggere a turno, oppure farne una segnalazione.
 - [ ] Provare le nuove posizioni con il servizio come sistema: cartelle e registro degli altri utenti, collegati e scollegati, chiavi negate, disconnessione durante una lettura.

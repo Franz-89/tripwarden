@@ -249,7 +249,7 @@ fn open_to_read(path: &Path) -> io::Result<File> {
 }
 
 /// Whether an open failed because there is no file.
-fn is_gone(error: &io::Error) -> bool {
+pub(crate) fn is_gone(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::NotFound
         || matches!(
             error.raw_os_error().map(|code| code as u32),
@@ -258,7 +258,7 @@ fn is_gone(error: &io::Error) -> bool {
 }
 
 /// Why a file that is there was not opened or read.
-fn why_refused(error: &io::Error) -> Unexamined {
+pub(crate) fn why_refused(error: &io::Error) -> Unexamined {
     match error.raw_os_error().map(|code| code as u32) {
         // Aborted: others held it up for all the time there was.
         Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION | ERROR_OPERATION_ABORTED) => {
@@ -333,6 +333,13 @@ pub(crate) fn file_stamp(path: &Path) -> Option<FileStamp> {
 /// written, moved or replaced meanwhile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Identity(FileStamp);
+
+impl Identity {
+    /// Whether both are of one file, whatever was written to it meanwhile.
+    pub fn same_file(&self, other: &Self) -> bool {
+        self.0.id == other.0.id
+    }
+}
 
 /// The [`Identity`] of the open file.
 pub fn identity(file: &File) -> Option<Identity> {

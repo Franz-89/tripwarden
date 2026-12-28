@@ -48,8 +48,8 @@ tripwarden scan C:\Users\me\Downloads --recursive --fail-on found
 - What you type is followed to where it really leads, with your rights, and short names
   (`PROGRA~1`) are written out; a link that you name itself is not followed. The service follows
   none: a path that has become a junction or a symbolic link on the way is not read, and neither
-  is one that is not on a disk of this PC. A disk for which Windows gives no real path of a file
-  is not read either, and the report says so.
+  is one that is not on a disk of this PC. A disk mounted in a folder counts as a junction: what
+  is on it is read by its drive letter, not through the folder.
 - Before a folder is opened and before each of its files is read, it and the folders that lead to
   it from the one you named are looked at again: one replaced by a link meanwhile is left out.
 - While a folder is being listed it cannot be renamed or deleted (with more than 100000 names,

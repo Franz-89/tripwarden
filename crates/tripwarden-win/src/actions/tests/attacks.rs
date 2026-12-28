@@ -320,7 +320,7 @@ fn an_account_that_has_signed_out_is_a_failure() {
 }
 
 #[test]
-fn a_path_that_leads_elsewhere_is_changed() {
+fn a_path_that_leads_elsewhere_is_refused() {
     let sandbox = Sandbox::new();
     if !elevated(&sandbox) {
         return;
@@ -333,7 +333,7 @@ fn a_path_that_leads_elsewhere_is_changed() {
     sandbox.junction(&link, &real);
     let mut system = sandbox.system();
     let action = quarantine(&link.join("x.bin"), CONTENT);
-    assert_eq!(act(&mut system, &action), Err(Failure::Changed));
+    assert_eq!(act(&mut system, &action), Err(Failure::Refused));
     assert_eq!(fs::read(&path).expect("read"), CONTENT);
 }
 

@@ -44,6 +44,17 @@ pub(super) fn quarantine(path: &Path, content: &[u8]) -> Action {
     }
 }
 
+#[test]
+fn a_file_behind_a_link_is_refused_before_anything_is_done() {
+    let sandbox = Sandbox::new();
+    sandbox.file("a.exe", CONTENT);
+    let link = sandbox.folder.join("link");
+    sandbox.junction(&link, &sandbox.folder.join("files"));
+    let action = quarantine(&link.join("a.exe"), CONTENT);
+    let prepared = sandbox.system().prepare(&action);
+    assert_eq!(prepared.map(|_| ()), Err(Failure::Refused));
+}
+
 /// Everything about a file that a restore must give back.
 #[derive(Debug, Clone, PartialEq)]
 struct Snapshot {
@@ -379,7 +390,7 @@ fn links_are_not_followed_to_where_nothing_is_touched() {
     if std::os::windows::fs::symlink_file(&target, &link).is_ok() {
         assert_eq!(
             act(&mut system, &quarantine(&link, CONTENT)),
-            Err(Failure::Changed)
+            Err(Failure::Refused)
         );
         assert!(target.exists() && fs::symlink_metadata(&link).is_ok());
     } else {
@@ -390,11 +401,10 @@ fn links_are_not_followed_to_where_nothing_is_touched() {
     fs::write(&inside, CONTENT).expect("write");
     let junction = sandbox.folder.join("files").join("to windows");
     sandbox.junction(&junction, &sandbox.folder.join("Windows"));
-    // By its own path it is refused as part of Windows; through the junction it is not where
-    // it was said to be.
+    // Refused by its own path as part of Windows, and through the junction as behind a link.
     for (path, told) in [
         (inside.clone(), Failure::Refused),
-        (junction.join("system.bin"), Failure::Changed),
+        (junction.join("system.bin"), Failure::Refused),
     ] {
         assert_eq!(
             act(&mut system, &quarantine(&path, CONTENT)),

@@ -89,7 +89,7 @@ fn tidy(path: &str) -> String {
 
 /// Where the volume of a path on a disk ends: after `X:\` or `\\?\Volume{..}\`.
 #[cfg(any(windows, test))]
-fn root_length(path: &str) -> Option<usize> {
+pub(crate) fn root_length(path: &str) -> Option<usize> {
     let drive = path.strip_prefix(r"\\?\").unwrap_or(path);
     if is_drive(drive) {
         return Some(path.len() - drive.len() + 3);
@@ -142,6 +142,16 @@ pub(crate) fn stays_local(
         return true;
     }
     false
+}
+
+/// Whether there is no disk at all at `root`: a stick taken out, or a letter of another user.
+#[cfg(windows)]
+pub(crate) fn is_no_root(root: &str) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+    // `DRIVE_NO_ROOT_DIR`.
+    let root: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: `root` is NUL-terminated.
+    unsafe { GetDriveTypeW(root.as_ptr()) == 1 }
 }
 
 /// [`stays_local`] on this PC. Links are read without being followed.
