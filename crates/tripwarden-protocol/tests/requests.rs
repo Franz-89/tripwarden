@@ -14,6 +14,13 @@ fn all_requests() -> Vec<(Request, bool)> {
     vec![
         (Request::Status, false),
         (Request::SetAside, false),
+        (
+            Request::Dismiss {
+                finding: 1,
+                revision: 2,
+            },
+            true,
+        ),
         (Request::Findings { cursor, limit }, false),
         (Request::Finding { id: 1 }, false),
         (Request::History { cursor, limit }, false),

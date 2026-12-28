@@ -372,6 +372,7 @@ fn a_half_done_step_survives_pruning_and_rewrite() {
     let mut store = open(dir.path(), later(91));
     // Enough operations for the file to be rewritten.
     let large = Inventory {
+        defender_on: false,
         autostarts: Vec::new(),
         exclusions: vec![(ExclusionKind::Extension, "x".repeat(3 << 20))],
     };
@@ -418,6 +419,7 @@ fn the_last_inventory_is_kept() {
     assert_eq!(store.inventory().unwrap(), None);
     store.save_inventory(Inventory::default()).unwrap();
     let inventory = Inventory {
+        defender_on: true,
         autostarts: vec![AutostartEntry {
             kind: AutostartKind::RunKey,
             location: r"HKCU\Run".into(),
@@ -475,4 +477,36 @@ fn framed(json: &str) -> Vec<u8> {
         .map(|b| format!("{b:02x}"))
         .collect();
     format!("{} {sum} {json}\n", json.len()).into_bytes()
+}
+
+#[test]
+fn a_dismissed_finding_is_kept_as_such_and_makes_room() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = open(dir.path(), NOW);
+    let count = u64::try_from(MAX_FINDINGS).unwrap();
+    for id in 1..=count {
+        store.save_finding(&finding(id), NOW).unwrap();
+    }
+    store.set_state(2, State::Dismissed, later(1)).unwrap();
+    drop(store);
+    let mut store = open(dir.path(), later(1));
+    assert_eq!(state_of(&store, 2), Some(State::Dismissed));
+    store.save_finding(&finding(count + 1), later(2)).unwrap();
+    assert_eq!(state_of(&store, 2), None);
+}
+
+#[test]
+fn an_inventory_saved_without_the_state_of_defender_is_still_read() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(open(dir.path(), NOW));
+    let mut bytes = fs::read(dir.path().join("store-1.log")).unwrap();
+    let line = r#"{"revision":1,"id":0,"record":{"inventory":{"autostarts":[],"exclusions":[]}}}"#;
+    bytes.extend(framed(line));
+    fs::write(dir.path().join("store-1.log"), bytes).unwrap();
+    let store = open(dir.path(), NOW);
+    let expected = Inventory {
+        defender_on: false,
+        ..Inventory::default()
+    };
+    assert_eq!(store.inventory().unwrap(), Some(expected));
 }

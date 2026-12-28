@@ -2,7 +2,7 @@
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-use tripwarden_core::{Change, Clue, Finding, RuleId, Sha256, Subject, Timestamp, WinPath};
+use tripwarden_core::{Change, Clue, Finding, RuleId, Sha256, Subject, Timestamp, Weight, WinPath};
 
 /// Facts remembered of one finding at most: those of its clues, and as many of earlier findings.
 const MAX_FACTS: usize = 200;
@@ -85,6 +85,18 @@ pub(crate) fn is_known(
     }
 }
 
+/// What [`Fact::pair`] is for Defender being off.
+pub(crate) fn defender_off() -> u64 {
+    pair(&Clue {
+        rule: RuleId::DefenderWeakened,
+        weight: Weight::Strong,
+        at: Timestamp(0),
+        subject: Subject::Defender,
+        detail: None,
+        change: None,
+    })
+}
+
 fn pair(clue: &Clue) -> u64 {
     let mut hasher = DefaultHasher::new();
     clue.rule.hash(&mut hasher);
@@ -99,18 +111,29 @@ fn pair(clue: &Clue) -> u64 {
 
 /// A digest of the content of the file a clue is about.
 fn content(finding: &Finding, clue: &Clue) -> Option<u64> {
-    let path = match &clue.subject {
-        Subject::File(path) => path,
+    let mut hasher = DefaultHasher::new();
+    content_of(finding, file_of(clue)?)?.hash(&mut hasher);
+    Some(hasher.finish())
+}
+
+/// The file a clue is about, when its content says whether it is the same thing.
+fn file_of(clue: &Clue) -> Option<&WinPath> {
+    match &clue.subject {
+        Subject::File(path) => Some(path),
         // For the other rule on these entries the file is a program of Windows, which changes
         // with every update.
         Subject::Autostart(entry) if clue.rule == RuleId::AutostartUnsigned => {
-            entry.target.as_ref()?
+            entry.target.as_ref()
         }
-        _ => return None,
-    };
-    let mut hasher = DefaultHasher::new();
-    content_of(finding, path)?.hash(&mut hasher);
-    Some(hasher.finish())
+        _ => None,
+    }
+}
+
+/// What the clues about any of `files` are about, as [`Fact::pair`].
+pub(crate) fn about_files(finding: &Finding, files: &[WinPath]) -> Vec<u64> {
+    let clues = finding.clues.iter();
+    let about = clues.filter(|clue| file_of(clue).is_some_and(|file| files.contains(file)));
+    about.map(pair).collect()
 }
 
 fn content_of(finding: &Finding, path: &WinPath) -> Option<Sha256> {

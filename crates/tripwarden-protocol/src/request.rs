@@ -55,6 +55,12 @@ pub enum Request {
         revision: u64,
         actions: Vec<u32>,
     },
+    /// Closes a finding, as it was at `revision`, without running any of its actions. Nothing
+    /// changes on the PC, so it is allowed while the service only observes.
+    Dismiss {
+        finding: u64,
+        revision: u64,
+    },
     /// `steps` are positions in the steps of the run.
     Undo {
         run: u64,
@@ -96,6 +102,7 @@ impl Request {
             | Self::StartCheck
             | Self::StopCheck => false,
             Self::RunActions { .. }
+            | Self::Dismiss { .. }
             | Self::Undo { .. }
             | Self::RestoreQuarantined { .. }
             | Self::DeleteQuarantined { .. }

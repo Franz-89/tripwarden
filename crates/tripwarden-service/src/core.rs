@@ -183,6 +183,7 @@ impl Core {
         let Some(store) = self.archive.store() else {
             return;
         };
+        let moved = self.moved_away();
         for entry in self.archive.findings() {
             let earlier = entry.id < self.archive.first_id();
             if !earlier || entry.state == State::Superseded || self.findings.has(entry.id) {
@@ -192,6 +193,11 @@ impl Core {
             if let Ok(Some(stored)) = self.archive.finding(entry.id) {
                 self.findings
                     .add_earlier(&stored.finding, entry.state, entry.changed);
+                if entry.state == State::Dismissed
+                    && let Some(files) = moved.get(&entry.id)
+                {
+                    self.findings.forget_files(&stored.finding, files);
+                }
             }
         }
         self.inventory.load(store.inventory().unwrap_or_default());
@@ -230,6 +236,17 @@ impl Core {
                 self.apply(event, now, &mut out);
             }
             _ => {
+                if let EventKind::DefenderState {
+                    enabled,
+                    replaced_by_other,
+                    ..
+                } = event.kind
+                    && self
+                        .inventory
+                        .defender_turned_off(enabled, replaced_by_other)
+                {
+                    self.findings.defender_turned_off();
+                }
                 let translated = self.inventory.observe(event);
                 self.apply(translated.as_ref().unwrap_or(event), now, &mut out);
             }

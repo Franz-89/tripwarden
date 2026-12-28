@@ -14,10 +14,10 @@ use crate::tests::{
 };
 use crate::{Core, Output};
 
-const FILE: &str = r"C:\Users\user\Downloads\svchost.exe";
+pub(crate) const FILE: &str = r"C:\Users\user\Downloads\svchost.exe";
 
 /// What the collector says of a file that nobody runs, then the result of its analysis.
-fn malware(content: u8) -> [EventKind; 2] {
+pub(crate) fn malware(content: u8) -> [EventKind; 2] {
     let path = WinPath::new(FILE);
     let sha256 = Some(Sha256([content; 32]));
     [
@@ -45,7 +45,7 @@ fn malware(content: u8) -> [EventKind; 2] {
 }
 
 /// Three detections of a threat, one second apart.
-fn detections(core: &mut Core, first: i64, now: i64) -> Vec<Output> {
+pub(crate) fn detections(core: &mut Core, first: i64, now: i64) -> Vec<Output> {
     let mut out = Vec::new();
     for seconds in first..first + 3 {
         let kind = EventKind::DefenderDetection {
@@ -63,7 +63,11 @@ fn detections(core: &mut Core, first: i64, now: i64) -> Vec<Output> {
     out
 }
 
-fn all(core: &mut Core, seconds: i64, kinds: impl IntoIterator<Item = EventKind>) -> Vec<Output> {
+pub(crate) fn all(
+    core: &mut Core,
+    seconds: i64,
+    kinds: impl IntoIterator<Item = EventKind>,
+) -> Vec<Output> {
     let seen = kinds
         .into_iter()
         .flat_map(|kind| see(core, at(seconds), kind));
@@ -76,7 +80,7 @@ fn resolve(core: &mut Core, id: u64, seconds: i64) {
 }
 
 /// A finding with one clue about a file, which proposes nothing.
-fn about_a_file(id: u64, seconds: i64, content: Option<u8>) -> Finding {
+pub(crate) fn about_a_file(id: u64, seconds: i64, content: Option<u8>) -> Finding {
     let path = WinPath::new(FILE);
     Finding {
         id,
@@ -103,7 +107,7 @@ fn about_a_file(id: u64, seconds: i64, content: Option<u8>) -> Finding {
 }
 
 /// Gives a finding to the core; returns its state and whether the user is told.
-fn accept(core: &mut Core, finding: Finding, seconds: i64) -> (State, bool) {
+pub(crate) fn accept(core: &mut Core, finding: Finding, seconds: i64) -> (State, bool) {
     let id = finding.id;
     let mut out = Vec::new();
     core.accept(finding, at(seconds), &mut out);

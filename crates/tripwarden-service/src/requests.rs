@@ -58,6 +58,9 @@ impl Core {
                 revision,
                 ref actions,
             } => return self.run_actions(finding, revision, actions, system, now, out),
+            Request::Dismiss { finding, revision } => {
+                self.dismiss(finding, revision, now, out)?;
+            }
             Request::Undo { run, ref steps } => return self.undo(run, steps, system, now, out),
             Request::RestoreQuarantined { item } => return self.restore(item, system, now, out),
             Request::DeleteQuarantined { item } => self.delete(item, system, now)?,
@@ -181,6 +184,42 @@ impl Core {
             // When this fails the item stays, and asking again closes the finding.
             self.set_state(id, State::Ignored, now, out)
                 .map_err(|error| code(&error))?;
+        }
+        Ok(())
+    }
+
+    /// Closes a finding without running anything, once that is on the disk.
+    fn dismiss(
+        &mut self,
+        id: u64,
+        revision: u64,
+        now: Timestamp,
+        out: &mut Vec<Output>,
+    ) -> Result<(), ErrorCode> {
+        let stored = self
+            .archive
+            .finding(id)
+            .map_err(|error| code(&error))?
+            .ok_or(ErrorCode::NotFound)?;
+        if stored.entry.revision != revision {
+            return Err(ErrorCode::Changed);
+        }
+        let state = self.findings.state(id).unwrap_or(stored.entry.state);
+        if !matches!(state, State::Open | State::SetAside) {
+            return Err(ErrorCode::InvalidRequest);
+        }
+        if self.archive.is_unsaved(id) {
+            return Err(ErrorCode::StorageFull);
+        }
+        // Nothing is told or forgotten before it is written: if it cannot be, the finding stays
+        // as it is, also in memory, from which it is saved again.
+        self.archive
+            .set_state(id, State::Dismissed, now)
+            .and_then(|_| self.archive.sync())
+            .map_err(|error| code(&error))?;
+        self.note_state(id, State::Dismissed, now, out);
+        if let Some(files) = self.moved_away().get(&id) {
+            self.findings.forget_files(&stored.finding, files);
         }
         Ok(())
     }

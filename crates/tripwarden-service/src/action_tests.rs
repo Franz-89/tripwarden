@@ -53,6 +53,13 @@ pub(crate) struct Pc {
 }
 
 impl Pc {
+    /// A PC with one file.
+    pub(crate) fn holding(path: &str, content: Sha256) -> Self {
+        let mut pc = Self::default();
+        pc.things.files.insert(path.into(), content);
+        pc
+    }
+
     fn restarted(things: Things) -> Self {
         Self {
             things,
@@ -203,7 +210,7 @@ const FILE: &str = r"C:\Users\user\AppData\Local\Temp\a.exe";
 
 /// A program that excludes the whole disk from Defender and starts with the PC: one finding,
 /// with one action of each kind that can be undone, and one that cannot.
-fn infect(core: &mut Core, now: Timestamp) -> Pc {
+pub(crate) fn infect(core: &mut Core, now: Timestamp) -> Pc {
     let mut outputs = Vec::new();
     for kind in unsigned(10, "a.exe", 1) {
         outputs.extend(see(core, now, kind));
@@ -240,7 +247,7 @@ fn infect(core: &mut Core, now: Timestamp) -> Pc {
 }
 
 /// A core that may act, on an infected PC.
-fn infected(dir: &Path) -> (Core, Pc) {
+pub(crate) fn infected(dir: &Path) -> (Core, Pc) {
     let mut core = open(dir, at(0));
     allow(&mut core);
     let pc = infect(&mut core, at(1));
@@ -253,13 +260,13 @@ fn ask(core: &mut Core, pc: &mut Pc, now: Timestamp, request: Request) -> (Respo
     core.handle(&request, Caller::Administrator, pc, now)
 }
 
-fn allow(core: &mut Core) {
+pub(crate) fn allow(core: &mut Core) {
     let request = Request::ChangeSetting(Setting::ObserveOnly(false));
     let (response, _) = ask(core, &mut Pc::default(), at(0), request);
     assert_eq!(response, Response::Done);
 }
 
-fn finding(core: &Core, id: u64) -> (u64, Finding) {
+pub(crate) fn finding(core: &Core, id: u64) -> (u64, Finding) {
     let stored = core.archive.finding(id).unwrap().unwrap();
     (stored.entry.revision, stored.finding)
 }
@@ -272,7 +279,7 @@ fn state(core: &mut Core, id: u64) -> State {
 }
 
 /// Runs the actions at `positions` of a finding as it is now.
-fn run_some(
+pub(crate) fn run_some(
     core: &mut Core,
     pc: &mut Pc,
     now: Timestamp,
