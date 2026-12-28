@@ -1,6 +1,7 @@
 //! The one structure that the service runs.
 
-use std::collections::VecDeque;
+use std::cmp::Reverse;
+use std::collections::{HashSet, VecDeque};
 use std::fmt;
 use std::path::PathBuf;
 
@@ -24,6 +25,11 @@ const DEFAULTS: Settings = Settings {
     hash_lists: false,
     yara_rules: true,
 };
+
+/// Findings read again in one second at most, and how long they may be together, to ask for the
+/// files that found no place in the queue.
+const READ_AGAIN: usize = 100;
+const READ_BYTES: usize = 4 << 20;
 
 /// In the order in which the status lists them.
 const PARTS: [Part; 5] = [
@@ -312,16 +318,68 @@ impl Core {
 
     /// Gives an event to the rules, then the results already known for the files they found.
     fn apply(&mut self, event: &Event, now: Timestamp, out: &mut Vec<Output>) {
-        let mut results: VecDeque<FileAnalysis> = VecDeque::new();
+        let mut results = Vec::new();
         for finding in self.engine.observe(event) {
             results.extend(self.accept(finding, now, out));
         }
-        // Every place of a content gets its result once, so this ends.
+        self.give(results, event.at, now, out);
+    }
+
+    /// Gives to the rules the results known for some files, and for those of the findings that
+    /// come of it.
+    fn give(
+        &mut self,
+        results: Vec<FileAnalysis>,
+        at: Timestamp,
+        now: Timestamp,
+        out: &mut Vec<Output>,
+    ) {
+        let mut results = VecDeque::from(results);
+        // Each file once, so this ends.
+        let mut given = HashSet::new();
         while let Some(analysis) = results.pop_front() {
+            if !given.insert(analysis.path.clone()) {
+                continue;
+            }
             let kind = EventKind::FileAnalysis { analysis };
-            for finding in self.engine.observe(&Event { at: event.at, kind }) {
+            for finding in self.engine.observe(&Event { at, kind }) {
                 results.extend(self.accept(finding, now, out));
             }
+        }
+    }
+
+    /// Reads again the findings with files that found no place in the queue, now that there is
+    /// room: the open ones first, then those of the highest level.
+    fn ask_again(&mut self, now: Timestamp, out: &mut Vec<Output>) {
+        if !self.analyses.has_room() {
+            return;
+        }
+        let mut waiting = Vec::new();
+        let mut closed = Vec::new();
+        for (id, order) in self.analyses.left_out() {
+            match self.findings.standing(id) {
+                Some((state @ (State::Open | State::SetAside), level)) => {
+                    waiting.push(Reverse((state == State::Open, level, order, id)));
+                }
+                _ => closed.push(id),
+            }
+        }
+        for id in closed {
+            self.analyses.forget(id);
+        }
+        waiting.sort_unstable();
+        let mut bytes = 0;
+        for Reverse((.., id)) in waiting.into_iter().take(READ_AGAIN) {
+            if bytes > READ_BYTES || self.analyses.is_filled() {
+                break;
+            }
+            bytes += self.archive.size_of(id);
+            let Ok(Some(stored)) = self.archive.finding(id) else {
+                self.analyses.forget(id);
+                continue;
+            };
+            let results = self.analyses.want_again(&stored.finding);
+            self.give(results, now, now, out);
         }
     }
 
@@ -409,6 +467,7 @@ impl Core {
             self.save_inventory(now);
         }
         self.archive.flush();
+        self.ask_again(now, &mut out);
         self.ask_for_analysis(now, &mut out);
         self.tell_status(&mut out);
         out

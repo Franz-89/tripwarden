@@ -362,6 +362,12 @@ impl Archive {
         self.is_unsaved(id) || store.is_some_and(|store| store.size_of(id).is_some())
     }
 
+    /// How long a finding is on the disk: what reading it costs.
+    pub fn size_of(&self, id: u64) -> usize {
+        let store = self.store.as_ref();
+        store.and_then(|store| store.size_of(id)).unwrap_or(0)
+    }
+
     /// The findings of the store that the user has still to be told of.
     pub fn untold(&self) -> Vec<(u64, Level)> {
         self.store.as_ref().map_or_else(Vec::new, Store::untold)

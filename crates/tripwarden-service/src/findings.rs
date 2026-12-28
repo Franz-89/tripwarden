@@ -162,6 +162,12 @@ impl Findings {
         self.known.get(&id).map(|known| known.state)
     }
 
+    /// The state and the level of a finding.
+    pub fn standing(&self, id: u64) -> Option<(State, Level)> {
+        let known = self.known.get(&id)?;
+        Some((known.state, known.level))
+    }
+
     /// The findings in a state.
     pub fn in_state(&self, state: State) -> Vec<u64> {
         let known = self.known.iter();
@@ -630,6 +636,8 @@ impl Core {
             for id in ids.take(excess).copied().collect::<Vec<_>>() {
                 self.findings.known.remove(&id);
             }
+            let known = &self.findings.known;
+            self.analyses.retain(|id| known.contains_key(&id));
             return;
         };
         let kept: BTreeSet<u64> = store
@@ -642,6 +650,7 @@ impl Core {
             .known
             .retain(|id, _| kept.contains(id) || archive.is_unsaved(*id));
         let known = &self.findings.known;
+        self.analyses.retain(|id| known.contains_key(&id));
         self.findings.earlier.retain(|_, ids| {
             ids.retain(|id| known.contains_key(id));
             !ids.is_empty()
