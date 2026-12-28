@@ -216,9 +216,11 @@ pub struct ScanReport {
     pub yara: Vec<YaraMatch>,
     /// Why the file was not examined in full.
     pub not_examined: Option<NotExamined>,
-    /// The lists of known malware are on and not reported broken. There may be none yet.
+    /// A list of known malware was there and this file was looked up in it. `false` also when
+    /// that is not known: it never says that the lists were consulted when they may not have
+    /// been.
     pub hash_lists: bool,
-    /// The YARA rules are on and not reported broken.
+    /// This file was compared with the YARA rules, to the end.
     pub yara_rules: bool,
     /// The finding about this file, when there is something to report about it.
     pub finding: Option<u64>,

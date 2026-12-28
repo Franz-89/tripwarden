@@ -78,7 +78,7 @@ mod places;
 mod requests;
 mod scan;
 
-pub use core::{CheckProgress, Core, CoreConfig, OpenError, Output};
+pub use core::{CheckProgress, Core, CoreConfig, OpenError, Output, Reading};
 pub use jobs::{Job, JobResult, Reply};
 pub use tripwarden_store::Place;
 

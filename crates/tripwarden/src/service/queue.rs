@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use tripwarden_core::{Event, FileAnalysis, UserScope};
 use tripwarden_protocol::{Caller, News, Part, Request, Response, UserId};
-use tripwarden_service::{JobResult, Place};
+use tripwarden_service::{JobResult, Place, Reading};
 use tripwarden_win::CheckReport;
 
 /// Events that may wait for the core.
@@ -66,7 +66,7 @@ pub(crate) enum Message {
     Source(FromSource),
     Request(Asked),
     Subscribe(Box<dyn Subscriber>),
-    Analyzed(FileAnalysis),
+    Analyzed(FileAnalysis, Reading),
     /// The thread of the actions is back from the job with this number; without a result when it
     /// broke down.
     Job {

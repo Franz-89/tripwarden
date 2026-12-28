@@ -24,19 +24,20 @@ const MAX_CONTENTS: usize = 5_000;
 /// Places remembered of one content. Those of autostart entries take that of the others.
 const MAX_COPIES: usize = 100;
 
-/// What makes two files the same one.
+/// What makes two files the same one. In this module two paths are the same only when their text
+/// is: the rules ignore differences, such as `ſ` for `s`, that the file system does not.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Key {
     Content(Sha256),
     /// The content could not be read.
-    Path(WinPath),
+    Path(String),
 }
 
 impl Key {
     fn text(&self) -> usize {
         match self {
             Self::Content(_) => 0,
-            Self::Path(path) => path.text.capacity(),
+            Self::Path(path) => path.capacity(),
         }
     }
 }
@@ -176,7 +177,7 @@ impl Analyses {
         let files = files_of(finding);
         let mut files = files
             .iter()
-            .filter(|(_, facts)| !judged.contains(&facts.path));
+            .filter(|(_, facts)| !judged.contains(facts.path.text.as_str()));
         // They are sorted: an autostart entry runs the first one, or none.
         if let Some(&(autostart, _)) = files.next() {
             self.leave_out(finding.id, autostart, 0);
@@ -197,7 +198,7 @@ impl Analyses {
         let mut known = Vec::new();
         let mut room = true;
         for (at, (autostart, facts)) in files.into_iter().enumerate().skip(from) {
-            if judged.contains(&facts.path) {
+            if judged.contains(facts.path.text.as_str()) {
                 continue;
             }
             let importance = (finding.level, autostart);
@@ -230,7 +231,7 @@ impl Analyses {
         let (_, autostart) = importance;
         let key = match facts.sha256 {
             Some(sha256) => Key::Content(sha256),
-            None => Key::Path(path.clone()),
+            None => Key::Path(path.text.clone()),
         };
         let place = Place {
             path: path.clone(),
@@ -253,7 +254,11 @@ impl Analyses {
             let (level, by_itself) = waiting.importance;
             waiting.importance = (level.max(importance.0), by_itself || autostart);
         }
-        if let Some(known) = content.places.iter_mut().find(|known| known.path == *path) {
+        if let Some(known) = content
+            .places
+            .iter_mut()
+            .find(|known| known.path.text == path.text)
+        {
             known.autostart |= autostart;
             known.shared |= known.finding != finding;
             known.finding = finding;
@@ -482,7 +487,7 @@ impl Analyses {
 
     /// Takes a result, asked for or not. Returns the same for the other places of that content.
     pub fn answer(&mut self, analysis: &FileAnalysis) -> Vec<FileAnalysis> {
-        let answers = |running: &mut (Wanted, Timer)| running.0.path == analysis.path;
+        let answers = |running: &mut (Wanted, Timer)| running.0.path.text == analysis.path.text;
         let asked = self.running.take_if(answers).map(|(wanted, _)| wanted);
         let read = analysis.sha256.map(Key::Content);
         let key = match (read, asked) {
@@ -513,7 +518,7 @@ impl Analyses {
     /// A file was read for a request. A finding about it that does not know its content need not
     /// have it read again.
     pub fn was_read(&mut self, analysis: &FileAnalysis) {
-        self.settle(Key::Path(analysis.path.clone()), analysis);
+        self.settle(Key::Path(analysis.path.text.clone()), analysis);
     }
 
     fn settle(&mut self, key: Key, analysis: &FileAnalysis) -> Vec<FileAnalysis> {
@@ -544,12 +549,14 @@ impl Analyses {
             let mut told = Vec::new();
             for place in &mut content.places {
                 place.untried = false;
-                if !known && place.path != analysis.path {
+                if !known && place.path.text != analysis.path.text {
                     told.push(at_path(analysis, &place.path));
                 }
             }
             let mut paths = content.places.iter().map(|place| &place.path);
-            if !paths.any(|path| *path == analysis.path) && content.places.len() < MAX_COPIES {
+            if !paths.any(|path| path.text == analysis.path.text)
+                && content.places.len() < MAX_COPIES
+            {
                 content.places.push(place);
             }
             (told, std::mem::take(&mut content.crowded))
@@ -646,7 +653,7 @@ fn files_of(finding: &Finding) -> Vec<(bool, &FileFacts)> {
 }
 
 /// The files that a clue of an analysis is about.
-fn judged(finding: &Finding) -> HashSet<&WinPath> {
+fn judged(finding: &Finding) -> HashSet<&str> {
     let analysis = |rule| matches!(rule, RuleId::KnownMalware | RuleId::YaraMatch);
     let clues = finding.clues.iter().filter(|clue| analysis(clue.rule));
     clues
@@ -659,6 +666,7 @@ fn judged(finding: &Finding) -> HashSet<&WinPath> {
             }
             _ => None,
         })
+        .map(|path| path.text.as_str())
         .collect()
 }
 
@@ -1079,5 +1087,53 @@ mod tests {
             .values()
             .map(|content| content.places.len());
         assert_eq!(content.max(), Some(MAX_COPIES));
+    }
+
+    /// To the file system these are two files; the rules compare them as one.
+    const PLAIN: &str = r"C:\Demo\setup.exe";
+    const LONG_S: &str = "C:\\Demo\\\u{17f}etup.exe";
+
+    fn unread(path: &str) -> FileFacts {
+        let mut file = facts(path, 0);
+        file.sha256 = None;
+        file
+    }
+
+    #[test]
+    fn what_is_known_by_path_is_not_given_to_another_spelling() {
+        let mut analyses = Analyses::default();
+        analyses.want(&medium(vec![unread(PLAIN)]));
+        assert_eq!(asked(&mut analyses), [PLAIN]);
+        assert_eq!(analyses.want(&medium(vec![unread(LONG_S)])), []);
+        assert_eq!(asked(&mut analyses), [LONG_S]);
+    }
+
+    #[test]
+    fn a_result_for_another_spelling_is_not_the_one_waited_for() {
+        let mut analyses = Analyses::default();
+        analyses.want(&medium(vec![unread(PLAIN)]));
+        assert!(analyses.next(NOW, false).is_some());
+        analyses.answer(&answer(LONG_S, None));
+        assert!(analyses.is_running());
+    }
+
+    #[test]
+    fn another_spelling_of_a_copy_that_is_gone_is_tried() {
+        let mut analyses = Analyses::default();
+        analyses.want(&medium(vec![facts(PLAIN, 1), facts(LONG_S, 1)]));
+        assert_eq!(analyses.next(NOW, false).unwrap().text, PLAIN);
+        analyses.answer(&answer(PLAIN, None));
+        assert_eq!(asked(&mut analyses), [LONG_S]);
+    }
+
+    #[test]
+    fn after_a_restart_what_was_said_of_one_spelling_is_not_said_of_another() {
+        let mut finding = medium(vec![unread(PLAIN), unread(LONG_S)]);
+        finding.clues[0].rule = RuleId::KnownMalware;
+        finding.clues[0].subject = Subject::File(WinPath::new(PLAIN));
+        let mut analyses = Analyses::default();
+        analyses.want_after_restart(&finding);
+        analyses.want_again(&finding);
+        assert_eq!(asked(&mut analyses), [LONG_S]);
     }
 }
