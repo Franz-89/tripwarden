@@ -3,13 +3,13 @@
 use std::collections::BTreeSet;
 
 use tripwarden_core::{
-    AnalysisOutcome, FileAnalysis, Finding, KnownMalware, Level, MalwareSource, RuleId, Sha256,
-    Subject, Weight, WinPath,
+    AnalysisOutcome, FileAnalysis, Finding, KnownMalware, Level, MalwareSource, Program, RuleId,
+    Sha256, Subject, Weight, WinPath,
 };
 use tripwarden_store::State;
 
 use crate::room_tests::{accept, finding};
-use crate::tests::{asked, at, notified, open, see, unsigned};
+use crate::tests::{asked, at, notified, open, process, see, unsigned};
 use crate::{Core, Output};
 
 fn not_analysed(path: &str) -> FileAnalysis {
@@ -249,4 +249,72 @@ fn after_a_restart_only_the_files_not_judged_yet_are_asked_for() {
     let outputs = core.tick(at(11));
     assert_eq!(asked(&outputs), [other.path.text.as_str()]);
     assert_eq!(core.analyses.queued(), 1);
+}
+
+/// A finding about two processes that ran the same path with different contents, the first of
+/// which an analysis has said something about.
+fn two_contents_at_a_path(subject: impl FnOnce(&Finding) -> Subject) -> Finding {
+    let mut one = finding(1, Level::Review);
+    one.clues[0].weight = Weight::Medium;
+    let file = one.files.remove(0);
+    for (pid, content) in [(1, 1), (2, 2)] {
+        let mut facts = file.clone();
+        facts.sha256 = Some(Sha256([content; 32]));
+        one.programs.push(Program {
+            process: process(pid),
+            parent: None,
+            image: Some(file.path.clone()),
+            command_line: None,
+            facts: Some(facts),
+            suspected: false,
+        });
+    }
+    let mut clue = one.clues[0].clone();
+    clue.rule = RuleId::YaraMatch;
+    clue.subject = subject(&one);
+    one.clues.push(clue);
+    one
+}
+
+#[test]
+fn after_a_restart_another_content_at_a_judged_path_is_asked_for() {
+    let judged: [fn(&Finding) -> Subject; 2] = [
+        |finding| Subject::Process(finding.programs[0].process),
+        // Which of the two it was cannot be told.
+        |finding| Subject::File(finding.programs[0].image.clone().unwrap()),
+    ];
+    for (subject, waiting) in judged.into_iter().zip([1, 2]) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = open(dir.path(), at(0));
+        let one = two_contents_at_a_path(subject);
+        let path = one.programs[0].image.clone().unwrap();
+        accept(&mut core, one, 1);
+        assert!(core.close(at(2)));
+
+        let mut core = open(dir.path(), at(10));
+        let outputs = core.tick(at(11));
+        assert_eq!(asked(&outputs), [path.text.as_str()]);
+        assert_eq!(core.analyses.queued(), waiting);
+    }
+}
+
+#[test]
+fn after_a_restart_a_copy_without_a_clue_of_its_own_is_asked_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    let mut one = finding(1, Level::Review);
+    one.clues[0].weight = Weight::Medium;
+    let mut copy = one.files[0].clone();
+    copy.path = WinPath::new(r"C:\Demo\copy.exe");
+    let mut clue = one.clues[0].clone();
+    clue.rule = RuleId::KnownMalware;
+    clue.subject = Subject::File(one.files[0].path.clone());
+    one.clues.push(clue);
+    assert!(copy.sha256.is_some());
+    one.files.push(copy);
+    accept(&mut core, one, 1);
+    assert!(core.close(at(2)));
+
+    let mut core = open(dir.path(), at(10));
+    assert_eq!(asked(&core.tick(at(11))), [r"C:\Demo\copy.exe"]);
 }
