@@ -822,7 +822,7 @@ impl RulesEngine {
                 known.dormant = Vec::new();
                 self.count_autostart(&key, before);
                 self.dirty.extend(self.finding_of_entry(&key));
-                self.withdraw(&Home::Autostart(key));
+                self.withdraw(&key);
             }
             return;
         }
@@ -1341,7 +1341,6 @@ impl RulesEngine {
 
     fn setting_removed(&mut self, setting: &Setting) {
         let now = self.stamp;
-        self.withdraw(&Home::Setting(setting.clone()));
         if let Some(slot) = self.settings.get_mut(setting) {
             slot.change = Some(Change::Removed);
             slot.seen = now;

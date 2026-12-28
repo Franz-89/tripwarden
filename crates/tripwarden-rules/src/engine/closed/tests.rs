@@ -252,3 +252,131 @@ fn closed_findings_are_forgotten_with_what_leads_to_them() {
     bench.end(900);
     assert!(bench.engine.closed.is_empty());
 }
+
+fn removed(value: EventKind) -> EventKind {
+    let EventKind::Autostart { entry, .. } = value else {
+        unreachable!()
+    };
+    EventKind::Autostart {
+        change: Change::Removed,
+        entry,
+        suspects: Vec::new(),
+    }
+}
+
+#[test]
+fn a_value_removed_meanwhile_is_not_waited_for() {
+    // Two values of one writer; the second starts a program of Windows, that nothing leads to.
+    let mut bench = Bench::new();
+    bench.start(WRITER, None, TOOL, "");
+    bench.send(content(FIRST, 1));
+    bench.send(value("first", FIRST, 0, true));
+    let shell = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
+    let mut second = value("second", shell, 0, true);
+    if let EventKind::Autostart { entry, .. } = &mut second {
+        entry.command = "powershell -w hidden -c x".into();
+    }
+    let both = bench.send(second.clone()).remove(0);
+    assert_eq!(both.clues.len(), 2);
+    bench.end(WRITER);
+    rest(&mut bench, DAY + MINUTE);
+    let part = runs(&mut bench, 10, FIRST);
+    assert!(part.supersedes.is_empty());
+    bench.send(removed(second));
+    bench.at += 31_000;
+    let found = bench.send(EventKind::ProcessEnded { process: key(900) });
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        (found[0].id, &found[0].supersedes),
+        (part.id, &vec![both.id])
+    );
+}
+
+/// The value waits as an excerpt, and its program runs.
+fn runs_from_an_excerpt(bench: &mut Bench, pid: u32) -> Finding {
+    let keys: Vec<AutostartKey> = bench.engine.autostarts.keys().copied().collect();
+    for key in keys {
+        bench.engine.shorten_waiting(key);
+    }
+    let finding = runs(bench, pid, FIRST);
+    assert!(finding.supersedes.is_empty());
+    finding
+}
+
+fn listed_again(bench: &mut Bench) -> Finding {
+    let mut again = value("first", FIRST, 7_000, false);
+    if let EventKind::Autostart { change, .. } = &mut again {
+        *change = Change::Present;
+    }
+    bench.send(again).pop().expect("whole again")
+}
+
+#[test]
+fn findings_made_from_an_excerpt_day_after_day_all_give_place_in_the_end() {
+    let mut bench = Bench::new();
+    bench.send(content(FIRST, 1));
+    let first = bench.send(value("first", FIRST, 7_000, false)).remove(0).id;
+    rest(&mut bench, DAY + MINUTE);
+    let second = runs_from_an_excerpt(&mut bench, 10).id;
+    bench.end(10);
+    rest(&mut bench, DAY + MINUTE);
+    bench.start(20, None, FIRST, "");
+    let third = bench.send(known_malware(FIRST)).pop().expect("a finding");
+    assert_eq!(third.supersedes, [second]);
+    let whole = listed_again(&mut bench);
+    assert_eq!(
+        (whole.id, whole.supersedes),
+        (third.id, vec![first, second])
+    );
+}
+
+#[test]
+fn a_finding_that_joins_another_still_gives_place_to_nothing_too_early() {
+    let mut bench = Bench::new();
+    bench.send(content(FIRST, 1));
+    let first = bench.send(value("first", FIRST, 7_000, false)).remove(0).id;
+    rest(&mut bench, DAY + MINUTE);
+    // Another program, that turns out to be of the same family.
+    let other = r"C:\Users\u\AppData\Local\Temp\o\o.exe";
+    bench.send(content(other, 9));
+    bench.start(50, Some(60), other, "");
+    let older = bench
+        .send(known_malware(other))
+        .pop()
+        .expect("a finding")
+        .id;
+    let keys: Vec<AutostartKey> = bench.engine.autostarts.keys().copied().collect();
+    for key in keys {
+        bench.engine.shorten_waiting(key);
+    }
+    bench.start(10, Some(60), FIRST, "");
+    let part = bench.send(known_malware(FIRST)).pop().expect("a finding");
+    assert!(part.id > older && part.supersedes.is_empty());
+    let joined = {
+        bench.start(60, None, TOOL, "");
+        bench.engine.finding(older).expect("one finding")
+    };
+    assert_eq!(joined.supersedes, [part.id]);
+    assert_eq!(listed_again(&mut bench).supersedes, [first, part.id]);
+}
+
+#[test]
+fn an_exclusion_listed_again_takes_the_place_of_its_first_finding() {
+    let mut bench = Bench::new();
+    let listed = |change| EventKind::DefenderExclusion {
+        change,
+        kind: tripwarden_core::ExclusionKind::Path,
+        value: r"C:\".into(),
+        suspects: Vec::new(),
+    };
+    let first = bench.send(listed(Change::Added)).remove(0);
+    assert_eq!(first.actions.len(), 1);
+    rest(&mut bench, DAY + MINUTE);
+    bench.at += 31_000;
+    bench.end(900);
+    let again = bench.send(listed(Change::Present)).remove(0);
+    assert_eq!(
+        (again.supersedes, again.actions),
+        (vec![first.id], first.actions)
+    );
+}

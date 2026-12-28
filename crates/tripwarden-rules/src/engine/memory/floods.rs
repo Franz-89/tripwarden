@@ -1473,3 +1473,22 @@ fn commands_are_cut_only_when_what_crowds_the_table_is_not_enough() {
     assert!(held <= limit && held > limit / 2, "{held}");
     bench.counted_right();
 }
+
+#[test]
+fn only_waiting_commands_are_cut_and_only_over_the_limit() {
+    let mut bench = Bench::with(limits());
+    waiting_real(&mut bench, 7_000);
+    let whole = command_of(&bench, "real");
+    // Almost full, and looked at because of the number.
+    let held = bench.engine.memory.autostarts.bytes;
+    bench.engine.limits.autostarts.bytes = held + held / 20;
+    bench.engine.shed_autostarts();
+    assert_eq!(command_of(&bench, "real"), whole);
+    // Entries without a clue, of a length that ordinary ones have, leave whole.
+    bench.engine.limits.autostarts.bytes = limits().autostarts.bytes;
+    known_values(&mut bench, 0, 300, 1_000);
+    let entries = bench.engine.autostarts.values();
+    let without = entries.filter(|known| known.dormant.is_empty());
+    assert!(without.clone().count() > 50);
+    assert!(without.clone().all(|known| known.cut.is_none()));
+}

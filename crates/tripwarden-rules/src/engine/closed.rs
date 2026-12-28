@@ -6,7 +6,7 @@ use std::collections::HashSet;
 
 use tripwarden_core::{Action, Change, Finding, ProcessKey, Sha256, Subject, WinPath};
 
-use super::{AutostartKey, Entry, Home, RulesEngine, Setting, command_digest, named_file};
+use super::{AutostartKey, Entry, RulesEngine, Setting, command_digest, named_file};
 
 /// Most actions remembered of a finding, and longest path in them. One with more is never
 /// superseded: it stays with all that it offers.
@@ -198,34 +198,23 @@ impl RulesEngine {
         self.dirty.extend(changed);
     }
 
-    /// Takes a thing that is no longer there off the closed findings that offered to undo it. It
-    /// may be forgotten before anything else is known of them.
-    pub(super) fn withdraw(&mut self, slot_of: &Home) {
-        let slot = match slot_of {
-            Home::Autostart(key) => self.autostarts.get(key).map(|known| &known.slot),
-            Home::Setting(setting) => self.settings.get(setting),
-        };
-        let Some(slot) = slot else {
+    /// Takes an entry that was removed off the closed findings that offered to remove it: it is
+    /// forgotten before anything else is known of them.
+    pub(super) fn withdraw(&mut self, key: &AutostartKey) {
+        let Some(known) = self.autostarts.get(key) else {
             return;
         };
-        let mut closed: Vec<u64> = slot.expired.into_iter().collect();
-        if let Some(group) = self.joined(slot).and_then(|id| self.groups.get(&id)) {
+        let mut closed: Vec<u64> = known.slot.expired.into_iter().collect();
+        if let Some(group) = self.joined(&known.slot).and_then(|id| self.groups.get(&id)) {
             closed.extend(&group.follows);
         }
         for id in closed {
-            let Some(offers) = self
-                .closed
-                .get_mut(&id)
-                .and_then(|closed| closed.offers.as_mut())
-            else {
+            let known = self.closed.get_mut(&id);
+            let Some(offers) = known.and_then(|closed| closed.offers.as_mut()) else {
                 continue;
             };
             let before = offers.len();
-            offers.retain(|offer| match (offer, slot_of) {
-                (Offer::Remove(key, _), Home::Autostart(of)) => key != of,
-                (Offer::Restore(setting), Home::Setting(of)) => setting != of,
-                _ => true,
-            });
+            offers.retain(|offer| !matches!(offer, Offer::Remove(of, _) if of == key));
             if offers.len() < before {
                 self.withdrawn.insert(id);
             }
