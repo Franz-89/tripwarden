@@ -2,7 +2,8 @@
 //! truth: names and punctuation are counted generously.
 
 use tripwarden_core::{
-    Action, AutostartEntry, Clue, FileFacts, Finding, Program, Signature, Subject, WinPath,
+    Action, AutostartEntry, Clue, FileFacts, Finding, Program, Signature, Subject, UserScope,
+    WinPath,
 };
 
 /// More than any item takes besides its text.
@@ -29,20 +30,36 @@ pub(crate) fn finding(finding: &Finding) -> usize {
 
 pub(crate) fn clue(clue: &Clue) -> usize {
     let subject = match &clue.subject {
-        Subject::Process(_) | Subject::Defender | Subject::Tripwarden => 0,
+        Subject::Process(_) | Subject::Defender | Subject::HostsUnread(_) | Subject::Tripwarden => {
+            0
+        }
         Subject::File(path) => text(&path.text),
         Subject::Exclusion { value, .. } => text(value),
         Subject::Autostart(entry) => autostart(entry),
         Subject::Extension(extension) => {
-            text(&extension.id) + extension.update_url.as_deref().map_or(0, text)
+            text(&extension.id)
+                + extension.update_url.as_deref().map_or(0, text)
+                + user(&extension.scope)
         }
-        Subject::Proxy(proxy) => text(&proxy.value) + path(proxy.local_program.as_ref()),
+        Subject::Proxy(proxy) => {
+            text(&proxy.value) + path(proxy.local_program.as_ref()) + user(&proxy.scope)
+        }
         Subject::Hosts(entry) => text(&entry.address) + text(&entry.host),
         Subject::Shortcut(shortcut) => {
-            text(&shortcut.path.text) + text(&shortcut.target.text) + text(&shortcut.arguments)
+            text(&shortcut.path.text)
+                + text(&shortcut.target.text)
+                + text(&shortcut.arguments)
+                + user(&shortcut.scope)
         }
     };
     ITEM + subject + clue.detail.as_deref().map_or(0, text)
+}
+
+fn user(scope: &UserScope) -> usize {
+    match scope {
+        UserScope::Machine => 0,
+        UserScope::User(id) => text(id),
+    }
 }
 
 pub(crate) fn program(program: &Program) -> usize {

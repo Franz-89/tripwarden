@@ -6,7 +6,8 @@ use serde::Serialize;
 use tripwarden_core::{
     Action, AutostartEntry, AutostartKind, Browser, BrowserExtension, BrowserShortcut, Change,
     Clue, ExclusionKind, ExtensionSource, FileFacts, Finding, HostsEntry, Level, ProcessKey,
-    Program, ProxyKind, ProxySetting, RuleId, Signature, Subject, Timestamp, Weight, WinPath,
+    Program, ProxyKind, ProxySetting, RuleId, Signature, Subject, Timestamp, Unexamined, UserScope,
+    Weight, WinPath,
 };
 
 use crate::redact::{INPUT_CHARS, Placeholders, Redactor, hands_address_to_script_host};
@@ -277,6 +278,7 @@ impl Writer<'_> {
             | Subject::Tripwarden
             | Subject::Extension(_)
             | Subject::Hosts(_)
+            | Subject::HostsUnread(_)
             | Subject::Shortcut(_) => None,
             Subject::Proxy(proxy) => self.file_name(proxy.local_program.as_ref()?),
         }
@@ -361,6 +363,11 @@ impl Writer<'_> {
                     pick(&t.shortcut_address_added, &t.shortcut_address_present)
                 }
             }
+            RuleId::UnreadHosts => match clue.subject {
+                Subject::HostsUnread(Unexamined::TooLarge) => &t.hosts_too_large,
+                Subject::HostsUnread(Unexamined::Held) => &t.hosts_held,
+                _ => &t.hosts_unreadable,
+            },
             RuleId::FindingsFlood => &t.findings_flood,
             RuleId::UnexaminedProgram => match clue.subject {
                 Subject::Autostart(_) => pick(
@@ -485,6 +492,7 @@ impl Writer<'_> {
                         | Subject::Extension(_)
                         | Subject::Proxy(_)
                         | Subject::Hosts(_)
+                        | Subject::HostsUnread(_)
                         | Subject::Shortcut(_)
                         | Subject::Tripwarden
                 )
@@ -699,6 +707,16 @@ impl Writer<'_> {
         }
     }
 
+    /// Whom a setting is for. Which user is personal data, and is not said.
+    fn scope_line(&self, scope: &UserScope) -> Line {
+        let d = &self.texts.details;
+        let whom = match scope {
+            UserScope::Machine => &d.whole_pc,
+            UserScope::User(_) => &d.one_user,
+        };
+        Self::line(&d.applies_to, whom.as_str())
+    }
+
     fn extension_section(&self, extension: &BrowserExtension) -> Section {
         let d = &self.texts.details;
         let source = match extension.source {
@@ -717,6 +735,7 @@ impl Writer<'_> {
                     &d.update_address,
                     url.map_or_else(|| d.unknown.clone(), |url| self.command(url)),
                 ),
+                self.scope_line(&extension.scope),
             ],
         }
     }
@@ -737,6 +756,7 @@ impl Writer<'_> {
                     &d.served_by,
                     program.map_or_else(|| d.unknown.clone(), |p| self.path(p)),
                 ),
+                self.scope_line(&proxy.scope),
             ],
         }
     }
@@ -760,6 +780,7 @@ impl Writer<'_> {
                 Self::line(&d.shortcut_file, self.path(&shortcut.path)),
                 Self::line(&d.autostart_target, self.path(&shortcut.target)),
                 Self::line(&d.command, self.command(&shortcut.arguments)),
+                self.scope_line(&shortcut.scope),
             ],
         }
     }
@@ -823,7 +844,10 @@ impl Writer<'_> {
                 Subject::Proxy(proxy) => sections.push(self.proxy_section(proxy)),
                 Subject::Hosts(line) => sections.push(self.hosts_section(line)),
                 Subject::Shortcut(shortcut) => sections.push(self.shortcut_section(shortcut)),
-                Subject::Process(_) | Subject::Defender | Subject::Tripwarden => {}
+                Subject::Process(_)
+                | Subject::Defender
+                | Subject::HostsUnread(_)
+                | Subject::Tripwarden => {}
             }
         }
         sections.extend(self.source_section(RuleId::KnownMalware, &d.source));
@@ -844,6 +868,22 @@ impl Writer<'_> {
 
     // Actions.
 
+    /// Adds to the text of an action on a program that serves a proxy what will happen: the
+    /// setting stays, and nothing here can remove it yet.
+    fn warn_of_proxy(&self, mut text: String, program: Option<&WinPath>) -> String {
+        let serves = program.is_some_and(|program| {
+            self.finding.clues.iter().any(|clue| {
+                matches!(&clue.subject, Subject::Proxy(proxy)
+                    if proxy.local_program.as_ref() == Some(program))
+            })
+        });
+        if serves {
+            text.push(' ');
+            text.push_str(&self.texts.actions.proxy_left);
+        }
+        text
+    }
+
     fn action(&self, action: &Action) -> String {
         let t = &self.texts.actions;
         match action {
@@ -853,15 +893,20 @@ impl Writer<'_> {
                 if program.is_none() {
                     template = template.replace("“{program}”", &self.texts.clues.unknown_program);
                 }
-                fill(
+                let text = fill(
                     &template,
                     &[
                         ("program", &program.unwrap_or_default()),
                         ("pid", &process.pid.to_string()),
                     ],
-                )
+                );
+                let image = self.program(*process).and_then(|p| p.image.as_ref());
+                self.warn_of_proxy(text, image)
             }
-            Action::Quarantine { path, .. } => fill(&t.quarantine, &[("path", &self.path(path))]),
+            Action::Quarantine { path, .. } => {
+                let text = fill(&t.quarantine, &[("path", &self.path(path))]);
+                self.warn_of_proxy(text, Some(path))
+            }
             Action::RemoveAutostart(entry) => {
                 let name = self.or_unknown(self.name(&entry.name));
                 fill(&t.remove_autostart, &[("name", &name)])
