@@ -1093,6 +1093,24 @@ fn a_value_joins_its_program_through_a_flood_of_values_like_it() {
     }
 }
 
+#[test]
+fn a_finding_that_knows_who_wrote_a_value_is_not_closed_for_nothing() {
+    // One of two programs wrote it: no family to join by, but the finding names them.
+    let mut bench = Bench::with(limits());
+    bench.start(1, None, TOOL, "");
+    bench.start(2, None, TOOL, "");
+    bench.send(facts(REAL));
+    let first = bench.send(hidden_real(10, &[1, 2])).remove(0);
+    assert_eq!(first.programs.len(), 2);
+    for index in 0..150 {
+        bench.send(hidden_value(index, 10));
+        bench.at += 100;
+    }
+    let finding = real_runs(&mut bench);
+    assert_eq!(finding.id, first.id);
+    assert_eq!(finding.programs.len(), 4);
+}
+
 /// Closes the finding of the real value, which then waits.
 fn waiting_real(bench: &mut Bench, chars: usize) -> Finding {
     bench.send(facts(REAL));

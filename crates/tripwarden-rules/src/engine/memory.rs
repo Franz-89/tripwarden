@@ -479,9 +479,11 @@ impl RulesEngine {
         findings
             .map(|(&id, group)| {
                 // Every clue goes back to its autostart entry, and joins what comes later as it
-                // would from here. Such findings cost nothing to make, at any level.
+                // would from here. Such findings cost nothing to make, at any level. A clue that
+                // knows of a program that may have written the entry would lose it.
                 let waits = group.entries.iter().all(|entry| {
-                    entry.chain.is_empty()
+                    // Its suspects and their families are all members.
+                    entry.members.is_empty()
                         && matches!(&entry.clue.subject, Subject::Autostart(of) if self.keeps(of))
                 });
                 let recent = self.now.saturating_sub(group.touched) <= CLUE_WINDOW;
