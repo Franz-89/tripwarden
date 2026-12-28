@@ -58,7 +58,8 @@ impl RulesEngine {
                 | Subject::Extension(_)
                 | Subject::Proxy(_)
                 | Subject::Hosts(_)
-                | Subject::Shortcut(_) => {}
+                | Subject::Shortcut(_)
+                | Subject::HostsUnread(_) => {}
                 Subject::File(path) => {
                     let facts = self.facts_of(path);
                     if is_unsigned(facts) || is_known_malware(clues, &clue.subject) {
@@ -134,22 +135,6 @@ impl RulesEngine {
                         value: clue_value,
                     },
                 ) => Setting::exclusion(*kind, value) == Setting::exclusion(*clue_kind, clue_value),
-                (IgnoreScope::Extension(ignored), Subject::Extension(extension)) => {
-                    same_extension(ignored, extension)
-                }
-                (IgnoreScope::Proxy(ignored), Subject::Proxy(proxy)) => {
-                    Setting::proxy(ignored) == Setting::proxy(proxy)
-                        && ignored.local_program == proxy.local_program
-                }
-                (IgnoreScope::Hosts(ignored), Subject::Hosts(line)) => {
-                    normal_host(&ignored.host) == normal_host(&line.host)
-                        && ignored.address.trim().eq_ignore_ascii_case(&line.address)
-                }
-                (IgnoreScope::Shortcut(ignored), Subject::Shortcut(shortcut)) => {
-                    ignored.path == shortcut.path
-                        && ignored.target == shortcut.target
-                        && ignored.arguments.eq_ignore_ascii_case(&shortcut.arguments)
-                }
                 (IgnoreScope::File { path, sha256 }, _) => {
                     self.responsible_file(clue).is_some_and(|(image, facts)| {
                         image == path && facts.and_then(|facts| facts.sha256) == Some(*sha256)
@@ -161,7 +146,7 @@ impl RulesEngine {
                             !has_parent_step(image) && image.starts_with_folder(&folder.text)
                         })
                 }
-                _ => false,
+                (scope, subject) => names_setting(scope, subject),
             })
     }
 
@@ -205,6 +190,30 @@ impl RulesEngine {
             Subject::File(path) if !by_parent => Some((path, self.facts_of(path))),
             _ => None,
         }
+    }
+}
+
+/// Whether what the user ignores is the extension, proxy, line of the `hosts` file or shortcut
+/// that a clue is about. The service asks too, to close what was ignored.
+pub fn names_setting(scope: &IgnoreScope, subject: &Subject) -> bool {
+    match (scope, subject) {
+        (IgnoreScope::Extension(ignored), Subject::Extension(extension)) => {
+            same_extension(ignored, extension)
+        }
+        (IgnoreScope::Proxy(ignored), Subject::Proxy(proxy)) => {
+            Setting::proxy(ignored) == Setting::proxy(proxy)
+                && ignored.local_program == proxy.local_program
+        }
+        (IgnoreScope::Hosts(ignored), Subject::Hosts(line)) => {
+            normal_host(&ignored.host) == normal_host(&line.host)
+                && ignored.address.trim().eq_ignore_ascii_case(&line.address)
+        }
+        (IgnoreScope::Shortcut(ignored), Subject::Shortcut(shortcut)) => {
+            Setting::shortcut(ignored) == Setting::shortcut(shortcut)
+                && ignored.target == shortcut.target
+                && ignored.arguments.eq_ignore_ascii_case(&shortcut.arguments)
+        }
+        _ => false,
     }
 }
 

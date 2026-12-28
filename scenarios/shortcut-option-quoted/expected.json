@@ -1,0 +1,7 @@
+{
+  "max_level": "review",
+  "rules": [
+    "browser-shortcut"
+  ],
+  "note": "Quotes and backslashes that the browser reads past do not hide the option."
+}

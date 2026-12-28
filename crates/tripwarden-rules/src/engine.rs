@@ -9,7 +9,7 @@ use tripwarden_core::{
     Action, AnalysisOutcome, AutostartEntry, AutostartKind, Browser, Change, Clue, Engine, Event,
     EventKind, ExclusionKind, ExtensionSource, FileAnalysis, FileFacts, Finding, IgnoreEntry,
     Level, ProcessKey, Program, ProxyKind, ProxySetting, RuleId, Signature, Subject, Timestamp,
-    Unexamined, Weight, WinPath,
+    Unexamined, UserScope, Weight, WinPath,
 };
 
 use crate::actions::is_about_starter;
@@ -241,11 +241,12 @@ pub(crate) enum Setting {
     DefenderOff,
     Exclusion(ExclusionKind, String),
     Threat(String),
-    Extension(Browser, String, ExtensionSource),
-    Proxy(ProxyKind, String),
+    Extension(Browser, String, ExtensionSource, UserScope),
+    Proxy(ProxyKind, String, UserScope),
     /// A listed site, and whether the lines only block it.
     Hosts(&'static str, bool),
-    Shortcut(WinPath),
+    HostsUnread,
+    Shortcut(WinPath, UserScope),
 }
 
 /// Links something that lasts to the finding it belongs to.
@@ -421,6 +422,11 @@ impl Engine for RulesEngine {
                 shortcut,
                 suspects,
             } => self.shortcut(at, *change, shortcut, suspects),
+            EventKind::HostsUnread {
+                change,
+                reason,
+                suspects,
+            } => self.hosts_unread(at, *change, *reason, suspects),
             EventKind::FileFacts { facts } => self.file_facts(at, facts),
             EventKind::FileAnalysis { analysis } => self.file_analysis(at, analysis),
             EventKind::EventsLost { .. } => {}
@@ -1144,6 +1150,7 @@ impl RulesEngine {
         self.drop_clues(home, |clue| {
             clue.rule == entry.clue.rule && Setting::of(clue).as_ref() == Some(&setting)
         });
+        let home = home.or_else(|| self.hosts_home(&setting));
         self.raise_replacing(entry, home, expired);
     }
 
@@ -2379,7 +2386,8 @@ impl Setting {
             Subject::Hosts(line) => {
                 hosts_site(line).map(|(site, blocked)| Self::Hosts(site, blocked))
             }
-            Subject::Shortcut(shortcut) => Some(Self::Shortcut(shortcut.path.clone())),
+            Subject::Shortcut(shortcut) => Some(Self::shortcut(shortcut)),
+            Subject::HostsUnread(_) => Some(Self::HostsUnread),
             Subject::Process(_)
             | Subject::File(_)
             | Subject::Autostart(_)
@@ -2457,6 +2465,8 @@ fn level(clues: &[Clue]) -> Level {
     for clue in clues {
         let rule = match clue.rule {
             RuleId::UnexaminedProgram => RuleId::UnsignedUnusualFolder,
+            // The same place as its lines.
+            RuleId::UnreadHosts => RuleId::HostsRedirect,
             rule => rule,
         };
         let weight = rules.entry(rule).or_insert(clue.weight);

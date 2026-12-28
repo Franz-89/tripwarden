@@ -6,6 +6,7 @@ use tripwarden_core::{
     Sha256, Subject, Weight, WinPath,
 };
 use tripwarden_protocol::IgnoreTarget;
+use tripwarden_rules::names_setting;
 use tripwarden_store::Ignored;
 
 /// What to ignore so as not to hear again about a clue; `None` when that is not allowed.
@@ -16,6 +17,14 @@ pub(crate) fn entry(finding: &Finding, clue: &Clue, target: IgnoreTarget) -> Opt
             kind: *kind,
             value: value.clone(),
         },
+        (Subject::Extension(extension), IgnoreTarget::Item) => {
+            IgnoreScope::Extension(extension.clone())
+        }
+        (Subject::Proxy(proxy), IgnoreTarget::Item) => IgnoreScope::Proxy(proxy.clone()),
+        (Subject::Hosts(line), IgnoreTarget::Item) => IgnoreScope::Hosts(line.clone()),
+        (Subject::Shortcut(shortcut), IgnoreTarget::Item) => {
+            IgnoreScope::Shortcut(shortcut.clone())
+        }
         _ => {
             let (path, sha256) = responsible_file(finding, clue)?;
             match target {
@@ -67,7 +76,7 @@ fn covers(ignored: &IgnoreEntry, finding: &Finding, clue: &Clue) -> bool {
                     !has_parent_step(file) && file.starts_with_folder(&folder.text)
                 })
         }
-        _ => false,
+        (scope, subject) => names_setting(scope, subject),
     }
 }
 
@@ -95,7 +104,8 @@ fn responsible_file<'a>(
         | RuleId::OutsideExtension
         | RuleId::UnsignedProxy
         | RuleId::HostsRedirect
-        | RuleId::BrowserShortcut => return None,
+        | RuleId::BrowserShortcut
+        | RuleId::UnreadHosts => return None,
     };
     let program = |key: ProcessKey| finding.programs.iter().find(|p| p.process == key);
     match &clue.subject {

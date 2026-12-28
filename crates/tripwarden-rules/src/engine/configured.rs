@@ -1,25 +1,29 @@
 //! Events about the other places where a program can settle. Like an exclusion, each is
 //! something configured: listed at every start, changed, removed.
 
+use sha2::Digest;
 use tripwarden_core::{
-    BrowserExtension, BrowserShortcut, Change, HostsEntry, ProcessKey, ProxySetting, RuleId,
-    Subject, WinPath,
+    BrowserExtension, BrowserShortcut, Change, ExtensionSource, HostsEntry, ProcessKey,
+    ProxySetting, RuleId, Sha256, Subject, Unexamined, UserScope, Weight, WinPath,
 };
 
-use super::{Entry, RulesEngine, Setting, is_unexamined, is_unsigned, shorten_to};
-use crate::places::{extension_weight, hosts_site, normal_host, shortcut_reason};
+use super::{Entry, RulesEngine, Setting, is_unexamined, is_unsigned, shorten_to, signature};
+use crate::places::{extension_weight, hosts_site, listed_sites, normal_host, shortcut_reason};
 
 /// Longest identifier of an extension. Those of the stores are 32 to about 80 characters.
 const MAX_ID_CHARS: usize = 128;
+/// Longest identifier of a user. Those of Windows have at most 184 characters.
+const MAX_USER_CHARS: usize = 200;
 /// Longest reason a clue names: an option or an address.
 const MAX_REASON_CHARS: usize = 200;
 /// Longest address of a line of the `hosts` file: the longest IPv6 one, with its zone.
 const MAX_ADDRESS_CHARS: usize = 64;
 /// Longest address, value or argument list kept of what was configured.
 pub(super) const MAX_VALUE_CHARS: usize = 2_048;
-/// Proxy settings remembered for the facts about their program to arrive. Windows has few; the
-/// latest are those in force.
-const MAX_PROXIES: usize = 16;
+/// Proxy settings remembered for the facts about their program to arrive. Windows has few for
+/// each user, so the latest are those in force, and one user cannot push out those of another.
+const MAX_PROXIES_PER_USER: usize = 8;
+const MAX_PROXIES: usize = 64;
 
 /// A proxy setting served from this PC.
 pub(super) struct Proxy {
@@ -41,11 +45,12 @@ impl RulesEngine {
         // Judged on the whole address, before it is shortened.
         let weight = extension_weight(extension, managed);
         let extension = BrowserExtension {
-            id: shorten_to(&extension.id, MAX_ID_CHARS),
+            id: kept(&extension.id, MAX_ID_CHARS),
             update_url: extension
                 .update_url
                 .as_deref()
-                .map(|url| shorten_to(url, MAX_VALUE_CHARS)),
+                .map(|url| kept(url, MAX_VALUE_CHARS)),
+            scope: kept_scope(&extension.scope),
             ..*extension
         };
         let setting = Setting::extension(&extension);
@@ -54,6 +59,12 @@ impl RulesEngine {
             return;
         }
         let Some(weight) = weight else {
+            // It changed into something the rules do not mind, which a policy on a PC not known
+            // to be managed or not is not.
+            let unknown = extension.source == ExtensionSource::Policy && managed.is_none();
+            if change == Change::Added && !unknown {
+                self.setting_removed(&setting);
+            }
             return;
         };
         let subject = Subject::Extension(extension);
@@ -70,7 +81,8 @@ impl RulesEngine {
         suspects: &[ProcessKey],
     ) {
         let proxy = ProxySetting {
-            value: shorten_to(&proxy.value, MAX_VALUE_CHARS),
+            scope: kept_scope(&proxy.scope),
+            value: kept(&proxy.value, MAX_VALUE_CHARS),
             local_program: proxy.local_program.clone(),
             kind: proxy.kind,
         };
@@ -83,9 +95,16 @@ impl RulesEngine {
         }
         // Elsewhere, a proxy says nothing by itself.
         let Some(program) = proxy.local_program.clone() else {
+            if change == Change::Added {
+                self.setting_removed(&setting);
+            }
             return;
         };
-        if self.proxies.len() >= MAX_PROXIES {
+        let same_user = |known: &&Proxy| known.setting.scope == proxy.scope;
+        if self.proxies.iter().filter(same_user).count() >= MAX_PROXIES_PER_USER {
+            let oldest = self.proxies.iter().position(|known| same_user(&known));
+            self.proxies.remove(oldest.unwrap_or_default());
+        } else if self.proxies.len() >= MAX_PROXIES {
             self.proxies.remove(0);
         }
         self.proxies.push(Proxy {
@@ -115,11 +134,32 @@ impl RulesEngine {
             return;
         }
         let line = HostsEntry {
-            address: shorten_to(line.address.trim(), MAX_ADDRESS_CHARS),
+            address: kept(line.address.trim(), MAX_ADDRESS_CHARS),
             host: normal_host(&line.host),
         };
         let entry = Entry::new(RuleId::HostsRedirect, at, Subject::Hosts(line));
         self.raise_configured(setting, change, entry, suspects);
+    }
+
+    pub(super) fn hosts_unread(
+        &mut self,
+        at: i64,
+        change: Change,
+        reason: Unexamined,
+        suspects: &[ProcessKey],
+    ) {
+        if change == Change::Removed {
+            self.setting_removed(&Setting::HostsUnread);
+            return;
+        }
+        let subject = Subject::HostsUnread(reason);
+        let mut entry = Entry::new(RuleId::UnreadHosts, at, subject);
+        // No real list comes near the limit, while a file held or unreadable can be the doing
+        // of a tool that protects it.
+        if reason == Unexamined::TooLarge {
+            entry.clue.weight = Weight::Medium;
+        }
+        self.raise_configured(Setting::HostsUnread, change, entry, suspects);
     }
 
     pub(super) fn shortcut(
@@ -129,25 +169,42 @@ impl RulesEngine {
         shortcut: &BrowserShortcut,
         suspects: &[ProcessKey],
     ) {
-        let setting = Setting::Shortcut(shortcut.path.clone());
+        let shortcut = BrowserShortcut {
+            scope: kept_scope(&shortcut.scope),
+            ..shortcut.clone()
+        };
+        let setting = Setting::shortcut(&shortcut);
         if change == Change::Removed {
             self.setting_removed(&setting);
             return;
         }
         // Judged on all the arguments, so that padding cannot push an option out of sight.
-        let Some((weight, reason)) = shortcut_reason(shortcut) else {
+        let Some((weight, reason)) = shortcut_reason(&shortcut) else {
+            if change == Change::Added {
+                self.setting_removed(&setting);
+            }
             return;
         };
         let shortcut = BrowserShortcut {
-            arguments: shorten_to(&shortcut.arguments, MAX_VALUE_CHARS),
-            path: shortcut.path.clone(),
-            target: shortcut.target.clone(),
+            arguments: kept(&shortcut.arguments, MAX_VALUE_CHARS),
+            ..shortcut
         };
         let subject = Subject::Shortcut(shortcut);
         let mut entry = Entry::new(RuleId::BrowserShortcut, at, subject);
         entry.clue.weight = weight;
         entry.clue.detail = Some(shorten_to(&reason, MAX_REASON_CHARS));
         self.raise_configured(setting, change, entry, suspects);
+    }
+
+    /// The finding that already holds lines of the same kind about another site: the lines that
+    /// block and those that send elsewhere make one finding each, however many the sites.
+    pub(super) fn hosts_home(&self, setting: &Setting) -> Option<u64> {
+        let Setting::Hosts(_, blocked) = setting else {
+            return None;
+        };
+        listed_sites()
+            .filter_map(|site| self.settings.get(&Setting::Hosts(site, *blocked))?.group)
+            .find(|id| self.groups.contains_key(id))
     }
 
     /// Raises the clues about the proxies that a program serves, given what is known of it.
@@ -166,7 +223,21 @@ impl RulesEngine {
         }
         let facts = self.facts_of(program);
         let unexamined = is_unexamined(facts);
-        if !is_unsigned(facts) && !unexamined {
+        let unsigned = is_unsigned(facts);
+        // A setting changed to be served by a signed program is as good as removed.
+        if signature(facts).is_some() && !unsigned {
+            let gone: Vec<Setting> = self
+                .proxies
+                .iter()
+                .filter(|known| known.change == Change::Added)
+                .filter(|known| known.setting.local_program.as_ref() == Some(program))
+                .map(|known| Setting::proxy(&known.setting))
+                .collect();
+            for setting in gone {
+                self.setting_removed(&setting);
+            }
+        }
+        if !unsigned && !unexamined {
             return;
         }
         let served: Vec<(i64, Change, ProxySetting, Vec<ProcessKey>)> = self
@@ -209,9 +280,10 @@ impl RulesEngine {
             entries.filter(|entry| Setting::of(&entry.clue).as_ref() == Some(setting))
         };
         match setting {
-            Setting::Extension(..) | Setting::Proxy(..) | Setting::Shortcut(_) => {
-                about().any(|entry| entry.clue.subject != *subject)
-            }
+            Setting::Extension(..)
+            | Setting::Proxy(..)
+            | Setting::Shortcut(..)
+            | Setting::HostsUnread => about().any(|entry| entry.clue.subject != *subject),
             // One line stands for all those about a site, but not once it is ignored.
             Setting::Hosts(..) => {
                 let ignores = self
@@ -227,16 +299,49 @@ impl RulesEngine {
     }
 }
 
+/// Shortens a text that takes part in comparisons and in what is ignored: a digest of the whole
+/// keeps telling apart two texts that differ only past the cut. It ignores case, as they are
+/// compared. A text that is kept whole is never this long, so the two cannot be mistaken.
+fn kept(text: &str, chars: usize) -> String {
+    match text.char_indices().nth(chars) {
+        Some((end, _)) => {
+            let digest = Sha256(sha2::Sha256::digest(text.to_lowercase()).into());
+            format!("{}… sha256:{digest}", &text[..end])
+        }
+        None => text.to_owned(),
+    }
+}
+
+fn kept_scope(scope: &UserScope) -> UserScope {
+    match scope {
+        UserScope::Machine => UserScope::Machine,
+        UserScope::User(id) => UserScope::User(kept(id, MAX_USER_CHARS)),
+    }
+}
+
+/// A user as compared: Windows ignores the case of an identifier.
+fn folded(scope: &UserScope) -> UserScope {
+    match scope {
+        UserScope::Machine => UserScope::Machine,
+        UserScope::User(id) => UserScope::User(id.to_lowercase()),
+    }
+}
+
 impl Setting {
     pub(crate) fn extension(extension: &BrowserExtension) -> Self {
         Self::Extension(
             extension.browser,
             extension.id.to_lowercase(),
             extension.source,
+            folded(&extension.scope),
         )
     }
 
     pub(crate) fn proxy(proxy: &ProxySetting) -> Self {
-        Self::Proxy(proxy.kind, proxy.value.to_lowercase())
+        Self::Proxy(proxy.kind, proxy.value.to_lowercase(), folded(&proxy.scope))
+    }
+
+    pub(crate) fn shortcut(shortcut: &BrowserShortcut) -> Self {
+        Self::Shortcut(shortcut.path.clone(), folded(&shortcut.scope))
     }
 }

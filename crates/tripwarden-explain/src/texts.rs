@@ -98,6 +98,9 @@ texts! {
         hosts_redirect_present: String,
         hosts_blocked_added: String,
         hosts_blocked_present: String,
+        hosts_too_large: String,
+        hosts_held: String,
+        hosts_unreadable: String,
         shortcut_option_added: String,
         shortcut_option_present: String,
         shortcut_address_added: String,
@@ -105,6 +108,7 @@ texts! {
         findings_flood: String,
     }
     Actions {
+        proxy_left: String,
         terminate: String,
         quarantine: String,
         remove_autostart: String,
@@ -130,6 +134,9 @@ texts! {
         yes: String,
         no: String,
         unknown: String,
+        applies_to: String,
+        whole_pc: String,
+        one_user: String,
         altered_path: String,
         autostart: String,
         autostart_place: String,

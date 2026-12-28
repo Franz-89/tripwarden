@@ -873,6 +873,7 @@ mod win_cli {
             EventKind::BrowserExtension { .. } => "browser_extension",
             EventKind::Proxy { .. } => "proxy",
             EventKind::Hosts { .. } => "hosts",
+            EventKind::HostsUnread { .. } => "hosts_unread",
             EventKind::Shortcut { .. } => "shortcut",
             EventKind::FileFacts { .. } => "file_facts",
             EventKind::FileAnalysis { .. } => "file_analysis",

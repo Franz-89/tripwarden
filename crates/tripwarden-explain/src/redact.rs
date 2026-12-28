@@ -814,11 +814,14 @@ impl Scan {
         }
     }
 
-    /// Windows account identifiers.
+    /// Windows account identifiers, of the PC or domain and of Entra ID.
     fn sids(&mut self) {
         for i in 0..self.low.len() {
-            if self.starts(i, "s-1-5-21-") {
-                let mut end = self.run(i + 9, |c| c.is_ascii_digit() || c == '-');
+            let prefix = ["s-1-5-21-", "s-1-12-1-"]
+                .into_iter()
+                .find(|prefix| self.starts(i, prefix));
+            if let Some(prefix) = prefix {
+                let mut end = self.run(i + prefix.len(), |c| c.is_ascii_digit() || c == '-');
                 while self.low[end - 1] == '-' {
                     end -= 1;
                 }
