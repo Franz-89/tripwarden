@@ -126,6 +126,7 @@ texts! {
         folder: String,
         path: String,
         command: String,
+        command_omitted: String,
         process: String,
         parent: String,
         signature: String,

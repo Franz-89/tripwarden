@@ -34,7 +34,7 @@ static ALLOCATOR: Counting = Counting;
 
 const BATCH: u64 = 10_000;
 const MIN_EVENTS_PER_SECOND: f64 = 100_000.0;
-const MAX_BYTES: usize = 50 * 1024 * 1024;
+const MAX_BYTES: usize = 40 * 1024 * 1024;
 /// The most one finding and the processes not yet forgotten should take.
 const MAX_BYTES_FOR_COPIES: usize = 4 * 1024 * 1024;
 

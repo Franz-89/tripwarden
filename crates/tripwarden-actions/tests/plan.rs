@@ -46,6 +46,7 @@ fn unsigned(path: &str) -> FileFacts {
 
 fn program(pid: u32, image: Option<&str>) -> Program {
     Program {
+        command_omitted: 0,
         process: key(pid),
         parent: None,
         image: image.map(WinPath::new),

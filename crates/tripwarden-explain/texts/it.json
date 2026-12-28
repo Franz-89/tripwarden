@@ -98,6 +98,7 @@
     "folder": "Cartella",
     "path": "Percorso",
     "command": "Comando",
+    "command_omitted": "Caratteri non mostrati",
     "process": "Processo",
     "parent": "Avviato da",
     "signature": "Firma",

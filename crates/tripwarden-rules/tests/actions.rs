@@ -1267,7 +1267,7 @@ fn a_group_keeps_the_only_clue_of_each_rule() {
 }
 
 #[test]
-fn a_group_holds_at_most_a_thousand_processes() {
+fn a_family_of_two_thousand_processes_keeps_all_its_clues() {
     let mut b = Bench::new();
     let root = b.run(None, ROOT, trusted());
     let mut latest = None;
@@ -1280,8 +1280,8 @@ fn a_group_holds_at_most_a_thousand_processes() {
         latest = Some(b.start(Some(parent), PS, HIDDEN));
     }
     let finding = b.only();
-    // 49 lines of twenty and their root fit; the others left with their clues.
-    assert_eq!(finding.clues.len(), 49);
+    // A group holds a thousand processes: it gives up those that no clue is about.
+    assert_eq!(finding.clues.len(), 100);
     assert!(finding.programs.iter().any(|p| Some(p.process) == latest));
 }
 
@@ -1334,6 +1334,7 @@ fn a_file_behind_a_link_is_quarantined_where_it_is() {
     b.send(behind(path(LINKED), path(real), sha(real)));
     let item = entry("n", LINKED, LINKED);
     b.autostart(Change::Added, &item);
+    b.send(analysis(path(LINKED), Some(sha(real)), None, true));
     let found = b.live.values().next().unwrap();
     assert_eq!(
         found.actions,
@@ -1342,6 +1343,148 @@ fn a_file_behind_a_link_is_quarantined_where_it_is() {
     // Both are said before the user confirms.
     assert_eq!(found.files[0].path, path(LINKED));
     assert_eq!(found.files[0].real_path, Some(Box::new(path(real))));
+}
+
+fn quarantines(b: &Bench) -> Vec<Action> {
+    let actions = b.actions().into_iter();
+    actions
+        .filter(|action| matches!(action, Action::Quarantine { .. }))
+        .collect()
+}
+
+#[test]
+fn a_link_does_not_offer_the_file_of_somebody_else() {
+    // Anybody can link a folder of theirs to one of another user, and start what is there: where
+    // the link is, and that nobody signed the file, says nothing against the file.
+    let real = r"D:\Other\tool.exe";
+    let mut b = Bench::new();
+    b.send(behind(path(LINKED), path(real), sha(real)));
+    let item = entry("n", LINKED, LINKED);
+    b.autostart(Change::Added, &item);
+    assert_eq!(b.actions(), [Action::RemoveAutostart(item)]);
+    let program = b.start(None, LINKED, "");
+    b.start(Some(program), PS, HIDDEN);
+    assert_eq!(quarantines(&b), []);
+    // What is in it does, also when it is one rule of weight only.
+    for (yara, known) in [(None, true), (Some(Weight::Weak), false)] {
+        let mut b = Bench::new();
+        b.send(behind(path(LINKED), path(real), sha(real)));
+        b.autostart(Change::Added, &entry("n", LINKED, LINKED));
+        b.send(analysis(path(LINKED), Some(sha(real)), yara, known));
+        assert_eq!(quarantines(&b), [quarantine(real)], "{yara:?}");
+    }
+}
+
+#[test]
+fn what_was_behind_a_link_says_nothing_of_what_is_there_now() {
+    // Malware behind the link first, then the file of somebody else.
+    let (bad, other) = (r"D:\Mine\tool.exe", r"D:\Other\tool.exe");
+    for runs in [false, true] {
+        let mut b = Bench::new();
+        b.send(behind(path(LINKED), path(bad), sha(bad)));
+        b.autostart(Change::Added, &entry("n", LINKED, LINKED));
+        let program = runs.then(|| b.start(None, LINKED, ""));
+        b.send(analysis(path(LINKED), Some(sha(bad)), None, true));
+        assert_eq!(quarantines(&b), [quarantine(bad)], "{runs}");
+        b.now += 600_000;
+        b.send(behind(path(LINKED), path(other), sha(other)));
+        assert!(!quarantines(&b).contains(&quarantine(other)), "{runs}");
+        // Read, and nothing found in it. Something else has the finding told again.
+        b.send(analysis(path(LINKED), Some(sha(other)), None, false));
+        b.start(program, PS, HIDDEN);
+        assert!(!quarantines(&b).contains(&quarantine(other)), "{runs}");
+    }
+}
+
+#[test]
+fn a_program_started_before_the_link_moved_is_not_the_bad_one() {
+    // The file of somebody else is started through the link, which then leads to malware.
+    let (other, bad) = (r"D:\Other\tool.exe", r"D:\Mine\tool.exe");
+    let mut b = Bench::new();
+    b.send(behind(path(LINKED), path(other), sha(other)));
+    b.start(None, LINKED, "");
+    b.now += 600_000;
+    b.send(behind(path(LINKED), path(bad), sha(bad)));
+    b.send(analysis(path(LINKED), Some(sha(bad)), None, true));
+    assert_eq!(b.live.len(), 1);
+    assert!(!quarantines(&b).contains(&quarantine(other)));
+}
+
+#[test]
+fn a_bad_file_behind_a_link_that_cannot_be_read_any_more_is_still_bad() {
+    let real = r"D:\Store\a.exe";
+    let mut b = Bench::new();
+    b.send(behind(path(LINKED), path(real), sha(real)));
+    b.autostart(Change::Added, &entry("n", LINKED, LINKED));
+    b.send(analysis(path(LINKED), Some(sha(real)), None, true));
+    // Held by whoever does not want it read, with no content and then with nothing found.
+    for (content, known) in [(None, false), (None, true), (Some(sha(real)), false)] {
+        b.send(analysis(path(LINKED), content, None, known));
+        b.start(None, LINKED, "");
+        assert_eq!(quarantines(&b), [quarantine(real)], "{content:?} {known}");
+    }
+}
+
+#[test]
+fn behind_links_each_file_answers_for_what_is_in_it() {
+    // Both found by a rule, which the user ignores for the first.
+    let (first, second) = (r"C:\Users\u\Links\a.exe", r"C:\Users\u\Links\b.exe");
+    let (real_first, real_second) = (r"D:\Store\a.exe", r"D:\Store\b.exe");
+    let scope = IgnoreScope::File {
+        path: path(first),
+        sha256: sha(real_first),
+    };
+    for run in [false, true] {
+        let mut b = Bench::ignoring(YaraMatch, scope.clone());
+        b.send(behind(path(first), path(real_first), sha(real_first)));
+        b.send(behind(path(second), path(real_second), sha(real_second)));
+        // In one finding, because one program wrote both entries or started one from the other.
+        let writer = b.start(None, if run { first } else { ROOT }, "");
+        if run {
+            b.start(Some(writer), second, "");
+        }
+        for (name, file) in [("n", first), ("m", second)] {
+            b.send(EventKind::Autostart {
+                change: Change::Added,
+                entry: entry(name, file, file),
+                suspects: vec![writer],
+            });
+        }
+        let medium = Some(Weight::Medium);
+        b.send(analysis(path(first), Some(sha(real_first)), medium, false));
+        b.send(analysis(
+            path(second),
+            Some(sha(real_second)),
+            medium,
+            false,
+        ));
+        b.only();
+        assert_eq!(quarantines(&b), [quarantine(real_second)], "{run}");
+    }
+}
+
+#[test]
+fn a_clue_about_the_place_behind_a_link_offers_no_quarantine() {
+    let link = r"C:\Users\u\AppData\Local\Temp\j\tool.exe";
+    let real = r"D:\Other\tool.exe";
+    // A rule finds something in it, which the user ignores: the place alone is left.
+    let scope = IgnoreScope::File {
+        path: path(link),
+        sha256: sha(real),
+    };
+    let mut b = Bench::ignoring(YaraMatch, scope);
+    b.send(behind(path(link), path(real), sha(real)));
+    let program = b.start(None, link, "");
+    b.send(analysis(
+        path(link),
+        Some(sha(real)),
+        Some(Weight::Medium),
+        false,
+    ));
+    b.start(Some(program), PS, HIDDEN);
+    let rules: Vec<RuleId> = b.only().clues.iter().map(|clue| clue.rule).collect();
+    assert_eq!(rules, [UnsignedUnusualFolder, SuspiciousPowershell]);
+    assert_eq!(quarantines(&b), []);
 }
 
 #[test]
@@ -1373,6 +1516,7 @@ fn neither_path_of_a_file_behind_a_link_may_be_a_protected_one() {
         b.send(behind(link.clone(), real, sha(LINKED)));
         let item = entry("n", &link.text, &link.text);
         b.autostart(Change::Added, &item);
+        b.send(analysis(link.clone(), Some(sha(LINKED)), None, true));
         assert_eq!(b.actions(), [Action::RemoveAutostart(item)], "{case}");
     }
 }

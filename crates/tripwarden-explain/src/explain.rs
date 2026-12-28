@@ -10,6 +10,7 @@ use tripwarden_core::{
     Weight, WinPath,
 };
 
+use crate::clean::CUT;
 use crate::redact::{INPUT_CHARS, Placeholders, Redactor, hands_address_to_script_host};
 use crate::texts::{Texts, fill, texts};
 
@@ -637,6 +638,23 @@ impl Writer<'_> {
         ]
     }
 
+    /// How much of a command line is not shown: what was not kept of it, and what
+    /// [`command`](Self::command) leaves out.
+    fn omitted_line(&self, program: &Program) -> Option<Line> {
+        let line = program.command_line.as_deref()?;
+        let chars = |text: &str| text.chars().count();
+        let shown = self.redactor.safe(line, COMMAND_CHARS);
+        let mut omitted = program.command_omitted as usize;
+        // The program can write the sign itself: a whole line is as long without a limit.
+        if shown.contains(CUT) {
+            let whole = self.redactor.safe(line, usize::MAX);
+            if whole != shown {
+                omitted += (chars(&whole) + chars(CUT)).saturating_sub(chars(&shown));
+            }
+        }
+        (omitted > 0).then(|| Self::line(&self.texts.details.command_omitted, omitted.to_string()))
+    }
+
     fn program_section(&self, program: &Program) -> Section {
         let d = &self.texts.details;
         let unknown = || d.unknown.clone();
@@ -662,6 +680,10 @@ impl Writer<'_> {
             Self::line(&d.process, program.process.pid.to_string()),
             Self::line(&d.parent, parent),
         ];
+        // Right after the line it is about.
+        if let Some(omitted) = self.omitted_line(program) {
+            lines.insert(2, omitted);
+        }
         lines.extend(self.real_path_line(program.facts.as_ref()));
         lines.extend(self.fact_lines(program.facts.as_ref()));
         let title = if program.suspected {

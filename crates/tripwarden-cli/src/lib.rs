@@ -40,5 +40,7 @@ pub use exit::{Exit, Failure, check_exit};
 pub use help::write_help;
 pub use link::{Clock, Link, LinkError, SystemClock};
 pub use run::{Around, FORMAT, Followed, follow, run, write_usage_error};
-pub use text::{COMMAND_CHARS, NAME_CHARS, failure_words, finding_line, sentence, shown};
+pub use text::{
+    COMMAND_CHARS, NAME_CHARS, command_lines, failure_words, finding_line, sentence, shown,
+};
 pub use tree::{Entries, Entry, NodeKind, StdTree, Tree};

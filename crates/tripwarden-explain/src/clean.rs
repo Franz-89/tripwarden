@@ -1,7 +1,7 @@
 //! Makes untrusted text safe to show on one line.
 
 /// What replaces the middle of a text that is too long.
-const CUT: &str = " […] ";
+pub(crate) const CUT: &str = " […] ";
 /// What says that the end of a text is missing.
 const CUT_END: &str = " […]";
 

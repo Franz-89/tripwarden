@@ -2,7 +2,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{BuildHasher, Hash, Hasher, RandomState};
+use std::num::NonZeroU64;
+use std::sync::Arc;
 
+mod chains;
 mod closed;
 mod configured;
 mod memory;
@@ -25,7 +28,7 @@ use crate::definitions::{
 };
 use crate::places::hosts_site;
 use crate::size;
-use crate::tables::{ENCODED_FROM_TRUSTED, weight};
+use crate::tables::{ENCODED_FROM_TRUSTED, TEST_THREATS, weight};
 
 const MINUTE: i64 = 60_000;
 const DAY: i64 = 24 * 60 * MINUTE;
@@ -128,6 +131,8 @@ pub struct RulesEngine {
     closed_bytes: usize,
     /// Those that offer less since the last sweep, because something was undone.
     withdrawn: BTreeSet<u64>,
+    /// For each process that findings gave up, which ones.
+    given_up: HashMap<ProcessKey, BTreeSet<u64>>,
     /// For each program file, the findings with processes running it and how many.
     member_files: HashMap<WinPath, BTreeMap<u64, u32>>,
     /// Findings whose clues concern a file that no known process runs.
@@ -141,7 +146,9 @@ struct Process {
     parent: Option<ProcessKey>,
     image: Option<WinPath>,
     command_line: Option<String>,
-    facts: Option<FileFacts>,
+    /// The same as in the record of the file, until something else is read of it: a build runs
+    /// one file thousands of times.
+    facts: Option<Arc<FileFacts>>,
     at: i64,
     alive: bool,
     end_seen: bool,
@@ -156,6 +163,11 @@ struct Process {
     only_encoded: bool,
     /// One of its script blocks downloads and runs.
     script_runs: bool,
+    /// `command_line` has the sign of what was cut, which is no part of the line.
+    line_cut: bool,
+    /// Characters of the whole line that `command_line` does not have. Windows has no line of
+    /// more than 32,767, so this is enough, and it takes no more memory in the record.
+    line_omitted: u16,
 }
 
 impl Process {
@@ -175,6 +187,8 @@ impl Process {
             watched: Vec::new(),
             only_encoded: false,
             script_runs: false,
+            line_cut: false,
+            line_omitted: 0,
         }
     }
 
@@ -185,42 +199,58 @@ impl Process {
     /// Takes facts read after the start; returns whether anything changed. With `replace` they
     /// describe the file as it was started, otherwise they only fill gaps for the same content.
     /// `recent` when they were read soon after the start.
-    fn learn(&mut self, new: &FileFacts, replace: bool, recent: bool) -> bool {
+    fn learn(&mut self, new: &Arc<FileFacts>, replace: bool, recent: bool) -> bool {
         let Some(old) = &mut self.facts else {
-            self.facts = Some(new.clone());
+            self.facts = Some(Arc::clone(new));
             return true;
         };
-        let before = old.clone();
         // A file that cannot be examined now is not the one an earlier start vouched for.
         if replace && (new.sha256.is_some() || new.unexamined.is_some()) {
-            *old = new.clone();
+            let changed = *old != *new;
+            *old = Arc::clone(new);
+            return changed;
         } else if vouches_too_late(old, new, recent) {
             return false;
         } else if old.sha256.is_none() || new.sha256.is_none() || old.sha256 == new.sha256 {
+            let mut both = FileFacts::clone(old);
             // The same content: where it is taken from is where the path leads now.
-            old.real_path = match new.sha256 {
+            both.real_path = match new.sha256 {
                 Some(_) => new.real_path.clone(),
-                None => old.real_path.take().or_else(|| new.real_path.clone()),
+                None => both.real_path.take().or_else(|| new.real_path.clone()),
             };
-            old.sha256 = old.sha256.or(new.sha256);
-            old.signature = old.signature.take().or_else(|| new.signature.clone());
-            old.from_internet = old.from_internet.or(new.from_internet);
-            old.hidden = old.hidden.or(new.hidden);
-            old.unexamined = match old.signature {
+            both.sha256 = both.sha256.or(new.sha256);
+            both.signature = both.signature.take().or_else(|| new.signature.clone());
+            both.from_internet = both.from_internet.or(new.from_internet);
+            both.hidden = both.hidden.or(new.hidden);
+            both.unexamined = match both.signature {
                 Some(_) => None,
-                None => new.unexamined.or(old.unexamined),
+                None => new.unexamined.or(both.unexamined),
             };
+            if both == **old {
+                return false;
+            }
+            // Its own only where it says something else than the record of the file.
+            *old = if both == **new {
+                Arc::clone(new)
+            } else {
+                Arc::new(both)
+            };
+            return true;
         }
-        *old != before
+        false
     }
 }
 
 #[derive(Default)]
 struct FileRecord {
-    facts: Option<FileFacts>,
+    facts: Option<Arc<FileFacts>>,
     /// Time of the last facts: they describe every process started before it.
     read_at: i64,
-    analysis: Option<FileAnalysis>,
+    /// In a box, because few files have one, and a table has places for tens of thousands.
+    analysis: Option<Box<FileAnalysis>>,
+    /// The content that something bad was last found in, as a digest. It outlives the analysis:
+    /// a file that cannot be read any more is not a better one.
+    bad: Option<NonZeroU64>,
     used: i64,
 }
 
@@ -461,6 +491,8 @@ struct Group {
     follows: BTreeSet<u64>,
     /// Processes of the clues, with the number of clues that name each.
     members: BTreeMap<ProcessKey, u32>,
+    /// Processes above those of the clues that it does not keep any more.
+    given_up: BTreeSet<ProcessKey>,
     files: Vec<WinPath>,
     /// Engine time of the last clue.
     touched: i64,
@@ -622,6 +654,7 @@ impl RulesEngine {
             closed: HashMap::new(),
             closed_bytes: 0,
             withdrawn: BTreeSet::new(),
+            given_up: HashMap::new(),
             member_files: HashMap::new(),
             file_groups: HashMap::new(),
             dirty: BTreeSet::new(),
@@ -697,13 +730,10 @@ impl RulesEngine {
         process.at = at;
         process.parent = parent;
         process.image = image.cloned();
-        process.command_line = command_line.map(|line| {
-            if line.len() > MAX_COMMAND {
-                memory::excerpt(line, MAX_COMMAND)
-            } else {
-                line.to_owned()
-            }
-        });
+        match command_line {
+            Some(line) if line.len() > MAX_COMMAND => process.cut_line(line, MAX_COMMAND),
+            line => process.command_line = line.map(str::to_owned),
+        }
         process.facts = cached;
         process.only_encoded = encoded;
         process.alive = newest && !process.end_seen;
@@ -730,7 +760,7 @@ impl RulesEngine {
             }
             let parent = self.mention(parent);
             let waits = (is_interpreter(name) && !parent.known)
-                || (is_abused_tool(name) && signature(parent.facts.as_ref()).is_none());
+                || (is_abused_tool(name) && signature(parent.facts.as_deref()).is_none());
             if waits && parent.watched.len() < MAX_WATCHED {
                 parent.watched.push(key);
             }
@@ -805,6 +835,9 @@ impl RulesEngine {
         }
         let mut entry = Entry::new(RuleId::RecurringDetection, last, Subject::Defender);
         entry.clue.detail = Some(threat);
+        if TEST_THREATS.contains(&name.as_str()) {
+            entry.clue.weight = Weight::Weak;
+        }
         self.raise_for_setting(Setting::Threat(name), Change::Added, entry);
     }
 
@@ -962,7 +995,7 @@ impl RulesEngine {
         record.used = self.stamp;
         let previous_read = record.facts.is_some().then_some(record.read_at);
         record.read_at = record.read_at.max(at);
-        if record.facts.as_ref() == Some(facts) {
+        if record.facts.as_deref() == Some(facts) {
             return;
         }
         if let (Some(new), Some(analysis)) = (&facts.sha256, &record.analysis)
@@ -970,7 +1003,8 @@ impl RulesEngine {
         {
             record.analysis = None;
         }
-        record.facts = Some(facts.clone());
+        let facts = &Arc::new(facts.clone());
+        record.facts = Some(Arc::clone(facts));
         let after = record.counted(path);
         self.memory.files.change(before, after);
 
@@ -989,9 +1023,7 @@ impl RulesEngine {
                 self.evaluate_process(key);
                 self.evaluate_watched(key);
                 self.weigh_children(key);
-                if let Some(process) = self.processes.get(&key) {
-                    changed.extend(&process.groups);
-                }
+                changed.extend(self.findings_of(key));
             }
         }
         // Once each, however many processes of the file a finding has.
@@ -1023,10 +1055,14 @@ impl RulesEngine {
 
     fn file_analysis(&mut self, at: i64, analysis: &FileAnalysis) {
         let path = &analysis.path;
+        let found = analysis.sha256.and_then(|content| self.content(&content));
         let record = self.files.entry(path.clone()).or_default();
         let before = record.counted(path);
         record.used = self.stamp;
-        record.analysis = Some(analysis.clone());
+        record.analysis = Some(Box::new(analysis.clone()));
+        if !analysis_clues(analysis).is_empty() {
+            record.bad = found.or(record.bad);
+        }
         let after = record.counted(path);
         self.memory.files.change(before, after);
 
@@ -1041,7 +1077,7 @@ impl RulesEngine {
                 let facts = self
                     .processes
                     .get(key)
-                    .and_then(|process| process.facts.as_ref());
+                    .and_then(|process| process.facts.as_deref());
                 match (facts.and_then(|facts| facts.sha256), analysis.sha256) {
                     (Some(started), Some(analyzed)) => started == analyzed,
                     _ => true,
@@ -1096,7 +1132,7 @@ impl RulesEngine {
         };
         let at = process.at;
         let name = process.name();
-        let facts = process.facts.as_ref();
+        let facts = process.facts.as_deref();
         let parent = process
             .parent
             .and_then(|parent| self.processes.get(&parent))
@@ -1119,7 +1155,7 @@ impl RulesEngine {
                 rules.push(RuleId::DocumentSpawnsInterpreter);
             }
             if is_abused_tool(name)
-                && (is_unsigned(parent.facts.as_ref()) || self.started_unexamined(parent))
+                && (is_unsigned(parent.facts.as_deref()) || self.started_unexamined(parent))
             {
                 rules.push(RuleId::AbusedWindowsTool);
             }
@@ -1131,7 +1167,7 @@ impl RulesEngine {
         let analyzed: Vec<_> = self
             .files
             .get(image)
-            .and_then(|record| record.analysis.as_ref())
+            .and_then(|record| record.analysis.as_deref())
             .filter(|analysis| hash.is_some() && analysis.sha256 == hash)
             .map(analysis_clues)
             .unwrap_or_default()
@@ -1155,7 +1191,7 @@ impl RulesEngine {
         let Some(process) = self.processes.get_mut(&key) else {
             return;
         };
-        let children = if process.known && signature(process.facts.as_ref()).is_some() {
+        let children = if process.known && signature(process.facts.as_deref()).is_some() {
             std::mem::take(&mut process.watched)
         } else {
             process.watched.clone()
@@ -1177,7 +1213,7 @@ impl RulesEngine {
                 .parent
                 .and_then(|parent| self.processes.get(&parent));
             matches!(
-                signature(parent.and_then(|parent| parent.facts.as_ref())),
+                signature(parent.and_then(|parent| parent.facts.as_deref())),
                 Some(Signature::Trusted { .. })
             )
         };
@@ -1287,7 +1323,7 @@ impl RulesEngine {
         process
             .image
             .as_ref()
-            .is_some_and(|image| self.runs_unexamined(image, process.facts.as_ref()))
+            .is_some_and(|image| self.runs_unexamined(image, process.facts.as_deref()))
     }
 
     /// Whether what a clue says was disproved by facts read later. A finding cannot be taken
@@ -1336,7 +1372,7 @@ impl RulesEngine {
             && entry
                 .parent
                 .and_then(|parent| self.processes.get(&parent))
-                .is_some_and(|parent| is_unexamined(parent.facts.as_ref()));
+                .is_some_and(|parent| is_unexamined(parent.facts.as_deref()));
         self.raise_entry_for_process(entry, key);
     }
 
@@ -1458,12 +1494,16 @@ impl RulesEngine {
             same.clue.at = same.clue.at.min(entry.clue.at);
             return;
         }
+        let gave_up = !group.given_up.is_empty();
         let members = entry.members.clone();
         entry.said = Said::new(&entry.clue, &self.keys);
         group.entries.push(entry);
         let crowded = group.entries.len() > 4 * MAX_CLUES;
         for member in members {
             self.join(id, member);
+        }
+        if gave_up {
+            self.keep_named(id);
         }
         // Trimmed once the event is done, unless it brings very many clues.
         if crowded {
@@ -1678,6 +1718,16 @@ impl RulesEngine {
         if within(left, group.members.len()) {
             return;
         }
+        if group.members.len() > MAX_GROUP_PROCESSES {
+            // An eighth less, so that this is not done again for the next one.
+            self.give_up_chain(id, MAX_GROUP_PROCESSES - MAX_GROUP_PROCESSES / 8, 0);
+        }
+        let Some(group) = self.groups.get(&id) else {
+            return;
+        };
+        if within(left, group.members.len()) {
+            return;
+        }
         let order = self.expendable(&group.entries);
         let mut gone = vec![false; group.entries.len()];
         for index in order {
@@ -1722,7 +1772,6 @@ impl RulesEngine {
                 gone[index] = false;
                 room = room.saturating_sub(length);
                 programs.extend(self.named_programs(entry));
-                programs.extend(&entry.members);
                 files.extend(named_file(&entry.clue));
             }
         }
@@ -1741,21 +1790,14 @@ impl RulesEngine {
         }
     }
 
-    /// What a clue adds at most to a finding that has some programs and files already, with the
-    /// programs above its own, which are remembered and not shown.
+    /// What a clue adds at most to a finding that has some programs and files already.
     fn length(
         &self,
         entry: &Entry,
         programs: &HashSet<ProcessKey>,
         files: &HashSet<&WinPath>,
     ) -> usize {
-        let named = self.named_programs(entry);
-        let above = entry
-            .members
-            .iter()
-            .filter(|key| !named.contains(key) && !programs.contains(key));
-        let above: usize = above.map(|key| self.process_bytes(*key)).sum();
-        let named = named.iter().copied();
+        let named = self.named_programs(entry).into_iter();
         let programs = named.filter(|key| !programs.contains(key)).map(|key| {
             let program = self.program(key, false);
             // Its file may be put in quarantine, and the process ended.
@@ -1765,7 +1807,7 @@ impl RulesEngine {
         let file = named_file(&entry.clue).filter(|path| !files.contains(path));
         let file = file.map_or(0, |path| 2 * size::file(&self.facts_or_unknown(path)));
         // What an action undoes is written as in the clue.
-        2 * size::clue(&entry.clue) + programs.sum::<usize>() + above + file
+        2 * size::clue(&entry.clue) + programs.sum::<usize>() + file
     }
 
     /// The programs that a finding lists because of a clue.
@@ -1952,7 +1994,7 @@ impl RulesEngine {
             return false;
         };
         let trusted = matches!(
-            signature(process.facts.as_ref()),
+            signature(process.facts.as_deref()),
             Some(Signature::Microsoft | Signature::Trusted { .. })
         ) || self.config.folders.in_protected_windows(image);
         (is_separator_name(process.name()) && trusted)
@@ -2000,7 +2042,7 @@ impl RulesEngine {
         for key in &links.chain {
             if let Some(process) = self.processes.get(key)
                 && let Some(image) = &process.image
-                && self.joins(image, process.facts.as_ref())
+                && self.joins(image, process.facts.as_deref())
             {
                 if entry.clue.subject == Subject::Process(*key) {
                     links.file = Some(image.clone());
@@ -2046,6 +2088,19 @@ impl RulesEngine {
             let mut members = links.members;
             members.sort_unstable();
             members.dedup();
+            // What was given up does not come back, unless a clue names it.
+            if self
+                .groups
+                .get(&id)
+                .is_some_and(|group| !group.given_up.is_empty())
+            {
+                for key in self.named_programs(entry) {
+                    self.no_more_given_up(id, key);
+                }
+                if let Some(group) = self.groups.get(&id) {
+                    members.retain(|key| !group.given_up.contains(key));
+                }
+            }
             let Some(entry) = self
                 .groups
                 .get_mut(&id)
@@ -2102,13 +2157,6 @@ impl RulesEngine {
     }
 
     fn find_related(&self, entry: &Entry, lasting_files: &[WinPath], found: &mut BTreeSet<u64>) {
-        let groups_of = |key: &ProcessKey| {
-            self.processes
-                .get(key)
-                .into_iter()
-                .flat_map(|process| &process.groups)
-                .copied()
-        };
         let has = |id: u64, matches: &dyn Fn(&Entry) -> bool| {
             self.groups
                 .get(&id)
@@ -2124,9 +2172,14 @@ impl RulesEngine {
 
         // Same family of processes, within the time window.
         if let Some(root) = entry.chain.last() {
-            found.extend(groups_of(root).filter(|&id| {
+            found.extend(self.findings_of(*root).filter(|&id| {
+                // A family whose top was given up, and then forgotten, begins lower by now.
+                let group = self.groups.get(&id);
+                let lower = group.is_some_and(|group| !group.given_up.is_empty());
                 has(id, &|other| {
-                    other.chain.last() == Some(root) && other.near(entry)
+                    let same =
+                        other.chain.last() == Some(root) || (lower && other.chain.contains(root));
+                    same && other.near(entry)
                 })
             }));
         }
@@ -2187,11 +2240,16 @@ impl RulesEngine {
         for &member in old.members.keys() {
             self.release(gone, member);
         }
+        for &key in &old.given_up {
+            self.unlist_given_up(gone, key);
+            self.given_up.entry(key).or_default().insert(keep);
+        }
         if let Some(group) = self.groups.get_mut(&keep) {
             group.touched = group.touched.max(old.touched);
             group.level = group.level.max(old.level);
             group.supersedes.extend(old.supersedes);
             group.follows.extend(old.follows);
+            group.given_up.extend(old.given_up);
             if old.reported.is_some() {
                 group.supersedes.insert(gone);
             }
@@ -2219,11 +2277,7 @@ impl RulesEngine {
     }
 
     fn relink_groups_of(&mut self, key: ProcessKey) {
-        let groups = self
-            .processes
-            .get(&key)
-            .map(|process| process.groups.clone())
-            .unwrap_or_default();
+        let groups: Vec<u64> = self.findings_of(key).collect();
         for id in groups {
             // An earlier round may have joined this group to another.
             if self.groups.contains_key(&id) {
@@ -2247,6 +2301,12 @@ impl RulesEngine {
             if written.bytes + chain > MAX_FINDING_BYTES && chain > 0 {
                 // Nobody sees these lines: they go before any clue does.
                 self.shorten_chain(id, &finding);
+                chain = self.chain_bytes(id, &finding);
+            }
+            if written.bytes + chain > MAX_FINDING_BYTES && chain > 0 {
+                // Then these programs, and only at last a clue.
+                let excess = written.bytes + chain - CUT_FINDING_BYTES;
+                self.give_up_chain(id, usize::MAX, excess);
                 chain = self.chain_bytes(id, &finding);
             }
             if written.bytes + chain > MAX_FINDING_BYTES {
@@ -2407,11 +2467,12 @@ impl RulesEngine {
     fn program(&self, key: ProcessKey, suspected: bool) -> Program {
         let process = self.processes.get(&key);
         Program {
+            command_omitted: process.map_or(0, |process| process.line_omitted.into()),
             process: key,
             parent: process.and_then(|process| process.parent),
             image: process.and_then(|process| process.image.clone()),
             command_line: process.and_then(|process| process.command_line.clone()),
-            facts: process.and_then(|process| process.facts.clone()),
+            facts: process.and_then(|process| process.facts.as_deref().cloned()),
             suspected,
         }
     }
@@ -2487,7 +2548,18 @@ impl RulesEngine {
     }
 
     pub(crate) fn facts_of(&self, path: &WinPath) -> Option<&FileFacts> {
-        self.files.get(path)?.facts.as_ref()
+        self.files.get(path)?.facts.as_deref()
+    }
+
+    /// Whether the last bad result about this path was about this content.
+    pub(crate) fn was_found_bad(&self, facts: &FileFacts) -> bool {
+        let content = facts.sha256.and_then(|content| self.content(&content));
+        let found = self.files.get(&facts.path).and_then(|record| record.bad);
+        content.is_some() && content == found
+    }
+
+    fn content(&self, sha256: &tripwarden_core::Sha256) -> Option<NonZeroU64> {
+        NonZeroU64::new(self.keys.hash_one(sha256))
     }
 
     pub(crate) fn parent_of(&self, key: ProcessKey) -> Option<ProcessKey> {
@@ -2496,7 +2568,7 @@ impl RulesEngine {
 
     pub(crate) fn program_file(&self, key: ProcessKey) -> Option<(&WinPath, Option<&FileFacts>)> {
         let process = self.processes.get(&key)?;
-        Some((process.image.as_ref()?, process.facts.as_ref()))
+        Some((process.image.as_ref()?, process.facts.as_deref()))
     }
 
     pub(crate) fn is_alive(&self, key: ProcessKey) -> bool {
@@ -2529,11 +2601,8 @@ impl RulesEngine {
     }
 
     fn last_clue_of(&self, key: ProcessKey) -> Option<i64> {
-        self.processes
-            .get(&key)?
-            .groups
-            .iter()
-            .filter_map(|id| self.groups.get(id))
+        self.findings_of(key)
+            .filter_map(|id| self.groups.get(&id))
             .flat_map(|group| &group.entries)
             .filter(|entry| entry.chain.contains(&key))
             .map(|entry| entry.to)
@@ -2721,6 +2790,9 @@ impl RulesEngine {
         }
         for &member in group.members.keys() {
             self.release(id, member);
+        }
+        for &key in &group.given_up {
+            self.unlist_given_up(id, key);
         }
         for entry in group.entries {
             if let Subject::Autostart(target) = &entry.clue.subject {

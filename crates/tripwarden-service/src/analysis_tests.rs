@@ -261,6 +261,7 @@ fn two_contents_at_a_path(subject: impl FnOnce(&Finding) -> Subject) -> Finding 
         let mut facts = file.clone();
         facts.sha256 = Some(Sha256([content; 32]));
         one.programs.push(Program {
+            command_omitted: 0,
             process: process(pid),
             parent: None,
             image: Some(file.path.clone()),

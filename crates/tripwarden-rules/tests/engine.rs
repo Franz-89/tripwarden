@@ -1399,6 +1399,36 @@ fn a_fourth_detection_does_not_open_a_second_finding() {
 }
 
 #[test]
+fn the_test_file_of_antivirus_programs_is_no_threat_that_comes_back() {
+    let level = |threat: &str| {
+        let mut bench = Bench::new();
+        for day in 0..5 {
+            bench.send(T0 + day * DAY, detection(threat));
+        }
+        assert_eq!(bench.only().clues[0].detail.as_deref(), Some(threat));
+        bench.only().level
+    };
+    for test in [
+        "EICAR_Test_File",
+        "Virus:DOS/EICAR_Test_File",
+        "virus:dos/eicar_test_file",
+    ] {
+        assert_eq!(level(test), Info, "{test}");
+    }
+    // Whoever names a threat must not be able to hide it behind the name of the test.
+    for threat in [
+        "Trojan:Win32/EICAR_Test_File",
+        "Virus:DOS/EICAR_Test_File.B",
+        "Virus:DOS/EICAR_Test_File!MTB",
+        " EICAR_Test_File",
+        "EICAR",
+        "Trojan:Win32/Wacatac.B!ml",
+    ] {
+        assert_eq!(level(threat), High, "{threat}");
+    }
+}
+
+#[test]
 fn yara_clues_carry_the_rule_name() {
     let mut bench = Bench::new();
     bench.run(T0, 2, None, ROOT, trusted());

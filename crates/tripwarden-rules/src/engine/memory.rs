@@ -29,8 +29,12 @@ const LONG_NAMES: usize = 700;
 const CLOSED: usize = 256;
 /// Longest command kept when memory is short: of an entry whose clues wait, and of a process.
 const EXCERPT: usize = 256;
+/// What an excerpt has in the place of the middle of a text.
+const CUT: &str = " … ";
 /// A table with fewer places than this is left as it is: it takes some hundred KB at most.
 const SMALL_TABLE: usize = 1_024;
+/// The two counts that shared things have beside them.
+const SHARED: usize = 2 * size_of::<usize>();
 /// What a record takes beside itself and its texts: the slots of the tables that lead to it.
 const AROUND: usize = 64;
 
@@ -122,6 +126,9 @@ impl Memory {
     }
 }
 
+/// The facts of a file are shared by its record and by the processes that run it, and count
+/// whole in each: any of them may be the last that keeps them. So the tables never hold more
+/// than is counted, and less when they share.
 fn facts_bytes(facts: &FileFacts) -> usize {
     let signer = match &facts.signature {
         Some(Signature::Trusted { signer }) => signer.len(),
@@ -129,7 +136,7 @@ fn facts_bytes(facts: &FileFacts) -> usize {
     };
     let real = facts.real_path.as_deref();
     let real = real.map_or(0, |real| size_of_val(real) + real.text.len());
-    facts.path.text.len() + real + signer
+    SHARED + size_of::<FileFacts>() + facts.path.text.len() + real + signer
 }
 
 fn analysis_bytes(analysis: &FileAnalysis) -> usize {
@@ -145,10 +152,24 @@ fn analysis_bytes(analysis: &FileAnalysis) -> usize {
             .sum(),
         _ => 0,
     };
-    analysis.path.text.len() + known + yara
+    size_of::<FileAnalysis>() + analysis.path.text.len() + known + yara
 }
 
 impl Process {
+    /// Keeps an excerpt of `line`, which is its whole command line or what was left of it, and
+    /// counts what is missing.
+    pub(super) fn cut_line(&mut self, line: &str, most: usize) {
+        let chars =
+            |line: &str, cut| line.chars().count() - if cut { CUT.chars().count() } else { 0 };
+        let (short, cut) = cut(line, most);
+        let missing = chars(line, self.line_cut).saturating_sub(chars(&short, cut));
+        self.line_omitted = u16::try_from(missing)
+            .unwrap_or(u16::MAX)
+            .saturating_add(self.line_omitted);
+        self.line_cut = cut;
+        self.command_line = Some(short);
+    }
+
     /// When it started, or ended if it did.
     fn last_seen(&self) -> i64 {
         if self.alive { self.at } else { self.ended }
@@ -161,7 +182,7 @@ impl Process {
             + AROUND
             + image
             + self.command_line.as_ref().map_or(0, String::len)
-            + self.facts.as_ref().map_or(0, facts_bytes)
+            + self.facts.as_deref().map_or(0, facts_bytes)
     }
 }
 
@@ -175,8 +196,8 @@ impl FileRecord {
         size_of::<FileRecord>()
             + AROUND
             + path.text.len()
-            + self.facts.as_ref().map_or(0, facts_bytes)
-            + self.analysis.as_ref().map_or(0, analysis_bytes)
+            + self.facts.as_deref().map_or(0, facts_bytes)
+            + self.analysis.as_deref().map_or(0, analysis_bytes)
     }
 }
 
@@ -213,6 +234,11 @@ impl Autostart {
 /// The beginning and the end of a long command. Spaces are counted once: many of them would push
 /// what the command does out of both.
 pub(super) fn excerpt(command: &str, most: usize) -> String {
+    cut(command, most).0
+}
+
+/// The same, and whether it has [`CUT`] in the place of something.
+fn cut(command: &str, most: usize) -> (String, bool) {
     let command = command.trim();
     // Most lines have single spaces and nothing else to look at: they are not copied for this,
     // which counts where thousands of them start in a minute.
@@ -237,19 +263,19 @@ pub(super) fn excerpt(command: &str, most: usize) -> String {
     ends(&words, most)
 }
 
-fn ends(text: &str, most: usize) -> String {
+fn ends(text: &str, most: usize) -> (String, bool) {
     if text.len() <= most {
-        return text.to_owned();
+        return (text.to_owned(), false);
     }
     let head = text.floor_char_boundary(most * 5 / 8);
     let tail = text.ceil_char_boundary(text.len() - most / 4);
-    format!("{} … {}", &text[..head], &text[tail..])
+    (format!("{}{CUT}{}", &text[..head], &text[tail..]), true)
 }
 
 /// Whether a command line may be what the engine leaves of another when memory is short. Only
 /// the other tells: whoever starts a program can write a line like this.
 pub fn may_be_excerpt(line: &str) -> bool {
-    line.len() <= EXCERPT && line.contains(" … ")
+    line.len() <= EXCERPT && line.contains(CUT)
 }
 
 /// Whether a command line is what the engine leaves of this other when memory is short, with a
@@ -365,6 +391,25 @@ fn by_crowd<K, G: Ord>(
     }
 }
 
+/// Sets how much came after each record in its group, none counted for more than the record
+/// itself: what takes the most of the table is a flood, whether of many or of a few huge ones,
+/// and its oldest leave. A record that just came has nothing after it, however large it is; and
+/// one that is there already counts a few huge ones for as little as itself. So whoever wants to
+/// push out a record has to fill the table with others that are not larger.
+fn by_what_came_after<K: Ord + Copy, G: Ord>(
+    records: &mut [&mut Loose<K>],
+    group: impl Fn(&Loose<K>) -> G,
+) {
+    records.sort_unstable_by_key(|record| Reverse((record.seen, record.key)));
+    let mut newer: BTreeMap<G, Vec<usize>> = BTreeMap::new();
+    for record in records.iter_mut() {
+        let newer = newer.entry(group(record)).or_default();
+        let after: usize = newer.iter().map(|&bytes| bytes.min(record.bytes)).sum();
+        record.crowd = after as u128;
+        newer.push(record.bytes);
+    }
+}
+
 /// What a finding is about, for telling a flood of one kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Kind {
@@ -472,6 +517,7 @@ impl RulesEngine {
         give_back(&mut self.by_target);
         give_back(&mut self.settings);
         give_back(&mut self.threats);
+        give_back(&mut self.given_up);
         give_back(&mut self.member_files);
         give_back(&mut self.file_groups);
         give_back(&mut self.closed);
@@ -623,7 +669,12 @@ impl RulesEngine {
     /// The recent ones leave from the kind that crowds the table: first of all between those that
     /// took a program and those that did not, because anybody can write thousands of shortcuts,
     /// and then among the kinds of these. Without that, the oldest left, which is the real one.
+    ///
+    /// In a kind the oldest leaves when they are too many. When it is their bytes that are too
+    /// many, the one after which the most came: see [`by_what_came_after`].
     fn loose_findings(&self) -> Vec<Loose<u64>> {
+        let limit = self.limits.findings;
+        let by_bytes = self.memory.findings.bytes > limit.bytes;
         let findings = self.groups.iter();
         let mut findings: Vec<Loose<u64>> = findings
             .map(|(&id, group)| {
@@ -651,10 +702,13 @@ impl RulesEngine {
                 }
             })
             .collect();
-        let limit = self.limits.findings;
-        // The part of the limits that it takes, of number and of bytes.
+        // What it takes: of the bytes when they are too many, or of both limits.
         let load = |finding: &Loose<u64>| {
-            limit.bytes as u128 + finding.bytes as u128 * limit.records as u128
+            if by_bytes {
+                finding.bytes as u128
+            } else {
+                limit.bytes as u128 + finding.bytes as u128 * limit.records as u128
+            }
         };
         let kind = |finding: &Loose<u64>| {
             let group = self.groups.get(&finding.key);
@@ -664,6 +718,9 @@ impl RulesEngine {
             .iter_mut()
             .filter(|finding| finding.awaited && finding.worth != COSTLESS)
             .collect();
+        if by_bytes {
+            by_what_came_after(&mut recent, kind);
+        }
         by_crowd(&mut recent, kind, load);
         by_crowd(&mut recent, |finding| kind(finding) == Kind::Program, load);
         findings
@@ -700,15 +757,16 @@ impl RulesEngine {
     /// ends with the sign of it, and is not long.
     fn shorten_line(&mut self, key: ProcessKey) -> bool {
         let before = self.process_bytes(key);
-        let Some(command) = self
-            .processes
-            .get_mut(&key)
-            .and_then(|process| process.command_line.as_mut())
-            .filter(|command| command.len() > EXCERPT)
+        let Some(process) = self.processes.get_mut(&key) else {
+            return false;
+        };
+        let Some(line) = process
+            .command_line
+            .take_if(|command| command.len() > EXCERPT)
         else {
             return false;
         };
-        *command = excerpt(command, EXCERPT);
+        process.cut_line(&line, EXCERPT);
         self.count_process(key, before);
         true
     }
@@ -844,7 +902,7 @@ impl RulesEngine {
             .iter()
             .filter(|(path, _)| !self.is_needed(path))
             .map(|(path, record)| {
-                let analysis = record.analysis.as_ref();
+                let analysis = record.analysis.as_deref();
                 Loose {
                     key: path,
                     bytes: record.counted(path),
