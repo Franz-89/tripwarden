@@ -94,6 +94,20 @@ impl RulesEngine {
         }
     }
 
+    /// Whatever a clue of the finding names is not given up.
+    pub(super) fn keep_named(&mut self, id: u64) {
+        let Some(group) = self.groups.get(&id) else {
+            return;
+        };
+        let entries = group.entries.iter();
+        let named: HashSet<ProcessKey> = entries
+            .flat_map(|entry| self.named_programs(entry))
+            .collect();
+        for key in named {
+            self.no_more_given_up(id, key);
+        }
+    }
+
     /// Takes a process off those that a finding gave up: a clue names it now, or none leads to
     /// it.
     pub(super) fn no_more_given_up(&mut self, id: u64, key: ProcessKey) {

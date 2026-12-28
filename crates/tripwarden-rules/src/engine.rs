@@ -1494,12 +1494,16 @@ impl RulesEngine {
             same.clue.at = same.clue.at.min(entry.clue.at);
             return;
         }
+        let gave_up = !group.given_up.is_empty();
         let members = entry.members.clone();
         entry.said = Said::new(&entry.clue, &self.keys);
         group.entries.push(entry);
         let crowded = group.entries.len() > 4 * MAX_CLUES;
         for member in members {
             self.join(id, member);
+        }
+        if gave_up {
+            self.keep_named(id);
         }
         // Trimmed once the event is done, unless it brings very many clues.
         if crowded {
@@ -2090,8 +2094,7 @@ impl RulesEngine {
                 .get(&id)
                 .is_some_and(|group| !group.given_up.is_empty())
             {
-                let named = self.named_programs(entry);
-                for &key in &named {
+                for key in self.named_programs(entry) {
                     self.no_more_given_up(id, key);
                 }
                 if let Some(group) = self.groups.get(&id) {

@@ -86,6 +86,16 @@ impl Bench {
         assert_eq!(engine.memory.settings.bytes, settings, "settings");
         let findings: usize = engine.groups.values().map(|group| group.bytes).sum();
         assert_eq!(engine.memory.findings.bytes, findings, "findings");
+        // Each finding and each process given up know of each other.
+        let listed: usize = engine.given_up.values().map(BTreeSet::len).sum();
+        let given_up = engine.groups.iter().flat_map(|(&id, group)| {
+            let keys = group.given_up.iter();
+            keys.map(move |key| (id, key))
+        });
+        assert_eq!(given_up.clone().count(), listed, "given up");
+        for (id, key) in given_up {
+            assert!(engine.given_up[key].contains(&id));
+        }
         // What is remembered of the texts is what they say.
         for (&id, group) in &engine.groups {
             for entry in &group.entries {
@@ -424,6 +434,19 @@ fn processes_share_the_facts_of_their_file() {
     }
     bench.send(more);
     assert!(shared(&bench, 1) && shared(&bench, 2));
+    // Read again with something else to say: the process knows both.
+    let mut less = facts(TOOL);
+    if let EventKind::FileFacts { facts } = &mut less {
+        facts.from_internet = Some(true);
+    }
+    bench.send(less);
+    assert!(!shared(&bench, 1));
+    let known = bench.engine.processes[&key(1)].facts.as_ref();
+    let known = known.expect("read");
+    assert_eq!(
+        (known.hidden, known.from_internet),
+        (Some(true), Some(true))
+    );
     // Another content is that of the file, and not of what was started before it.
     bench.at += 5 * 60_000;
     let mut other = facts(TOOL);
@@ -439,4 +462,33 @@ fn processes_share_the_facts_of_their_file() {
     assert_eq!(started.sha256, Some(Sha256([1; 32])));
     assert_eq!(started.hidden, Some(true));
     bench.counted_right();
+}
+
+#[test]
+fn what_is_outside_a_record_is_counted_with_it() {
+    let mut bench = Bench::new();
+    bench.start(1, None, TOOL, "");
+    let before = bench.engine.memory.processes.bytes;
+    bench.send(facts(TOOL));
+    let facts = size_of::<FileFacts>() + TOOL.len();
+    assert!(bench.engine.memory.processes.bytes >= before + facts);
+    let before = bench.engine.memory.files.bytes;
+    assert!(before >= facts);
+    bench.send(known_malware(TOOL));
+    let analysis = size_of::<FileAnalysis>() + TOOL.len();
+    assert!(bench.engine.memory.files.bytes >= before + analysis);
+}
+
+#[test]
+fn a_file_replaced_before_a_start_is_judged_again() {
+    let mut bench = Bench::new();
+    let mut signed = facts(SUSPECT);
+    if let EventKind::FileFacts { facts } = &mut signed {
+        facts.signature = Some(Signature::Microsoft);
+        facts.sha256 = Some(Sha256([2; 32]));
+    }
+    bench.send(signed);
+    bench.start(1, None, SUSPECT, "");
+    assert!(bench.engine.groups.is_empty());
+    assert_eq!(bench.send(facts(SUSPECT)).len(), 1);
 }
