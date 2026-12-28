@@ -19,6 +19,22 @@ const LONGEST_WAIT: Duration = Duration::from_secs(60);
 /// How often a taken name is looked at again, at the latest.
 const LOOK: Duration = Duration::from_millis(50);
 
+/// Requests for files that the core lets wait at most; it does not export the number.
+const SCANS_WAITING: usize = 8;
+
+pub(crate) const CONNECTIONS: usize = 32;
+
+/// An administrator has room for the connections of scans that wait, and still gets through
+/// with `status`, `check` and a stop. An ordinary user keeps the usual few.
+pub(crate) fn limits() -> Limits {
+    Limits {
+        connections: CONNECTIONS,
+        more_for_administrators: SCANS_WAITING,
+        reserved: 8,
+        ..Limits::default()
+    }
+}
+
 /// The pipe and the thread that opens it. It stays open until [`OpenPipe::close`], after the
 /// last answer and the last news of the service.
 pub(crate) struct OpenPipe {
@@ -50,7 +66,7 @@ fn serve(name: &str, queue: &Arc<Queue>, log: &Log, closed: &Receiver<()>) {
             queue: Arc::clone(queue),
             wait: ANSWER,
         };
-        let why = match Server::start(name, requests, Limits::default()) {
+        let why = match Server::start(name, requests, limits()) {
             Ok(mut server) => {
                 log.line("the pipe is open");
                 // Nothing is ever sent: it ends when the service drops the other end.

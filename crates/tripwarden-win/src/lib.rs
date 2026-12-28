@@ -87,3 +87,5 @@ pub use process_table::{ProcessTable, snapshot_processes};
 pub use process_trace::{
     ProcessTrace, RawEvent, RawProcess, TraceError, TraceStats, stop_orphaned_sessions,
 };
+#[cfg(windows)]
+pub use winpath::is_local;

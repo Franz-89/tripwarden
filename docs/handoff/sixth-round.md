@@ -9,7 +9,7 @@ Restano valide le regole dei giri precedenti. In più:
 - Una richiesta per argomento, non impilate quando si può: se una si ferma, le altre vanno avanti.
 - Prima di aggiungere funzioni nuove, finisci questa lista.
 
-## A. Scansione su richiesta (41)
+## A. Scansione su richiesta (41) — fatto con la richiesta 44
 
 1. **Alta. Due file diversi condividono una lettura.** L'uguaglianza di `WinPath` ignora maiuscole e altre differenze che per NTFS contano (`ſetup.exe` e `setup.exe`, cartelle che distinguono le maiuscole): il malware riceve la risposta del file pulito. Unire le richieste, e abbinare il risultato, solo quando il testo del percorso è identico. Lo stesso per la tabella con il numero della segnalazione.
 2. Il risultato di una lettura non chiesta (un file riprovato dopo la pausa dell'analizzatore), o di una scaduta, può rispondere a una richiesta successiva. `Output::Analyze` deve dire se la lettura è stata chiesta e portare un numero, che torna con il risultato.
@@ -18,7 +18,7 @@ Restano valide le regole dei giri precedenti. In più:
 5. `hash_lists` è vero solo se una lista c'era ed è stata consultata per quel file. Se il file cambia tra l'impronta e l'analisi, ciò che la lista aveva detto non si perde.
 6. I cinque minuti contano da quando la lettura può cominciare, non dalla richiesta, con un limite più lungo per l'attesa in coda.
 
-## B. Riga di comando (38 e 42)
+## B. Riga di comando (38 e 42) — fatto con la richiesta 46
 
 1. **Alta.** Il tipo di una cartella si controlla quando si elenca il padre, ma si apre molto dopo: ricontrollare subito prima di elencarla.
 2. **Alta.** Il testo di `scan` si può falsificare con molti spazi o caratteri invisibili: usare una sola funzione, quella di `commands.rs` (`shown`), spostata nella libreria.
@@ -32,7 +32,7 @@ Restano valide le regole dei giri precedenti. In più:
 10. Una copia sola nella libreria di `follow`, `sentence`, della riga di una segnalazione e delle date (oggi in tre posti: meglio in `tripwarden-core`), così il primo agente può toglierle dal programma.
 11. La libreria ora è collegata al programma (tranne `scan`), quindi `follow`, `sentence` e `shown` si spostano con il primo agente: tu prepara la versione nella libreria, lui toglie la copia. Dal collegamento restano: `help --help` deve mostrare l'aiuto; `undo` non deve dire "non esiste" quando la cronologia è troncata; una variante di `LinkError` per la pipe che non è del servizio, oggi indistinguibile da un rifiuto; in `watch`, "almeno N" file da analizzare.
 
-## C. Nuove posizioni nel servizio (39 e 40)
+## C. Nuove posizioni nel servizio (39 e 40) — fatto con la richiesta 45
 
 1. **Alta.** L'impronta del contenuto in `findings.rs` non comprende `proxy_programs`: un proxy messo o tolto dopo non arriva alla segnalazione salvata. Comprenderlo, e verificare che accendere e spegnere il proxy non faccia fallire di continuo le azioni dell'utente come "cambiate".
 2. **Alta.** 1.000 righe `hosts` finte riempiono la tabella e quella vera non risulta aggiunta. Per `hosts` serve un limite in byte, e chi non si è più visto lascia il posto.
@@ -61,6 +61,17 @@ Su Windows passa tutto (977 test, velocità e carico in regola). Non è unita pe
 7. `tests/memory.rs` dura un minuto in debug: ridurlo, per esempio con limiti più piccoli passati dal test.
 
 Regola generale per ogni limite: **chi riempie una tabella non deve poter scegliere che cosa esce.** Per ognuno serve una prova con un'inondazione di voci finte e una vera, arrivata prima, durante e dopo.
+
+## F. Dopo le richieste 44, 45 e 46
+
+Unite e provate su Windows. `scan` ora è collegato al programma e la lettura delle nuove posizioni è pubblicata. Restano, nei crate del secondo agente:
+
+1. **Alta, nelle regole.** Un proxy maligno A lascia la porta a un secondo programma B non firmato: `evaluate_proxies` in `engine/configured.rs` chiama `drop_clues` guardando solo l'impostazione, l'indizio di A è sostituito da quello di B e le azioni su A possono sparire dalla segnalazione salvata. Togliere il vecchio indizio solo quando nomina lo stesso programma.
+2. **`Reading::requested()`** in `tripwarden-service`: oggi chi ospita il servizio capisce dal percorso se una lettura è stata chiesta, e può sbagliare.
+3. **Annullare una richiesta** quando chi l'ha fatta non c'è più: dopo otto Ctrl+C durante una lettura lenta, le successive ricevono `Busy` finché la coda non si svuota. Serve una funzione del core; la chiama il primo agente.
+4. **Il percorso letto davvero** nella risposta di `ScanFile`, quando è diverso da quello chiesto.
+5. Esportare `MAX_ASKED`, `READING_PATIENCE` e `QUEUE_PATIENCE`: il programma ne tiene una copia.
+6. `tripwarden-cli/src/scan.rs:495` dice che una fonte "non era attiva", ma il campo ora dice se è stata usata. `watch.rs:385`: oltre 20.000 segnalazioni alte in attesa si perde la più vecchia; tenere le prime.
 
 ## Consegna
 

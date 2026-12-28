@@ -12,6 +12,7 @@ mod actions;
 mod checks;
 mod commands;
 mod rules;
+mod scans;
 
 use tripwarden_actions::{Failure, System};
 use tripwarden_core::{
@@ -31,7 +32,7 @@ use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
 use super::actions::Actor;
 use super::analysis::{Tools, Worker, inspect};
 use super::engine::{Limits, Parts, serve};
-use super::log::{Log, date, now};
+use super::log::{Log, now};
 use super::pipe;
 use super::queue::{Asked, EVENTS_WAITING, FromSource, Message, Queue, Subscriber};
 use super::requests::Requests;
@@ -147,6 +148,10 @@ struct Analysis {
     repaired: AtomicBool,
     read: Mutex<Option<Sha256>>,
     analyzed: Mutex<Option<Sha256>>,
+    /// How many times the facts of a file were asked.
+    examined: AtomicUsize,
+    /// The file is found to be another after it was looked at.
+    swapped: AtomicBool,
 }
 
 struct FakeTools(Arc<Analysis>);
@@ -165,7 +170,13 @@ impl Tools for FakeTools {
         vec![(Part::YaraRules, settings.yara_rules && !there && !expected)]
     }
 
-    fn hash(&mut self, path: &WinPath) -> Option<Sha256> {
+    fn changed(&mut self) -> bool {
+        self.0.swapped.load(Ordering::SeqCst)
+    }
+
+    fn done(&mut self) {}
+
+    fn hash(&mut self, path: &WinPath, _: bool) -> Result<Option<Sha256>, String> {
         let read = digest_of(path).or(*self.0.read.lock().unwrap());
         self.0.started.fetch_add(1, Ordering::SeqCst);
         let next = std::mem::take(&mut *self.0.next.lock().unwrap());
@@ -176,11 +187,23 @@ impl Tools for FakeTools {
                 let _ = release.recv();
             }
         }
-        read
+        Ok(read)
     }
 
-    fn listed(&mut self, _: &Sha256) -> bool {
-        self.0.listed.load(Ordering::SeqCst)
+    fn listed(&mut self, _: &Sha256) -> Option<bool> {
+        Some(self.0.listed.load(Ordering::SeqCst))
+    }
+
+    fn facts(&mut self, path: &WinPath) -> Option<FileFacts> {
+        self.0.examined.fetch_add(1, Ordering::SeqCst);
+        Some(FileFacts {
+            path: path.clone(),
+            sha256: digest_of(path),
+            signature: Some(Signature::Unsigned),
+            from_internet: Some(true),
+            hidden: Some(false),
+            unexamined: None,
+        })
     }
 
     fn yara(&mut self, path: &WinPath) -> Option<tripwarden_core::FileAnalysis> {
@@ -736,21 +759,22 @@ fn defender_is_asked_only_when_nothing_is_certain() {
     let path = WinPath::new(r"C:\Users\user\a.exe");
     *analysis.read.lock().unwrap() = Some(Sha256([1; 32]));
     analysis.listed.store(true, Ordering::SeqCst);
-    let (found, _) = inspect(&mut tools, &path);
+    let found = inspect(&mut tools, &path, false).analysis;
     assert!(found.known.is_some());
     assert_eq!(analysis.defender.load(Ordering::SeqCst), 0);
 
     analysis.listed.store(false, Ordering::SeqCst);
     *analysis.analyzed.lock().unwrap() = Some(Sha256([1; 32]));
-    let (found, _) = inspect(&mut tools, &path);
+    let found = inspect(&mut tools, &path, false).analysis;
     assert_eq!(found.known, None);
     assert_eq!(found.sha256, Some(Sha256([1; 32])));
     assert_eq!(analysis.defender.load(Ordering::SeqCst), 1);
 
-    // Another content by the time the analyzer read it: nothing is said of either.
+    // Another content by the time the analyzer read it: only what was read first is told.
     *analysis.analyzed.lock().unwrap() = Some(Sha256([2; 32]));
-    let (found, _) = inspect(&mut tools, &path);
-    assert_eq!((found.sha256, found.known), (None, None));
+    let found = inspect(&mut tools, &path, false);
+    assert_eq!(found.analysis.sha256, Some(Sha256([1; 32])));
+    assert!(found.analysis.known.is_none() && !found.looked_up);
 }
 
 #[test]
@@ -765,14 +789,6 @@ fn the_log_keeps_one_old_file_and_one_line_per_entry() {
     let size = |name| std::fs::metadata(dir.path().join(name)).unwrap().len();
     assert!(size("service.log") <= 1 << 20 && size("service.old.log") <= 1 << 20);
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
-    assert_eq!(
-        date(tripwarden_core::Timestamp(1_709_251_199_000)),
-        "2024-02-29 23:59:59 UTC"
-    );
-    assert_eq!(
-        date(tripwarden_core::Timestamp(0)),
-        "1970-01-01 00:00:00 UTC"
-    );
 }
 
 /// Needs an administrator, as the service does: without the right to give the folder to

@@ -4,7 +4,9 @@
 use std::io::{BufRead, Write};
 use std::sync::atomic::AtomicBool;
 
-use tripwarden_cli::{Approval, Choice, Exit, Failure, Link, Task};
+use tripwarden_cli::{
+    Approval, COMMAND_CHARS, Choice, Exit, Failure, Link, NAME_CHARS, Task, sentence, shown,
+};
 use tripwarden_core::{
     Action, AutostartEntry, AutostartKind, BrowserExtension, BrowserShortcut, Change, Clue,
     ExclusionKind, FileFacts, Finding, HostsEntry, IgnoreScope, Level, ProcessKey, Program,
@@ -18,15 +20,9 @@ use tripwarden_protocol::{
 };
 
 use crate::client;
-use crate::service::date;
 
 /// The most pages a list is followed for.
 pub(crate) const PAGES: usize = 100;
-/// The most characters shown of a name or a path, and of a command line.
-const NAME_CHARS: usize = 400;
-const COMMAND_CHARS: usize = 2_000;
-/// Longer runs of spaces are counted instead of written: they could fake new lines.
-const SPACES: usize = 8;
 
 /// Where a command is run from.
 pub(crate) struct Session<'a> {
@@ -136,34 +132,6 @@ fn unignore(client: &mut impl Link, item: u64, out: &mut impl Write) -> Result<(
         "no longer ignored; the findings it had closed are open again"
     );
     Ok(())
-}
-
-/// What an error of the service means.
-pub(crate) fn sentence(code: ErrorCode) -> &'static str {
-    match code {
-        ErrorCode::Changed => {
-            "the finding has changed since it was shown: nothing was done; \
-             look again with `tripwarden show`"
-        }
-        ErrorCode::NotFound => "the service knows nothing with that number",
-        ErrorCode::NotAuthorized => "this needs a terminal started as administrator",
-        ErrorCode::InvalidRequest => {
-            "it cannot be done to this as it is now, for instance to a finding already closed"
-        }
-        ErrorCode::ObserveOnly => {
-            "the service only observes, so no action can be run; \
-             `tripwarden set observe-only off` allows actions"
-        }
-        ErrorCode::Busy => "the service is busy with something else: try again",
-        ErrorCode::ActionRunning => "another action is still running: try again when it has ended",
-        ErrorCode::OthersCheck => {
-            "someone else asked for the check that is running, or the service began it: \
-             stopping it needs a terminal started as administrator"
-        }
-        ErrorCode::StorageFull => "the service has no room to record it: free some disk space",
-        ErrorCode::TooLarge => "the answer is too large to be sent",
-        ErrorCode::Internal => "the service met an internal error: see its log",
-    }
 }
 
 pub(crate) fn unexpected(response: &Response) -> Failure {
@@ -338,8 +306,8 @@ fn show(client: &mut impl Link, finding: u64, out: &mut impl Write) -> Result<()
     write_heading(&view, out)?;
     let times = finding.clues.iter().map(|clue| clue.at);
     if let (Some(first), Some(last)) = (times.clone().min(), times.max()) {
-        say!(out, "first clue: {}", date(first));
-        say!(out, "last clue: {}", date(last));
+        say!(out, "first clue: {}", first.utc_text());
+        say!(out, "last clue: {}", last.utc_text());
     }
     for earlier in &finding.supersedes {
         say!(out, "includes the earlier finding {earlier}");
@@ -385,9 +353,9 @@ fn write_clue(
         Weight::Strong => "strong",
     };
     let when = if clue.change == Some(Change::Present) {
-        format!("found by a check on {}", date(clue.at))
+        format!("found by a check on {}", clue.at.utc_text())
     } else {
-        date(clue.at)
+        clue.at.utc_text()
     };
     say!(out, "  {number}. {:?} ({weight}), {when}", clue.rule);
     let about = match &clue.subject {
@@ -430,7 +398,7 @@ fn write_program(program: &Program, out: &mut impl Write) -> Result<(), Failure>
         out,
         "  process {}, started {}{suspected}",
         program.process.pid,
-        date(program.process.started)
+        program.process.started.utc_text()
     );
     let unknown = || "unknown".to_owned();
     let mut lines = vec![
@@ -604,7 +572,7 @@ fn action_lines(action: &Action, finding: Option<&Finding>) -> Vec<String> {
             let what = format!(
                 "end the running process {}, started {}",
                 key.pid,
-                date(key.started)
+                key.started.utc_text()
             );
             let found = finding.and_then(|finding| program(finding, *key));
             let image = found.and_then(|program| program.image.as_ref());
@@ -906,7 +874,7 @@ fn history(client: &mut impl Link, out: &mut impl Write) -> Result<(), Failure> 
             "run {}  finding {}  {}",
             run.run,
             run.finding,
-            date(run.at)
+            run.at.utc_text()
         );
         for (number, step) in (1..).zip(&run.steps) {
             let undoing = if step.undone {
@@ -942,7 +910,7 @@ fn write_held(item: &QuarantinedItem, out: &mut impl Write) -> Result<(), Failur
         "item {}  finding {}  {}  {} bytes",
         item.item,
         item.finding,
-        date(item.at),
+        item.at.utc_text(),
         item.size
     );
     say!(out, "       file: {}", path(&item.path));
@@ -989,7 +957,7 @@ fn undo(
         out,
         "run {run} on finding {}, {}. This will be undone:",
         found.finding,
-        date(found.at)
+        found.at.utc_text()
     );
     for &number in &numbers {
         if let Some(step) = at(steps, number) {
@@ -1276,7 +1244,7 @@ fn ignored(client: &mut impl Link, out: &mut impl Write) -> Result<(), Failure> 
                 "item {}  {:?}  added {}",
                 item.item,
                 item.entry.rule,
-                date(item.added)
+                item.added.utc_text()
             );
             write_lines(&scope_lines(&item.entry.scope), out)?;
             Ok(false)
@@ -1307,61 +1275,6 @@ fn set(client: &mut impl Link, setting: Setting, out: &mut impl Write) -> Result
 }
 
 // Text from the PC.
-
-/// Whether a character draws nothing, or changes how the text around it is drawn, although Rust
-/// calls it printable.
-fn invisible(c: char) -> bool {
-    matches!(c,
-        '\u{34f}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
-        | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{ffa0}' | '\u{e0100}'..='\u{e01ef}')
-}
-
-/// `text` on one line, with what cannot be seen escaped and long runs of spaces counted; the
-/// middle of an enormous one is left out, and said to be.
-fn shown(text: &str, max: usize) -> String {
-    fn end_spaces(pieces: &mut Vec<(String, usize)>, spaces: &mut usize) {
-        if *spaces > SPACES {
-            pieces.push((format!("[{spaces} spaces]"), *spaces));
-        } else {
-            pieces.extend((0..*spaces).map(|_| (" ".to_owned(), 1)));
-        }
-        *spaces = 0;
-    }
-    // Each piece as written, and how many characters of the text it stands for.
-    let mut pieces = Vec::new();
-    let mut spaces = 0;
-    for c in text.chars() {
-        if c == ' ' {
-            spaces += 1;
-            continue;
-        }
-        end_spaces(&mut pieces, &mut spaces);
-        let plain =
-            matches!(c, '"' | '\'' | '\\') || (c.escape_debug().len() == 1 && !invisible(c));
-        let piece = if plain {
-            c.to_string()
-        } else {
-            c.escape_default().to_string()
-        };
-        pieces.push((piece, 1));
-    }
-    end_spaces(&mut pieces, &mut spaces);
-
-    let written = |pieces: &[(String, usize)]| -> String {
-        pieces.iter().map(|(piece, _)| piece.as_str()).collect()
-    };
-    if pieces.len() <= max {
-        return written(&pieces);
-    }
-    let tail = pieces.len() - max / 4;
-    let head = max - max / 4;
-    let left_out: usize = pieces[head..tail].iter().map(|(_, count)| count).sum();
-    format!(
-        "{} [... {left_out} characters left out ...] {}",
-        written(&pieces[..head]),
-        written(&pieces[tail..])
-    )
-}
 
 #[cfg(test)]
 mod tests {
@@ -2020,35 +1933,6 @@ mod tests {
             "  2. remove the autostart",
         ] {
             assert!(out.contains(part), "{part}: {out}");
-        }
-        assert_eq!(shown("é 'q' \"d\" \\ 日", 100), "é 'q' \"d\" \\ 日");
-        assert_eq!(
-            shown("\u{2028}\u{200b}\u{3164}\u{a0}", 100),
-            "\\u{2028}\\u{200b}\\u{3164}\\u{a0}"
-        );
-    }
-
-    #[test]
-    fn every_error_code_has_a_sentence() {
-        use ErrorCode::*;
-        let codes = [
-            Changed,
-            NotFound,
-            NotAuthorized,
-            InvalidRequest,
-            ObserveOnly,
-            Busy,
-            ActionRunning,
-            OthersCheck,
-            StorageFull,
-            TooLarge,
-            Internal,
-        ];
-        let mut seen = std::collections::HashSet::new();
-        for code in codes {
-            let said = sentence(code);
-            assert!(said.split(' ').count() > 3, "{said}");
-            assert!(seen.insert(said), "{said}");
         }
     }
 

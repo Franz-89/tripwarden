@@ -1,8 +1,5 @@
 # Using Tripwarden from a terminal or a script
 
-> `tripwarden scan` is **not available yet**: it says so and ends with 1. The rest of this page
-> works.
-
 `tripwarden help` lists the commands; `tripwarden help <command>` (or `<command> --help`) says
 what one does, its options, examples and how it can end. After `--` everything is a name, also
 what begins with `-`: `tripwarden scan -- -odd-name.exe`.
@@ -39,9 +36,6 @@ The same with and without `--json`.
 
 ## Scanning files and folders
 
-**Not available yet.** What follows is how `scan` will work: today `tripwarden scan` only says
-that it cannot, on standard error also with `--json`, and ends with 1.
-
 `tripwarden scan <path>...` has the service read files now. It needs a terminal started as
 administrator, because the service can read what you cannot.
 
@@ -51,8 +45,17 @@ tripwarden scan C:\Users\me\Downloads --recursive --fail-on found
 ```
 
 - A folder without `--recursive` gives only the files in it.
+- What you type is followed to where it really leads, with your rights, and short names
+  (`PROGRA~1`) are written out; a link that you name itself is not followed. The service follows
+  none: a path that has become a junction or a symbolic link on the way is not read, and neither
+  is one that is not on a disk of this PC. A disk for which Windows gives no real path of a file
+  is not read either, and the report says so.
 - Before a folder is opened and before each of its files is read, it and the folders that lead to
   it from the one you named are looked at again: one replaced by a link meanwhile is left out.
+- While a folder is being listed it cannot be renamed or deleted (with more than 100000 names,
+  until its files are done), and one that another program holds is told as not listed. While a
+  file is being read, neither it nor the folders that lead to it can be renamed or deleted. A file
+  that is written or replaced meanwhile has no verdict: the report says that it changed.
 - For each file with something in it: what, by whom, and `tripwarden show <n>` when there is a
   finding about it. At the end, what was examined, what was not and why, and which sources were
   used for the files that were examined. **"Nothing found" does not mean that the files are
@@ -67,7 +70,8 @@ tripwarden scan C:\Users\me\Downloads --recursive --fail-on found
 - Files on the network and names that cannot be represented are not sent; they are counted as
   not examined. Hidden streams of a file (`file:stream`) are not looked at.
 - Without `--json`, at most 20 files and folders that were not examined are named.
-- Ctrl+C ends after the file under way, with the counts so far.
+- Ctrl+C ends at once, with the counts so far, also while a file waits its turn. The service
+  still reads that file, and until then its connection stays taken.
 
 `--fail-on found` asks for a verdict. The exit code is then 6 when something was found in a file,
 also if the scan failed afterwards; otherwise 7 when something could not be examined or listed, a
