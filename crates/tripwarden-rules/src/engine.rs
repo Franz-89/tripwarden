@@ -108,6 +108,9 @@ pub struct RulesEngine {
     settings: HashMap<Setting, Slot>,
     threats: HashMap<String, Vec<i64>>,
     proxies: Vec<configured::Proxy>,
+    /// Failed readings of the `hosts` file since it was last read, and when the last one counted
+    /// was made.
+    hosts_held: Option<(u32, i64)>,
     groups: BTreeMap<u64, Group>,
     /// For each program file, the findings with processes running it and how many.
     member_files: HashMap<WinPath, BTreeMap<u64, u32>>,
@@ -461,6 +464,7 @@ impl RulesEngine {
             settings: HashMap::new(),
             threats: HashMap::new(),
             proxies: Vec::new(),
+            hosts_held: None,
             groups: BTreeMap::new(),
             member_files: HashMap::new(),
             file_groups: HashMap::new(),

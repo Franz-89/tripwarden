@@ -1122,3 +1122,54 @@ fn a_full_table_of_proxies_takes_from_the_user_with_the_most() {
         assert_eq!(bench.send(unsigned(&program(n))).len(), 1, "{n}");
     }
 }
+
+// --- A hosts file held for long -----------------------------------------------------------------
+
+/// Sends a failed reading this many seconds after the start.
+fn read_at(bench: &mut Bench, seconds: i64, reason: Unexamined) -> Vec<Finding> {
+    bench.at = T0 + seconds * 1_000 - 1_000;
+    bench.send(unread(Change::Added, reason, Vec::new()))
+}
+
+#[test]
+fn a_hosts_file_held_for_long_weighs_more() {
+    for reason in [Unexamined::Held, Unexamined::Unreadable] {
+        let mut bench = Bench::new();
+        let first = read_at(&mut bench, 0, reason);
+        assert_eq!(first[0].level, Info);
+        for n in 1..4 {
+            assert!(read_at(&mut bench, 60 * n, reason).is_empty(), "{n}");
+        }
+        let fifth = read_at(&mut bench, 240, reason);
+        assert_eq!(fifth[0].id, first[0].id);
+        assert_eq!(fifth[0].level, Review);
+        assert_eq!(fifth[0].clues.len(), 1);
+        assert_eq!(fifth[0].clues[0].weight, Weight::Medium);
+        assert!(read_at(&mut bench, 300, reason).is_empty(), "said once");
+    }
+}
+
+#[test]
+fn a_moment_or_a_jump_of_the_clock_is_not_long() {
+    let held = Unexamined::Held;
+    // Many readings within a moment count as one.
+    let mut bench = Bench::new();
+    read_at(&mut bench, 0, held);
+    for n in 1..100 {
+        assert!(read_at(&mut bench, n % 59, held).is_empty());
+    }
+    // A jump ahead, or back, is one reading more and not the time it spans.
+    for seconds in [1_000_000, 5, 1_000_010] {
+        assert!(read_at(&mut bench, seconds, held).is_empty(), "{seconds}");
+    }
+    // Read once, what was counted starts again.
+    let mut bench = Bench::new();
+    for n in 0..4 {
+        read_at(&mut bench, 60 * n, held);
+    }
+    bench.send(unread(Change::Removed, held, Vec::new()));
+    for n in 4..8 {
+        let found = read_at(&mut bench, 60 * n, held);
+        assert!(found.iter().all(|f| f.level == Info), "{found:?}");
+    }
+}

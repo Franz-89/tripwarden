@@ -260,6 +260,9 @@ pub enum EventKind {
     /// once it is read again. What was learnt from its lines stays. Real files, even the largest
     /// public blocking lists, take a few megabytes: the collector reads at least 64 MiB before
     /// it says [`Unexamined::TooLarge`].
+    ///
+    /// While the file stays held or unreadable the collector sends `added` again at each failed
+    /// reading, at least a minute after the previous one: a file held for long weighs more.
     HostsUnread {
         change: Change,
         reason: Unexamined,

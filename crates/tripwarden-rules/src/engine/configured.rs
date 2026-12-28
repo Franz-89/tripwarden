@@ -7,7 +7,9 @@ use tripwarden_core::{
     ProxySetting, RuleId, Sha256, Subject, Unexamined, UserScope, Weight, WinPath,
 };
 
-use super::{Entry, RulesEngine, Setting, is_unexamined, is_unsigned, shorten_to, signature};
+use super::{
+    Entry, MINUTE, RulesEngine, Setting, is_unexamined, is_unsigned, shorten_to, signature,
+};
 use crate::places::{extension_weight, hosts_site, listed_sites, normal_host, shortcut_reason};
 
 /// Longest identifier of an extension. Those of the stores are 32 to about 80 characters.
@@ -23,6 +25,10 @@ pub(super) const MAX_VALUE_CHARS: usize = 2_048;
 /// Proxy settings remembered for the facts about their program to arrive: Windows has one of each
 /// kind for each user.
 const MAX_PROXIES: usize = 64;
+/// Failed readings of the `hosts` file, each a minute or more after the one counted before, from
+/// which holding it weighs more. Whoever only has it open for a moment is gone by the next one,
+/// and a jump of the clock adds one reading, not the time it spans.
+const HELD_READINGS: u32 = 5;
 
 /// A proxy setting served from this PC.
 pub(super) struct Proxy {
@@ -93,7 +99,6 @@ impl RulesEngine {
             return;
         }
         self.proxy_replaced(&proxy);
-
         // Elsewhere, a proxy says nothing by itself.
         let Some(program) = proxy.local_program.clone() else {
             if change == Change::Added {
@@ -185,6 +190,7 @@ impl RulesEngine {
         suspects: &[ProcessKey],
     ) {
         if change == Change::Removed {
+            self.hosts_held = None;
             self.setting_removed(&Setting::HostsUnread);
             return;
         }
@@ -192,10 +198,46 @@ impl RulesEngine {
         let mut entry = Entry::new(RuleId::UnreadHosts, at, subject);
         // No real list comes near the limit, while a file held or unreadable can be the doing
         // of a tool that protects it.
-        if reason == Unexamined::TooLarge {
+        // Held or unreadable for long, it is no longer a moment of whoever was looking at it.
+        if reason == Unexamined::TooLarge || self.held_reading(at) >= HELD_READINGS {
             entry.clue.weight = Weight::Medium;
+            self.weigh_unread_hosts();
         }
         self.raise_configured(Setting::HostsUnread, change, entry, suspects);
+    }
+
+    /// Counts a failed reading, unless it comes within a minute of the one counted before, and
+    /// returns how many there were.
+    fn held_reading(&mut self, at: i64) -> u32 {
+        let (readings, last) = match self.hosts_held {
+            None => (1, at),
+            // The clock went back: the next minute starts from here.
+            Some((readings, last)) if at < last => (readings, at),
+            Some((readings, last)) if at.saturating_sub(last) < MINUTE => (readings, last),
+            Some((readings, _)) => (readings.saturating_add(1), at),
+        };
+        self.hosts_held = Some((readings, last));
+        readings
+    }
+
+    /// The clues already in a finding take the weight too: a repetition adds nothing to them.
+    fn weigh_unread_hosts(&mut self) {
+        let Some(id) = self
+            .settings
+            .get(&Setting::HostsUnread)
+            .and_then(|slot| slot.group)
+        else {
+            return;
+        };
+        let Some(group) = self.groups.get_mut(&id) else {
+            return;
+        };
+        for entry in &mut group.entries {
+            if entry.clue.rule == RuleId::UnreadHosts && entry.clue.weight != Weight::Medium {
+                entry.clue.weight = Weight::Medium;
+                self.dirty.insert(id);
+            }
+        }
     }
 
     pub(super) fn shortcut(
