@@ -211,19 +211,37 @@ impl Autostart {
 /// The beginning and the end of a long command. Spaces are counted once: many of them would push
 /// what the command does out of both.
 pub(super) fn excerpt(command: &str, most: usize) -> String {
-    let mut words = String::new();
+    let command = command.trim();
+    // Most lines have single spaces and nothing else to look at: they are not copied for this,
+    // which counts where thousands of them start in a minute.
+    let single = |(&byte, &next): (&u8, &u8)| (next >= b' ') & !((byte == b' ') & (next == b' '));
+    let bytes = command.as_bytes();
+    let next = bytes.iter().skip(1);
+    if command.is_ascii()
+        && bytes
+            .iter()
+            .zip(next)
+            .fold(true, |all, pair| all & single(pair))
+    {
+        return ends(command, most);
+    }
+    let mut words = String::with_capacity(command.len());
     for word in command.split_whitespace() {
         if !words.is_empty() {
             words.push(' ');
         }
         words.push_str(word);
     }
-    if words.len() <= most {
-        return words;
+    ends(&words, most)
+}
+
+fn ends(text: &str, most: usize) -> String {
+    if text.len() <= most {
+        return text.to_owned();
     }
-    let head = words.floor_char_boundary(most * 5 / 8);
-    let tail = words.ceil_char_boundary(words.len() - most / 4);
-    format!("{} … {}", &words[..head], &words[tail..])
+    let head = text.floor_char_boundary(most * 5 / 8);
+    let tail = text.ceil_char_boundary(text.len() - most / 4);
+    format!("{} … {}", &text[..head], &text[tail..])
 }
 
 fn setting_bytes(setting: &Setting) -> usize {
@@ -332,7 +350,7 @@ fn by_crowd<K, G: Ord>(
 }
 
 /// What a finding is about, for telling a flood of one kind.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Kind {
     /// Somebody had to start a program for it.
     Program,
