@@ -22,6 +22,7 @@
 mod args;
 mod ascii;
 mod exit;
+mod help;
 mod link;
 mod output;
 mod run;
@@ -32,5 +33,6 @@ pub use args::{
     Approval, Choice, FailOn, Invocation, Parsed, Task, UsageError, Watch, handles, parse,
 };
 pub use exit::{Exit, Failure, check_exit};
+pub use help::write_help;
 pub use link::{Clock, Link, LinkError, SystemClock};
 pub use run::{Around, FORMAT, run, write_usage_error};

@@ -5,6 +5,8 @@ use std::ffi::OsString;
 use tripwarden_core::Level;
 use tripwarden_protocol::{FindingSummary, Setting, State};
 
+use crate::help::topic;
+
 /// What the command line says about the question before a change.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Approval {
@@ -223,6 +225,9 @@ pub fn parse(args: &[OsString]) -> Result<Parsed, UsageError> {
         json,
         message,
     };
+    if matches!(first, Some("help" | "-h" | "--help")) {
+        return help(&args[1..]).map_err(usage);
+    }
     let Some(name) = command else {
         return Err(usage(match args.first() {
             Some(arg) => format!("unknown subcommand '{}'", arg.display()),
@@ -230,6 +235,18 @@ pub fn parse(args: &[OsString]) -> Result<Parsed, UsageError> {
         }));
     };
     read(name, &args[1..]).map_err(usage)
+}
+
+/// `help`, followed by the name of a command or by nothing.
+fn help(args: &[OsString]) -> Result<Parsed, String> {
+    match args {
+        [] => Ok(Parsed::Help(None)),
+        [name] => match name.to_str().and_then(topic) {
+            Some(name) => Ok(Parsed::Help(Some(name))),
+            None => Err(format!("there is no help for '{}'", name.display())),
+        },
+        _ => Err("help is about one command".to_owned()),
+    }
 }
 
 fn read(name: &'static str, args: &[OsString]) -> Result<Parsed, String> {
