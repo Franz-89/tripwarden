@@ -451,8 +451,13 @@ impl Core {
     }
 
     /// Follows a full check of the PC.
+    /// How the check of the latest [`Output::StartCheck`] is going. Nothing in the progress says
+    /// which check it is about: the caller must not give that of an earlier one.
     pub fn check(&mut self, progress: CheckProgress) -> Vec<Output> {
         let mut out = Vec::new();
+        if self.checks.is_late(progress) {
+            return out;
+        }
         if let CheckProgress::Running { done, total } = progress {
             if self.checks.found_running() {
                 self.note_check_start();
@@ -501,6 +506,14 @@ impl Core {
             self.save_waiting(now, &mut out);
         }
         self.tell_of_flood(now, &mut out);
+        if self.checks.is_overdue(now)
+            && let Some(result) = self
+                .checks
+                .end(CheckProgress::Stopped, self.analyses.queued())
+        {
+            out.push(Output::News(News::CheckEnded(result)));
+            out.push(Output::StopCheck);
+        }
         if self.inventory.is_due(now) {
             self.save_inventory(now);
         }
