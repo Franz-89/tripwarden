@@ -782,6 +782,7 @@ impl<N: Fn() -> Instant> Worker<'_, N> {
                 signature: None,
                 from_internet: None,
                 hidden: None,
+                unexamined: None,
             });
         } else {
             let key = path.to_ascii_lowercase();
@@ -940,6 +941,7 @@ mod tests {
             signature: None,
             from_internet: Some(false),
             hidden: Some(false),
+            unexamined: None,
         }
     }
 

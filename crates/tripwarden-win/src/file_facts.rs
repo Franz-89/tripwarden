@@ -125,6 +125,7 @@ pub fn to_file_facts(path: WinPath, raw: RawFileFacts) -> FileFacts {
         signature: map_signature(raw.signature),
         from_internet: raw.from_internet,
         hidden: raw.hidden,
+        unexamined: None,
     }
 }
 

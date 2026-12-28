@@ -40,6 +40,7 @@ pub enum RuleId {
     YaraMatch,
     UnsignedUnusualFolder,
     RecurringDetection,
+    UnexaminedProgram,
 }
 
 /// Tagged entity that a [`Clue`] concerns.
@@ -138,6 +139,7 @@ mod tests {
             (RuleId::AutostartUnsigned, "\"autostart-unsigned\""),
             (RuleId::SuspiciousPowershell, "\"suspicious-powershell\""),
             (RuleId::YaraMatch, "\"yara-match\""),
+            (RuleId::UnexaminedProgram, "\"unexamined-program\""),
             (RuleId::UnsignedUnusualFolder, "\"unsigned-unusual-folder\""),
             (RuleId::RecurringDetection, "\"recurring-detection\""),
         ];

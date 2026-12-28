@@ -34,6 +34,9 @@ I confronti ignorano maiuscole e minuscole. `Windows`, `Program Files`, `Users` 
 | `yara-match` | Una corrispondenza in `FileAnalysis`, con il peso indicato lì |
 | `unsigned-unusual-folder` | Si avvia un programma non firmato da una cartella insolita |
 | `recurring-detection` | Terzo `DefenderDetection` con la stessa `threat` in 30 giorni |
+| `unexamined-program` | Un file che c'è ma non si è potuto esaminare (troppo grande, trattenuto, illeggibile: firma sconosciuta): si avvia da una cartella scrivibile dall'utente, oppure lo esegue un avvio automatico. **Debole** |
+
+**Programmi non esaminati.** Sono comuni i giochi e i programmi di installazione grandi e legittimi: l'indizio da solo, o ripetuto, resta `Info`. Nel livello conta come la stessa regola di `unsigned-unusual-folder` (un grande installatore estrae spesso aiutanti non firmati: insieme restano `Info`); con un indizio di un'altra regola si somma, e un programma non esaminato vale come non firmato per `abused-windows-tool` (se sta in una cartella scrivibile o ha un avvio automatico) e per unire gli indizi sullo stesso file. Un file che non c'è più non ha un motivo e non fa scattare nulla. Se la firma viene letta dopo, ciò che si era presunto non conta più: se resta solo quello, la segnalazione rimane, `Info` e senza azioni. Una firma `Microsoft` o `Trusted` letta dopo non vale per ciò che era partito se il file era troppo grande (è un altro file) o se arriva oltre 2 minuti dopo l'avvio.
 
 Per `document-spawns-interpreter` e `abused-windows-tool` il soggetto dell'indizio è il figlio. Anche il padre diretto è citato: sta in `programs` con `suspected: false`.
 
@@ -91,6 +94,7 @@ Mai proposte:
 | Regola | Che cosa si può ignorare |
 |---|---|
 | `unsigned-unusual-folder`, `yara-match`, `system-name-imitation`, `known-malware` | Il file del programma |
+| `unexamined-program` | La cartella del programma (il file non ha impronta); per un avvio automatico, quell'avvio con lo stesso comando |
 | `abused-windows-tool`, `suspicious-powershell` | Il file del programma che li ha avviati; se è sconosciuto, niente |
 | `document-spawns-interpreter` | Il file del programma per documenti |
 | `autostart-unsigned`, `autostart-hidden-interpreter` | Quell'avvio automatico, con lo stesso comando |

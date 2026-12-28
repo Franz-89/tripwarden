@@ -34,6 +34,7 @@ fn facts(path: &str, sha256: Option<Sha256>, signature: Option<Signature>) -> Fi
         signature,
         from_internet: None,
         hidden: None,
+        unexamined: None,
     }
 }
 

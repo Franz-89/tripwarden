@@ -28,6 +28,7 @@ pub(crate) fn malware(content: u8) -> [EventKind; 2] {
                 signature: Some(Signature::Unsigned),
                 from_internet: None,
                 hidden: None,
+                unexamined: None,
             },
         },
         EventKind::FileAnalysis {
@@ -100,6 +101,7 @@ pub(crate) fn about_a_file(id: u64, seconds: i64, content: Option<u8>) -> Findin
             signature: None,
             from_internet: None,
             hidden: None,
+            unexamined: None,
         }],
         actions: Vec::new(),
         supersedes: Vec::new(),

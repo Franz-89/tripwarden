@@ -56,6 +56,7 @@ fn facts(path: &str, signature: Signature) -> FileFacts {
         signature: Some(signature),
         from_internet: Some(true),
         hidden: Some(false),
+        unexamined: None,
     }
 }
 
@@ -229,6 +230,21 @@ fn every_rule_says_what_happened() {
             process(RuleId::UnsignedUnusualFolder, 3),
             "“setup.exe”, che non è firmato, è partito da una cartella da cui di solito non partono programmi.",
             "“setup.exe”, which is not signed, started from a folder that programs do not usually run from.",
+        ),
+        (
+            process(RuleId::UnexaminedProgram, 3),
+            "Non è stato possibile controllare “setup.exe”, perché è troppo grande o non si riesce a leggere: non si sa se è firmato.",
+            "“setup.exe” could not be checked, because it is too large or cannot be read: whether it is signed is not known.",
+        ),
+        (
+            added(medium(RuleId::UnexaminedProgram, auto())),
+            "È stato creato un avvio automatico, “Updater”, per “updater.exe”, che non è stato possibile controllare.",
+            "“updater.exe”, which could not be checked, was set to start by itself as “Updater”.",
+        ),
+        (
+            present(medium(RuleId::UnexaminedProgram, auto())),
+            "C'è un avvio automatico, “Updater”, per “updater.exe”, che non è stato possibile controllare.",
+            "“updater.exe”, which could not be checked, is set to start by itself as “Updater”.",
         ),
         (
             named(medium(RuleId::RecurringDetection, Subject::Defender), "Trojan:Win32/Demo"),
@@ -739,6 +755,7 @@ fn names_of_the_user_and_the_computer_never_appear() {
         RuleId::YaraMatch,
         RuleId::UnsignedUnusualFolder,
         RuleId::RecurringDetection,
+        RuleId::UnexaminedProgram,
     ];
     let subjects = [
         Subject::Process(key(1)),
