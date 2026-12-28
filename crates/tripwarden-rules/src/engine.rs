@@ -55,7 +55,8 @@ const MAX_GROUP_PROCESSES: usize = 1_000;
 const MAX_SUSPECTS: usize = 256;
 const MAX_WATCHED: usize = 256;
 const MAX_ANCESTORS: usize = 64;
-const MAX_COMMAND_CHARS: usize = 2_048;
+/// Longest command line kept of a process.
+const MAX_COMMAND: usize = 2_048;
 /// Longest finding, as JSON. A line of the store and a message hold 8 MiB, and something more
 /// than the finding.
 const MAX_FINDING_BYTES: usize = 4 << 20;
@@ -684,7 +685,13 @@ impl RulesEngine {
         process.at = at;
         process.parent = parent;
         process.image = image.cloned();
-        process.command_line = command_line.map(shorten);
+        process.command_line = command_line.map(|line| {
+            if line.len() > MAX_COMMAND {
+                memory::excerpt(line, MAX_COMMAND)
+            } else {
+                line.to_owned()
+            }
+        });
         process.facts = cached;
         process.only_encoded = encoded;
         process.alive = newest && !process.end_seen;
@@ -2864,11 +2871,6 @@ fn in_time<'a>(entries: &[&'a Entry]) -> impl Iterator<Item = &'a Entry> {
     let mut entries = entries.to_vec();
     entries.sort_by_key(|entry| entry.clue.at);
     entries.into_iter()
-}
-
-/// Keeps the beginning of very long command lines.
-fn shorten(command: &str) -> String {
-    shorten_to(command, MAX_COMMAND_CHARS)
 }
 
 fn shorten_to(text: &str, chars: usize) -> String {

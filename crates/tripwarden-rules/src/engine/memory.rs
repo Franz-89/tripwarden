@@ -13,7 +13,7 @@ use tripwarden_core::{
 
 use super::{
     Autostart, AutostartKey, CLUE_WINDOW, FACTS_DELAY, FileRecord, Process, RulesEngine, Setting,
-    Slot, Waiting, analysis_clues, command_digest, level_of, shorten_to,
+    Slot, Waiting, analysis_clues, command_digest, level_of,
 };
 
 const MB: usize = 1 << 20;
@@ -27,10 +27,8 @@ const LONG_TEXT: usize = 4_096;
 const LONG_NAMES: usize = 700;
 /// What is remembered of the finding that the clues of an entry were in, for an ordinary one.
 const CLOSED: usize = 256;
-/// Longest command that an entry keeps while its clues wait, when memory is short.
+/// Longest command kept when memory is short: of an entry whose clues wait, and of a process.
 const EXCERPT: usize = 256;
-/// What the command line of a process is cut to when memory is short.
-const SHORT_COMMAND_CHARS: usize = 256;
 /// A table with fewer places than this is left as it is: it takes some hundred KB at most.
 const SMALL_TABLE: usize = 1_024;
 /// What a record takes beside itself and its texts: the slots of the tables that lead to it.
@@ -205,14 +203,14 @@ impl Autostart {
     pub(super) fn keep_excerpt(&mut self) {
         if self.cut.is_none() && self.entry.command.len() > EXCERPT {
             self.cut = Some(command_digest(&self.entry.command));
-            self.entry.command = excerpt(&self.entry.command);
+            self.entry.command = excerpt(&self.entry.command, EXCERPT);
         }
     }
 }
 
 /// The beginning and the end of a long command. Spaces are counted once: many of them would push
 /// what the command does out of both.
-fn excerpt(command: &str) -> String {
+pub(super) fn excerpt(command: &str, most: usize) -> String {
     let mut words = String::new();
     for word in command.split_whitespace() {
         if !words.is_empty() {
@@ -220,11 +218,11 @@ fn excerpt(command: &str) -> String {
         }
         words.push_str(word);
     }
-    if words.len() <= EXCERPT {
+    if words.len() <= most {
         return words;
     }
-    let head = words.floor_char_boundary(EXCERPT * 5 / 8);
-    let tail = words.ceil_char_boundary(words.len() - EXCERPT / 4);
+    let head = words.floor_char_boundary(most * 5 / 8);
+    let tail = words.ceil_char_boundary(words.len() - most / 4);
     format!("{} … {}", &words[..head], &words[tail..])
 }
 
@@ -587,11 +585,11 @@ impl RulesEngine {
             .processes
             .get_mut(&key)
             .and_then(|process| process.command_line.as_mut())
-            .filter(|command| is_long(command))
+            .filter(|command| command.len() > EXCERPT)
         else {
             return false;
         };
-        *command = shorten_to(command, SHORT_COMMAND_CHARS);
+        *command = excerpt(command, EXCERPT);
         self.count_process(key, before);
         true
     }
@@ -828,7 +826,8 @@ impl RulesEngine {
             .processes
             .iter()
             .filter(|(_, process)| {
-                process.groups.is_empty() && process.command_line.as_deref().is_some_and(is_long)
+                let line = process.command_line.as_ref();
+                process.groups.is_empty() && line.is_some_and(|line| line.len() > EXCERPT)
             })
             .map(|(&key, process)| (process.last_seen(), key))
             .collect();
@@ -840,11 +839,6 @@ impl RulesEngine {
             self.shorten_line(key);
         }
     }
-}
-
-/// Whether a command line is longer than one that was cut.
-fn is_long(command: &str) -> bool {
-    command.len() > SHORT_COMMAND_CHARS && command.chars().nth(SHORT_COMMAND_CHARS + 1).is_some()
 }
 
 #[cfg(test)]

@@ -787,7 +787,7 @@ fn programs_that_wait_leave_before_the_running_ones() {
 fn a_line_is_cut_once() {
     let mut bench = Bench::with(limits());
     bench.start(1, None, TOOL, &"x".repeat(2_000));
-    bench.start(2, None, TOOL, &"è".repeat(200));
+    bench.start(2, None, TOOL, &"è".repeat(100));
     bench.start(3, None, TOOL, &"è".repeat(2_000));
     let mut cut = |pid| bench.engine.shorten_line(super::tests::key(pid));
     assert!(cut(1) && cut(3));
@@ -1306,7 +1306,7 @@ fn spaces_do_not_hide_what_a_command_does_in_its_excerpt() {
         format!("run.exe {0} -c iex {0} end", " \t".repeat(5_000)),
         format!("run.exe {} -c iex", "è".repeat(5_000)),
     ] {
-        let excerpt = excerpt(&hidden);
+        let excerpt = excerpt(&hidden, EXCERPT);
         assert!(excerpt.len() <= 256, "{}", excerpt.len());
         assert!(excerpt.starts_with("run.exe "));
         assert!(excerpt.contains("-c iex"), "{excerpt}");
@@ -1574,14 +1574,15 @@ fn the_programs_above_those_of_a_finding_are_counted_in_it() {
 fn the_lines_of_the_programs_above_are_cut_before_a_clue_leaves() {
     // One finding alone, longer than one may be: with the lines cut, it is not.
     let mut bench = Bench::new();
-    let line = "é".repeat(2_048);
+    let line = "é".repeat(1_000);
     bench.start(1, None, TOOL, "");
     let mut last = 0;
     for family in 0..20 {
         let first = 1_000 + family * 100;
         for level in 0..60 {
             let parent = if level == 0 { 1 } else { first + level - 1 };
-            bench.start(first + level, Some(parent), TOOL, &line);
+            let image = format!(r"C:\Tools\{}\{family}\{level}.exe", "d".repeat(1_000));
+            bench.start(first + level, Some(parent), &image, &line);
         }
         last = first + 60;
         bench.start(
@@ -1599,9 +1600,9 @@ fn the_lines_of_the_programs_above_are_cut_before_a_clue_leaves() {
     );
     assert!(kept_by_findings(&bench) < 4 * MB);
     // Those that the finding shows are whole.
-    assert_eq!(bench.command(last - 1), Some(4_096));
+    assert_eq!(bench.command(last - 1), Some(2_000));
     let above = last - 10 * 100 - 2;
-    assert!(bench.command(above).is_some_and(|length| length < 1_100));
+    assert!(bench.command(above).is_some_and(|length| length <= 256));
     bench.counted_right();
 }
 
@@ -1627,6 +1628,36 @@ fn a_line_cut_for_one_finding_is_counted_in_all_that_have_it() {
         let held = bench.engine.memory.findings.bytes;
         bench.engine.shorten_findings(held - 1);
         assert!(bench.command(1).is_some_and(|length| length < 300));
+        bench.counted_right();
+    }
+}
+
+#[test]
+fn a_cut_line_shows_its_beginning_and_its_end() {
+    let line = |bench: &Bench, pid: u32| {
+        let process = &bench.engine.processes[&super::tests::key(pid)];
+        process.command_line.clone().expect("a line")
+    };
+    for hidden in [" ".repeat(5_000), " \t".repeat(200), "é".repeat(5_000)] {
+        let mut bench = Bench::with(limits());
+        bench.start(1, None, TOOL, &format!("t.exe {hidden} -c iex"));
+        // Longer than any line is kept.
+        let kept = line(&bench, 1);
+        assert!(
+            kept.starts_with("t.exe ") && kept.ends_with(" -c iex"),
+            "{kept}"
+        );
+        assert!(kept.len() <= 2_048);
+        // And when memory is short.
+        bench.engine.shorten_line(super::tests::key(1));
+        let short = line(&bench, 1);
+        assert!(
+            short.starts_with("t.exe ") && short.ends_with(" -c iex"),
+            "{short}"
+        );
+        assert!(short.len() <= 256);
+        assert!(!bench.engine.shorten_line(super::tests::key(1)));
+        assert_eq!(line(&bench, 1), short);
         bench.counted_right();
     }
 }
