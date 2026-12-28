@@ -30,6 +30,7 @@ Restano valide le regole dei giri precedenti. In più:
 8. `Tree` deve poter dire che una cartella è in rete: chi ospita lo sa.
 9. Togliere ciò che non serve: `RandomState` e l'insieme delle cartelle visitate se basta un contatore, `LinkError::Interrupted`.
 10. Una copia sola nella libreria di `follow`, `sentence`, della riga di una segnalazione e delle date (oggi in tre posti: meglio in `tripwarden-core`), così il primo agente può toglierle dal programma.
+11. La libreria ora è collegata al programma (tranne `scan`), quindi `follow`, `sentence` e `shown` si spostano con il primo agente: tu prepara la versione nella libreria, lui toglie la copia. Dal collegamento restano: `help --help` deve mostrare l'aiuto; `undo` non deve dire "non esiste" quando la cronologia è troncata; una variante di `LinkError` per la pipe che non è del servizio, oggi indistinguibile da un rifiuto; in `watch`, "almeno N" file da analizzare.
 
 ## C. Nuove posizioni nel servizio (39 e 40)
 

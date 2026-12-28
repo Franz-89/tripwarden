@@ -4,7 +4,6 @@ use common::args;
 use tripwarden_cli::{Parsed, parse, write_help};
 
 const MAIN: &str = include_str!("../../tripwarden/src/main.rs");
-const COMMANDS: &str = include_str!("../../tripwarden/src/commands.rs");
 const ARGS: &str = include_str!("../src/args.rs");
 
 fn help(topic: Option<&str>) -> String {
@@ -37,7 +36,7 @@ fn names_of_the_program() -> Vec<&'static str> {
             names.extend(quoted(list));
         }
     }
-    if let Some((_, rest)) = COMMANDS.split_once("const NAMES:") {
+    if let Some((_, rest)) = ARGS.split_once("const NAMES:") {
         let list = rest.split_once("= [").unwrap().1.split(']').next().unwrap();
         names.extend(quoted(list));
     }

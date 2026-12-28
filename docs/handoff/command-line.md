@@ -1,6 +1,6 @@
 # Riga di comando: cosa c'è e come collegarlo
 
-Per chi lavora su `crates/tripwarden`. Il crate nuovo `crates/tripwarden-cli` è portabile e contiene tutti i comandi che parlano col servizio, `scan` compreso; `tripwarden` non è stato toccato, quindi oggi non cambia nulla per chi usa il programma. Per chi lo usa c'è [docs/command-line.md](../command-line.md).
+Per chi lavora su `crates/tripwarden` e `crates/tripwarden-cli`. La libreria è collegata al programma: per chi usa i comandi c'è [docs/command-line.md](../command-line.md). `scan` è nella libreria ma **non è collegato**: il servizio non è pronto, e `tripwarden scan` dice che non è disponibile ed esce con 1.
 
 ## Cosa offre la libreria
 
@@ -10,56 +10,16 @@ Per chi lavora su `crates/tripwarden`. Il crate nuovo `crates/tripwarden-cli` è
 - Il tratto `Link` con `LinkError`: sostituisce quello di `client.rs`.
 - Il tratto `Tree` con `StdTree`: i file e le cartelle che `scan` percorre.
 
-## Come collegarla
+## Come è collegata
 
-1. `crates/tripwarden/Cargo.toml`: `tripwarden-cli = { path = "../tripwarden-cli" }`.
-2. `client.rs`: implementare il `Link` della libreria per `Client` (`ask` con l'attesa di `wait_for(&request)`, che per le azioni è più lunga di 120 s, e `news` con `Client::news`) e togliere il tratto di oggi. Errori:
+- `crates/tripwarden/src/client.rs`: `Connection` avvolge il `Client` di `tripwarden-win` e ne implementa `Link` (il tratto e il tipo sono di altri crate, quindi serve l'involucro).
+- `main.rs`: `help` e i comandi di `handles` vanno a `parse`; `run` scrive il JSON e `watch`, il resto è testo (`commands::perform`).
 
-   | `ClientError` | `LinkError` |
-   |---|---|
-   | `Io` con `NotFound` (solo nel collegarsi) | `NotRunning` |
-   | `NotTheService`, `Io` con `PermissionDenied` | `Denied` |
-   | `Frame(FrameError::Version { ours, theirs })` | `VersionMismatch` |
-   | tutti gli altri, compresi `Closed`, `Closing`, `TimedOut` | `Lost(one_line(testo))` |
+## Da sistemare nella libreria
 
-3. `main.rs`: se il primo argomento è `help`, `-h`, `--help` o `handles(nome)`, passare tutto a `parse`:
-   - `Ok(Parsed::Help(topic))`: `write_help(topic, stdout)`, ignorando l'errore di uscita chiusa;
-   - `Err(error)`: `write_usage_error(&error, stdout)`; se `!error.json`, scrivere anche `error: ...` e una riga "see tripwarden help" su standard error; uscire con 3;
-   - `Ok(Parsed::Run(invocation))`: pipe = `invocation.pipe` o `PIPE_NAME`, poi
-
-     ```rust
-     let around = Around { elevated: is_elevated(), clock: &SystemClock, interrupted: &|| INTERRUPTED.load(Ordering::SeqCst), tree: &StdTree };
-     match tripwarden_cli::run(&invocation, || connect(&pipe), &around, &mut io::stdout().lock()) {
-         Some(Ok(exit)) => ExitCode::from(exit.code()),
-         Some(Err(failure)) => { eprintln!("{}", failure.message); ExitCode::from(failure.exit.code()) }
-         None => /* testo, come oggi */,
-     }
-     ```
-4. Ctrl+C: il gestore di `check` va installato anche per `check --json`, `watch` e `scan` (il primo segnale alza il flag, il secondo resta a Windows). La libreria dà già il codice giusto: non va forzato a 1 come fa `run_check`.
-5. Comandi solo di `tripwarden` (`record`, `autostarts`, `evaluate`, `run`, `install`, `uninstall`, `start`, `stop`, `service`): il loro `--help` chiama `write_help(Some(nome))`; argomenti sbagliati escono con 3; `install`, `uninstall`, `start`, `stop` senza amministratore escono con 2, come dice il loro aiuto (oggi 1).
-6. Codici nei comandi a testo: oggi gli errori sono `String` e l'uscita è sempre 1. Farli diventare `Failure` (messaggi invariati):
-
-   | Caso in `commands.rs` / `client.rs` | Codice |
-   |---|---|
-   | modifica senza amministratore | 2 |
-   | standard input non è una console e manca `--yes` | 3 |
-   | risposta diversa da `yes` | 1 |
-   | servizio non collegato | 4 (`Failure::from(LinkError)`) |
-   | errore del servizio | `Failure::from(ErrorCode).exit` |
-   | revisione diversa, segnalazione chiusa, numero che non c'è, nessuna azione, niente da annullare, `CheckTooSoon` | 5 |
-   | non tutto fatto, esito sconosciuto, servizio che si ferma | 1 |
-
-7. `--fail-on` a testo: in `list`, ricordare se `fail_on.counts(finding)` è vero per una segnalazione. `findings` esce con 6 se sì, con 7 se la lista è tagliata (cursore che non scende). `check` esce con `check_exit(fail_on, told.as_ref(), trovato, tagliata)`, ma con 1 se interrotto da Ctrl+C. Senza `--fail-on`, `check` finito `Stopped` o `Incomplete` passa da 0 a 7: è voluto, e il testo non cambia. Per `check` la lista a testo mostra solo le `Open`: per il verdetto contare anche le `SetAside`.
-
-## Cosa togliere da `tripwarden`
-
-- In `commands.rs`: `NAMES`, `parse`, `Parsed`, `Task`, `Approval`, `Choice` (usare quelli della libreria: nomi e forma sono gli stessi, `Task` ha in più `Status`, `Findings`, `Check`, `Watch`, `Scan`, che `perform` non riceve o riceve da `main`), e il test degli argomenti.
-- In `main.rs`: `USAGE` e la lettura di `status`, `findings`, `check` in `parse_service` (resta `run`).
-- In `client.rs`: il tratto `Link` con errori di testo.
-
-Poi aggiornare `crates/tripwarden-cli/tests/help.rs`: legge i nomi dei comandi da `main.rs` e da `NAMES` in `commands.rs` e ne vuole almeno 24.
-
-`commands.rs` e la libreria avranno ancora in comune i controlli prima di una modifica (revisione, segnalazione aperta, numeri): la libreria li ripete perché in JSON non si mostra né si chiede nulla.
+- `LinkError::Denied` non distingue un pipe negato da un pipe che non è del servizio: `watch` e `--json` dicono solo "refused this program".
+- `history`, `quarantine`, `ignored` e `findings` senza `--fail-on`, con `--json`, escono con 0 anche se la lista è tagliata; a testo escono con 7.
+- La riga di `watch` a fine controllo dà il numero dei file da analizzare come esatto: è un limite inferiore ("at least").
 
 ## Da provare su Windows
 

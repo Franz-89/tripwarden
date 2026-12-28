@@ -1,7 +1,7 @@
 # Using Tripwarden from a terminal or a script
 
-> What is below (`--json`, `watch`, `scan`, `--fail-on`, the exit codes and the help) is in the
-> `tripwarden-cli` library and not yet connected to the `tripwarden` program.
+> `tripwarden scan` is **not available yet**: it says so and ends with 1. The rest of this page
+> works.
 
 `tripwarden help` lists the commands; `tripwarden help <command>` (or `<command> --help`) says
 what one does, its options, examples and how it can end.
@@ -27,10 +27,15 @@ The same with and without `--json`.
   items could not be examined or files still wait to be analyzed: nothing found is not yet all
   clear. On a real PC some items are often left unread.
 - A `check` interrupted with Ctrl+C ends with 1.
+- A list that the service does not give to its end ends with 7 without `--json`. With `--json`
+  it says `"truncated":true`, and the code is 7 only with `--fail-on`.
 - `findings` tells what the service has recorded. Whether it is still watching the PC is told by
   `status` (`protecting`).
 
 ## Scanning files and folders
+
+**Not available yet.** What follows is how `scan` will work: today `tripwarden scan` only says
+that it cannot, on standard error also with `--json`, and ends with 1.
 
 `tripwarden scan <path>...` has the service read files now. It needs a terminal started as
 administrator, because the service can read what you cannot.
