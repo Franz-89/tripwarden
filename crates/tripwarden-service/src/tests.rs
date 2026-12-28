@@ -7,12 +7,12 @@ use tripwarden_core::{
     FileAnalysis, FileFacts, Finding, KnownMalware, Level, MalwareSource, ProcessKey, RuleId,
     Sha256, Signature, Subject, Timestamp, Weight, WinPath,
 };
-use tripwarden_protocol::{FindingSummary, News, Part, Status};
+use tripwarden_protocol::{Caller, FindingSummary, News, Part, Request, Response, Status};
 use tripwarden_rules::SystemFolders;
 use tripwarden_store::{MAX_FINDINGS, State, Store};
 
 use crate::archive::MAX_UNSAVED;
-use crate::{CheckProgress, Core, CoreConfig, OpenError, Output};
+use crate::{CheckProgress, Core, CoreConfig, OpenError, Output, Reply};
 
 pub(crate) const SECOND: i64 = 1_000;
 pub(crate) const DAY: i64 = 86_400 * SECOND;
@@ -97,6 +97,22 @@ pub(crate) fn unsigned(pid: u32, name: &str, content: u8) -> [EventKind; 2] {
             },
         },
     ]
+}
+
+/// Asks for something that is answered at once, with nothing to do on the PC.
+pub(crate) fn answer(
+    core: &mut Core,
+    now: Timestamp,
+    request: &Request,
+    caller: Caller,
+) -> (Response, Vec<Output>) {
+    let (reply, outputs) = core.handle(request, caller, now);
+    let to_do = |output: &Output| matches!(output, Output::Job(_));
+    assert!(!outputs.iter().any(to_do), "{outputs:?}");
+    match reply {
+        Reply::Now(response) => (response, outputs),
+        Reply::Later(_) => panic!("{request:?} has to wait"),
+    }
 }
 
 pub(crate) fn see(core: &mut Core, now: Timestamp, kind: EventKind) -> Vec<Output> {

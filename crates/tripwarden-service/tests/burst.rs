@@ -13,8 +13,9 @@ use tripwarden_core::{
     AutostartEntry, AutostartKind, Change, Event, EventKind, FileFacts, ProcessKey, Sha256,
     Signature, Timestamp, WinPath,
 };
+use tripwarden_protocol::{Caller, Request, Response, Setting};
 use tripwarden_rules::SystemFolders;
-use tripwarden_service::{Core, CoreConfig, Output};
+use tripwarden_service::{Core, CoreConfig, Job, Output, Reply};
 use tripwarden_store::MAX_FINDINGS;
 
 /// Counts the bytes in use, so that memory does not depend on the system's allocator.
@@ -137,9 +138,36 @@ struct Measured {
     peak: usize,
 }
 
+/// Asks to run the actions of a finding of its own, and returns the job that nobody runs.
+fn begin_an_action(core: &mut Core) -> Job {
+    let now = Timestamp(START);
+    let mut events = Vec::new();
+    program(0, 1, &mut events);
+    for event in &events {
+        core.observe(event, now);
+    }
+    core.tick(now);
+    let mut ask = |request| core.handle(&request, Caller::Administrator, now);
+    ask(Request::ChangeSetting(Setting::ObserveOnly(false)));
+    let (Reply::Now(Response::Finding(view)), _) = ask(Request::Finding { id: 1 }) else {
+        panic!("no finding");
+    };
+    let (reply, outputs) = ask(Request::RunActions {
+        finding: 1,
+        revision: view.revision,
+        actions: vec![0],
+    });
+    assert!(matches!(reply, Reply::Later(_)));
+    let mut jobs = outputs.into_iter().filter_map(|output| match output {
+        Output::Job(job) => Some(job),
+        _ => None,
+    });
+    jobs.next().unwrap()
+}
+
 /// Gives the events of `programs` programs to a core with a real store, with a `tick` for every
-/// second of their time.
-fn feed(programs: u64, one: impl Fn(u64, &mut Vec<Event>)) -> Measured {
+/// second of their time; `acting` when an action is under way from the first to the last.
+fn feed(programs: u64, acting: bool, one: impl Fn(u64, &mut Vec<Event>)) -> Measured {
     let dir = tempfile::tempdir().unwrap();
     let before = IN_USE.load(Ordering::Relaxed);
     let config = CoreConfig {
@@ -157,6 +185,7 @@ fn feed(programs: u64, one: impl Fn(u64, &mut Vec<Event>)) -> Measured {
         slowest_tick: Duration::ZERO,
         peak: 0,
     };
+    let job = acting.then(|| begin_an_action(&mut core));
     let mut events = Vec::new();
     let mut ticked = START;
     for batch in 0..programs / BATCH {
@@ -184,6 +213,10 @@ fn feed(programs: u64, one: impl Fn(u64, &mut Vec<Event>)) -> Measured {
         measured.slowest = measured.slowest.max(taken);
         measured.events += events.len();
     }
+    if let Some(job) = job {
+        let outputs = core.job_lost(job.number(), Timestamp(ticked));
+        assert!(matches!(outputs[0], Output::Answer { .. }));
+    }
     measured.saved = core.close(Timestamp(ticked));
     measured
 }
@@ -205,7 +238,7 @@ fn report(name: &str, measured: &Measured) {
 #[test]
 fn a_burst_of_events_takes_a_limited_amount_of_memory() {
     let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
-    let measured = feed(34_000, |index, events| program(index, 20, events));
+    let measured = feed(34_000, false, |index, events| program(index, 20, events));
     report("burst", &measured);
     assert!(measured.events >= 100_000);
     assert!(measured.saved);
@@ -226,11 +259,20 @@ fn speed_with_a_real_store() {
         ("one suspicious program in 20", 38_000, 20),
         ("the same, until no more findings can be saved", 300_000, 20),
     ] {
-        let measured = feed(programs, |index, events| program(index, every, events));
-        report(name, &measured);
+        for (when, acting) in [("", false), (" (an action under way)", true)] {
+            let measured = feed(programs, acting, |index, events| {
+                program(index, every, events);
+            });
+            report(&format!("{name}{when}"), &measured);
+        }
     }
-    let measured = feed(20_000, copy);
-    report("one finding that changes at every program", &measured);
+    for (when, acting) in [("", false), (" (an action under way)", true)] {
+        let measured = feed(20_000, acting, copy);
+        report(
+            &format!("one finding that changes at every program{when}"),
+            &measured,
+        );
+    }
 }
 
 #[test]

@@ -9,8 +9,8 @@ use tripwarden_store::State;
 use crate::action_tests::{Pc, allow, finding, infect, run_some};
 use crate::news_tests::{FILE, about_a_file, accept, all, detections, malware};
 use crate::tests::{
-    at, autostart, exclusion, hidden_powershell, ids_in, news, notified, open, see, statuses,
-    unsigned,
+    answer, at, autostart, exclusion, hidden_powershell, ids_in, news, notified, open, see,
+    statuses, unsigned,
 };
 use crate::{Core, Output};
 
@@ -25,12 +25,7 @@ fn ask(core: &mut Core, seconds: i64, id: u64, revision: u64) -> (Response, Vec<
         finding: id,
         revision,
     };
-    core.handle(
-        &request,
-        Caller::Administrator,
-        &mut Pc::default(),
-        at(seconds),
-    )
+    answer(core, at(seconds), &request, Caller::Administrator)
 }
 
 fn dismissed(core: &mut Core, seconds: i64, id: u64) {

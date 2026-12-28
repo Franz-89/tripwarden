@@ -21,6 +21,7 @@ const SPARE: usize = 200;
 pub(crate) const MAX_OPEN_REVIEW: usize = 1_500;
 
 /// What is remembered of a finding; its content is read from the store.
+#[derive(Clone)]
 pub(crate) struct Known {
     pub state: State,
     pub level: Level,
@@ -162,6 +163,14 @@ impl Findings {
 
     pub fn state(&self, id: u64) -> Option<State> {
         self.known.get(&id).map(|known| known.state)
+    }
+
+    /// What is known of a finding, as if the user had just dealt with it: see
+    /// [`Core::has_news`].
+    pub fn dealt_with(&self, id: u64) -> Option<Known> {
+        let mut known = self.known.get(&id)?.clone();
+        known.state = State::Resolved;
+        Some(known)
     }
 
     /// The state and the level of a finding.
@@ -524,6 +533,22 @@ impl Core {
         }
     }
 
+    /// Whether something was found since `before` that would have opened the finding again, had
+    /// the user closed it then. `before` is `None` when nothing was remembered of it.
+    pub(crate) fn has_news(&self, id: u64, before: Option<&Known>, now: Timestamp) -> bool {
+        let content = |known: &Known| known.content;
+        if self.findings.known.get(&id).map(content) == before.map(content) {
+            return false;
+        }
+        let Some(before) = before else {
+            return true;
+        };
+        let Ok(Some(StoredFinding { finding, .. })) = self.archive.finding(id) else {
+            return true;
+        };
+        judge_again(&finding, &facts::of(&finding), before, now).state != before.state
+    }
+
     /// Saves a finding, or keeps it in memory. Returns its revision.
     pub(crate) fn save(
         &mut self,
@@ -722,7 +747,7 @@ impl Core {
 }
 
 /// Whether there is nothing left to say about a finding. Setting one aside was nobody's choice.
-fn is_closed(state: State) -> bool {
+pub(crate) fn is_closed(state: State) -> bool {
     !matches!(state, State::Open | State::SetAside)
 }
 

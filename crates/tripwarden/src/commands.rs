@@ -329,6 +329,7 @@ pub(crate) fn sentence(code: ErrorCode) -> &'static str {
              `tripwarden set observe-only off` allows actions"
         }
         ErrorCode::Busy => "the service is busy with something else: try again",
+        ErrorCode::ActionRunning => "another action is still running: try again when it has ended",
         ErrorCode::StorageFull => "the service has no room to record it: free some disk space",
         ErrorCode::TooLarge => "the answer is too large to be sent",
         ErrorCode::Internal => "the service met an internal error: see its log",
@@ -2013,6 +2014,7 @@ mod tests {
             InvalidRequest,
             ObserveOnly,
             Busy,
+            ActionRunning,
             StorageFull,
             TooLarge,
             Internal,

@@ -2,7 +2,6 @@
 
 use std::io::ErrorKind;
 
-use tripwarden_actions::System;
 use tripwarden_core::Timestamp;
 use tripwarden_protocol::{
     Caller, ErrorCode, FindingView, FrameError, IgnoreTarget, IgnoredItem, Page, PageLimit,
@@ -11,86 +10,124 @@ use tripwarden_protocol::{
 use tripwarden_store::{Error, State};
 
 use crate::core::{Core, Output, to_store};
-use crate::findings::{shown, summary};
+use crate::findings::{is_closed, shown, summary};
 use crate::ignore;
+use crate::jobs::Reply;
 
 impl Core {
-    /// Answers a request. `caller` must come from the system, never from who asks. `system` is
-    /// used only to run, undo or delete what an administrator asked for, and to measure what is
-    /// in quarantine.
+    /// Answers a request, at once unless something must be done on the PC first: then the answer
+    /// comes when the last [`Output::Job`] has ended. `caller` must come from the system, never
+    /// from who asks.
     pub fn handle(
         &mut self,
         request: &Request,
         caller: Caller,
-        system: &mut impl System,
         now: Timestamp,
-    ) -> (Response, Vec<Output>) {
+    ) -> (Reply, Vec<Output>) {
         if let Err(refused) = authorize(request, caller) {
-            return (Response::Error(refused.into()), Vec::new());
+            return (Reply::Now(Response::Error(refused.into())), Vec::new());
         }
         let mut out = Vec::new();
-        let response = self
-            .answer(request, system, now, &mut out)
-            .unwrap_or_else(Response::Error);
+        let reply = self
+            .answer(request, now, &mut out)
+            .unwrap_or_else(|code| Reply::Now(Response::Error(code)));
         self.tell_status(&mut out);
-        (response, out)
+        self.hand_out(false, &mut out);
+        (reply, out)
+    }
+
+    /// While something is being done on the PC nothing else is, and nothing is decided about the
+    /// finding it is for. Once the service is stopping nothing more is begun.
+    fn may_begin(&self, request: &Request) -> Result<(), ErrorCode> {
+        let work = self.jobs.work.as_ref();
+        match *request {
+            Request::RunActions { .. }
+            | Request::Undo { .. }
+            | Request::RestoreQuarantined { .. }
+            | Request::DeleteQuarantined { .. } => {
+                if work.is_some() {
+                    Err(ErrorCode::ActionRunning)
+                } else if self.stopping {
+                    Err(ErrorCode::Busy)
+                } else {
+                    Ok(())
+                }
+            }
+            Request::Dismiss { finding, .. } | Request::AddIgnored { finding, .. }
+                if work.is_some_and(|work| work.finding == finding) =>
+            {
+                Err(ErrorCode::ActionRunning)
+            }
+            _ => Ok(()),
+        }
     }
 
     fn answer(
         &mut self,
         request: &Request,
-        system: &mut impl System,
         now: Timestamp,
         out: &mut Vec<Output>,
-    ) -> Result<Response, ErrorCode> {
-        match *request {
-            Request::Status => return Ok(Response::Status(self.status())),
-            Request::SetAside => return Ok(Response::SetAside(self.archive.set_aside())),
-            Request::Findings { cursor, limit } => return self.list_findings(cursor, limit),
-            Request::Finding { id } => return self.show_finding(id),
-            Request::IgnoredItems { cursor, limit } => return self.list_ignored(cursor, limit),
-            Request::History { cursor, limit } => return self.list_history(cursor, limit),
-            Request::QuarantineList { cursor, limit } => {
-                return self.list_quarantine(cursor, limit, system);
-            }
+    ) -> Result<Reply, ErrorCode> {
+        self.may_begin(request)?;
+        let response = match *request {
+            Request::Status => Response::Status(self.status()),
+            Request::SetAside => Response::SetAside(self.archive.set_aside()),
+            Request::Findings { cursor, limit } => self.list_findings(cursor, limit)?,
+            Request::Finding { id } => self.show_finding(id)?,
+            Request::IgnoredItems { cursor, limit } => self.list_ignored(cursor, limit)?,
+            Request::History { cursor, limit } => self.list_history(cursor, limit)?,
+            Request::QuarantineList { cursor, limit } => self.list_quarantine(cursor, limit)?,
             Request::RunActions {
                 finding,
                 revision,
                 ref actions,
-            } => return self.run_actions(finding, revision, actions, system, now, out),
+            } => return self.run_actions(finding, revision, actions, now, out),
+            Request::Undo { run, ref steps } => return self.undo(run, steps, now, out),
+            Request::RestoreQuarantined { item } => return self.restore(item, now, out),
+            Request::DeleteQuarantined { item } => return self.delete(item, now, out),
             Request::Dismiss { finding, revision } => {
                 self.dismiss(finding, revision, now, out)?;
+                Response::Done
             }
-            Request::Undo { run, ref steps } => return self.undo(run, steps, system, now, out),
-            Request::RestoreQuarantined { item } => return self.restore(item, system, now, out),
-            Request::DeleteQuarantined { item } => self.delete(item, system, now)?,
-            Request::Subscribe => {}
+            Request::Subscribe => Response::Done,
             Request::StartCheck => {
                 if self.is_checking() {
                     return Err(ErrorCode::Busy);
                 }
                 self.begin_check();
                 out.push(Output::StartCheck);
+                Response::Done
             }
             Request::StopCheck => {
                 if self.is_checking() {
                     out.push(Output::StopCheck);
                 }
+                Response::Done
             }
             Request::AddIgnored {
                 finding,
                 revision,
                 clue,
                 target,
-            } => self.add_ignored(finding, revision, clue, target, now, out)?,
-            Request::RemoveIgnored { item } => self.remove_ignored(item, now, out)?,
-            Request::ChangeSetting(setting) => self.change_setting(setting, out)?,
+            } => {
+                self.add_ignored(finding, revision, clue, target, now, out)?;
+                Response::Done
+            }
+            Request::RemoveIgnored { item } => {
+                self.remove_ignored(item, now, out)?;
+                Response::Done
+            }
+            Request::ChangeSetting(setting) => {
+                self.change_setting(setting, out)?;
+                Response::Done
+            }
             Request::StopProtection => {
                 self.stopping = true;
                 out.push(Output::StopProtection);
+                Response::Done
             }
-        }
-        Ok(Response::Done)
+        };
+        Ok(Reply::Now(response))
     }
 
     fn list_findings(&self, cursor: Option<u64>, limit: PageLimit) -> Result<Response, ErrorCode> {
@@ -178,7 +215,7 @@ impl Core {
             .map_err(|error| code(&error))?;
         self.apply_ignored();
         let state = self.findings.state(id);
-        if matches!(state, Some(State::Open | State::SetAside))
+        if state.is_some_and(|state| !is_closed(state))
             && ignore::covers_all(self.archive.ignored(), &finding)
         {
             // When this fails the item stays, and asking again closes the finding.
@@ -205,7 +242,7 @@ impl Core {
             return Err(ErrorCode::Changed);
         }
         let state = self.findings.state(id).unwrap_or(stored.entry.state);
-        if !matches!(state, State::Open | State::SetAside) {
+        if is_closed(state) {
             return Err(ErrorCode::InvalidRequest);
         }
         if self.archive.is_unsaved(id) {
