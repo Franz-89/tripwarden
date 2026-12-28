@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use tripwarden_cli::{Exit, LinkError};
 use tripwarden_core::{Level, Timestamp};
 use tripwarden_protocol::{
-    CheckOutcome, ClosingReason, FindingSummary, News, Request, Response, State,
+    CheckOutcome, ClosingReason, FindingSummary, News, Page, Request, Response, State,
 };
 
 fn told(finding: FindingSummary) -> Told {
@@ -115,7 +115,7 @@ fn a_person_reads_the_same_lines_as_findings() {
          1\tHigh\tOpen\t2023-11-14 22:14:20 UTC\tUnsignedUnusualFolder\n\
          open findings: 1\n\
          status: protecting no, observe only no, parts not working: none\n\
-         check ended: 7 items examined, 3 not examined, 2 files still to be analyzed\n\
+         check ended: 7 items examined, 3 not examined, at least 2 files still to be analyzed\n\
          1\tHigh\tResolved\t2023-11-14 22:14:20 UTC\tUnsignedUnusualFolder\n"
     );
 }
@@ -355,4 +355,191 @@ fn reads_its_options() {
         let message = parse(&args(line)).unwrap_err().message;
         assert!(message.contains(why), "{line}: {message}");
     }
+}
+
+#[test]
+fn it_stops_when_it_can_no_longer_write() {
+    use std::io::ErrorKind;
+    use tripwarden_cli::{Around, Parsed, parse, run};
+    struct Broken(ErrorKind);
+    impl std::io::Write for Broken {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(self.0.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    for (kind, wanted) in [
+        (ErrorKind::BrokenPipe, Exit::Done),
+        (ErrorKind::StorageFull, Exit::Failed),
+    ] {
+        let fake = Fake::default();
+        let Ok(Parsed::Run(invocation)) = parse(&common::args("watch")) else {
+            panic!("a command");
+        };
+        let around = Around {
+            elevated: false,
+            clock: &*fake.1,
+            interrupted: &|| false,
+            tree: &*fake.2,
+        };
+        let exit = run(&invocation, || fake.connect(), &around, &mut Broken(kind));
+        assert_eq!(exit, Some(Ok(wanted)));
+        assert!(fake.1.passed.get().as_secs() < 1);
+    }
+}
+
+fn first_page(level: Level) -> Response {
+    Response::Findings(Page {
+        items: vec![summary(5, level, State::Open)],
+        next: Some(5),
+    })
+}
+
+#[test]
+fn a_list_that_is_cut_does_not_end_well() {
+    let fake = Fake::answering([
+        Response::Done,
+        Response::Status(status()),
+        first_page(Level::Info),
+        first_page(Level::Info),
+    ]);
+    let (_, exit) = ran("watch --json --level high --until-finding --for 2", &fake);
+    assert_eq!(exit, Exit::CheckIncomplete);
+}
+
+#[test]
+fn what_was_listed_before_an_error_is_told_and_counts() {
+    for failing in [
+        Err(LinkError::Lost("gone".to_owned())),
+        // Trying again cannot help after this one.
+        Ok(Response::Done),
+    ] {
+        let fake = Fake::default();
+        fake.0.borrow_mut().answers = [
+            Ok(Response::Done),
+            Ok(Response::Status(status())),
+            Ok(first_page(Level::High)),
+            failing,
+        ]
+        .into();
+        let (out, exit) = ran("watch --json --until-finding --for 60", &fake);
+        assert_eq!(exit, Exit::Found, "{out}");
+        assert!(findings(&out).contains(&(5, 1)), "{out}");
+    }
+}
+
+fn high(id: u64) -> FindingSummary {
+    summary(id, Level::High, State::Open)
+}
+
+/// The news of this many high findings, numbered from 1.
+fn highs(count: u64) -> Vec<Told> {
+    (1..=count).map(|id| told(high(id))).collect()
+}
+
+/// Longer than a window of lines: each of these takes a millisecond to read.
+fn a_while() -> impl Iterator<Item = Told> {
+    (0..11_000).map(|_| Ok(None))
+}
+
+#[test]
+fn high_findings_over_the_limit_of_lines_are_told_when_there_is_room() {
+    let fake = watching(&[], highs(120));
+    let (out, _) = ran("watch --json --for 60", &fake);
+    let wanted: Vec<(u64, u64)> = (1..=120).map(|id| (id, 1)).collect();
+    assert_eq!(findings(&out), wanted);
+    assert!(!out.contains("left_out"), "{out}");
+}
+
+#[test]
+fn a_high_finding_that_waits_is_told_once_as_it_was_last() {
+    let mut news = highs(50);
+    let mut ended = newer(high(51), 3);
+    ended.state = State::Resolved;
+    news.extend([told(high(51)), told(newer(high(51), 2)), told(ended)]);
+    // Told again as it was: nothing new.
+    news.extend([told(newer(high(52), 2)), told(newer(high(52), 2))]);
+    news.extend(a_while());
+    let fake = watching(&[], news);
+    let (out, _) = ran("watch --json --for 60", &fake);
+    let late: Vec<(u64, u64)> = findings(&out).into_iter().filter(|f| f.0 > 50).collect();
+    assert_eq!(late, [(51, 3), (52, 2)]);
+}
+
+#[test]
+fn a_high_finding_that_waits_goes_before_lesser_ones() {
+    let lesser = || told(summary(90, Level::Info, State::Open));
+    // In the next window, and in the list after a connection that was lost.
+    let mut news = highs(51);
+    news.extend(a_while());
+    news.push(lesser());
+    let fake = watching(&[], news);
+    let (out, _) = ran("watch --json --for 60", &fake);
+    let ids: Vec<u64> = findings(&out).iter().map(|f| f.0).collect();
+    assert_eq!(ids[50..], [51, 90], "{out}");
+}
+
+#[test]
+fn a_high_finding_that_still_waits_is_told_at_the_end() {
+    for line in ["watch --json --for 3", "watch --json --for 60"] {
+        let mut news = highs(60);
+        // The command ends by itself, or because trying again cannot help.
+        if line.ends_with("60") {
+            news.push(Ok(Some(News::Closing(ClosingReason::TooMuchNews))));
+        }
+        let fake = watching(&[], news);
+        if line.ends_with("60") {
+            let version = LinkError::VersionMismatch { ours: 8, theirs: 9 };
+            fake.0.borrow_mut().connections = [Ok(()), Err(version)].into();
+        }
+        let (out, _) = ran(line, &fake);
+        assert_eq!(findings(&out).len(), 60, "{line}: {out}");
+    }
+}
+
+#[test]
+fn a_pipe_that_is_not_of_the_service_is_not_tried_again() {
+    let fake = watching(&[], [lost()]);
+    fake.0.borrow_mut().connections = [Ok(()), Err(LinkError::NotTheService)].into();
+    let (out, exit) = ran("watch --json --for 600", &fake);
+    assert_eq!(exit, Exit::Unreachable);
+    assert_eq!(
+        lines(&out).last().unwrap()["error"]["code"],
+        "not_the_service"
+    );
+    assert!(fake.1.passed.get() < Duration::from_secs(5));
+}
+
+#[test]
+fn a_high_finding_that_waits_goes_before_what_is_listed_after_a_reconnection() {
+    let mut news = highs(51);
+    news.push(lost());
+    let fake = watching(&[summary(90, Level::Info, State::Open)], news);
+    fake.0.borrow_mut().answers = [
+        Ok(Response::Done),
+        Ok(Response::Status(status())),
+        Ok(Response::Findings(page(Vec::new()))),
+    ]
+    .into();
+    // Away for longer than a window.
+    let away = (0..4).map(|_| Err(LinkError::NotRunning));
+    fake.0.borrow_mut().connections = std::iter::once(Ok(())).chain(away).collect();
+    let (out, _) = ran("watch --json --for 60", &fake);
+    let ids: Vec<u64> = findings(&out).iter().map(|f| f.0).collect();
+    assert_eq!(ids[50..], [51, 90], "{out}");
+}
+
+#[test]
+fn only_so_many_high_findings_wait() {
+    let fake = watching(&[], highs(25_000));
+    let (out, _) = ran("watch --json --for 60", &fake);
+    let left: u64 = lines(&out)
+        .iter()
+        .filter_map(|line| line["data"]["high"].as_u64())
+        .sum();
+    assert!(left > 0, "nothing was left out");
+    // What does not wait is counted, not forgotten.
+    assert_eq!(findings(&out).len() as u64 + left, 25_000);
 }

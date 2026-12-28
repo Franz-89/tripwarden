@@ -54,6 +54,14 @@ const CHANGES: &[Exit] = &[
     Unreachable,
     Refused,
 ];
+const LISTS: &[Exit] = &[
+    Done,
+    Failed,
+    WrongUse,
+    Unreachable,
+    Refused,
+    CheckIncomplete,
+];
 const PLAIN: &[Exit] = &[Done, Failed, WrongUse];
 const ELEVATED: &[Exit] = &[Done, Failed, NeedsAdministrator, WrongUse];
 
@@ -128,7 +136,15 @@ const COMMANDS: &[Command] = &[
             "tripwarden watch --json --until-finding --for 3600",
         ],
         kind: Kind::Reads,
-        exits: &[Done, Failed, WrongUse, Unreachable, Refused, Found],
+        exits: &[
+            Done,
+            Failed,
+            WrongUse,
+            Unreachable,
+            Refused,
+            Found,
+            CheckIncomplete,
+        ],
     },
     Command {
         name: "scan",
@@ -202,7 +218,15 @@ const COMMANDS: &[Command] = &[
         options: &[("--all", "every step that can be undone"), YES],
         examples: &["tripwarden undo 4 --all", "tripwarden undo 4 1 --yes"],
         kind: Kind::Changes,
-        exits: CHANGES,
+        exits: &[
+            Done,
+            Failed,
+            NeedsAdministrator,
+            WrongUse,
+            Unreachable,
+            Refused,
+            CheckIncomplete,
+        ],
     },
     Command {
         name: "history",
@@ -211,7 +235,7 @@ const COMMANDS: &[Command] = &[
         options: &[],
         examples: &["tripwarden history", "tripwarden history --json"],
         kind: Kind::Reads,
-        exits: READS,
+        exits: LISTS,
     },
     Command {
         name: "quarantine",
@@ -220,7 +244,7 @@ const COMMANDS: &[Command] = &[
         options: &[],
         examples: &["tripwarden quarantine", "tripwarden quarantine --json"],
         kind: Kind::Reads,
-        exits: READS,
+        exits: LISTS,
     },
     Command {
         name: "restore",
@@ -259,7 +283,7 @@ const COMMANDS: &[Command] = &[
         options: &[],
         examples: &["tripwarden ignored", "tripwarden ignored --json"],
         kind: Kind::Reads,
-        exits: READS,
+        exits: LISTS,
     },
     Command {
         name: "unignore",

@@ -365,7 +365,7 @@ mod live {
     use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant};
 
-    use tripwarden_core::{Event, EventKind};
+    use tripwarden_core::{Event, EventKind, UserScope};
 
     use super::{
         Announcements, Outbox, add_command_lines, initial_events, now_timestamp, to_event,
@@ -377,6 +377,7 @@ mod live {
     use crate::facts_worker::{self, FactsCounts, FactsJob, FactsSender, Progress};
     use crate::file_facts::long_path;
     use crate::monitor::{INBOX_CAPACITY, Message, Monitor, Setup, Shared};
+    use crate::places::Place;
     use crate::process_table::{ProcessTable, running_processes, snapshot_processes};
     use crate::process_trace::{ProcessTrace, TraceError, TraceStats};
 
@@ -683,6 +684,13 @@ mod live {
         /// counts as read.
         pub fn inventory_listed(&self) -> bool {
             self.monitor.listed()
+        }
+
+        /// The places of which the machine or a user has been read whole since the last
+        /// call. All it has of each was sent as present before this returns, so it is in the
+        /// channel or was taken from it.
+        pub fn take_places_listed(&self) -> Vec<(Place, UserScope)> {
+            self.monitor.take_places_listed()
         }
 
         /// Counters that can still be read after `stop`.

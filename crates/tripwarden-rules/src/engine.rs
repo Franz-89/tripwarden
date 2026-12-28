@@ -112,9 +112,7 @@ pub struct RulesEngine {
     settings: HashMap<Setting, Slot>,
     threats: HashMap<String, Vec<i64>>,
     proxies: Vec<configured::Proxy>,
-    /// Failed readings of the `hosts` file since it was last read, and when the last one counted
-    /// was made.
-    hosts_held: Option<(u32, i64)>,
+    hosts_held: Option<configured::Held>,
     memory: memory::Memory,
     groups: BTreeMap<u64, Group>,
     /// For each program file, the findings with processes running it and how many.
@@ -554,7 +552,7 @@ impl RulesEngine {
         let name = image.map_or("", program_name);
         // Judged on the whole command line, before it is shortened.
         let command = command_line.filter(|_| is_powershell(name));
-        let encoded = command.is_some_and(only_encoded);
+        let encoded = command.is_some_and(|text| only_encoded(text, name));
         let process = self.mention(key);
         let before = process.size();
         process.known = true;
@@ -597,7 +595,9 @@ impl RulesEngine {
         if let Some(path) = image {
             self.adopt_file_clues(path, key, at);
         }
-        if command.is_some_and(|text| hidden_powershell(text, true) || downloads_and_runs(text)) {
+        if command
+            .is_some_and(|text| hidden_powershell(text, Some(name)) || downloads_and_runs(text))
+        {
             self.raise_for_process(RuleId::SuspiciousPowershell, key, at, at);
         }
         // A script block seen first may have raised the clue already.

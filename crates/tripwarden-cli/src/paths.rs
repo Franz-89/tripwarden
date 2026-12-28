@@ -8,7 +8,7 @@ const LONGEST: usize = 32_767;
 /// Why a path is not sent to the service: a word for scripts and a sentence.
 pub(crate) type Refusal = (&'static str, &'static str);
 
-const NETWORK: Refusal = (
+pub(crate) const NETWORK: Refusal = (
     "network_path",
     "it is on the network, not on a disk of this PC",
 );
@@ -94,6 +94,15 @@ pub(crate) fn full(given: &str, current: Option<&WinPath>) -> Result<String, Ref
 pub(crate) fn join(folder: &str, name: &str) -> String {
     let between = if folder.ends_with('\\') { "" } else { "\\" };
     format!("{folder}{between}{name}")
+}
+
+/// The folder that holds a path made by [`full`] and [`join`]; the root of a drive holds itself.
+pub(crate) fn parent(path: &str) -> &str {
+    match path.rfind('\\') {
+        Some(at) if path[..at].ends_with(':') => &path[..=at],
+        Some(at) => &path[..at],
+        None => path,
+    }
 }
 
 /// Whether a path made by [`full`] and [`join`] can be sent.

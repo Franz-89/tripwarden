@@ -4,7 +4,8 @@
 > works.
 
 `tripwarden help` lists the commands; `tripwarden help <command>` (or `<command> --help`) says
-what one does, its options, examples and how it can end.
+what one does, its options, examples and how it can end. After `--` everything is a name, also
+what begins with `-`: `tripwarden scan -- -odd-name.exe`.
 
 ## Exit codes
 
@@ -27,8 +28,12 @@ The same with and without `--json`.
   items could not be examined or files still wait to be analyzed: nothing found is not yet all
   clear. On a real PC some items are often left unread.
 - A `check` interrupted with Ctrl+C ends with 1.
-- A list that the service does not give to its end ends with 7 without `--json`. With `--json`
-  it says `"truncated":true`, and the code is 7 only with `--fail-on`.
+- `undo` of a run that is not in a history that could not be read to its end ends with 7
+  (`history_cut`): it is not said that there is no such run.
+- A list that the service does not give to its end ends with 7, with or without `--fail-on`.
+  With `--json` it also says `"truncated":true`.
+- Something found weighs more than what failed afterwards: with `--fail-on`, when the error
+  comes after it, the error is told and the code is 6.
 - `findings` tells what the service has recorded. Whether it is still watching the PC is told by
   `status` (`protecting`).
 
@@ -46,13 +51,16 @@ tripwarden scan C:\Users\me\Downloads --recursive --fail-on found
 ```
 
 - A folder without `--recursive` gives only the files in it.
+- Before a folder is opened and before each of its files is read, it and the folders that lead to
+  it from the one you named are looked at again: one replaced by a link meanwhile is left out.
 - For each file with something in it: what, by whom, and `tripwarden show <n>` when there is a
   finding about it. At the end, what was examined, what was not and why, and which sources were
-  on. **"Nothing found" does not mean that the files are safe**: only that none of them matched
-  the sources that were on, and Microsoft Defender named no threat.
+  used for the files that were examined. **"Nothing found" does not mean that the files are
+  safe**: only that none of them matched the sources that were used, and Microsoft Defender named
+  no threat.
 - `--all` writes also the files in which nothing was found.
 - `--limit <n>` stops after `n` files (10000 when not given), and says so. A scan also stops
-  after entering 100000 folders.
+  after entering 100000 folders, and does not enter a folder more than 256 below the one named.
 - Symbolic links and junctions are not followed; they are counted. Other folders that Windows
   marks as reparse points, as those of cloud drives (OneDrive), are **not listed** either, and
   count as not examined.
@@ -62,17 +70,23 @@ tripwarden scan C:\Users\me\Downloads --recursive --fail-on found
 - Ctrl+C ends after the file under way, with the counts so far.
 
 `--fail-on found` asks for a verdict. The exit code is then 6 when something was found in a file,
-otherwise 7 when something could not be examined or listed, a limit was reached or no list and no
-rule was on, otherwise 0. While the YARA rules are off the service counts every file as not
-examined in full, so the verdict is 7. An interrupted scan ends with 1 (6 if something had been
-found). Without `--fail-on`, a path you named that could not be looked at at all gives 1; what is
-missed inside a folder does not change the code.
+also if the scan failed afterwards; otherwise 7 when something could not be examined or listed, a
+limit was reached, no list and no rule was used, or no file at all was examined; otherwise 0. While
+the YARA rules are off the service counts every file as not examined in full, so the verdict is
+7. An interrupted scan ends with 1 (6 if something had been found).
+
+Without `--fail-on`:
+
+- 1 when a file or a folder you named could not be examined, or when the service met an error
+  with some file (the scan goes on with the others);
+- otherwise 7 when a limit of files or folders was reached: the rest was not looked at;
+- otherwise 0. What is missed inside a folder does not change the code.
 
 How long it takes is an estimate, not measured from end to end: for 1,000 small files on a PC
 with nothing else to do, about 1 to 5 minutes. The service asks Defender about each file (some
 65 ms) and compares it with the YARA rules (6 ms for half of the files, over 200 ms for one in a
-hundred, about 40 MB a second for large ones). One file that the analyzer never answers for takes
-5 minutes.
+hundred, about 40 MB a second for large ones). A file can wait up to 30 minutes for its turn and
+then 5 minutes while it is read.
 
 ## JSON
 
@@ -84,6 +98,8 @@ hundred, about 40 MB a second for large ones). One file that the analyzer never 
 ```
 
 - One document on one line for each command. `check`, `watch` and `scan` write one on each line.
+- `analyses_waiting` of a check is a lower limit: at least that many files were still to be
+  analyzed.
 - Either `data` or `error`. `error.code` is a stable word; `error.message` is for people and may
   change. Errors go to standard output too, and nothing goes to standard error.
 - Only ASCII is written; anything else is escaped as `\uXXXX`.
@@ -111,7 +127,7 @@ not know. A field that changes meaning or disappears changes `format`.
 |---|---|
 | `file` | a file with something found or not examined (all of them with `--all`): `path`, `sha256`, `signature`, `known` (`name`, `source`: `defender` or `hash_list`), `yara` (`rule`, `weight`, `author`), `not_examined` (`why`, `reason`), `finding` |
 | `folder` | a folder that was not listed: `path`, `why` |
-| `ended` | the counts: `examined` (in full), `found`, `not_examined`, `reasons`, `folders_not_listed`, `folders_not_entered` (without `--recursive`), `links_not_followed`, `limit`, `stopped_by` (`limit`, `interrupted`, `error` or `null`), `sources` (whether `hash_lists` and `yara_rules` were on for every file; `null` when no file was read) |
+| `ended` | the counts: `examined` (in full), `found`, `not_examined`, `reasons`, `folders_not_listed`, `folders_not_entered` (without `--recursive`), `links_not_followed`, `limit`, `stopped_by` (`limit`, `interrupted`, `error` or `null`), `sources` (whether `hash_lists` and `yara_rules` were used for every examined file; `null` when no file was examined) |
 
 A file can be in `found` and in `not_examined`. When the scan fails part way, the `ended` line is
 followed by an `error` line.
@@ -133,9 +149,14 @@ someone else under way.
 | `connection_lost`, `reconnected` | the service went away; the wait grows from 1 to 30 seconds |
 | `left_out` | how many updates of each level were not written because too many came at once |
 
+At most 50 lines of each level are written every 10 seconds. A high finding over that number is
+not left out: it is written as soon as there is room, once, as it was last heard of, before what
+comes after; also when the command ends.
+
 `watch` needs the service when it starts (else 4). Ending while the connection is lost also gives
 4: what happened meanwhile is not known. Without `--json` it writes the same lines as `findings`.
-When standard output is closed it ends at the next line it tries to write.
+When standard output is closed, or cannot be written, it ends at the next line it tries to
+write. It ends with 7 when some list it asked for was cut and nothing else tells how it ended.
 
 ## Personal data
 

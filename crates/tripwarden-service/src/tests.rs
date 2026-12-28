@@ -153,7 +153,7 @@ pub(crate) fn asked(outputs: &[Output]) -> Vec<&str> {
     outputs
         .iter()
         .filter_map(|output| match output {
-            Output::Analyze { path } => Some(path.text.as_str()),
+            Output::Analyze { path, .. } => Some(path.text.as_str()),
             _ => None,
         })
         .collect()
@@ -752,7 +752,7 @@ fn files_are_analysed_one_at_a_time_and_copies_get_the_result() {
             source: MalwareSource::HashList,
         }),
     };
-    let outputs = core.analyzed(analysis, at(2));
+    let outputs = core.result(analysis, at(2));
     assert_eq!(asked(&outputs), [] as [&str; 0]);
     let named = |id: u64| {
         let finding = core.archive.finding(id).unwrap().unwrap().finding;

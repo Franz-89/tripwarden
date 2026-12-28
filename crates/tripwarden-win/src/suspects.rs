@@ -146,15 +146,29 @@ fn normalize(text: &str) -> String {
     normal
 }
 
-/// The processes that may have made `change`, seen at `at`: those started in the 10 minutes
-/// before whose command line names what changed; failing that, those started in the 30 seconds
+/// Most texts looked for in one command line.
+const MAX_CLUES: usize = 64;
+
+/// The processes that may have made the `changes`, seen together at `at`: those started in the
+/// 10 minutes before whose command line names something that changed; failing that, those started in the 30 seconds
 /// before from outside the Windows folder. None when more than 5 would be.
 pub(crate) fn suspects(
-    change: &EventKind,
+    changes: &[&EventKind],
     processes: &RecentProcesses,
     at: Timestamp,
 ) -> Vec<ProcessKey> {
-    let clues = clues(change, processes);
+    let mut wanted: Vec<Clue> = Vec::new();
+    for change in changes {
+        for clue in clues(change, processes) {
+            if wanted.len() >= MAX_CLUES {
+                break;
+            }
+            if !wanted.contains(&clue) {
+                wanted.push(clue);
+            }
+        }
+    }
+    let clues = wanted;
     let mut found = processes.started_within(at, KEPT_MS, |entry| {
         entry
             .command_line
@@ -177,6 +191,7 @@ pub(crate) fn suspects(
 }
 
 /// What a command line that made a change would contain.
+#[derive(PartialEq, Eq)]
 enum Clue {
     Text(String),
     /// An excluded extension, which is short: a whole word, in a line about extensions.
@@ -231,6 +246,15 @@ fn clues(change: &EventKind, processes: &RecentProcesses) -> Vec<Clue> {
                 texts.push(normalize(&target.text));
                 texts.extend(target.file_name().map(normalize));
             }
+        }
+        EventKind::BrowserExtension { extension, .. } => texts.push(normalize(&extension.id)),
+        EventKind::Proxy { proxy, .. } => texts.push(normalize(&proxy.value)),
+        EventKind::Hosts { .. } | EventKind::HostsUnread { .. } => {
+            texts.push(normalize(r"drivers\etc\hosts"));
+        }
+        EventKind::Shortcut { shortcut, .. } => {
+            texts.push(normalize(&shortcut.path.text));
+            texts.extend(shortcut.path.file_name().map(normalize));
         }
         _ => {}
     }
@@ -289,7 +313,7 @@ mod tests {
     }
 
     fn found(change: &EventKind, processes: &RecentProcesses) -> Vec<u32> {
-        suspects(change, processes, Timestamp(AT))
+        suspects(&[change], processes, Timestamp(AT))
             .iter()
             .map(|p| p.pid)
             .collect()

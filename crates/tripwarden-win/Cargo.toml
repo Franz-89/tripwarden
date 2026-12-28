@@ -11,6 +11,7 @@ quick-xml.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tripwarden-core.workspace = true
+tripwarden-rules = { path = "../tripwarden-rules" }
 
 [target.'cfg(windows)'.dependencies]
 ferrisetw.workspace = true
@@ -24,6 +25,10 @@ windows-sys = { workspace = true, features = [
     "Wdk_Storage_FileSystem",
     "Wdk_System_Registry",
     "Win32_Foundation",
+    "Win32_Management_MobileDeviceManagementRegistration",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_NetManagement",
+    "Win32_Networking_WinSock",
     "Win32_Networking_WinHttp",
     "Win32_Security",
     "Win32_Security_Authorization",
@@ -47,6 +52,7 @@ windows-sys = { workspace = true, features = [
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_Variant",
+    "Win32_System_WindowsProgramming",
     "Win32_UI_Shell",
 ] }
 

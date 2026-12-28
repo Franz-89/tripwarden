@@ -8,7 +8,8 @@ use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use tripwarden_core::Event;
+use tripwarden_core::{Event, UserScope};
+use tripwarden_service::Place;
 use tripwarden_win::{
     Baseline, CheckCounts, CheckEnd, CheckReport, Collector, CollectorOptions, FactsCounts,
 };
@@ -33,6 +34,9 @@ const RUN_SESSION: &str = "TripwardenRun-";
 pub(crate) trait Source: Send + 'static {
     /// Everything that existed at the start has been sent.
     fn listed(&self) -> bool;
+    /// The places read whole for one user since the last call. Their events are in the channel,
+    /// or were taken from it, by the time it says so.
+    fn places_listed(&mut self) -> Vec<(Place, UserScope)>;
     /// Each source, with why it does not work.
     fn status(&self) -> Vec<(&'static str, Option<String>)>;
     /// Events lost so far that no `EventsLost` tells while collecting.
@@ -81,6 +85,22 @@ pub(crate) fn run_session() -> String {
 impl Source for Collector {
     fn listed(&self) -> bool {
         self.inventory_listed()
+    }
+
+    fn places_listed(&mut self) -> Vec<(Place, UserScope)> {
+        use tripwarden_win::Place as Read;
+        self.take_places_listed()
+            .into_iter()
+            .map(|(place, scope)| {
+                let place = match place {
+                    Read::Extensions => Place::Extensions,
+                    Read::Proxy => Place::Proxies,
+                    Read::Hosts => Place::Hosts,
+                    Read::Shortcuts => Place::Shortcuts,
+                };
+                (place, scope)
+            })
+            .collect()
     }
 
     fn status(&self) -> Vec<(&'static str, Option<String>)> {
@@ -251,6 +271,15 @@ fn run<S: Source>(
                 hand(event, &mut closed);
             }
             closed |= !queue.push_source(FromSource::Listed);
+        }
+        let places = source.places_listed();
+        if !places.is_empty() {
+            for event in events.try_iter().take(CHANNEL) {
+                hand(event, &mut closed);
+            }
+            for (place, scope) in places {
+                closed |= !queue.push_source(FromSource::PlaceListed(place, scope));
+            }
         }
         if Instant::now() >= look {
             look = Instant::now() + STATUS_EVERY;

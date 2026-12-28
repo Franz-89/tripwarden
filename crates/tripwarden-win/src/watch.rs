@@ -195,7 +195,7 @@ mod live {
     use super::{Files, Retry, parse_notifications};
     use crate::autostart::registry::{Key, wide};
     use crate::event_log::Signal;
-    use crate::winpath::is_local;
+    use crate::winpath::{is_local, patience};
 
     /// Targets one thread waits for, leaving room for the stop signal.
     const PER_THREAD: usize = 63;
@@ -398,7 +398,12 @@ mod live {
                 path,
                 subtree,
             } => arm_key(root.handle(), path, *subtree),
-            Target::Folder { path, subtree } => arm_folder(Path::new(path), *subtree),
+            Target::Folder { path, subtree } => {
+                // Its owner can hold the folder up, and whoever waits for the watch with it.
+                patience::new_file();
+                let armed = patience::bounded(|| Ok(arm_folder(Path::new(path), *subtree)));
+                armed.ok().flatten()
+            }
         }
     }
 
@@ -518,10 +523,14 @@ mod live {
         ready: mpsc::Sender<()>,
         mut notify: impl FnMut(T, Files),
     ) {
+        let mut scan = patience::Scan::default();
         let mut slots: Vec<Slot<T>> = targets
             .into_iter()
             .map(|(tag, target)| {
-                let armed = arm(&target);
+                // Folders that are held up must not add up: those left are tried later.
+                let armed = (!scan.spent())
+                    .then(|| scan.file(|| arm(&target)))
+                    .flatten();
                 let retry = armed.is_none().then(|| Retry::new(Instant::now()));
                 Slot {
                     tag,
@@ -562,13 +571,21 @@ mod live {
             if woken == WAIT_OBJECT_0 || woken == u32::MAX {
                 break;
             }
+            // One budget for all the folders tried again in this round: held ones must not
+            // add up.
+            let mut scan = patience::Scan::default();
             // Every signalled one, so that a busy target does not hide those after it.
             for slot in &mut slots {
+                if stop.is_set() {
+                    break;
+                }
                 match &slot.armed {
                     Some(armed) if armed.event.is_set() => slot.fire(&mut notify),
                     Some(_) => {}
                     None if slot.retry.is_some_and(|r| r.at <= Instant::now()) => {
-                        slot.armed = arm(&slot.target);
+                        slot.armed = (!scan.spent())
+                            .then(|| scan.file(|| arm(&slot.target)))
+                            .flatten();
                         if slot.armed.is_some() {
                             notify(slot.tag, None);
                         } else if let Some(retry) = &mut slot.retry {
@@ -784,8 +801,27 @@ pub(crate) mod system_tests {
     use super::*;
     use crate::autostart::registry::{run_key, wide};
     use crate::autostart::{Inventory, diff, variables};
+    use crate::winpath::oplock::{Oplock, held};
 
     const PARENT: &str = r"Software\TripwardenTest";
+
+    #[test]
+    fn a_held_folder_does_not_hold_up_the_start_of_a_watch() {
+        let folder = std::env::temp_dir().join(format!("tripwarden-watch-held-{}", unique()));
+        std::fs::create_dir(&folder).expect("create folder");
+        let target = Target::Folder {
+            path: folder.to_string_lossy().into_owned(),
+            subtree: false,
+        };
+        let lock = Oplock::closed_folder(&folder);
+        let unwatched = held(lock, Duration::from_secs(60), || {
+            let watcher = Watcher::start(vec![((), target)], |(), _| {}).expect("start");
+            watcher.unwatched()
+        });
+        // Left to be tried again.
+        assert_eq!(unwatched, 1);
+        std::fs::remove_dir(&folder).expect("remove folder");
+    }
 
     fn unique() -> String {
         let nanos = SystemTime::now()
@@ -807,7 +843,7 @@ pub(crate) mod system_tests {
             let mut key: HKEY = ptr::null_mut();
             // SAFETY: creates a key of this test under `HKCU`; the handle is closed at once.
             unsafe {
-                assert_eq!(
+                let mut create = || {
                     RegCreateKeyExW(
                         HKEY_CURRENT_USER,
                         path.as_ptr(),
@@ -818,14 +854,22 @@ pub(crate) mod system_tests {
                         ptr::null(),
                         &mut key,
                         ptr::null_mut(),
-                    ),
-                    0
-                );
+                    )
+                };
+                // Another test may be removing the shared parent.
+                let mut status = create();
+                for _ in 0..100 {
+                    if status != windows_sys::Win32::Foundation::ERROR_KEY_DELETED {
+                        break;
+                    }
+                    status = create();
+                }
+                assert_eq!(status, 0);
                 RegCloseKey(key);
             }
         }
 
-        fn set(&self, name: &str, data: &str) {
+        pub(crate) fn set(&self, name: &str, data: &str) {
             let (path, name, data) = (wide(&self.0), wide(name), wide(data));
             // SAFETY: NUL-terminated strings and the size of `data` in bytes.
             let status = unsafe {

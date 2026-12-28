@@ -258,7 +258,12 @@ pub(crate) fn infected(dir: &Path) -> (Core, Pc) {
     (core, pc)
 }
 
-fn ask(core: &mut Core, pc: &mut Pc, now: Timestamp, request: Request) -> (Response, Vec<Output>) {
+pub(crate) fn ask(
+    core: &mut Core,
+    pc: &mut Pc,
+    now: Timestamp,
+    request: Request,
+) -> (Response, Vec<Output>) {
     let (reply, outputs) = core.handle(&request, Caller::Administrator, now);
     let (mut answers, outputs) = act(core, pc, now, outputs);
     let response = match reply {

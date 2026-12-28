@@ -335,6 +335,11 @@ pub struct FakeTree {
     pub broken: RefCell<Vec<String>>,
     /// How many times each folder was listed.
     pub listed: RefCell<Vec<String>>,
+    /// What turns into something else when a folder is listed, or when one of its names is
+    /// about to be given: from that path to the new kind of another.
+    pub swaps: RefCell<HashMap<String, (String, NodeKind)>>,
+    /// What only the host knows to be on another computer.
+    pub remote: RefCell<Vec<String>>,
 }
 
 impl FakeTree {
@@ -351,9 +356,25 @@ impl FakeTree {
     pub fn node(&self, path: &str, kind: NodeKind) {
         self.nodes.borrow_mut().insert(path.to_owned(), kind);
     }
+
+    pub fn swap(&self, when: &str, path: &str, kind: NodeKind) {
+        let swapped = (path.to_owned(), kind);
+        self.swaps.borrow_mut().insert(when.to_owned(), swapped);
+    }
+
+    fn swapped(&self, when: &str) {
+        if let Some((path, kind)) = self.swaps.borrow().get(when) {
+            self.node(path, *kind);
+        }
+    }
 }
 
 impl Tree for FakeTree {
+    fn on_network(&self, path: &str) -> bool {
+        let remote = self.remote.borrow();
+        remote.iter().any(|remote| path.starts_with(remote))
+    }
+
     fn current_folder(&self) -> Option<WinPath> {
         self.current.borrow().clone()
     }
@@ -367,9 +388,12 @@ impl Tree for FakeTree {
         self.listed.borrow_mut().push(folder.to_owned());
         let entries = self.folders.borrow().get(folder).cloned();
         let entries = entries.ok_or(io::ErrorKind::PermissionDenied)?;
-        let entries = entries
-            .into_iter()
-            .map(|(name, kind)| Ok(Entry { name, kind }));
+        self.swapped(folder);
+        let inside = folder.to_owned();
+        let entries = entries.into_iter().map(move |(name, kind)| {
+            self.swapped(&format!(r"{inside}\{}", name.text));
+            Ok(Entry { name, kind })
+        });
         let broken = self.broken.borrow().iter().any(|broken| broken == folder);
         let failures = std::iter::repeat_with(|| Err(io::ErrorKind::Other.into()));
         Ok(Box::new(entries.chain(failures.take(if broken {

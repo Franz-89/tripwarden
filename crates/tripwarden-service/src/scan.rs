@@ -1,23 +1,27 @@
 //! Files read because somebody asked.
 
 use std::collections::HashMap;
-use std::num::NonZeroU64;
+use std::hash::{BuildHasher, RandomState};
 
 use tripwarden_core::{
-    AnalysisOutcome, FileAnalysis, Finding, RuleId, Signature, Subject, Timestamp, WinPath,
+    AnalysisOutcome, FileAnalysis, Finding, MalwareSource, RuleId, Signature, Subject, Timestamp,
+    WinPath,
 };
-use tripwarden_protocol::{ErrorCode, NotExamined, Part, Response, ScanReport};
-use tripwarden_store::path_digest;
+use tripwarden_protocol::{ErrorCode, NotExamined, Response, ScanReport};
 
 use crate::analysis::is_on_a_disk;
 use crate::clock::Timer;
-use crate::core::{Core, Output};
+use crate::core::{Core, Output, Reading};
 use crate::jobs::Reply;
 
 /// Requests that wait at a time at most, for all callers together.
 const MAX_ASKED: usize = 8;
-/// After this long a request is answered without a result, and its place is free again.
-const PATIENCE: i64 = 5 * 60_000;
+/// A request is answered without a result, and its place is free again, this long after its
+/// reading began: longer than any reading that comes back.
+const READING_PATIENCE: i64 = 5 * 60_000;
+/// And this long after it was made when its reading has not begun: room for the requests ahead of
+/// it, and for the files of findings that take turns with them.
+const QUEUE_PATIENCE: i64 = 30 * 60_000;
 /// Longest path that Windows takes, in UTF-16 units.
 const MAX_PATH_UNITS: usize = 32_767;
 /// Characters kept of why a file was not examined.
@@ -29,6 +33,7 @@ const MAX_FOUND: usize = 5_000;
 struct Asked {
     request: u64,
     path: WinPath,
+    /// Since it was made, and then since its reading began.
     since: Timer,
     /// The reading that will answer it has begun.
     reading: bool,
@@ -39,12 +44,15 @@ struct Asked {
 pub(crate) struct Scans {
     /// The first asked first.
     asked: Vec<Asked>,
-    running: Option<(WinPath, Timer)>,
+    /// The reading that requests wait for: its file, its number and since when.
+    running: Option<(WinPath, u64, Timer)>,
     /// The last file handed out was a requested one: one of the findings goes next.
     had_turn: bool,
-    /// The finding about what is in a file, by the digest of its path. The rules say nothing the
-    /// second time they see the same, so it cannot be asked of them.
-    found: HashMap<NonZeroU64, u64>,
+    /// The finding about what is in a file, by a hash of the exact text of its path. The rules
+    /// say nothing the second time they see the same, so it cannot be asked of them. The hash
+    /// has a key of its own, so that no path can be chosen to have that of another.
+    found: HashMap<u64, u64>,
+    hasher: RandomState,
 }
 
 impl Scans {
@@ -58,14 +66,21 @@ impl Scans {
         waiting && self.running.is_none() && !(self.had_turn && others)
     }
 
-    /// Begins the reading for the first request that waits, and for those of the same file.
-    pub fn next(&mut self, now: Timestamp) -> Option<WinPath> {
+    /// Begins the reading for the first request that waits, and for those of the same path.
+    ///
+    /// A path is the same here only when its text is: the rules take `ſetup.exe` for
+    /// `setup.exe`, and a folder can tell capital letters apart, so one reading for two
+    /// spellings could give a malicious file the answer of another.
+    pub fn next(&mut self, number: u64, now: Timestamp) -> Option<WinPath> {
         let path = self.asked.iter().find(|asked| !asked.reading)?.path.clone();
         for asked in &mut self.asked {
-            asked.reading |= asked.path == path;
+            if !asked.reading && asked.path.text == path.text {
+                asked.reading = true;
+                asked.since = Timer::started(now);
+            }
         }
         self.had_turn = true;
-        self.running = Some((path.clone(), Timer::started(now)));
+        self.running = Some((path.clone(), number, Timer::started(now)));
         Some(path)
     }
 
@@ -74,20 +89,30 @@ impl Scans {
         self.had_turn = false;
     }
 
-    /// The requests answered by a result for this path; `None` when it was not read for any.
-    pub fn take(&mut self, path: &WinPath) -> Option<Vec<u64>> {
-        self.running.take_if(|(running, _)| running == path)?;
+    /// The requests answered by a result of this reading for this path; `None` when it is not
+    /// the one that requests wait for.
+    pub fn take(&mut self, reading: Reading, path: &WinPath) -> Option<Vec<u64>> {
+        self.running.take_if(|(running, number, _)| {
+            *number == reading.number && running.text == path.text
+        })?;
         Some(self.remove(|asked| asked.reading))
     }
 
     /// The requests that waited too long. A reading that does not come back leaves its place.
     pub fn expired(&mut self, now: Timestamp) -> Vec<u64> {
-        if let Some((_, since)) = &mut self.running
-            && since.passed(now, PATIENCE)
+        if let Some((_, _, since)) = &mut self.running
+            && since.passed(now, READING_PATIENCE)
         {
             self.running = None;
         }
-        self.remove(|asked| asked.since.passed(now, PATIENCE))
+        self.remove(|asked| {
+            let patience = if asked.reading {
+                READING_PATIENCE
+            } else {
+                QUEUE_PATIENCE
+            };
+            asked.since.passed(now, patience)
+        })
     }
 
     /// Every request. The reading under way stays: the next one still waits for it.
@@ -119,15 +144,25 @@ impl Scans {
                 if self.found.len() >= MAX_FOUND {
                     self.found.clear();
                 }
-                self.found.insert(path_digest(path), finding.id);
+                self.found
+                    .insert(self.hasher.hash_one(&path.text), finding.id);
             }
         }
+    }
+
+    /// The finding about what is in the file of this path.
+    fn found_in(&self, path: &WinPath) -> Option<u64> {
+        self.found.get(&self.hasher.hash_one(&path.text)).copied()
     }
 }
 
 /// Whether the service reads a file that was asked for by this path: an absolute one on a disk,
 /// written as it is. Network paths and devices do not begin with a drive; the rest refuses
-/// streams, relative parts, patterns, folders and the names that Windows gives to devices.
+/// streams, relative parts, patterns, folders, and names that Windows would take for another: it
+/// drops dots and spaces at the end of a name, and gives some names to devices. Short names are
+/// for whoever hosts the service to resolve: only the disk knows them.
+///
+/// Such a path is refused, never repaired: the answer must be about the file that was named.
 fn may_read(path: &WinPath) -> bool {
     let text = &path.text;
     is_on_a_disk(path)
@@ -136,20 +171,30 @@ fn may_read(path: &WinPath) -> bool {
         && !text.contains('\u{fffd}')
         && text.get(2..).and_then(|rest| rest.strip_prefix('\\')).is_some_and(|rest| {
             rest.split('\\').all(|part| {
-                !part.trim_end_matches(['.', ' ']).is_empty()
+                !part.is_empty()
+                    && !part.ends_with(['.', ' '])
                     && !part.contains(|c: char| c.is_control() || r#"/:*?"<>|"#.contains(c))
                     && !is_device(part)
             })
         })
 }
 
-fn is_device(name: &str) -> bool {
+/// A device keeps its name with any extension, and with spaces before it.
+fn is_device(part: &str) -> bool {
+    let name = part.split('.').next().unwrap_or_default();
     let name = name.trim_end_matches(' ').to_ascii_uppercase();
-    matches!(name.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || matches!(
-            name.as_bytes(),
-            [b'C', b'O', b'M', b'1'..=b'9'] | [b'L', b'P', b'T', b'1'..=b'9']
-        )
+    let numbered = name
+        .strip_prefix("COM")
+        .or_else(|| name.strip_prefix("LPT"));
+    // Windows counts the superscripts one to three as digits here.
+    let digit = |c: char| c.is_ascii_digit() || "\u{b9}\u{b2}\u{b3}".contains(c);
+    matches!(
+        name.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || numbered.is_some_and(|rest| {
+        let mut rest = rest.chars();
+        rest.next().is_some_and(digit) && rest.next().is_none()
+    })
 }
 
 impl Core {
@@ -167,7 +212,7 @@ impl Core {
             return Err(ErrorCode::Busy);
         }
         if self.analyses.stopped {
-            let report = self.not_examined(NotExamined::AnalyzerStopped);
+            let report = unread(NotExamined::AnalyzerStopped);
             return Ok(Reply::Now(scanned(report)));
         }
         if self.scans.asked.len() >= MAX_ASKED {
@@ -186,10 +231,12 @@ impl Core {
 
     /// Takes the result of a reading made for these requests. Only what has something in it goes
     /// to the rules: a walk through a folder must not fill what they remember of files.
+    /// `hash_lists` when this reading looked the file up in a list.
     pub(crate) fn take_requested(
         &mut self,
         requests: Vec<u64>,
         analysis: FileAnalysis,
+        hash_lists: bool,
         now: Timestamp,
         out: &mut Vec<Output>,
     ) {
@@ -208,18 +255,26 @@ impl Core {
         if requests.is_empty() {
             return;
         }
-        let finding = found.then(|| self.scans.found.get(&path_digest(&analysis.path)));
+        let finding = found.then(|| self.scans.found_in(&analysis.path));
         let finding = finding
             .flatten()
-            .map(|&id| self.findings.current(id))
+            .map(|id| self.findings.current(id))
             .filter(|&id| self.findings.has(id));
+        let listed = analysis
+            .known
+            .as_ref()
+            .is_some_and(|known| known.source == MalwareSource::HashList);
+        // Only a comparison that was made to the end has the rules in it.
+        let compared = matches!(analysis.outcome, AnalysisOutcome::Completed { .. });
         let report = ScanReport {
             sha256: analysis.sha256,
             signature: finding.and_then(|id| self.signature(id, &analysis)),
             known: analysis.known,
             yara,
             finding,
-            ..self.report(not_examined)
+            not_examined,
+            hash_lists: hash_lists || listed,
+            yara_rules: compared,
         };
         answer(requests, &report, out);
     }
@@ -234,38 +289,34 @@ impl Core {
             .files
             .into_iter()
             .chain(run)
-            .filter(|facts| facts.path == analysis.path && facts.sha256 == analysis.sha256)
+            .filter(|facts| {
+                facts.path.text == analysis.path.text && facts.sha256 == analysis.sha256
+            })
             .find_map(|facts| facts.signature)
     }
 
     /// Answers these requests without a result.
     pub(crate) fn give_up(&self, requests: Vec<u64>, why: NotExamined, out: &mut Vec<Output>) {
-        answer(requests, &self.not_examined(why), out);
+        answer(requests, &unread(why), out);
     }
 
     pub(crate) fn give_up_all(&mut self, why: NotExamined, out: &mut Vec<Output>) {
         let requests = self.scans.take_all();
         self.give_up(requests, why, out);
     }
+}
 
-    fn not_examined(&self, why: NotExamined) -> ScanReport {
-        self.report(Some(why))
-    }
-
-    /// A report that says which sources were on, and nothing about the file.
-    fn report(&self, not_examined: Option<NotExamined>) -> ScanReport {
-        let status = self.status();
-        let works = |part: Part| !status.failed_parts.contains(&part);
-        ScanReport {
-            sha256: None,
-            signature: None,
-            known: None,
-            yara: Vec::new(),
-            not_examined,
-            hash_lists: status.settings.hash_lists && works(Part::HashLists),
-            yara_rules: status.settings.yara_rules && works(Part::YaraRules),
-            finding: None,
-        }
+/// A report about a file that was not read: no source was consulted for it.
+fn unread(why: NotExamined) -> ScanReport {
+    ScanReport {
+        sha256: None,
+        signature: None,
+        known: None,
+        yara: Vec::new(),
+        not_examined: Some(why),
+        hash_lists: false,
+        yara_rules: false,
+        finding: None,
     }
 }
 
@@ -280,6 +331,21 @@ fn answer(requests: Vec<u64>, report: &ScanReport, out: &mut Vec<Output>) {
         response: scanned(report.clone()),
     });
     out.splice(0..0, answers);
+}
+
+#[cfg(test)]
+impl Core {
+    /// The result of a file, with the reading that asked for it when one waits for it.
+    pub(crate) fn result(&mut self, analysis: FileAnalysis, now: Timestamp) -> Vec<Output> {
+        let running = self.scans.running.as_ref();
+        let asked = running.filter(|(path, ..)| path.text == analysis.path.text);
+        let reading = asked.map_or_else(Reading::default, |&(_, number, _)| Reading {
+            number,
+            requested: true,
+            hash_lists: false,
+        });
+        self.analyzed(analysis, reading, now)
+    }
 }
 
 #[cfg(test)]
@@ -310,7 +376,7 @@ mod tests {
             .scans
             .running
             .iter()
-            .map(|(path, _)| path.text.capacity());
+            .map(|(path, ..)| path.text.capacity());
         let bytes: usize =
             paths.chain(running).sum::<usize>() + core.scans.asked.capacity() * size_of::<Asked>();
         println!("{bytes} bytes held for {taken} requests");

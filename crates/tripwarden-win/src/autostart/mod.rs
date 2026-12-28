@@ -178,7 +178,7 @@ mod system {
             variables
         }
 
-        pub(super) fn set(&mut self, name: &str, value: String) {
+        pub(crate) fn set(&mut self, name: &str, value: String) {
             self.0.insert(name.to_ascii_uppercase(), value);
         }
 
@@ -186,7 +186,7 @@ mod system {
             self.0.get(&name.to_ascii_uppercase()).cloned()
         }
 
-        pub(super) fn expand(&self, text: &str) -> String {
+        pub(crate) fn expand(&self, text: &str) -> String {
             expand(text, &|name| self.get(name))
         }
 

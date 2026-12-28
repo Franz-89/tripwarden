@@ -3,7 +3,7 @@
 
 mod checking;
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
@@ -11,7 +11,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use tripwarden_core::{
-    AutostartEntry, AutostartKind, Change, Event, EventKind, ProcessKey, Timestamp,
+    AutostartEntry, AutostartKind, Change, Event, EventKind, ProcessKey, Timestamp, UserScope,
 };
 
 use crate::autostart::{self, Inventory, SourceError, User, Variables, common_startup, registry};
@@ -21,6 +21,10 @@ use crate::collector::{FactsQueue, Outbox, SourceStatus, now_timestamp};
 use crate::defender::{self, SeenDetections, defender_state, read_exclusions};
 use crate::event_log::{LogRecord, LogStatus, LogSubscription};
 use crate::facts_worker::FactsJob;
+use crate::places::{
+    Answer, GIVE_UP, MAX_USERS, Place, Places, Reading, Request, Worker, awake, read, thread_cpu,
+    user_scope,
+};
 use crate::powershell::{self, ScriptAssembler, ScriptBlock};
 use crate::process_table::ProcessTable;
 use crate::suspects::{RecentProcesses, suspects};
@@ -63,15 +67,37 @@ pub(crate) enum Item {
     Tasks,
     Services,
     Wmi,
+    Place(Place, Who),
 }
 
+/// Whose settings of a place are to be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Who {
+    /// The machine and every user.
+    All,
+    Machine,
+    /// One user, by their number among those seen.
+    User(u16),
+}
+
+const EVERY_PLACE: [Place; 4] = [
+    Place::Extensions,
+    Place::Proxy,
+    Place::Hosts,
+    Place::Shortcuts,
+];
+
 /// Reading these reads every source: `Users` includes the run keys and the startup folders.
-const EVERY_SOURCE: [Item; 5] = [
+const EVERY_SOURCE: [Item; 9] = [
     Item::Defender,
     Item::Users,
     Item::Tasks,
     Item::Services,
     Item::Wmi,
+    Item::Place(Place::Extensions, Who::All),
+    Item::Place(Place::Proxy, Who::All),
+    Item::Place(Place::Hosts, Who::All),
+    Item::Place(Place::Shortcuts, Who::All),
 ];
 
 pub(crate) enum Message {
@@ -91,6 +117,8 @@ pub(crate) enum Message {
     },
     /// A record of a script block.
     Script(LogRecord),
+    /// The answer of a reading of a place, with the number it was asked under.
+    PlaceRead(u64, Box<Reading>),
 }
 
 /// What the monitor shares with the collector.
@@ -104,6 +132,8 @@ pub(crate) struct Shared {
     /// Process events that did not fit, so that suspects may be missing.
     pub(crate) missed: AtomicU64,
     status: Mutex<Vec<SourceStatus>>,
+    /// The places read whole, for one scope each, whose events have been sent.
+    places_listed: Mutex<Vec<(Place, UserScope)>>,
     /// A check just asked for.
     check: Mutex<Option<Arc<CheckRun>>>,
 }
@@ -167,6 +197,16 @@ impl Monitor {
         status
     }
 
+    /// The places of which a scope has been read whole since the last call, with all it has
+    /// sent as present before this returns.
+    pub(crate) fn take_places_listed(&self) -> Vec<(Place, UserScope)> {
+        self.shared
+            .places_listed
+            .lock()
+            .map(|mut listed| std::mem::take(&mut *listed))
+            .unwrap_or_default()
+    }
+
     /// Asks for a full check, followed through `run`.
     pub(crate) fn check(&self, run: Arc<CheckRun>) {
         if let Ok(mut asked) = self.shared.check.lock() {
@@ -226,6 +266,24 @@ struct State {
     exclusions: KnownExclusions,
     defender: Option<(bool, Option<bool>)>,
     baseline: bool,
+    places: Places,
+    /// Reads the places, which their users can hold up.
+    reads: Worker<Request>,
+    /// The users by the number their items go by.
+    sids: Vec<String>,
+    /// Every place has been asked about once and has answered, or never will.
+    places_first: bool,
+    /// Events queued and sent, and the scopes to tell as read whole once as many are sent.
+    queued: u64,
+    released: u64,
+    marks: VecDeque<(u64, Place, UserScope)>,
+    /// Those of which an event was lost: they are never told as read whole.
+    dropped: HashSet<(Place, UserScope)>,
+    /// The last ask of the first listing of the places.
+    first_round: Option<u64>,
+    /// The suspects last chosen for each place and scope: what one reading changes is looked
+    /// for at once.
+    place_suspects: HashMap<(Place, UserScope), (Timestamp, Vec<ProcessKey>)>,
 
     /// Failed places of each source, with why.
     errors: BTreeMap<&'static str, BTreeMap<String, String>>,
@@ -272,6 +330,12 @@ impl State {
             })
         };
         let now = Instant::now();
+        let answers = sender.clone();
+        let reads = Worker::new(GIVE_UP, move |number, request| {
+            let reading = Box::new(read(request));
+            // Nobody listens any more when the monitor has stopped.
+            let _ = answers.send(Message::PlaceRead(number, reading));
+        });
         let mut state = Self {
             registry: Known::new(earlier(&[AutostartKind::RunKey, AutostartKind::Winlogon])),
             folders: Known::new(earlier(&[AutostartKind::StartupFolder])),
@@ -281,6 +345,16 @@ impl State {
             exclusions: KnownExclusions::new(setup.previous.as_ref().map(|p| p.exclusions.clone())),
             defender: None,
             baseline,
+            places: Places::default(),
+            reads,
+            sids: Vec::new(),
+            places_first: false,
+            queued: 0,
+            released: 0,
+            marks: VecDeque::new(),
+            dropped: HashSet::new(),
+            first_round: None,
+            place_suspects: HashMap::new(),
             errors: BTreeMap::new(),
             loaded: HashSet::new(),
             ever_loaded: HashSet::new(),
@@ -450,7 +524,28 @@ impl State {
                 },
             ));
         }
+        let places = self.places.machine_targets(&self.env);
+        targets.extend(
+            places
+                .into_iter()
+                .map(|(place, target)| (Item::Place(place, Who::Machine), target)),
+        );
         targets
+    }
+
+    /// The number of a user, under which the changes of their places are kept apart.
+    fn who(&mut self, sid: &str) -> Who {
+        let at = self.sids.iter().position(|known| known == sid);
+        let at = at.unwrap_or_else(|| {
+            self.sids.push(sid.to_owned());
+            self.sids.len() - 1
+        });
+        let who = u16::try_from(at).map_or(Who::All, Who::User);
+        // Read seldom, however often something changes there.
+        for place in EVERY_PLACE {
+            self.debounce.seldom(Item::Place(place, who));
+        }
+        who
     }
 
     /// The users, with the startup folder that was last seen for those not logged on.
@@ -477,6 +572,7 @@ impl State {
     fn watch_users(&mut self, users: &[User]) {
         let mut targets = Vec::new();
         for user in users {
+            let who = self.who(&user.sid);
             if user.loaded {
                 let key = |path: &str| Target::Key {
                     root: Root::Users,
@@ -490,7 +586,15 @@ impl State {
                         .map(|path| (Item::Registry, key(path))),
                 );
                 targets.push((Item::Users, key(USER_SHELL_FOLDERS)));
+                // The folders of the shortcuts may move.
+                targets.push((Item::Place(Place::Shortcuts, who), key(USER_SHELL_FOLDERS)));
             }
+            let places = self.places.user_targets(user, &self.env);
+            targets.extend(
+                places
+                    .into_iter()
+                    .map(|(place, target)| (Item::Place(place, who), target)),
+            );
             if let Some(path) = &user.startup {
                 let path = path.clone();
                 targets.push((
@@ -512,6 +616,10 @@ impl State {
     fn run(&mut self, inbox: &Receiver<Message>) {
         // Services write their own keys all the time: hundreds of bursts in 10 minutes.
         self.debounce.seldom(Item::Services);
+        for place in EVERY_PLACE {
+            self.debounce.seldom(Item::Place(place, Who::All));
+            self.debounce.seldom(Item::Place(place, Who::Machine));
+        }
         let mut initial = VecDeque::from(EVERY_SOURCE);
         while !self.shared.stop.load(Ordering::Acquire) {
             let now = Instant::now();
@@ -552,10 +660,15 @@ impl State {
             }
             self.check_step(initial.is_empty());
             self.release(Instant::now(), false);
+            if initial.is_empty() {
+                let round = *self.first_round.get_or_insert(self.reads.asked());
+                self.places_first |= !self.reads.pending(None, round);
+            }
             if initial.is_empty() && self.has_listed() {
                 self.shared.listed.store(true, Ordering::Release);
             }
             self.periodic(Instant::now());
+            self.judge(inbox, awake());
         }
         // What was already seen is delivered; a later run finds the rest.
         for message in inbox.try_iter().take(INBOX_CAPACITY) {
@@ -579,6 +692,7 @@ impl State {
         let all = sources.iter().all(|known| known.read()) && self.exclusions.read();
         // What was listed waits behind a change only until that one is sent.
         (self.baseline || all)
+            && self.places_first
             && !self
                 .held
                 .iter()
@@ -598,6 +712,7 @@ impl State {
             Message::Changed { item, files, at } => {
                 self.debounce.push(item, files, at, Instant::now());
             }
+            Message::PlaceRead(number, reading) => self.take_reading(number, *reading),
             Message::Script(record) => {
                 let mut blocks = Vec::new();
                 self.scripts
@@ -605,6 +720,75 @@ impl State {
                 self.hold_blocks(blocks);
             }
         }
+    }
+
+    /// What a reading of a place found, unless it was given up.
+    fn take_reading(&mut self, number: u64, reading: Reading) {
+        match self.reads.answered(number, awake(), reading.cost) {
+            Answer::Current(_) => {}
+            // Too old to be used: what it was of is read again.
+            Answer::Late((place, scope)) => {
+                self.places.recovered(place, &scope);
+                return self.ask_again(place, &scope);
+            }
+            Answer::Unknown => return,
+        }
+        // What a check finds changed happened before its answer came.
+        let at = if reading.checking {
+            Some(now_timestamp())
+        } else {
+            reading.at
+        };
+        let applied = self.places.apply(reading);
+        self.place_suspects
+            .remove(&(applied.place, applied.scope.clone()));
+        for kind in applied.events {
+            // What is found to have been there all along happened at an unknown time.
+            let at = if is_present(&kind) { None } else { at };
+            self.queue(kind, at);
+        }
+        if applied.listed {
+            self.mark(applied.place, applied.scope);
+        }
+    }
+
+    /// Tells `place` as read whole for `scope` once what is queued now has been sent.
+    fn mark(&mut self, place: Place, scope: UserScope) {
+        self.marks.push_back((self.queued, place, scope));
+    }
+
+    /// Takes the answers that have come, then judges the reading still under way.
+    fn judge(&mut self, inbox: &Receiver<Message>, now: Duration) {
+        for message in inbox.try_iter().take(INBOX_CAPACITY) {
+            self.take(message);
+        }
+        self.read_next(now);
+    }
+
+    /// Gives up the reading that takes too long, and asks for the next one.
+    fn read_next(&mut self, now: Duration) {
+        if let Some((place, scope)) = self.reads.overdue(now) {
+            self.places.lost(place, &scope);
+        }
+        for (place, scope) in self.reads.due_again(now) {
+            self.ask_again(place, &scope);
+        }
+        for (place, scope) in self.reads.dispatch(now) {
+            self.places.lost(place, &scope);
+        }
+    }
+
+    /// Asks for what could not be read before.
+    fn ask_again(&mut self, place: Place, scope: &UserScope) {
+        let who = match scope {
+            UserScope::Machine => Who::Machine,
+            UserScope::User(_) => {
+                let known = self.sids.iter().find(|sid| user_scope(sid) == *scope);
+                let Some(sid) = known.cloned() else { return };
+                self.who(&sid)
+            }
+        };
+        self.ask_place(place, who, None, None);
     }
 
     fn hold_blocks(&mut self, blocks: Vec<ScriptBlock>) {
@@ -620,9 +804,27 @@ impl State {
         if now >= self.users_at {
             self.users_at = now + USERS_EVERY;
             let before = self.loaded.clone();
-            self.users(&mut Inventory::default());
+            let mut listed = Inventory::default();
+            let users = self.users(&mut listed);
+            // Only a whole list of the users says who is gone.
+            if listed.failed.is_empty() && !users.is_empty() {
+                for kind in self.places.forget_users(&users) {
+                    self.queue(kind, None);
+                }
+            }
             if self.loaded != before {
                 self.debounce.push(Item::Users, None, None, now);
+            }
+            // A program may have started to listen where a proxy points, and nothing says so
+            // when a file is let go of.
+            let at = Some(now_timestamp());
+            if self.places.has_local_proxy() {
+                let item = Item::Place(Place::Proxy, Who::All);
+                self.debounce.push(item, None, at, now);
+            }
+            if self.places.hosts_to_retry() {
+                let item = Item::Place(Place::Hosts, Who::All);
+                self.debounce.push(item, None, at, now);
             }
         }
         if now >= self.check_at {
@@ -682,6 +884,40 @@ impl State {
                     .update(found.entries, &found.failed, |_| true, |_| false);
                 self.hold(changes, at);
             }
+            Item::Place(place, who) => self.ask_place(place, who, files, at),
+        }
+    }
+
+    /// Asks for `place` to be read for `who`; the answer comes as a message.
+    fn ask_place(&mut self, place: Place, who: Who, files: Files, at: Option<Timestamp>) {
+        if !concerns(place, files.as_ref()) {
+            return;
+        }
+        let users = autostart::users(&self.env, &mut Inventory::default());
+        let machine = matches!(who, Who::All | Who::Machine).then_some(None);
+        let one = match who {
+            Who::User(number) => self.sids.get(usize::from(number)),
+            _ => None,
+        };
+        // The shortcuts are files, read also of who is logged off.
+        let wanted = |user: &&User| {
+            place != Place::Hosts
+                && (place == Place::Shortcuts || user.loaded)
+                && (who == Who::All || one == Some(&user.sid))
+        };
+        let users = users.iter().filter(wanted).take(MAX_USERS).map(Some);
+        for user in machine.into_iter().chain(users) {
+            let scope = user.map_or(UserScope::Machine, |user| user_scope(&user.sid));
+            let mut request = self.places.request(place, user, &self.env);
+            request.at = at;
+            request.checking = self.seen.is_some();
+            self.reads.ask((place, scope), request.checking, |waiting| {
+                if let Some(waiting) = waiting {
+                    request.at = request.at.max(waiting.at);
+                    request.checking |= waiting.checking;
+                }
+                request
+            });
         }
     }
 
@@ -693,6 +929,13 @@ impl State {
         let new: Vec<String> = self.loaded.difference(&self.ever_loaded).cloned().collect();
         self.ever_loaded.extend(new.iter().cloned());
         self.watch_users(&users);
+        if !first && !new.is_empty() {
+            for item in EVERY_SOURCE {
+                if matches!(item, Item::Place(..)) {
+                    self.debounce.push(item, None, None, Instant::now());
+                }
+            }
+        }
         // What a user who has just logged on has was there before: it is not a change.
         let joined = !first && !new.is_empty();
         let at = if joined { None } else { at };
@@ -883,6 +1126,7 @@ impl State {
         let now = Instant::now();
         let ready = if at.is_some() { now + HOLD } else { now };
         self.held.push_back(Held { ready, at, kind });
+        self.queued += 1;
     }
 
     /// Sends what has waited long enough, or everything.
@@ -892,6 +1136,25 @@ impl State {
                 break;
             };
             self.send(at, &mut kind);
+            self.released += 1;
+        }
+        while self
+            .marks
+            .front()
+            .is_some_and(|(after, ..)| *after <= self.released)
+        {
+            let Some((_, place, scope)) = self.marks.pop_front() else {
+                break;
+            };
+            if self.dropped.contains(&(place, scope.clone())) {
+                continue;
+            }
+            if let Ok(mut listed) = self.shared.places_listed.lock() {
+                let read = (place, scope);
+                if !listed.contains(&read) {
+                    listed.push(read);
+                }
+            }
         }
         while self.blocks.front().is_some_and(|b| all || b.0 <= now) {
             let Some((_, block)) = self.blocks.pop_front() else {
@@ -916,7 +1179,15 @@ impl State {
 
     fn send(&mut self, at: Option<Timestamp>, kind: &mut EventKind) {
         let candidates = match at {
-            Some(at) if !is_present(kind) => suspects(kind, &self.recent, at),
+            Some(at) if !is_present(kind) => {
+                // Looking through the command lines is part of what a reading costs.
+                let used = thread_cpu();
+                let candidates = self.suspects_of(kind, at);
+                if let Some(key) = key_of(kind) {
+                    self.reads.add_cost(&key, thread_cpu().saturating_sub(used));
+                }
+                candidates
+            }
             _ => Vec::new(),
         };
         let mut target = None;
@@ -932,18 +1203,37 @@ impl State {
                 }
             }
             EventKind::DefenderExclusion { suspects, .. }
-            | EventKind::DefenderState { suspects, .. } => *suspects = candidates,
+            | EventKind::DefenderState { suspects, .. }
+            | EventKind::BrowserExtension { suspects, .. }
+            | EventKind::Hosts { suspects, .. }
+            | EventKind::HostsUnread { suspects, .. }
+            | EventKind::Shortcut { suspects, .. } => *suspects = candidates,
+            EventKind::Proxy {
+                change,
+                proxy,
+                suspects,
+            } => {
+                *suspects = candidates;
+                if *change != Change::Removed {
+                    target = proxy.local_program.clone().filter(|path| !path.lossy);
+                }
+            }
             _ => {}
         }
         let event = Event {
             at: at.unwrap_or_else(now_timestamp),
             kind: kind.clone(),
         };
-        // What was already there is not urgent: it can wait for room.
-        if at.is_some() {
-            self.outbox.send(event);
+        // What was already there is not urgent: it can wait for room, and so can the lines of
+        // the hosts file, which come by the thousand.
+        let key = key_of(&event.kind);
+        let sent = if at.is_some() && !matches!(event.kind, EventKind::Hosts { .. }) {
+            self.outbox.send(event)
         } else {
-            self.outbox.send_waiting(event, &self.shared.stop);
+            self.outbox.send_waiting(event, &self.shared.stop)
+        };
+        if !sent {
+            self.dropped.extend(key);
         }
         if let Some(path) = target
             && let Ok(queue) = self.facts.lock()
@@ -951,6 +1241,28 @@ impl State {
             && queue.try_send(FactsJob::Background(path.text)).is_err()
         {
             self.outbox.lose();
+        }
+    }
+
+    /// The suspects of `kind`. The changes of places come many at a time: they are looked for
+    /// together, once, in the command lines.
+    fn suspects_of(&mut self, kind: &EventKind, at: Timestamp) -> Vec<ProcessKey> {
+        let Some(key) = key_of(kind) else {
+            return suspects(&[kind], &self.recent, at);
+        };
+        match self.place_suspects.get(&key) {
+            Some((chosen_at, chosen)) if *chosen_at == at => chosen.clone(),
+            _ => {
+                let waiting = self
+                    .held
+                    .iter()
+                    .filter(|held| held.at == Some(at) && key_of(&held.kind).as_ref() == Some(&key))
+                    .map(|held| &held.kind);
+                let together: Vec<&EventKind> = std::iter::once(kind).chain(waiting).collect();
+                let chosen = suspects(&together, &self.recent, at);
+                self.place_suspects.insert(key, (at, chosen.clone()));
+                chosen
+            }
         }
     }
 
@@ -965,6 +1277,15 @@ impl State {
             "defender",
         ] {
             let error = self.errors.get(name).and_then(summary);
+            status.push(SourceStatus { name, error });
+        }
+        for (name, place) in [
+            ("browser_extensions", Place::Extensions),
+            ("proxy", Place::Proxy),
+            ("hosts", Place::Hosts),
+            ("shortcuts", Place::Shortcuts),
+        ] {
+            let error = self.places.error(place);
             status.push(SourceStatus { name, error });
         }
         let mut gaps = Vec::new();
@@ -1016,6 +1337,21 @@ fn changed(item: Item, at: Timestamp) -> Message {
     }
 }
 
+/// The place and scope that an event of a place is about.
+fn key_of(kind: &EventKind) -> Option<(Place, UserScope)> {
+    Some(match kind {
+        EventKind::BrowserExtension { extension, .. } => {
+            (Place::Extensions, extension.scope.clone())
+        }
+        EventKind::Proxy { proxy, .. } => (Place::Proxy, proxy.scope.clone()),
+        EventKind::Hosts { .. } | EventKind::HostsUnread { .. } => {
+            (Place::Hosts, UserScope::Machine)
+        }
+        EventKind::Shortcut { shortcut, .. } => (Place::Shortcuts, shortcut.scope.clone()),
+        _ => return None,
+    })
+}
+
 fn is_present(kind: &EventKind) -> bool {
     matches!(
         kind,
@@ -1025,8 +1361,36 @@ fn is_present(kind: &EventKind) -> bool {
         } | EventKind::DefenderExclusion {
             change: Change::Present,
             ..
+        } | EventKind::BrowserExtension {
+            change: Change::Present,
+            ..
+        } | EventKind::Proxy {
+            change: Change::Present,
+            ..
+        } | EventKind::Hosts {
+            change: Change::Present,
+            ..
+        } | EventKind::HostsUnread {
+            change: Change::Present,
+            ..
+        } | EventKind::Shortcut {
+            change: Change::Present,
+            ..
         }
     )
+}
+
+/// Whether the files that changed in a watched folder can matter to `place`: a desktop or the
+/// folder of the hosts file changes for other things too.
+fn concerns(place: Place, files: Option<&BTreeMap<String, bool>>) -> bool {
+    let Some(files) = files else { return true };
+    let mut files = files.iter();
+    match place {
+        Place::Shortcuts => files
+            .any(|(name, structural)| *structural || name.to_ascii_lowercase().ends_with(".lnk")),
+        Place::Hosts => files.any(|(name, _)| name.eq_ignore_ascii_case("hosts")),
+        Place::Extensions | Place::Proxy => true,
+    }
 }
 
 fn places(failed: &[SourceError]) -> BTreeMap<String, String> {
@@ -1058,6 +1422,18 @@ fn log_gaps(status: &LogStatus) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folder_that_changes_for_other_things_is_not_read_again() {
+        let changed = |name: &str, structural| BTreeMap::from([(name.to_owned(), structural)]);
+        let concerns = |place, name, structural| concerns(place, Some(&changed(name, structural)));
+        assert!(!concerns(Place::Shortcuts, "download.part", false));
+        assert!(concerns(Place::Shortcuts, "A.LNK", false));
+        assert!(concerns(Place::Shortcuts, "folder", true));
+        assert!(concerns(Place::Hosts, "Hosts", false));
+        assert!(!concerns(Place::Hosts, "lmhosts", true));
+        assert!(super::concerns(Place::Hosts, None));
+    }
 
     #[test]
     fn only_records_that_were_missed_are_a_gap() {
@@ -1102,12 +1478,16 @@ mod tests {
             answer(known);
         }
         new.exclusions.update(Vec::new());
+        new.places_first = true;
         assert!(!new.has_listed(), "WMI has not answered");
         answer(&mut new.wmi);
         assert!(new.has_listed());
 
-        // With an earlier inventory there is nothing to wait for.
-        assert!(state(Some(Baseline::default())).has_listed());
+        // With an earlier inventory only the places, which have none, are waited for.
+        let mut known = state(Some(Baseline::default()));
+        assert!(!known.has_listed());
+        known.places_first = true;
+        assert!(known.has_listed());
     }
 
     /// Only reads the system.

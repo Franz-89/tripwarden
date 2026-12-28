@@ -2248,6 +2248,7 @@ dependencies = [
  "tripwarden-intel",
  "tripwarden-protocol",
  "tripwarden-quarantine",
+ "tripwarden-rules",
  "windows-sys 0.101.0",
 ]
 

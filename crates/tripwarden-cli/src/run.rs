@@ -93,7 +93,7 @@ pub fn write_usage_error(error: &UsageError, out: &mut dyn Write) -> Exit {
 pub(crate) struct Writer<'a> {
     out: &'a mut dyn Write,
     command: Option<&'static str>,
-    pub(crate) closed: bool,
+    closed: bool,
     failed: bool,
 }
 
@@ -144,8 +144,13 @@ impl<'a> Writer<'a> {
         self.bytes(line);
     }
 
+    /// Whether nothing more can be written.
+    pub(crate) fn stopped(&self) -> bool {
+        self.closed || self.failed
+    }
+
     pub(crate) fn bytes(&mut self, line: io::Result<Vec<u8>>) {
-        if self.closed || self.failed {
+        if self.stopped() {
             return;
         }
         let written = line.and_then(|line| {
@@ -160,7 +165,12 @@ impl<'a> Writer<'a> {
     }
 
     pub(crate) fn ended(&self, exit: Exit) -> Exit {
-        if self.failed { Exit::Failed } else { exit }
+        // That something was found weighs more than what could not be written of it.
+        if self.failed && exit != Exit::Found {
+            Exit::Failed
+        } else {
+            exit
+        }
     }
 }
 
@@ -208,7 +218,7 @@ fn script<L: Link>(
                 items: runs,
                 truncated,
             });
-            Ok(Exit::Done)
+            Ok(list_exit(truncated))
         }
         Task::Quarantine => {
             let mut items = Vec::new();
@@ -226,7 +236,7 @@ fn script<L: Link>(
                 },
             )?;
             out.data(&List { items, truncated });
-            Ok(Exit::Done)
+            Ok(list_exit(truncated))
         }
         Task::Ignored => {
             let mut items = Vec::new();
@@ -244,7 +254,7 @@ fn script<L: Link>(
                 },
             )?;
             out.data(&List { items, truncated });
-            Ok(Exit::Done)
+            Ok(list_exit(truncated))
         }
         Task::Restore { item, .. } => restore(link, item, out),
         Task::Delete { item, .. } => {
@@ -432,13 +442,23 @@ pub(crate) fn pages<T>(
     Ok(true)
 }
 
-/// The findings, without those merged into a later one, which tells them.
+/// The code of a list that was written: one cut before its end does not say all there is.
+fn list_exit(truncated: bool) -> Exit {
+    if truncated {
+        Exit::CheckIncomplete
+    } else {
+        Exit::Done
+    }
+}
+
+/// Adds to `found` the findings, without those merged into a later one, which tells them.
+/// Returns whether the list was cut. What came before an error stays in `found`.
 pub(crate) fn listed(
     link: &mut impl Link,
     around: &Around,
-) -> Result<(Vec<FindingSummary>, bool), Failure> {
-    let mut found = Vec::new();
-    let truncated = pages(
+    found: &mut Vec<FindingSummary>,
+) -> Result<bool, Failure> {
+    pages(
         link,
         around,
         |cursor, limit| Request::Findings { cursor, limit },
@@ -452,8 +472,30 @@ pub(crate) fn listed(
             }
             false
         },
-    )?;
-    Ok((found, truncated))
+    )
+}
+
+fn counts(fail_on: Option<FailOn>, findings: &[FindingSummary]) -> bool {
+    fail_on.is_some_and(|fail_on| findings.iter().any(|finding| fail_on.counts(finding)))
+}
+
+/// The findings for a verdict: when the list fails after something that counts, the code still
+/// says that it was found.
+fn listed_weighed(
+    link: &mut impl Link,
+    around: &Around,
+    fail_on: Option<FailOn>,
+) -> Result<(Vec<FindingSummary>, bool), Failure> {
+    let mut found = Vec::new();
+    match listed(link, around, &mut found) {
+        Ok(truncated) => Ok((found, truncated)),
+        Err(mut failure) => {
+            if counts(fail_on, &found) {
+                failure.exit = Exit::Found;
+            }
+            Err(failure)
+        }
+    }
 }
 
 fn status(link: &mut impl Link, out: &mut Writer) -> Result<Exit, Failure> {
@@ -475,12 +517,11 @@ fn findings(
     around: &Around,
     out: &mut Writer,
 ) -> Result<Exit, Failure> {
-    let (found, truncated) = listed(link, around)?;
-    let exit = match fail_on {
-        Some(fail_on) if found.iter().any(|finding| fail_on.counts(finding)) => Exit::Found,
-        // What was not listed could be what was looked for.
-        Some(_) if truncated => Exit::CheckIncomplete,
-        _ => Exit::Done,
+    let (found, truncated) = listed_weighed(link, around, fail_on)?;
+    let exit = if counts(fail_on, &found) {
+        Exit::Found
+    } else {
+        list_exit(truncated)
     };
     out.data(&List {
         items: found.into_iter().map(output::summary).collect(),
@@ -540,17 +581,23 @@ fn check(
 ) -> Result<Exit, Failure> {
     let (own, number) = begin(link)?;
     out.data(&CheckEvent::Started { number, yours: own });
-    let told = match follow(link, own, number, around, out)? {
+    let mut said = None;
+    let progress = |done, total| {
+        // A line for each hundredth, not for each item.
+        let hundredth = u64::from(done) * 100 / u64::from(total);
+        if said != Some((hundredth, total)) {
+            said = Some((hundredth, total));
+            out.data(&CheckEvent::Progress { done, total });
+        }
+        Ok(())
+    };
+    let (clock, interrupted) = (around.clock, around.interrupted);
+    let told = match follow(link, own, number, clock, interrupted, progress)? {
         Followed::Left => {
             out.data(&CheckEvent::LeftRunning { number });
             return Ok(Exit::Failed);
         }
-        Followed::Told(check) => Some(check),
-        Followed::Ended => match link.ask(Request::LastCheck)? {
-            // Another may have ended meanwhile.
-            Response::LastCheck { check, .. } => check.filter(|check| check.number == number),
-            other => return Err(unexpected(other)),
-        },
+        Followed::Over(told) => told,
     };
     if told.is_some_and(|check| check.outcome == CheckOutcome::ServiceStopping) {
         out.data(&CheckEvent::Ended {
@@ -564,9 +611,9 @@ fn check(
             "the findings cannot be listed: the service is stopping",
         ));
     }
-    let (mut found, truncated) = listed(link, around)?;
+    let (mut found, truncated) = listed_weighed(link, around, fail_on)?;
+    let any = counts(fail_on, &found);
     found.retain(|finding| finding.state == State::Open || finding.state == State::SetAside);
-    let any = fail_on.is_some_and(|fail_on| found.iter().any(|finding| fail_on.counts(finding)));
     // An interrupted check ends as it always has.
     let exit = if (around.interrupted)() {
         Exit::Failed
@@ -597,24 +644,25 @@ fn begin(link: &mut impl Link) -> Result<(bool, u64), Failure> {
     }
 }
 
-enum Followed {
-    /// The service told how it ended.
-    Told(CheckResult),
-    /// It ended without a word about how.
-    Ended,
+/// How following a check ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Followed {
+    /// It is over; how it ended, when the service can still tell.
+    Over(Option<CheckResult>),
     /// Interrupted, leaving the check of someone else under way.
     Left,
 }
 
-fn follow(
+/// Follows the check `number`, subscribed to, to its end, giving `progress` what was done and
+/// how much there is. Once interrupted it asks the service to stop the check, if it is its `own`.
+pub fn follow(
     link: &mut impl Link,
     own: bool,
     number: u64,
-    around: &Around,
-    out: &mut Writer,
+    clock: &dyn Clock,
+    interrupted: &dyn Fn() -> bool,
+    mut progress: impl FnMut(u32, u32) -> Result<(), Failure>,
 ) -> Result<Followed, Failure> {
-    let clock = around.clock;
-    let mut said = None;
     let mut asked_to_stop = false;
     let mut look = clock.now();
     // Set once the check is over: until when to listen.
@@ -624,17 +672,10 @@ fn follow(
         let quiet = news.is_none();
         // No catch-all arm: new news does not compile until this is decided for it.
         match news {
-            Some(News::CheckProgress { done, total }) if total > 0 => {
-                // A line for each hundredth, not for each item.
-                let hundredth = u64::from(done) * 100 / u64::from(total);
-                if said != Some((hundredth, total)) {
-                    said = Some((hundredth, total));
-                    out.data(&CheckEvent::Progress { done, total });
-                }
-            }
+            Some(News::CheckProgress { done, total }) if total > 0 => progress(done, total)?,
             // A service that stops says no more after this.
             Some(News::CheckEnded(check)) if check.number == number => {
-                return Ok(Followed::Told(check));
+                return Ok(Followed::Over(Some(check)));
             }
             Some(
                 News::CheckProgress { .. }
@@ -645,9 +686,9 @@ fn follow(
             )
             | None => {}
         }
-        if (around.interrupted)() && !asked_to_stop {
+        if interrupted() && !asked_to_stop {
             if ended.is_some() {
-                return Ok(Followed::Ended);
+                break;
             }
             if !own {
                 return Ok(Followed::Left);
@@ -662,7 +703,7 @@ fn follow(
         }
         match ended {
             // Findings that keep changing would never leave it quiet.
-            Some(until) if quiet || clock.now() >= until => return Ok(Followed::Ended),
+            Some(until) if quiet || clock.now() >= until => break,
             Some(_) => {}
             None if clock.now() >= look => {
                 look = clock.now() + LOOK_EVERY;
@@ -672,6 +713,13 @@ fn follow(
             }
             None => {}
         }
+    }
+    match link.ask(Request::LastCheck)? {
+        // Another may have ended meanwhile.
+        Response::LastCheck { check, .. } => {
+            Ok(Followed::Over(check.filter(|check| check.number == number)))
+        }
+        other => Err(unexpected(other)),
     }
 }
 
@@ -839,14 +887,27 @@ fn undo(
     out: &mut Writer,
 ) -> Result<Exit, Failure> {
     let mut found = None;
-    history(link, around, |one| {
+    let cut = history(link, around, |one| {
         let past = one.run <= run;
         if one.run == run {
             found = Some(one);
         }
         past
     })?;
-    let found = found.ok_or_else(|| no_such("run", run))?;
+    let found = match found {
+        Some(found) => found,
+        // It may well be in what was not listed.
+        None if cut => {
+            return Err(Failure::new(
+                "history_cut",
+                Exit::CheckIncomplete,
+                format!(
+                    "the history could not be read to its end, and run {run} is not in what                      was read: nothing was done"
+                ),
+            ));
+        }
+        None => return Err(no_such("run", run)),
+    };
     let numbers = match which {
         Choice::Numbers(numbers) => chosen(numbers, found.steps.len(), "step")?,
         Choice::All => (1..)

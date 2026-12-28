@@ -11,6 +11,7 @@ use crate::core::{Core, Output};
 use crate::facts::{self, Fact};
 use crate::flood::{FLOOD, Flood};
 use crate::ignore;
+use crate::proxies::{Fading, Versions, without_proxies};
 
 /// Findings that may be remembered beyond those the store can hold, before looking for the ones
 /// it has removed.
@@ -28,6 +29,9 @@ pub(crate) struct Known {
     /// When it changed last.
     changed: Timestamp,
     content: u64,
+    /// The same without its proxies: see [`without_proxies`].
+    steady: u64,
+    versions: Versions,
     /// What its clues say, sorted.
     facts: Vec<Fact>,
     /// What the user knew already from findings of earlier runs, when it was raised.
@@ -76,6 +80,7 @@ pub(crate) struct Findings {
     earlier: HashMap<u64, Vec<u64>>,
     /// The findings that became part of another, and of which.
     became: BTreeMap<u64, u64>,
+    pub(crate) fading: BTreeMap<u64, Fading>,
 }
 
 impl Findings {
@@ -91,6 +96,8 @@ impl Findings {
                 level: finding.level,
                 changed,
                 content: content(finding),
+                steady: without_proxies(finding),
+                versions: Versions::default(),
                 facts,
                 before: Vec::new(),
                 level_before: Level::Info,
@@ -181,6 +188,10 @@ impl Findings {
 
     pub fn has(&self, id: u64) -> bool {
         self.known.contains_key(&id)
+    }
+
+    pub fn versions(&self, id: u64) -> Option<&Versions> {
+        self.known.get(&id).map(|known| &known.versions)
     }
 
     pub fn state(&self, id: u64) -> Option<State> {
@@ -315,6 +326,7 @@ impl Core {
         finding.supersedes.extend(&replaces);
         finding.supersedes.sort_unstable();
         finding.supersedes.dedup();
+        self.findings.keep_warnings(&mut finding, now);
         let content = content(&finding);
         if self
             .findings
@@ -343,13 +355,21 @@ impl Core {
         if finding.level > Level::Info && !self.findings.has(id) {
             self.flood.count(&finding, now);
         }
+        // A proxy that goes on or off is no change of what was found.
+        let steady = without_proxies(&finding);
+        let same = self.findings.known.get(&id);
+        let same = same.filter(|known| known.steady == steady && known.state == state);
+        let changed = same.map_or(now, |known| known.changed);
+        let versions = same.map(|known| known.versions.clone());
         self.findings.known.insert(
             id,
             Known {
                 state,
                 level: finding.level,
-                changed: now,
+                changed,
                 content,
+                steady,
+                versions: Versions::default(),
                 facts: sorted,
                 before,
                 level_before,
@@ -358,7 +378,10 @@ impl Core {
                 replaces: replaces.into_iter().collect(),
             },
         );
-        let revision = self.save(&finding, state, raised, now, out);
+        let revision = self.save(&finding, state, raised, changed, out);
+        if let Some(known) = self.findings.known.get_mut(&id) {
+            known.versions = versions.unwrap_or_default().next(revision, &finding);
+        }
         self.forget_moved(id);
         for &other in &finding.supersedes {
             self.findings.joined(other, id);
@@ -679,6 +702,7 @@ impl Core {
         if let Some(known) = self.findings.known.get_mut(&id) {
             known.state = state;
             known.changed = now;
+            known.versions = Versions::default();
         }
         if is_closed(state) {
             self.notifier.forget(id);
@@ -853,6 +877,7 @@ fn content(finding: &Finding) -> u64 {
     finding.programs.hash(&mut hasher);
     finding.files.hash(&mut hasher);
     finding.actions.hash(&mut hasher);
+    finding.proxy_programs.hash(&mut hasher);
     finding.supersedes.hash(&mut hasher);
     hasher.finish()
 }

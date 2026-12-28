@@ -130,7 +130,9 @@ fn every_example_is_a_command_that_exists_with_options_that_exist() {
 #[test]
 fn the_options_listed_are_those_that_are_read() {
     let flags: Vec<&str> = quoted(ARGS)
-        .filter(|text| text.starts_with("--") && !text.contains(' ') && *text != "--help")
+        // `--` alone ends the options, and is none of them.
+        .filter(|text| text.starts_with("--") && !text.contains(' '))
+        .filter(|text| !["--", "--help"].contains(text))
         .collect();
     assert!(flags.contains(&"--fail-on") && flags.contains(&"--json"));
     for name in names_of_the_program().into_iter().chain(["watch", "scan"]) {
@@ -167,6 +169,11 @@ fn help_is_asked_in_three_ways() {
             line.starts_with("help"),
             "{line}"
         );
+    }
+    // Also about help itself.
+    for line in ["help --help", "help -h", "--help --help"] {
+        let read = parse(&args(line));
+        assert_eq!(read, Ok(Parsed::Help(Some("help"))), "{line}");
     }
     assert_eq!(parse(&args("help watch")), Ok(Parsed::Help(Some("watch"))));
     assert_eq!(parse(&args("watch -h")), Ok(Parsed::Help(Some("watch"))));

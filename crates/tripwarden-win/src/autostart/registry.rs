@@ -8,8 +8,8 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_READ, KEY_WOW64_64KEY, REG_DWORD, REG_EXPAND_SZ,
-    REG_SZ, RegCloseKey, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW, RegQueryInfoKeyW,
-    RegQueryValueExW,
+    REG_MULTI_SZ, REG_SZ, RegCloseKey, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW,
+    RegQueryInfoKeyW, RegQueryValueExW,
 };
 
 use super::{Inventory, Variables, quote};
@@ -35,8 +35,12 @@ pub(crate) const SERVICES: &str = r"SYSTEM\CurrentControlSet\Services";
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Value {
     Text(String),
+    /// The strings of a list, one to a line.
+    Lines(String),
     Number(u32),
     Other,
+    /// Longer than is read.
+    TooLarge,
 }
 
 fn decode(kind: u32, data: &[u8]) -> Value {
@@ -50,6 +54,20 @@ fn decode(kind: u32, data: &[u8]) -> Value {
                 .take_while(|&unit| unit != 0)
                 .collect();
             Value::Text(String::from_utf16_lossy(&units))
+        }
+        REG_MULTI_SZ => {
+            let units: Vec<u16> = data
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&unit| u16::from_le_bytes(unit))
+                .collect();
+            // The NULs at the end close the value; an empty line inside is a line.
+            let end = units.iter().rposition(|&unit| unit != 0);
+            let lines = units[..end.map_or(0, |last| last + 1)]
+                .split(|&unit| unit == 0)
+                .map(String::from_utf16_lossy);
+            Value::Lines(lines.collect::<Vec<_>>().join("\n"))
         }
         REG_DWORD => match data.try_into() {
             Ok(bytes) => Value::Number(u32::from_le_bytes(bytes)),
@@ -149,17 +167,33 @@ impl Key {
     }
 
     pub(crate) fn subkeys(&self) -> Result<Vec<String>, u32> {
-        stable(|| self.last_write(), || self.list_subkeys())
+        Ok(self.subkeys_up_to(usize::MAX)?.0)
     }
 
     pub(crate) fn values(&self) -> Result<Vec<(String, Value)>, u32> {
-        stable(|| self.last_write(), || self.list_values())
+        Ok(self.values_up_to(usize::MAX, usize::MAX)?.0)
     }
 
-    fn list_subkeys(&self) -> Result<Vec<String>, u32> {
+    /// At most `count` of the subkeys, and whether there are more.
+    pub(crate) fn subkeys_up_to(&self, count: usize) -> Result<(Vec<String>, bool), u32> {
+        stable(|| self.last_write(), || self.list_subkeys(count))
+    }
+
+    /// At most `count` of the values, and no more once their data has taken `bytes`; and
+    /// whether there are more.
+    pub(crate) fn values_up_to(
+        &self,
+        count: usize,
+        bytes: usize,
+    ) -> Result<(Vec<(String, Value)>, bool), u32> {
+        stable(|| self.last_write(), || self.list_values(count, bytes))
+    }
+
+    fn list_subkeys(&self, count: usize) -> Result<(Vec<String>, bool), u32> {
         let mut names = Vec::new();
         // A key name has at most 255 characters.
         let mut name = [0u16; 256];
+        let mut more = false;
         for index in 0.. {
             let mut length = name.len() as u32;
             // SAFETY: `name` holds `length` units; the unused outputs may be null.
@@ -176,6 +210,10 @@ impl Key {
                 )
             };
             match status {
+                ERROR_SUCCESS if names.len() >= count => {
+                    more = true;
+                    break;
+                }
                 ERROR_SUCCESS => {
                     names.push(String::from_utf16_lossy(&name[..length as usize]));
                 }
@@ -183,15 +221,18 @@ impl Key {
                 code => return Err(code),
             }
         }
-        Ok(names)
+        Ok((names, more))
     }
 
-    fn list_values(&self) -> Result<Vec<(String, Value)>, u32> {
+    fn list_values(&self, count: usize, bytes: usize) -> Result<(Vec<(String, Value)>, bool), u32> {
         let mut values = Vec::new();
         let mut name = vec![0u16; MAX_NAME_UNITS];
         let mut data = vec![0u8; 4096];
         let mut index = 0;
+        let mut taken = 0_usize;
+        let mut more = false;
         loop {
+            let full = values.len() >= count || taken >= bytes;
             let mut name_length = name.len() as u32;
             let mut size = data.len() as u32;
             let mut kind = 0;
@@ -209,7 +250,14 @@ impl Key {
                 )
             };
             let value = match status {
-                ERROR_SUCCESS => decode(kind, &data[..size as usize]),
+                ERROR_SUCCESS | ERROR_MORE_DATA if full => {
+                    more = true;
+                    break;
+                }
+                ERROR_SUCCESS => {
+                    taken = taken.saturating_add(size as usize);
+                    decode(kind, &data[..size as usize])
+                }
                 ERROR_NO_MORE_ITEMS => break,
                 // Read the same value again with room for it.
                 ERROR_MORE_DATA if size as usize > data.len() && size <= MAX_DATA_BYTES => {
@@ -219,7 +267,7 @@ impl Key {
                 // Too large to be a command: the name is still not valid, so it is not kept.
                 ERROR_MORE_DATA => {
                     name_length = 0;
-                    Value::Other
+                    Value::TooLarge
                 }
                 code => return Err(code),
             };
@@ -227,7 +275,7 @@ impl Key {
             values.push((name, value));
             index += 1;
         }
-        Ok(values)
+        Ok((values, more))
     }
 
     pub(crate) fn value(&self, name: &str) -> Result<Option<Value>, u32> {
@@ -253,7 +301,7 @@ impl Key {
                 ERROR_MORE_DATA if size as usize > data.len() && size <= MAX_DATA_BYTES => {
                     data.resize(size as usize, 0);
                 }
-                ERROR_MORE_DATA => return Ok(Some(Value::Other)),
+                ERROR_MORE_DATA => return Ok(Some(Value::TooLarge)),
                 code => return Err(code),
             }
         }
@@ -458,6 +506,7 @@ fn is_service_host(path: &WinPath) -> bool {
 }
 
 /// A user of this PC and what is needed to read their autostarts.
+#[derive(Clone)]
 pub(crate) struct User {
     pub sid: String,
     /// Whether the hive is loaded in `HKEY_USERS`.
@@ -585,7 +634,9 @@ pub(crate) fn common_startup(env: &Variables, found: &mut Inventory) -> Option<S
 
 #[cfg(test)]
 mod tests {
-    use windows_sys::Win32::System::Registry::{REG_BINARY, REG_DWORD, REG_EXPAND_SZ, REG_SZ};
+    use windows_sys::Win32::System::Registry::{
+        REG_BINARY, REG_DWORD, REG_EXPAND_SZ, REG_MULTI_SZ, REG_SZ,
+    };
 
     use super::*;
 
@@ -603,6 +654,14 @@ mod tests {
         assert_eq!(decode(REG_DWORD, &[2, 0, 0, 0]), Value::Number(2));
         assert_eq!(decode(REG_DWORD, &[2]), Value::Other);
         assert_eq!(decode(REG_BINARY, &text), Value::Other);
+        let list: Vec<u8> = "a\0b\0\0c"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(
+            decode(REG_MULTI_SZ, &list),
+            Value::Lines("a\nb\n\nc".to_owned())
+        );
     }
 
     #[test]

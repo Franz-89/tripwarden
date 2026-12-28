@@ -202,7 +202,7 @@ fn links_are_counted_and_never_followed() {
     assert_eq!(fake.2.listed.borrow().len(), 1);
     assert!(out.contains("Links not followed: 2\n"), "{out}");
     assert!(out.ends_with("Nothing was examined.\n"), "{out}");
-    assert_eq!(exit, Exit::Done);
+    assert_eq!(exit, Exit::CheckIncomplete);
 
     // One that is named is something that was asked for and not done.
     let fake = Fake::default();
@@ -263,11 +263,11 @@ fn a_folder_that_keeps_failing_is_given_up() {
 }
 
 #[test]
-fn the_same_folder_is_not_entered_twice() {
+fn a_path_named_twice_is_walked_once() {
     let fake = some_tree();
-    ran(r"scan C:\d\sub C:\d C:\d\ --recursive", &fake);
+    ran(r"scan C:\d C:\d\ C:/d/. --recursive", &fake);
     let listed = fake.2.listed.borrow();
-    assert_eq!(*listed, [r"C:\d\sub", r"C:\d"]);
+    assert_eq!(*listed, [r"C:\d", r"C:\d\sub"]);
 }
 
 #[test]
@@ -292,6 +292,9 @@ fn only_so_many_folders_wait_and_are_entered() {
     let names: Vec<String> = (0..10_000).map(|n| format!("{name}{n}")).collect();
     let entries: Vec<(&str, NodeKind)> = names.iter().map(|name| (name.as_str(), Folder)).collect();
     fake.2.folder(r"C:\d", &entries);
+    for name in &names {
+        fake.2.node(&format!(r"C:\d\{name}"), Folder);
+    }
     let (out, _) = ran(r"scan C:\d --recursive --json", &fake);
     let kept = fake.2.listed.borrow().len();
     assert!(kept > 1_000 && kept < 9_000, "{kept}");
@@ -303,6 +306,9 @@ fn only_so_many_folders_wait_and_are_entered() {
     let names: Vec<String> = (0..100_001).map(|n| n.to_string()).collect();
     let entries: Vec<(&str, NodeKind)> = names.iter().map(|name| (name.as_str(), Folder)).collect();
     fake.2.folder(r"C:\d", &entries);
+    for name in &names {
+        fake.2.node(&format!(r"C:\d\{name}"), Folder);
+    }
     let (out, _) = ran(r"scan C:\d --recursive --json", &fake);
     assert_eq!(fake.2.listed.borrow().len(), 100_000);
     assert_eq!(ended(&out)["stopped_by"], "limit");
@@ -392,7 +398,7 @@ fn a_crowd_of_failures_takes_little_room() {
 }
 
 #[test]
-fn the_sources_that_were_on_are_told_and_nothing_is_called_clean() {
+fn the_sources_that_were_used_are_told_and_nothing_is_called_clean() {
     let off = |hash_lists, yara_rules| {
         report(ScanReport {
             hash_lists,
@@ -614,4 +620,282 @@ fn what_makes_no_sense_is_a_wrong_use() {
     ] {
         assert_eq!(ran(line, &Fake::default()).1, Exit::WrongUse, "{line}");
     }
+}
+
+#[test]
+fn spaces_and_invisible_characters_cannot_fake_the_text() {
+    let name = format!("a.exe{}: nothing found\u{3164}\u{a0}.txt", " ".repeat(300));
+    let path = format!(r"C:\d\{name}");
+    let fake = Fake::default();
+    fake.2.folder(r"C:\d", &[(&name, File)]);
+    let mut found = known();
+    found.yara[0].rule = format!("r{}x", "\u{2800}".repeat(3));
+    says(&fake, &path, report(found));
+    let (out, _) = ran(r"scan C:\d", &fake);
+    assert!(out.contains("a.exe[300 spaces]: nothing found"), "{out}");
+    assert!(out.contains(r"\u{3164}\u{a0}.txt"), "{out}");
+    assert!(out.contains(r"r\u{2800}\u{2800}\u{2800}x"), "{out}");
+
+    // An enormous one is cut in the middle, and said to be.
+    let fake = Fake::default();
+    fake.2.node(&format!(r"C:\{}", "n".repeat(30_000)), File);
+    says(
+        &fake,
+        &format!(r"C:\{}", "n".repeat(30_000)),
+        failed(&"why ".repeat(10_000)),
+    );
+    let (out, _) = ran(&format!(r"scan C:\{}", "n".repeat(30_000)), &fake);
+    assert!(out.contains("characters left out"), "{out}");
+    assert!(out.len() < 5_000, "{}", out.len());
+}
+
+/// A folder holding `a`, which holds `b`, which holds a file.
+fn deep_tree() -> Fake {
+    let fake = Fake::default();
+    fake.2.folder(r"C:\d", &[("a", Folder)]);
+    fake.2.folder(r"C:\d\a", &[("b", Folder)]);
+    fake.2.folder(r"C:\d\a\b", &[("x.exe", File)]);
+    fake
+}
+
+#[test]
+fn a_folder_that_became_a_link_while_it_waited_is_not_entered() {
+    // Itself, or one that leads to it, before it is listed or while it is opened.
+    for (when, turned) in [
+        (r"C:\d", r"C:\d\a"),
+        (r"C:\d\a", r"C:\d\a"),
+        (r"C:\d\a\b", r"C:\d\a\b"),
+        (r"C:\d\a\b", r"C:\d\a"),
+        (r"C:\d\a\b", r"C:\d"),
+    ] {
+        for kind in [Link, Reparse] {
+            let fake = deep_tree();
+            fake.2.swap(when, turned, kind);
+            let (out, exit) = ran(r"scan C:\d --recursive --json --fail-on found", &fake);
+            assert!(sent(&fake).is_empty(), "{when} {turned}: {out}");
+            assert_eq!(
+                ended(&out)["folders_not_listed"],
+                1,
+                "{when} {turned}: {out}"
+            );
+            assert_eq!(lines(&out)[0]["data"]["why"], "changed", "{out}");
+            assert_eq!(exit, Exit::CheckIncomplete);
+        }
+    }
+}
+
+#[test]
+fn a_folder_that_changes_while_its_files_are_read_is_left() {
+    let fake = Fake::default();
+    fake.2.folder(r"C:\d", &[("a", Folder)]);
+    fake.2.folder(
+        r"C:\d\a",
+        &[("1.exe", File), ("2.exe", File), ("3.exe", File)],
+    );
+    fake.2.swap(r"C:\d\a\2.exe", r"C:\d", Link);
+    let (out, _) = ran(r"scan C:\d --recursive --json", &fake);
+    assert_eq!(sent(&fake), [r"C:\d\a\1.exe"], "{out}");
+    assert_eq!(ended(&out)["folders_not_listed"], 1, "{out}");
+}
+
+#[test]
+fn what_the_host_knows_to_be_on_the_network_is_not_walked() {
+    let fake = some_tree();
+    fake.2.remote.borrow_mut().push(r"C:\d".into());
+    let (out, _) = ran(r"scan C:\d C:\d\a.exe --json --recursive", &fake);
+    assert!(sent(&fake).is_empty(), "{out}");
+    assert!(fake.2.listed.borrow().is_empty(), "{out}");
+    assert_eq!(out.matches("network_path").count(), 2, "{out}");
+
+    // A folder inside, as one mounted from another computer.
+    let fake = some_tree();
+    fake.2.remote.borrow_mut().push(r"C:\d\sub".into());
+    let (out, _) = ran(r"scan C:\d --json --recursive", &fake);
+    assert_eq!(sent(&fake), [r"C:\d\a.exe", r"C:\d\b.txt"], "{out}");
+    assert_eq!(*fake.2.listed.borrow(), [r"C:\d"]);
+    assert!(out.contains("network_path"), "{out}");
+}
+
+#[test]
+fn a_folder_too_far_down_is_not_entered() {
+    let fake = Fake::default();
+    let mut folder = r"C:\d".to_owned();
+    for _ in 0..300 {
+        fake.2.folder(&folder, &[("n", Folder)]);
+        folder.push_str(r"\n");
+    }
+    let (out, _) = ran(r"scan C:\d --recursive --json", &fake);
+    assert_eq!(fake.2.listed.borrow().len(), 257, "{out}");
+    assert!(out.contains("too_deep"), "{out}");
+}
+
+#[test]
+fn a_limit_reached_is_never_a_success() {
+    for line in [
+        r"scan C:\d --recursive --limit 2",
+        r"scan C:\d --recursive --limit 2 --json",
+    ] {
+        assert_eq!(ran(line, &some_tree()).1, Exit::CheckIncomplete, "{line}");
+    }
+    // Of folders: too many waiting, too many entered, too far down.
+    for (count, name) in [(10_000, "n".repeat(250)), (100_001, String::new())] {
+        let fake = Fake::default();
+        let names: Vec<String> = (0..count).map(|n| format!("{name}{n}")).collect();
+        let entries: Vec<(&str, NodeKind)> =
+            names.iter().map(|name| (name.as_str(), Folder)).collect();
+        fake.2.folder(r"C:\d", &entries);
+        for name in &names {
+            fake.2.folder(&format!(r"C:\d\{name}"), &[]);
+        }
+        let (_, exit) = ran(r"scan C:\d --recursive --json", &fake);
+        assert_eq!(exit, Exit::CheckIncomplete, "{count}");
+    }
+    let fake = Fake::default();
+    let mut folder = r"C:\d".to_owned();
+    for _ in 0..300 {
+        fake.2.folder(&folder, &[("n", Folder)]);
+        folder.push_str(r"\n");
+    }
+    let (_, exit) = ran(r"scan C:\d --recursive", &fake);
+    assert_eq!(exit, Exit::CheckIncomplete);
+}
+
+#[test]
+fn a_file_named_and_not_examined_is_not_a_success() {
+    let long = format!(r"C:\{}", "n".repeat(40_000));
+    for (path, answer) in [
+        (r"C:\a.exe", Some(failed("in use"))),
+        (
+            r"C:\a.exe",
+            Some(Response::Error(ErrorCode::InvalidRequest)),
+        ),
+        (long.as_str(), None),
+    ] {
+        let fake = Fake::default();
+        fake.2.node(path, File);
+        if let Some(answer) = answer {
+            says(&fake, path, answer);
+        }
+        let (out, exit) = ran(&format!("scan {path}"), &fake);
+        assert_eq!(exit, Exit::Failed, "{out}");
+    }
+    // Inside a folder it does not change the code.
+    let fake = some_tree();
+    says(&fake, r"C:\d\a.exe", failed("in use"));
+    assert_eq!(ran(r"scan C:\d", &fake).1, Exit::Done);
+}
+
+#[test]
+fn a_verdict_about_no_file_is_not_all_clear() {
+    let fake = Fake::default();
+    fake.2.folder(r"C:\d", &[]);
+    let (_, exit) = ran(r"scan C:\d --fail-on found", &fake);
+    assert_eq!(exit, Exit::CheckIncomplete);
+    assert_eq!(ran(r"scan C:\d", &fake).1, Exit::Done);
+}
+
+#[test]
+fn what_was_found_weighs_more_than_an_error_that_comes_after() {
+    for (line, wanted) in [
+        (r"scan C:\d --fail-on found", Exit::Found),
+        (r"scan C:\d --fail-on found --json", Exit::Found),
+        (r"scan C:\d --json", Exit::Unreachable),
+    ] {
+        let fake = some_tree();
+        fake.0.borrow_mut().answers =
+            [Ok(report(known())), Err(LinkError::Lost("gone".into()))].into();
+        let (out, exit) = ran(line, &fake);
+        assert_eq!(exit, wanted, "{line}: {out}");
+        assert!(out.contains("connection to the service was lost"), "{out}");
+    }
+}
+
+#[test]
+fn an_internal_error_on_one_file_does_not_stop_the_scan() {
+    for (code, why) in [
+        (ErrorCode::Internal, "internal_error"),
+        (ErrorCode::TooLarge, "too_large_answer"),
+    ] {
+        for (line, wanted) in [
+            (r"scan C:\d --json", Exit::Failed),
+            (r"scan C:\d --json --fail-on found", Exit::CheckIncomplete),
+        ] {
+            let fake = some_tree();
+            says(&fake, r"C:\d\a.exe", Response::Error(code));
+            let (out, exit) = ran(line, &fake);
+            assert_eq!(sent(&fake).len(), 2, "{out}");
+            assert_eq!(lines(&out)[0]["data"]["not_examined"]["why"], why, "{out}");
+            assert_eq!(ended(&out)["examined"], 1, "{out}");
+            assert_eq!(exit, wanted, "{line}");
+        }
+    }
+}
+
+#[test]
+fn what_was_found_is_told_by_the_code_even_when_it_cannot_be_written() {
+    use tripwarden_cli::{Around, Parsed, parse, run};
+    struct Full;
+    impl std::io::Write for Full {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::StorageFull.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let fake = some_tree();
+    says(&fake, r"C:\d\a.exe", report(known()));
+    let Ok(Parsed::Run(invocation)) = parse(&args(r"scan C:\d --fail-on found")) else {
+        panic!("a command");
+    };
+    let around = Around {
+        elevated: true,
+        clock: &*fake.1,
+        interrupted: &|| false,
+        tree: &*fake.2,
+    };
+    let exit = run(&invocation, || fake.connect(), &around, &mut Full);
+    assert_eq!(exit, Some(Ok(Exit::Found)));
+}
+
+#[test]
+fn which_sources_were_used_is_said_by_the_files_that_were_examined() {
+    // One that was not examined used none.
+    let unexamined = || {
+        report(ScanReport {
+            sha256: None,
+            not_examined: Some(NotExamined::Failed {
+                reason: "in use".into(),
+            }),
+            hash_lists: false,
+            yara_rules: false,
+            ..nothing_found()
+        })
+    };
+    let fake = some_tree();
+    says(&fake, r"C:\d\a.exe", unexamined());
+    let (out, _) = ran(r"scan C:\d", &fake);
+    assert!(
+        out.contains("Compared with: the lists of known malware, the YARA rules.\n"),
+        "{out}"
+    );
+
+    let fake = some_tree();
+    says(&fake, r"C:\d\a.exe", unexamined());
+    says(&fake, r"C:\d\b.txt", unexamined());
+    let (out, exit) = ran(r"scan C:\d --fail-on found", &fake);
+    assert!(out.contains("No file was examined in full."), "{out}");
+    assert!(!out.contains("Nothing was compared"), "{out}");
+    assert_eq!(exit, Exit::CheckIncomplete);
+}
+
+#[test]
+fn a_folder_swapped_while_it_is_opened_is_not_taken_for_the_one_found() {
+    // What the link leads to is empty: no file would give it away.
+    let fake = Fake::default();
+    fake.2.folder(r"C:\d", &[]);
+    fake.2.swap(r"C:\d", r"C:\d", Link);
+    let (out, _) = ran(r"scan C:\d --json", &fake);
+    assert_eq!(ended(&out)["folders_not_listed"], 1, "{out}");
+    assert_eq!(lines(&out)[0]["data"]["why"], "changed", "{out}");
 }
