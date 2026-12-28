@@ -9,6 +9,7 @@ use tripwarden_protocol::{
 };
 use tripwarden_win::pipe::{Client, ClientError};
 
+use crate::commands::sentence;
 use crate::service::{date, one_line};
 
 const WAIT: Duration = Duration::from_secs(120);
@@ -19,11 +20,22 @@ const LOOK_EVERY: Duration = Duration::from_millis(500);
 /// How long `check` still listens after the end, for the news sent before it.
 const AFTER_END: Duration = Duration::from_millis(500);
 
-/// What `check` needs of a connection to the service.
-trait Link {
+/// What the commands need of a connection to the service.
+pub(crate) trait Link {
     fn ask(&mut self, request: Request) -> Result<Response, String>;
     /// The next news sent to a subscriber, waiting at most `limit`.
     fn news(&mut self, limit: Duration) -> Result<Option<News>, String>;
+}
+
+#[cfg(test)]
+impl<L: Link> Link for &mut L {
+    fn ask(&mut self, request: Request) -> Result<Response, String> {
+        (**self).ask(request)
+    }
+
+    fn news(&mut self, limit: Duration) -> Result<Option<News>, String> {
+        (**self).news(limit)
+    }
 }
 
 impl Link for Client {
@@ -232,7 +244,7 @@ fn list(
     writeln!(out, "{what}: {count}").map_err(|error| error.to_string())
 }
 
-fn connect(pipe: &str) -> Result<Client, String> {
+pub(crate) fn connect(pipe: &str) -> Result<Client, String> {
     Client::connect(pipe).map_err(|error| match error {
         ClientError::Io(error) if error.kind() == std::io::ErrorKind::NotFound => {
             "the service is not running".to_owned()
@@ -249,7 +261,7 @@ fn ask(client: &mut Client, request: Request) -> Result<Response, String> {
 
 fn refused(response: &Response) -> String {
     match response {
-        Response::Error(code) => format!("the service refused: {code:?}"),
+        Response::Error(code) => format!("the service refused: {}", sentence(*code)),
         _ => "the service gave an unexpected answer".to_owned(),
     }
 }
@@ -295,7 +307,8 @@ fn write_finding(finding: &FindingSummary, out: &mut impl Write) -> std::io::Res
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use std::collections::VecDeque;
     use std::sync::Arc;
 
     use tripwarden_protocol::{Page, Settings};
@@ -320,19 +333,25 @@ mod tests {
 
     /// A service that is scripted. Its news never stop, as when findings keep changing.
     #[derive(Default)]
-    struct Fake {
+    pub(crate) struct Fake {
+        /// Answers given first, in order, whatever is asked.
+        pub(crate) script: VecDeque<Result<Response, String>>,
         /// Another command has started a check.
-        busy: bool,
+        pub(crate) busy: bool,
         /// How many times it says that the check runs, before it says it does not.
-        running_for: u32,
+        pub(crate) running_for: u32,
         /// Set when it first says that the check does not run.
-        interrupt_at_end: Option<Arc<AtomicBool>>,
-        asked: Vec<Request>,
-        news: u32,
+        pub(crate) interrupt_at_end: Option<Arc<AtomicBool>>,
+        pub(crate) asked: Vec<Request>,
+        pub(crate) news: u32,
     }
 
     impl Link for Fake {
         fn ask(&mut self, request: Request) -> Result<Response, String> {
+            if let Some(scripted) = self.script.pop_front() {
+                self.asked.push(request);
+                return scripted;
+            }
             let response = match &request {
                 Request::StartCheck if self.busy => Response::Error(ErrorCode::Busy),
                 Request::Status => {

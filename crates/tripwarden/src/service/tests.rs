@@ -9,6 +9,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 mod checks;
+mod commands;
 mod rules;
 
 use tripwarden_actions::{Failure, System};
@@ -762,6 +763,11 @@ fn failed_sources_are_a_failed_part_and_subscribers_hear_of_it() {
     *service.collected.status.lock().unwrap() = vec![("suspects", Some("2 missed".into()))];
     wait_for("the source", || log_of(dir.path()).contains("suspects"));
     assert!(!collector(&service.status()));
+    // Records missed once are a loss, not a source that has stopped working.
+    *service.collected.status.lock().unwrap() = vec![("log_records", Some("1 missed".into()))];
+    wait_for("loss of records", || service.status().lost_events == 1);
+    assert!(!collector(&service.status()));
+    assert!(log_of(dir.path()).contains("log_records"));
     *service.collected.status.lock().unwrap() = vec![("wmi", Some("not\nread".into()))];
     wait_for("failure", || collector(&service.status()));
     *service.collected.status.lock().unwrap() = vec![("wmi", None)];
@@ -769,7 +775,7 @@ fn failed_sources_are_a_failed_part_and_subscribers_hear_of_it() {
     assert!(log_of(dir.path()).contains(r"source wmi: not\nread"));
 
     service.send(EventKind::EventsLost { count: 3 });
-    wait_for("loss", || service.status().lost_events == 3);
+    wait_for("loss", || service.status().lost_events == 4);
     service.stop();
     let heard = heard.lock().unwrap();
     assert!(
