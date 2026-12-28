@@ -534,6 +534,7 @@ fn write_clue(
         Subject::Exclusion { kind, value } => vec![exclusion(*kind, value)],
         Subject::Autostart(entry) => autostart(entry),
         Subject::Defender => vec!["about: Microsoft Defender".to_owned()],
+        Subject::Tripwarden => vec!["about: Tripwarden itself".to_owned()],
     };
     write_lines(&about, out)?;
     if let Some(detail) = &clue.detail {
@@ -1176,7 +1177,8 @@ fn responsible_file<'a>(
         | RuleId::AutostartHiddenInterpreter
         | RuleId::DefenderNarrowExclusion
         | RuleId::DefenderWeakened
-        | RuleId::RecurringDetection => return None,
+        | RuleId::RecurringDetection
+        | RuleId::FindingsFlood => return None,
     };
     match &clue.subject {
         Subject::Process(key) => {
