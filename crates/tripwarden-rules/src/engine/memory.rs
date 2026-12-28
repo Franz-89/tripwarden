@@ -13,7 +13,7 @@ use tripwarden_core::{
 
 use super::{
     Autostart, AutostartKey, CLUE_WINDOW, FACTS_DELAY, FileRecord, Process, RulesEngine, Setting,
-    Slot, analysis_clues, shorten_to,
+    Slot, Waiting, analysis_clues, command_digest, level_of, shorten_to,
 };
 use crate::size;
 
@@ -23,6 +23,11 @@ const MB: usize = 1 << 20;
 /// and 260 for a path without the long form; with names of 255 at most, an entry stays under
 /// 1,100.
 const LONG_TEXT: usize = 4_096;
+/// Most names of a waiting entry, for it to be an ordinary one. With this, all those that the
+/// limit of number lets wait are within that of bytes.
+const LONG_NAMES: usize = 1_000;
+/// Longest command that an entry keeps while its clues wait.
+const EXCERPT: usize = 256;
 /// What the command line of a process is cut to when memory is short.
 const SHORT_COMMAND_CHARS: usize = 256;
 /// A table with fewer places than this is left as it is: it takes some hundred KB at most.
@@ -58,7 +63,7 @@ impl Default for Limits {
         Self {
             processes: limit(20_000, 16),
             files: limit(20_000, 16),
-            autostarts: limit(10_000, 8),
+            autostarts: limit(10_000, 16),
             settings: limit(10_000, 8),
             findings: limit(2_000, 16),
         }
@@ -175,30 +180,51 @@ impl FileRecord {
 }
 
 impl Autostart {
-    fn texts(&self) -> usize {
+    /// What names the entry and its file.
+    fn names(&self) -> usize {
         let entry = &self.entry;
-        let target = entry.target.as_ref().map_or(0, |path| path.text.len());
-        entry.location.len() + entry.name.len() + entry.command.len() + target
+        // The target is also the key of the entries that start it.
+        let target = entry.target.as_ref().map_or(0, |path| 2 * path.text.len());
+        entry.location.len() + entry.name.len() + target
     }
 
     pub(super) fn size(&self) -> usize {
-        let entry = &self.entry;
-        let named = entry.location.len() + entry.name.len();
-        let target = entry.target.as_ref().map_or(0, |path| path.text.len());
-        let texts = self.texts();
-        let dormant: usize = self
-            .dormant
-            .iter()
-            .map(|waiting| size_of_val(waiting) + texts)
-            .sum();
-        // The key and the target are kept twice more, to be found by either.
         size_of::<(AutostartKey, Autostart)>()
+            + size_of::<AutostartKey>()
             + AROUND
-            + texts
-            + 2 * (named + target)
+            + self.names()
+            + self.entry.command.len()
             + self.suspects.len() * size_of::<ProcessKey>()
-            + dormant
+            + self.dormant.len() * size_of::<Waiting>()
     }
+
+    /// Leaves only an excerpt of a long command, with the digest that recognises it: the rules
+    /// judged the whole one. So the number of the entries that wait has a limit, and not the
+    /// length that whoever writes them chooses.
+    pub(super) fn keep_excerpt(&mut self) {
+        if self.cut.is_none() && self.entry.command.len() > EXCERPT {
+            self.cut = Some(command_digest(&self.entry.command));
+            self.entry.command = excerpt(&self.entry.command);
+        }
+    }
+}
+
+/// The beginning and the end of a long command. Spaces are counted once: many of them would push
+/// what the command does out of both.
+fn excerpt(command: &str) -> String {
+    let mut words = String::new();
+    for word in command.split_whitespace() {
+        if !words.is_empty() {
+            words.push(' ');
+        }
+        words.push_str(word);
+    }
+    if words.len() <= EXCERPT {
+        return words;
+    }
+    let head = words.floor_char_boundary(EXCERPT * 5 / 8);
+    let tail = words.ceil_char_boundary(words.len() - EXCERPT / 4);
+    format!("{} … {}", &words[..head], &words[tail..])
 }
 
 fn setting_bytes(setting: &Setting) -> usize {
@@ -544,28 +570,28 @@ impl RulesEngine {
                     awaited: there && unread && self.is_recent(known.at),
                     worth: if !there {
                         GONE
-                    } else {
-                        // Any value that starts a hidden PowerShell has a clue: among those with
-                        // one too, the long leave first.
-                        match (known.dormant.is_empty(), known.texts() > LONG_TEXT) {
-                            (true, true) => CROWDING,
-                            (true, false) => ORDINARY,
-                            (false, true) => NEEDED - 1,
-                            (false, false) => NEEDED,
+                    } else if !known.dormant.is_empty() {
+                        // Any value that starts a hidden PowerShell has a clue.
+                        if known.names() > LONG_NAMES {
+                            NEEDED - 1
+                        } else {
+                            let clues = known.dormant.iter();
+                            NEEDED + level_of(clues.map(|clue| (clue.rule, clue.weight))) as u8
                         }
+                    } else if known.names() + known.entry.command.len() > LONG_TEXT {
+                        CROWDING
+                    } else {
+                        ORDINARY
                     },
                     seen: known.slot.seen,
                 }
             })
             .collect();
-        let holds = Limit {
-            records: self.autostarts.len(),
-            bytes: self.memory.autostarts.bytes,
-        };
-        let room = room(&loose, holds, limit);
-        crowd(&mut loose, room);
-        let gone = leaving(loose, room);
-        let gone: Vec<AutostartKey> = gone.into_iter().cloned().collect();
+        // All the limit is for these: what the entries of open findings take is within the limit
+        // of the findings, and a flood of those would leave little room to wait.
+        crowd(&mut loose, limit);
+        let gone = leaving(loose, limit);
+        let gone: Vec<AutostartKey> = gone.into_iter().copied().collect();
         self.forget_autostarts(&gone);
         self.memory.autostarts.looked(limit.bytes);
     }

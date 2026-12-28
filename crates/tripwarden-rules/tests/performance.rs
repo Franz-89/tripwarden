@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use tripwarden_core::{
-    Engine, Event, EventKind, FileFacts, ProcessKey, Sha256, Signature, Timestamp, WinPath,
+    AutostartEntry, AutostartKind, Change, Engine, Event, EventKind, FileFacts, ProcessKey, Sha256,
+    Signature, Timestamp, WinPath,
 };
 use tripwarden_rules::{Config, RulesEngine};
 
@@ -183,6 +184,43 @@ fn run_late_facts(instances: u32) {
     assert!(taken < Duration::from_secs(1), "too slow");
 }
 
+/// Long values that all start the same unsigned file: one finding, which must not keep them all.
+fn run_values_of_one_file(values: u64) {
+    let mut engine = RulesEngine::new(Config::default());
+    let target = r"C:\Users\user\AppData\Roaming\Net\net.exe";
+    let at = EXPLORER.started.0;
+    engine.observe(&facts(at, target, Signature::Unsigned, 1));
+    let before = IN_USE.load(Ordering::Relaxed);
+    let mut held = 0;
+    let mut ids = std::collections::BTreeSet::new();
+    let started = Instant::now();
+    for index in 0..values {
+        let entry = AutostartEntry {
+            kind: AutostartKind::RunKey,
+            location: r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run".into(),
+            name: format!("value{index}"),
+            command: "x".repeat(7_000),
+            target: Some(WinPath::new(target)),
+        };
+        let kind = EventKind::Autostart {
+            change: Change::Added,
+            entry,
+            suspects: Vec::new(),
+        };
+        let found = engine.observe(&event(at + index as i64 * 5, kind));
+        ids.extend(found.iter().map(|finding| finding.id));
+        held = held.max(IN_USE.load(Ordering::Relaxed) - before);
+    }
+    println!(
+        "{values} values of 7,000 characters to one file: {} finding, {:.1} MB held, {:.1} s",
+        ids.len(),
+        held as f64 / 1_048_576.0,
+        started.elapsed().as_secs_f64()
+    );
+    assert_eq!(ids.len(), 1);
+    assert!(held <= MAX_BYTES, "a finding keeps all that joined it");
+}
+
 /// Many programs in a few minutes, then ten quiet ones: how much is given back, and how long the
 /// event waits that has to move what is left. The most that is moved is a little less than a
 /// quarter of the largest table, all of running programs here.
@@ -287,6 +325,7 @@ fn speed_and_memory_stay_within_limits() {
     run("long command lines", 300_000, 10_000, true);
     run_copies(100_000);
     run_late_facts(10_000);
+    run_values_of_one_file(20_000);
     run_peak_then_calm(0);
     run_peak_then_calm(12_000);
 }

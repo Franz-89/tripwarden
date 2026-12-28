@@ -340,8 +340,8 @@ fn a_flood_of_long_texts_pushes_out_itself() {
         bench
             .engine
             .autostarts
-            .keys()
-            .any(|key| key.name == "n1000000")
+            .values()
+            .any(|known| known.entry.name == "n1000000")
     );
     bench.counted_right();
 }

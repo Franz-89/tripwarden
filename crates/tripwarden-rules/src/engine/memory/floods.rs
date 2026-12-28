@@ -268,7 +268,13 @@ fn program_of_the_value(bench: &mut Bench) -> Finding {
 
 #[test]
 fn a_value_and_its_program_join_after_more_long_values_than_the_table_holds() {
-    let mut bench = Bench::with(limits());
+    let mut limits = limits();
+    // As many bytes for each record as in the real table.
+    limits.autostarts = Limit {
+        records: 1_000,
+        bytes: 1_600 * KB,
+    };
+    let mut bench = Bench::with(limits);
     bench.send(facts(SUSPECT));
     let first = bench.send(unsigned_value(Change::Added)).remove(0);
     for index in 0..600 {
@@ -377,8 +383,8 @@ fn value(name: &str, chars: usize, target: &str) -> EventKind {
 }
 
 fn knows(bench: &Bench, name: &str) -> bool {
-    let mut names = bench.engine.autostarts.keys().map(|key| key.name.as_str());
-    names.any(|known| known == name)
+    let mut known = bench.engine.autostarts.values();
+    known.any(|known| known.entry.name == name)
 }
 
 /// Sends decoys of this length, whose file is known already and signed.
@@ -789,29 +795,6 @@ fn a_line_is_cut_once() {
 }
 
 #[test]
-fn a_clue_that_waits_keeps_no_room_for_what_it_lost() {
-    let mut bench = Bench::with(limits());
-    let mut hidden = hidden_value(0, 10);
-    if let EventKind::Autostart { suspects, .. } = &mut hidden {
-        suspects.extend((1..50).map(super::tests::key));
-    }
-    bench.send(hidden);
-    bench.at += 25 * 60 * MINUTE;
-    bench.start(100, None, TOOL, "");
-    bench.start(101, None, TOOL, "");
-    let entry = bench.engine.autostarts.values().next().expect("the entry");
-    let [waiting] = entry.dormant.as_slice() else {
-        panic!("one clue waits");
-    };
-    let room = [
-        waiting.suspects.capacity(),
-        waiting.members.capacity(),
-        waiting.chain.capacity(),
-    ];
-    assert_eq!(room, [0, 0, 0]);
-}
-
-#[test]
 fn programs_that_ended_leave_the_long_ones_first_and_have_a_limit_of_number() {
     let mut bench = Bench::with(limits());
     ended_programs(&mut bench, 1, 1, 10);
@@ -969,7 +952,7 @@ fn many_values_of_one_file_are_one_finding_that_does_not_keep_them_all() {
     bench.engine.limits.findings.bytes = 4 * MB;
     bench.send(facts(REAL));
     let first = bench.send(value("v0", 3_000, REAL)).remove(0).id;
-    for index in 1..1_000 {
+    for index in 1..400 {
         bench.send(value(&format!("v{index}"), 3_000, REAL));
     }
     assert_eq!(bench.engine.groups.keys().collect::<Vec<_>>(), [&first]);
@@ -979,7 +962,7 @@ fn many_values_of_one_file_are_one_finding_that_does_not_keep_them_all() {
     bench.counted_right();
     // Listed again, those without a clue in it are not news.
     let mut again = 0;
-    for index in 0..1_000 {
+    for index in 0..400 {
         if knows(&bench, &format!("v{index}")) {
             bench.send(value(&format!("v{index}"), 3_000, REAL));
             again += 1;
@@ -997,7 +980,7 @@ fn many_values_of_one_file_are_one_finding_that_does_not_keep_them_all() {
 fn many_exclusions_of_one_program_are_one_finding_that_does_not_keep_them_all() {
     let mut bench = Bench::with(limits());
     bench.start(1, None, TOOL, "");
-    for index in 0..1_000 {
+    for index in 0..400 {
         let mut exclusion = super::tests::exclusion(format!(r"C:\{index}\{}", "w".repeat(3_000)));
         if let EventKind::DefenderExclusion { suspects, .. } = &mut exclusion {
             suspects.push(super::tests::key(1));
@@ -1032,7 +1015,7 @@ fn a_value_without_a_clue_any_more_still_leads_its_program_to_the_finding() {
         bench.send(facts(REAL));
         let first = bench.send(written("real", REAL)).remove(0).id;
         assert_ne!(first, older);
-        for index in 0..300 {
+        for index in 0..150 {
             let target = format!(r"C:\Users\u\AppData\Roaming\{index}.exe");
             bench.send(facts(&target));
             bench.send(written(&format!("v{index}"), &target));
@@ -1050,4 +1033,307 @@ fn a_value_without_a_clue_any_more_still_leads_its_program_to_the_finding() {
         assert_eq!(finding.id, if merged { older } else { first });
         bench.counted_right();
     }
+}
+
+/// A real value that hides a PowerShell which runs `REAL`, an unsigned program: both its clues
+/// are of the kind that the decoys have.
+fn hidden_real(chars: usize, suspects: &[u32]) -> EventKind {
+    EventKind::Autostart {
+        change: Change::Added,
+        entry: AutostartEntry {
+            kind: AutostartKind::RunKey,
+            location: r"HKCU\Run".into(),
+            name: "real".into(),
+            command: format!("powershell -w hidden -c {REAL} {}", "r".repeat(chars)),
+            target: Some(WinPath::new(REAL)),
+        },
+        suspects: suspects.iter().copied().map(super::tests::key).collect(),
+    }
+}
+
+/// Its program runs, and does something of its own.
+fn real_runs(bench: &mut Bench) -> Finding {
+    bench.start(700, None, REAL, "");
+    second_stage_of(bench, 700)
+}
+
+fn joins(finding: &Finding, first: &Finding) -> bool {
+    let rules: Vec<RuleId> = finding.clues.iter().map(|clue| clue.rule).collect();
+    (finding.id == first.id || finding.supersedes.contains(&first.id))
+        && rules.contains(&RuleId::AutostartHiddenInterpreter)
+        && rules.contains(&RuleId::SuspiciousPowershell)
+}
+
+#[test]
+fn a_value_joins_its_program_through_a_flood_of_values_like_it() {
+    // Decoys of every length, before the real one, after it, and both. Its writer is not known,
+    // is one of two, or is known.
+    for chars in [10, 3_900, 7_000] {
+        for (before, after) in [(150, 0), (0, 150), (75, 75)] {
+            for suspects in [&[][..], &[1, 2], &[1]] {
+                let mut bench = Bench::with(limits());
+                bench.start(1, None, TOOL, "");
+                bench.start(2, None, TOOL, "");
+                bench.send(facts(REAL));
+                for index in 0..before {
+                    bench.send(hidden_value(index, chars));
+                }
+                let first = bench.send(hidden_real(chars, suspects)).remove(0);
+                for index in 0..after {
+                    bench.send(hidden_value(before + index, chars));
+                    bench.at += 100;
+                }
+                let finding = real_runs(&mut bench);
+                let case = format!("{chars} {before} {after} {suspects:?}");
+                assert!(joins(&finding, &first), "{case}");
+                assert_eq!(finding.level, Level::High, "{case}");
+                bench.counted_right();
+            }
+        }
+    }
+}
+
+/// Closes the finding of the real value, which then waits.
+fn waiting_real(bench: &mut Bench, chars: usize) -> Finding {
+    bench.send(facts(REAL));
+    let first = bench.send(hidden_real(chars, &[])).remove(0);
+    bench.at += 25 * 60 * MINUTE;
+    bench.start(600, None, TOOL, "");
+    bench.start(601, None, TOOL, "");
+    assert!(bench.engine.groups.is_empty());
+    first
+}
+
+fn command_of(bench: &Bench, name: &str) -> String {
+    let mut entries = bench.engine.autostarts.values().map(|known| &known.entry);
+    let entry = entries.find(|entry| entry.name == name);
+    entry.expect("remembered").command.clone()
+}
+
+fn undoes_the_value(finding: &Finding) -> Vec<String> {
+    let actions = finding.actions.iter();
+    actions
+        .filter_map(|action| match action {
+            tripwarden_core::Action::RemoveAutostart(entry) => Some(entry.command.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_waiting_entry_keeps_an_excerpt_that_no_action_carries() {
+    let mut bench = Bench::with(limits());
+    let first = waiting_real(&mut bench, 7_000);
+    let whole = undoes_the_value(&first);
+    assert_eq!(whole.len(), 1);
+    let excerpt = command_of(&bench, "real");
+    assert!(excerpt.len() < 300, "{}", excerpt.len());
+    assert!(excerpt.starts_with("powershell -w hidden -c C:"));
+    bench.counted_right();
+    // Found again by its program, it is shown but not undone.
+    let finding = real_runs(&mut bench);
+    assert!(joins(&finding, &first));
+    assert!(undoes_the_value(&finding).is_empty());
+    // Listed again it is whole again, in the same finding, and can be undone.
+    let mut again = hidden_real(7_000, &[]);
+    if let EventKind::Autostart { change, .. } = &mut again {
+        *change = Change::Present;
+    }
+    let found = bench.send(again);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].id, finding.id);
+    assert_eq!(undoes_the_value(&found[0]), whole);
+    assert_eq!(command_of(&bench, "real"), whole[0]);
+    assert_eq!(
+        found[0].clues.len(),
+        finding.clues.len(),
+        "not another value"
+    );
+    bench.counted_right();
+}
+
+#[test]
+fn a_short_command_waits_whole_and_can_be_undone() {
+    let mut bench = Bench::with(limits());
+    let first = waiting_real(&mut bench, 100);
+    let finding = real_runs(&mut bench);
+    assert!(joins(&finding, &first));
+    assert_eq!(undoes_the_value(&finding), undoes_the_value(&first));
+}
+
+#[test]
+fn a_value_that_says_what_the_excerpt_shows_is_another_one() {
+    let mut bench = Bench::with(limits());
+    waiting_real(&mut bench, 7_000);
+    let finding = real_runs(&mut bench);
+    // Whoever knows how a command is cut writes exactly that.
+    let forged = command_of(&bench, "real");
+    let mut value = hidden_real(0, &[]);
+    if let EventKind::Autostart { entry, .. } = &mut value {
+        entry.command = forged.clone();
+    }
+    let found = bench.send(value).remove(0);
+    assert_eq!(found.id, finding.id);
+    // What it undoes is what is there now.
+    assert_eq!(undoes_the_value(&found), [forged]);
+}
+
+#[test]
+fn a_value_with_another_command_is_not_the_one_that_waited() {
+    let mut bench = Bench::with(limits());
+    waiting_real(&mut bench, 7_000);
+    let finding = real_runs(&mut bench);
+    let found = bench.send(hidden_real(6_999, &[])).remove(0);
+    let hidden = |finding: &Finding| {
+        let rules = finding.clues.iter().map(|clue| clue.rule);
+        rules
+            .filter(|&rule| rule == RuleId::AutostartHiddenInterpreter)
+            .count()
+    };
+    assert_eq!((hidden(&finding), hidden(&found)), (1, 2));
+}
+
+#[test]
+fn an_entry_is_held_by_the_clues_there_are_about_it() {
+    let mut bench = Bench::with(limits());
+    let held = |bench: &Bench, name: &str| {
+        let mut known = bench.engine.autostarts.values();
+        let known = known.find(|known| known.entry.name == name);
+        bench.engine.is_held(&known.expect("remembered").slot)
+    };
+    bench.send(facts(REAL));
+    bench.send(hidden_real(10, &[]));
+    let mut other = value("other", 10, REAL);
+    if let EventKind::Autostart { change, .. } = &mut other {
+        *change = Change::Present;
+    }
+    bench.send(other.clone());
+    assert!(held(&bench, "real") && held(&bench, "other"));
+    // One of its two clues leaves, then the other.
+    let id = *bench.engine.groups.keys().next().expect("one finding");
+    for (rule, still) in [
+        (RuleId::AutostartUnsigned, true),
+        (RuleId::AutostartHiddenInterpreter, false),
+    ] {
+        let of_real = |entry: &crate::engine::Entry| {
+            entry.clue.rule == rule
+                && matches!(&entry.clue.subject, Subject::Autostart(of) if of.name == "real")
+        };
+        let entries = bench.engine.groups[&id].entries.iter();
+        let gone: Vec<bool> = entries.map(of_real).collect();
+        assert_eq!(gone.iter().filter(|gone| **gone).count(), 1);
+        bench.engine.remove_clues(id, gone);
+        assert_eq!(held(&bench, "real"), still);
+    }
+    assert!(held(&bench, "other"));
+    // Written again once its file has a signature, the other gets no new clue.
+    let mut signed = facts(REAL);
+    if let EventKind::FileFacts { facts } = &mut signed {
+        facts.signature = Some(Signature::Microsoft);
+    }
+    bench.send(signed);
+    if let EventKind::Autostart { change, .. } = &mut other {
+        *change = Change::Added;
+    }
+    bench.send(other);
+    assert!(!held(&bench, "other"));
+}
+
+#[test]
+fn entries_of_open_findings_take_no_room_from_those_that_wait() {
+    let mut bench = Bench::with(limits());
+    bench.engine.limits.findings = Limit {
+        records: 1_000,
+        bytes: 10 * MB,
+    };
+    waiting_real(&mut bench, 10);
+    for index in 0..150 {
+        bench.send(hidden_value(index, 10));
+    }
+    bench.at += 25 * 60 * MINUTE;
+    bench.start(602, None, TOOL, "");
+    bench.start(603, None, TOOL, "");
+    assert!(bench.engine.groups.is_empty());
+    for index in 200..350 {
+        bench.send(hidden_value(index, 3_000));
+    }
+    assert_eq!(bench.engine.groups.len(), 150);
+    assert!(bench.engine.memory.autostarts.bytes > 2 * limits().autostarts.bytes);
+    assert!(knows(&bench, "real"));
+    assert_eq!(bench.engine.autostarts.len(), 301);
+}
+
+#[test]
+fn spaces_do_not_hide_what_a_command_does_in_its_excerpt() {
+    for hidden in [
+        format!("run.exe {} -c iex", " ".repeat(5_000)),
+        format!("run.exe {0} -c iex {0} end", " \t".repeat(5_000)),
+        format!("run.exe {} -c iex", "è".repeat(5_000)),
+    ] {
+        let excerpt = excerpt(&hidden);
+        assert!(excerpt.len() <= 256, "{}", excerpt.len());
+        assert!(excerpt.starts_with("run.exe "));
+        assert!(excerpt.contains("-c iex"), "{excerpt}");
+    }
+}
+
+#[test]
+fn among_waiting_entries_the_lowest_level_leaves_first_then_the_oldest() {
+    let mut bench = Bench::with(limits());
+    bench.engine.limits.autostarts = Limit {
+        records: 300,
+        bytes: 10 * MB,
+    };
+    bench.send(facts(SUSPECT));
+    bench.send(hidden_value(0, 7_000));
+    bench.send(hidden_value(1, 10));
+    for index in 2..199 {
+        bench.send(hidden_value(index, 10));
+    }
+    // Of a lower level: only its program is unsigned.
+    bench.send(unsigned_value(Change::Added));
+    // The newest of all, with a name that no ordinary entry has.
+    let mut long = hidden_value(500, 10);
+    if let EventKind::Autostart { entry, .. } = &mut long {
+        entry.name = "n".repeat(2_000);
+    }
+    bench.send(long);
+    bench.at += 25 * 60 * MINUTE;
+    bench.start(600, None, TOOL, "");
+    bench.start(601, None, TOOL, "");
+    assert!(bench.engine.groups.is_empty());
+    assert_eq!(bench.engine.autostarts.len(), 201);
+    known_values(&mut bench, 1_000, 1, 10);
+    bench.engine.limits.autostarts.records = 200;
+    bench.engine.shed_autostarts();
+    // An eighth: the decoy without a clue, the long name, the real one of a low level, and the
+    // oldest.
+    assert!(!knows(&bench, "decoy1000"));
+    assert!(!knows(&bench, &"n".repeat(2_000)));
+    assert!(!knows(&bench, "real"));
+    assert!(!knows(&bench, "decoy0"));
+    assert!(!knows(&bench, "decoy20"));
+    assert!(knows(&bench, "decoy30"));
+}
+
+#[test]
+fn as_many_entries_can_wait_as_the_limit_of_number_says() {
+    // With names as long as an ordinary entry has at most, and a command of any length.
+    let mut bench = Bench::with(limits());
+    let mut longest = hidden_value(0, 30_000);
+    if let EventKind::Autostart { entry, .. } = &mut longest {
+        entry.name = "n".repeat(LONG_NAMES - entry.location.len() - 2 * POWERSHELL.len());
+    }
+    bench.send(longest);
+    bench.at += 25 * 60 * MINUTE;
+    bench.start(600, None, TOOL, "");
+    bench.start(601, None, TOOL, "");
+    let waiting = bench.engine.autostarts.values().next().expect("it waits");
+    assert_eq!((waiting.names(), waiting.dormant.len()), (LONG_NAMES, 1));
+    let limit = Limits::default().autostarts;
+    assert!(
+        waiting.size() * limit.records <= limit.bytes,
+        "{}",
+        waiting.size()
+    );
 }

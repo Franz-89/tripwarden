@@ -197,7 +197,7 @@ fn long_texts_do_not_grow_the_tables_past_their_limits() {
     check("command lines", lines, 26);
     check("files", held(60, |i| facts(long(i, 30_000))), 22);
     let commands = held(100, |i| autostart(i, long(i, 30_000)));
-    check("autostart entries", commands, 14);
+    check("autostart entries", commands, 22);
     // The findings and as much again for their settings, which stay while they are open.
     check("exclusions", held(100, exclusion), 36);
     let findings = held(100, |i| {
