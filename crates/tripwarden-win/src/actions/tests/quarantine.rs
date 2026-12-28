@@ -577,6 +577,34 @@ fn an_interrupted_restore_is_finished() {
 }
 
 #[test]
+fn a_file_swapped_while_it_is_compared_keeps_the_container() {
+    let sandbox = Sandbox::new();
+    if !elevated(&sandbox) {
+        return;
+    }
+    let stream = |path: &Path| PathBuf::from(format!("{}:kept", path.display()));
+    let path = sandbox.file("swap.bin", CONTENT);
+    std::fs::write(stream(&path), b"stream").expect("stream");
+    let mut system = sandbox.system();
+    let undo = act(&mut system, &quarantine(&path, CONTENT)).expect("quarantine");
+    // The same content without the stream; and another content with it.
+    std::fs::write(&path, CONTENT).expect("write");
+    let other = sandbox.file("other.bin", b"another content");
+    std::fs::write(stream(&other), b"stream").expect("stream");
+    let aside = sandbox.folder.join("files").join("aside.bin");
+    let at = path.clone();
+    system.hook.run = Some((
+        Stage::Compared,
+        Box::new(move || {
+            std::fs::rename(&at, &aside).expect("move away");
+            std::fs::rename(&other, &at).expect("put another");
+        }),
+    ));
+    assert_eq!(system.undo(&undo), Err(Failure::Changed));
+    assert!(system.held_size(&undo).is_ok(), "the container is gone");
+}
+
+#[test]
 fn a_full_disk_loses_nothing() {
     let sandbox = Sandbox::new();
     if !elevated(&sandbox) {

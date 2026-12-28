@@ -110,6 +110,12 @@ impl Analyzer {
 
     /// Whether the program has failed by itself several times in a row: it cannot start, or
     /// cannot load its rules. A file that alone makes it fail does not count.
+    /// Whether the program is being left alone after several failures: meanwhile no file is
+    /// compared with the rules.
+    pub fn paused(&self) -> bool {
+        self.wait_until.is_some_and(|until| Instant::now() < until)
+    }
+
     pub fn broken(&self) -> bool {
         self.program_failures >= FAILURES_BEFORE_WAITING
     }
@@ -166,7 +172,7 @@ impl Analyzer {
                 "The analysis of this file failed before, and the file has not changed.".into(),
             );
         }
-        if self.wait_until.is_some_and(|until| Instant::now() < until) {
+        if self.paused() {
             return Err(
                 "The analysis program failed several times; it is tried again later.".into(),
             );
@@ -181,8 +187,8 @@ impl Analyzer {
             _ => {
                 let args = [OsStr::new("--rules"), self.rules.as_os_str()];
                 sandbox::start(&self.program, &args).map_err(|error| {
-                    self.count_failure();
                     self.program_failures = self.program_failures.saturating_add(1);
+                    self.count_failure();
                     format!("The analysis program could not be started: {error}")
                 })?
             }
@@ -218,16 +224,17 @@ impl Analyzer {
             }
             Err(Fault::Changed) => Err("The file changed while it was read.".into()),
             Err(Fault::Program(reason)) => {
-                self.count_failure();
                 let code = child.wait(Duration::from_secs(1));
                 if code.is_some_and(|code| NOT_THE_FILE.contains(&code)) {
                     self.program_failures = self.program_failures.saturating_add(1);
+                    self.count_failure();
                     return Err("The analysis program could not work: \
                                 its rules or the program itself cannot be loaded."
                         .into());
                 }
                 // It got to the file, so it starts and has its rules.
                 self.program_failures = 0;
+                self.count_failure();
                 self.remember(path, stamp);
                 Err(reason.into())
             }
@@ -243,8 +250,20 @@ impl Analyzer {
 
     fn count_failure(&mut self) {
         self.failures = self.failures.saturating_add(1);
-        self.wait_until = wait_after(self.failures).map(|wait| Instant::now() + wait);
+        let wait = pause(self.failures, self.program_failures);
+        self.wait_until = wait.map(|wait| Instant::now() + wait);
     }
+}
+
+/// How long to leave the program alone: longer each time only while it fails by itself. Files
+/// that make it fail must not keep every other file from being compared.
+fn pause(failures: u32, program_failures: u32) -> Option<Duration> {
+    let wait = wait_after(failures)?;
+    Some(if program_failures > 0 {
+        wait
+    } else {
+        wait.min(FIRST_WAIT)
+    })
 }
 
 /// How long to leave the program alone after this many failures in a row.
@@ -405,6 +424,15 @@ fn check(line: &[u8], id: u64, sha256: Sha256) -> Option<AnalysisOutcome> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn files_that_fail_do_not_keep_the_others_waiting_for_long() {
+        let seconds = |failures, of_program| pause(failures, of_program).map(|wait| wait.as_secs());
+        assert_eq!(seconds(2, 0), None);
+        assert_eq!(seconds(3, 0), Some(30));
+        assert_eq!(seconds(8, 0), Some(30));
+        assert_eq!(seconds(8, 1), Some(600));
+    }
 
     #[test]
     fn the_wait_doubles_up_to_ten_minutes() {

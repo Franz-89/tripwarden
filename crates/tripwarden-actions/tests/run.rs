@@ -856,3 +856,23 @@ fn undoing_a_change_that_never_happened_leaves_the_system_alone() {
     assert!(undo(&history, None, &mut system, |_| Ok::<(), ()>(())).succeeded());
     assert_eq!(system.0, original);
 }
+
+#[test]
+fn an_action_whose_outcome_is_not_known_stays_half_done() {
+    // `WAIT_TIMEOUT`: it was given up on and may still happen. A panic: it may have changed
+    // part of what it was about.
+    for code in [258, 1359] {
+        let mut world = World::default();
+        // The second call is the quarantine.
+        world.failing.insert(1, Failure::Other(code));
+        let plan = full_plan();
+        let report = world.run(&plan);
+        let step = &report.steps[1];
+        assert_eq!(step.outcome, Some(Outcome::Failed(Failure::Other(code))));
+        assert!(!step.recorded && !report.succeeded());
+        let ended = world.history().iter().any(|record| {
+            record.step == step.step && matches!(record.event, StepEvent::Finished(_))
+        });
+        assert!(!ended, "an outcome nobody knows was recorded");
+    }
+}

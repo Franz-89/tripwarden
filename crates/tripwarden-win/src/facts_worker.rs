@@ -33,9 +33,11 @@ use windows_sys::Win32::System::Threading::{
 #[cfg(windows)]
 use crate::collector::{Outbox, event_path, now_timestamp};
 #[cfg(windows)]
-use crate::file_facts::{file_facts_unless, file_stamp, hidden_now, no_writer, to_file_facts};
+use crate::file_facts::{
+    close_record, file_facts_unless, file_stamp, hidden_now, no_writer, to_file_facts,
+};
 #[cfg(windows)]
-use crate::winpath::{is_local, literal};
+use crate::winpath::{is_local, literal, patience};
 
 /// Most files remembered as already examined; beyond it the least recently used leave.
 const CACHE_CAPACITY: usize = 4096;
@@ -44,7 +46,7 @@ const MAX_ENTRY_BYTES: usize = 2 * 1024;
 /// Most bytes read of the cache file: a longer one is not ours.
 const MAX_CACHE_BYTES: usize = CACHE_CAPACITY * (MAX_ENTRY_BYTES + 1) + 128;
 /// How the cache file begins; the number is that of its format.
-const CACHE_HEADER: &str = "tripwarden-facts 1";
+const CACHE_HEADER: &str = "tripwarden-facts 2";
 /// A changed cache is written at most this often, and when the worker stops.
 #[cfg(windows)]
 const SAVE_EVERY: Duration = Duration::from_secs(5 * 60);
@@ -151,7 +153,8 @@ pub(crate) struct FileStamp {
 }
 
 impl FileStamp {
-    /// Whether an equal stamp still means the same content in a later run.
+    /// Whether an equal stamp, taken right after closing the journal record, still means the
+    /// same content later.
     fn lasts(&self) -> bool {
         self.id.is_some() && self.modified.is_some() && self.changed.is_some() && self.usn.is_some()
     }
@@ -176,7 +179,7 @@ struct Sent {
     read: i64,
     /// The higher, the more recently used.
     used: u64,
-    /// Whether they are written to the cache file.
+    /// Whether they can be used again for an equal stamp, also by a later run.
     keep: bool,
     /// Already given out to be read again.
     refreshed: bool,
@@ -212,7 +215,9 @@ impl FactsCache {
         always: bool,
     ) -> Lookup {
         match self.files.get(key) {
-            Some(sent) if stamp == Some(sent.stamp) => {
+            // Without a journal number, or with a writer at the time, an equal stamp says
+            // nothing.
+            Some(sent) if stamp == Some(sent.stamp) && sent.keep && sent.stamp.lasts() => {
                 let just = sent
                     .at
                     .is_some_and(|at| now.saturating_duration_since(at) < RESEND_AFTER);
@@ -609,11 +614,26 @@ pub(crate) fn run(
                 && let Some(path) = worker.cache.stale(now_timestamp().0)
             {
                 refreshed = (worker.now)();
-                worker.examine(FactsJob::Refresh(path));
+                let mut urgent = || {
+                    for job in rx.try_iter().take(MAX_AUTOSTART) {
+                        queue(&mut queues, job);
+                    }
+                    queues.started.pop().map(FactsJob::Started)
+                };
+                worker.examine(FactsJob::Refresh(path), &mut urgent);
             }
         }
         match queues.pop() {
-            Some(job) => worker.examine(job),
+            Some(job) => {
+                // The programs that start while a large target is read do not wait for it.
+                let mut urgent = || {
+                    for job in rx.try_iter().take(MAX_AUTOSTART) {
+                        queue(&mut queues, job);
+                    }
+                    queues.started.pop().map(FactsJob::Started)
+                };
+                worker.examine(job, &mut urgent);
+            }
             None => match rx.recv_timeout(IDLE_TICK) {
                 Ok(job) => queue(&mut queues, job),
                 Err(RecvTimeoutError::Timeout) => {}
@@ -668,21 +688,16 @@ impl<N: Fn() -> Instant> Worker<'_, N> {
             && Instant::now() >= *self.close_by.get_or_init(|| Instant::now() + CLOSE_LIMIT)
     }
 
-    fn examine(&mut self, job: FactsJob) {
+    /// Does one job. While the content of anything but a started program is read, `urgent`
+    /// gives the started programs waiting, which are done first.
+    fn examine(&mut self, job: FactsJob, urgent: &mut dyn FnMut() -> Option<FactsJob>) {
         // The facts of an autostart target are wanted even when they were just sent.
         let (path, started, refresh) = match job {
             FactsJob::Started(path) => (path, true, false),
             FactsJob::Background(path) => (path, false, false),
             FactsJob::Refresh(path) => (path, false, true),
         };
-        // Whether a read that takes long is to be left.
-        let give_up = || {
-            if started {
-                self.is_late()
-            } else {
-                self.stopping.load(Ordering::Acquire)
-            }
-        };
+        let (outbox, stopping) = (self.outbox, self.stopping);
         let event = |facts: &FileFacts| Event {
             at: now_timestamp(),
             kind: EventKind::FileFacts {
@@ -692,9 +707,9 @@ impl<N: Fn() -> Instant> Worker<'_, N> {
         // What is not urgent can wait for room.
         let send = |facts: &FileFacts| {
             if started {
-                self.outbox.send(event(facts))
+                outbox.send(event(facts))
             } else {
-                self.outbox.send_waiting(event(facts), self.stopping)
+                outbox.send_waiting(event(facts), stopping)
             }
         };
 
@@ -711,12 +726,19 @@ impl<N: Fn() -> Instant> Worker<'_, N> {
             let key = path.to_ascii_lowercase();
             let file = literal(&path);
             let stamp = file_stamp(&file);
-            let known = if refresh {
+            let mut known = if refresh {
                 Lookup::Examine
             } else {
                 let now = (self.now)();
                 self.cache.lookup(&key, stamp, now, !started)
             };
+            // A mapping made to write the file since then may not show in the journal yet.
+            if matches!(known, Lookup::Resend(_)) {
+                patience::new_file();
+                if !no_writer(&file) {
+                    known = Lookup::Examine;
+                }
+            }
             match known {
                 Lookup::Fresh => {}
                 Lookup::Resend(mut facts) => {
@@ -730,7 +752,22 @@ impl<N: Fn() -> Instant> Worker<'_, N> {
                 }
                 Lookup::Examine if refresh && stamp.is_none() => self.cache.forget(&key),
                 Lookup::Examine => {
-                    let Some(raw) = file_facts_unless(&file, &give_up) else {
+                    // Before the stamp: whatever writes the file from here on gets a record.
+                    let closed = close_record(&file);
+                    let stamp = file_stamp(&file);
+                    // Whether a read that takes long is to be left.
+                    let mut give_up = || {
+                        if started {
+                            return self.is_late();
+                        }
+                        while !stopping.load(Ordering::Acquire)
+                            && let Some(job) = urgent()
+                        {
+                            self.examine(job, &mut || None);
+                        }
+                        stopping.load(Ordering::Acquire)
+                    };
+                    let Some(raw) = file_facts_unless(&file, &mut give_up) else {
                         // Left for the next run; a started program will not be seen again.
                         if started {
                             self.outbox.lose();
@@ -747,9 +784,10 @@ impl<N: Fn() -> Instant> Worker<'_, N> {
                             && read
                             && let Some(stamp) = stamp
                         {
-                            // Not for the next run if it changed meanwhile, or can still be
-                            // written to without a new record in the journal.
+                            // Not to be used again if it was written since the record was
+                            // closed, or can still be written to without a new one.
                             let keep = stamp.lasts()
+                                && stamp.usn == closed
                                 && file_stamp(&file) == Some(stamp)
                                 && no_writer(&file);
                             let now = (self.now)();
@@ -783,11 +821,24 @@ mod tests {
     }
 
     #[test]
-    fn resends_after_an_hour_and_examines_a_changed_file_at_once() {
+    fn facts_whose_stamp_cannot_tell_a_rewrite_are_not_reused() {
+        // As on a disk without a change journal.
         let stamp = FileStamp {
-            size: 3,
-            ..FileStamp::default()
+            usn: None,
+            ..lasting(3)
         };
+        let start = Instant::now();
+        let mut cache = FactsCache::default();
+        cache.examined("a".to_owned(), stamp, facts(), start, 0, false);
+        for later in [Duration::ZERO, RESEND_AFTER] {
+            let known = cache.lookup("a", Some(stamp), start + later, false);
+            assert_eq!(known, Lookup::Examine);
+        }
+    }
+
+    #[test]
+    fn resends_after_an_hour_and_examines_a_changed_file_at_once() {
+        let stamp = lasting(3);
         let changed = FileStamp { size: 4, ..stamp };
         let start = Instant::now();
         let mut cache = FactsCache::default();
@@ -890,7 +941,7 @@ mod tests {
 
         let text = String::from_utf8(good.clone()).expect("text");
         let damaged = text.replacen("a.exe", "c.exe", 1);
-        let newer = text.replacen(CACHE_HEADER, "tripwarden-facts 2", 1);
+        let newer = text.replacen(CACHE_HEADER, "tripwarden-facts 3", 1);
         let truncated = &good[..good.len() - 5];
         let second = good.len() - text.lines().last().expect("a line").len() - 1;
         let foreign = b"{\"something\": \"else\"}\n";
@@ -1006,10 +1057,15 @@ mod tests {
 
     #[cfg(windows)]
     mod worker {
+        use std::os::windows::io::AsRawHandle;
         use std::sync::Arc;
         use std::sync::atomic::{AtomicU64, Ordering};
         use std::sync::mpsc;
         use std::thread;
+
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_BASIC_INFO, FileBasicInfo, SetFileInformationByHandle,
+        };
 
         use super::*;
 
@@ -1108,6 +1164,101 @@ mod tests {
             assert_eq!(outbox.lost(), 0);
             drop(outbox);
             assert!(writer_rx.recv().is_err(), "expected no extra FileFacts");
+        }
+
+        /// Writes `content` over the start of the file and then sets all its times, as any
+        /// program that may write it can.
+        fn overwrite(path: &std::path::Path, content: &[u8], times: &FILE_BASIC_INFO) {
+            let mut file = std::fs::File::options()
+                .write(true)
+                .open(path)
+                .expect("open to write");
+            file.write_all(content).expect("write");
+            // SAFETY: the handle is open and the structure has the size passed.
+            let set = unsafe {
+                SetFileInformationByHandle(
+                    file.as_raw_handle(),
+                    FileBasicInfo,
+                    std::ptr::from_ref(times).cast(),
+                    size_of::<FILE_BASIC_INFO>() as u32,
+                )
+            };
+            assert_ne!(set, 0);
+        }
+
+        #[test]
+        fn a_rewrite_while_another_handle_stays_open_is_seen() {
+            let path = temp("held-open");
+            std::fs::write(&path, b"0000000000000").expect("create");
+            let times = FILE_BASIC_INFO {
+                CreationTime: 132_000_000_000_000_000,
+                LastAccessTime: 132_000_000_000_000_000,
+                LastWriteTime: 132_000_000_000_000_000,
+                ChangeTime: 132_000_000_000_000_000,
+                FileAttributes: 0,
+            };
+            // It only reads: the journal adds no record for a reason already noted until
+            // every handle is closed.
+            let holder = std::fs::File::open(&path).expect("hold");
+            overwrite(&path, b"first version", &times);
+
+            let (facts_tx, facts_rx) = mpsc::sync_channel(8);
+            let (writer_tx, writer_rx) = mpsc::sync_channel(8);
+            let outbox = Arc::new(Outbox::new(writer_tx));
+            let worker_outbox = Arc::clone(&outbox);
+            let later = Arc::new(AtomicU64::new(0));
+            let clock = Arc::clone(&later);
+            let start = Instant::now();
+            let handle = thread::spawn(move || {
+                let now = || start + Duration::from_secs(clock.load(Ordering::SeqCst));
+                let progress = Progress::default();
+                let stopping = AtomicBool::new(false);
+                run(facts_rx, &worker_outbox, now, &stopping, None, &progress);
+            });
+            let job = FactsJob::Started(path.to_string_lossy().into_owned());
+            facts_tx.send(job).expect("send");
+            let first = facts_of(writer_rx.recv().expect("facts"));
+
+            overwrite(&path, b"other version", &times);
+            later.store(3600, Ordering::SeqCst);
+            let job = FactsJob::Started(path.to_string_lossy().into_owned());
+            facts_tx.send(job).expect("send");
+            let second = facts_of(writer_rx.recv().expect("facts"));
+
+            drop(facts_tx);
+            handle.join().expect("join");
+            drop(holder);
+            std::fs::remove_file(&path).expect("remove");
+            assert_ne!(first.sha256, second.sha256);
+        }
+
+        #[test]
+        fn a_started_program_does_not_wait_for_a_large_target() {
+            let large = temp("large-target");
+            let small = temp("small-program");
+            crate::file_facts::sparse(&large, 500 << 20);
+            std::fs::write(&small, b"small").expect("write");
+            let (facts_tx, facts_rx) = mpsc::sync_channel(8);
+            let (writer_tx, writer_rx) = mpsc::sync_channel(8);
+            let outbox = Arc::new(Outbox::new(writer_tx));
+            let worker_outbox = Arc::clone(&outbox);
+            let handle = thread::spawn(move || work(facts_rx, &worker_outbox, false));
+            let text = |path: &std::path::Path| path.to_string_lossy().into_owned();
+            facts_tx
+                .send(FactsJob::Background(text(&large)))
+                .expect("send");
+            thread::sleep(Duration::from_millis(100));
+            facts_tx
+                .send(FactsJob::Started(text(&small)))
+                .expect("send");
+            let first = facts_of(writer_rx.recv().expect("facts"));
+            let second = facts_of(writer_rx.recv().expect("facts"));
+            drop(facts_tx);
+            handle.join().expect("join");
+            std::fs::remove_file(&large).expect("remove");
+            std::fs::remove_file(&small).expect("remove");
+            assert!(first.path.text.ends_with(&text(&small)), "{first:?}");
+            assert!(second.sha256.is_some());
         }
 
         #[test]
@@ -1384,7 +1535,7 @@ mod tests {
         fn a_stop_leaves_the_file_being_read() {
             let path = temp("big");
             let file = std::fs::File::create(&path).expect("create");
-            file.set_len(1 << 30).expect("a large sparse file");
+            file.set_len(512 << 20).expect("the largest file read");
             drop(file);
             let (facts_tx, facts_rx) = mpsc::sync_channel(8);
             let (writer_tx, writer_rx) = mpsc::sync_channel(8);
@@ -1403,7 +1554,7 @@ mod tests {
                 run(facts_rx, &outbox, Instant::now, &stop, None, &counts);
                 outbox.lost()
             });
-            thread::sleep(Duration::from_millis(500));
+            thread::sleep(Duration::from_millis(100));
             let asked = Instant::now();
             stopping.store(true, Ordering::Release);
             drop(sender);

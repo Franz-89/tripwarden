@@ -32,6 +32,7 @@ fn seen(places: &Places, entry: &AutostartEntry) -> Result<(), Failure> {
         return Err(Failure::AlreadyGone);
     }
     let mut found = Inventory::default();
+    crate::winpath::patience::new_file();
     read_task(&file, &entry.location, &variables(), &mut found);
     match found.entries.contains(entry) {
         true => Ok(()),

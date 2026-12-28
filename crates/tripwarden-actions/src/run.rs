@@ -57,6 +57,10 @@ pub enum Failure {
     Other(i32),
 }
 
+/// System error codes after which nobody knows how an action ended: it was given up on and may
+/// still happen (`WAIT_TIMEOUT`), or it broke down half way (`ERROR_INTERNAL_ERROR`).
+const UNKNOWN_OUTCOMES: [i32; 2] = [258, 1359];
+
 /// What happened to one step of the plan.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepReport {
@@ -92,7 +96,8 @@ impl Report {
 
 /// Runs the steps in order. For each one `record` is called with the data to undo it, before
 /// anything changes, and again with the outcome; a step that cannot be recorded first does not
-/// run. A failed step does not stop the others.
+/// run. An outcome that is not known is not recorded: the step stays half done, with the data to
+/// undo it. A failed step does not stop the others.
 pub fn run<E>(
     plan: &Plan,
     system: &mut impl System,
@@ -114,12 +119,17 @@ pub fn run<E>(
                 Err(failure) => (None, Err(failure)),
             };
             let (outcome, recorded) = if save(StepEvent::Started { undo }) {
+                // A step that could not be prepared did not run, whatever the error.
+                let ran = ready.is_ok();
                 let outcome = match ready.and_then(|()| execute(system, &step.action)) {
                     Ok(()) => Outcome::Done,
                     Err(Failure::AlreadyGone) => Outcome::AlreadyGone,
                     Err(failure) => Outcome::Failed(failure),
                 };
-                let recorded = save(StepEvent::Finished(outcome.clone()));
+                let unknown = ran
+                    && matches!(outcome, Outcome::Failed(Failure::Other(code))
+                        if UNKNOWN_OUTCOMES.contains(&code));
+                let recorded = !unknown && save(StepEvent::Finished(outcome.clone()));
                 (Some(outcome), recorded)
             } else {
                 (None, false)

@@ -13,16 +13,30 @@ use crate::winpath::{canonical, is_local, patience};
 /// Adds what the startup folder `folder` runs; a folder that does not exist runs nothing.
 /// The caller keeps COM started on this thread.
 pub(crate) fn read_folder(folder: &Path, env: &Variables, found: &mut Inventory) {
+    read_folder_of(folder, None, env, found);
+}
+
+/// [`read_folder`], of the file called `only` when that is given.
+pub(crate) fn read_folder_of(
+    folder: &Path,
+    only: Option<&str>,
+    env: &Variables,
+    found: &mut Inventory,
+) {
     let location = folder.to_string_lossy().into_owned();
     // Opening a network folder would reach the network.
     if !is_local(&location) {
         return found.fail(&location, "network folder, not read".to_owned());
     }
-    let entries = match std::fs::read_dir(folder) {
+    // The folder of a user can be held like a file of it.
+    patience::new_file();
+    let entries = match patience::bounded(|| std::fs::read_dir(folder)) {
         Ok(entries) => entries,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return,
         Err(err) => return found.fail(&location, err.to_string()),
     };
+    // For all the shortcuts together: many held ones must not add up.
+    let mut scan = patience::Scan::default();
     for entry in entries {
         let entry = match entry {
             Ok(entry) => entry,
@@ -35,12 +49,11 @@ pub(crate) fn read_folder(folder: &Path, env: &Variables, found: &mut Inventory)
         // Explorer opens a folder without running what is in it.
         if entry.file_type().is_ok_and(|kind| kind.is_dir())
             || name.eq_ignore_ascii_case("desktop.ini")
+            || only.is_some_and(|only| only != name)
         {
             continue;
         }
         let path = entry.path();
-        // One limit for both opens of a shortcut that another program may hold up.
-        patience::new_file();
         let text = path.to_string_lossy().into_owned();
         let is_shortcut = path
             .extension()
@@ -51,8 +64,16 @@ pub(crate) fn read_folder(folder: &Path, env: &Variables, found: &mut Inventory)
                 text: long_path(canonical(&text)),
             };
             (quote(&text), Some(target))
+        } else if scan.spent() {
+            found.busy.push((location.clone(), name.clone()));
+            (quote(&text), None)
         } else {
-            let shortcut = is_local(&text).then(|| read_shortcut(&path)).flatten();
+            // One limit for both opens of a shortcut that another program may hold up.
+            let (shortcut, busy) = scan.file(|| {
+                let shortcut = is_local(&text).then(|| read_shortcut(&path)).flatten();
+                let busy = shortcut.is_none() && is_local(&text) && in_use(&path);
+                (shortcut, busy)
+            });
             match shortcut {
                 Some((program, arguments)) => {
                     let program = quote(&env.expand(&program));
@@ -64,7 +85,7 @@ pub(crate) fn read_folder(folder: &Path, env: &Variables, found: &mut Inventory)
                     (command, target)
                 }
                 None => {
-                    if is_local(&text) && in_use(&path) {
+                    if busy {
                         found.busy.push((location.clone(), name.clone()));
                     }
                     (quote(&text), None)
@@ -162,6 +183,28 @@ mod tests {
         std::fs::remove_dir_all(&folder).expect("remove folder");
         assert_eq!(found.entries[0].target, None);
         assert_eq!(found.busy.len(), 1);
+    }
+
+    #[test]
+    fn one_scan_waits_for_held_shortcuts_once() {
+        use crate::winpath::{oplock::Oplock, oplock::held};
+        let folder = std::env::temp_dir().join(format!("tripwarden-many-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).expect("create folder");
+        let links = ["a.lnk", "b.lnk", "c.lnk"].map(|name| folder.join(name));
+        for link in &links {
+            std::fs::write(link, b"x").expect("write");
+        }
+        let _others = [Oplock::file(&links[1]), Oplock::file(&links[2])];
+        let limit = std::time::Duration::from_secs(9);
+        let found = held(Oplock::file(&links[0]), limit, || {
+            let _com = Com::start();
+            let mut found = Inventory::default();
+            read_folder(&folder, &Variables::default(), &mut found);
+            found
+        });
+        drop(_others);
+        std::fs::remove_dir_all(&folder).expect("remove folder");
+        assert_eq!((found.entries.len(), found.busy.len()), (3, 3));
     }
 
     #[test]

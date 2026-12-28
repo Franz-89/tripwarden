@@ -104,6 +104,10 @@ struct Analysis {
     started: AtomicUsize,
     defender: AtomicUsize,
     broken: AtomicBool,
+    /// The analyzer program is being left alone, and compares nothing.
+    paused: AtomicBool,
+    /// How many files were compared with the rules.
+    compared: AtomicUsize,
     /// The files of the YARA rules are there.
     rules: AtomicBool,
     repaired: AtomicBool,
@@ -140,6 +144,17 @@ impl Tools for FakeTools {
 
     fn yara(&mut self, path: &WinPath) -> Option<tripwarden_core::FileAnalysis> {
         let sha256 = (*self.0.analyzed.lock().unwrap())?;
+        if self.0.paused.load(Ordering::SeqCst) {
+            return Some(tripwarden_core::FileAnalysis {
+                path: path.clone(),
+                sha256: None,
+                outcome: tripwarden_core::AnalysisOutcome::NotAnalyzed {
+                    reason: "paused".into(),
+                },
+                known: None,
+            });
+        }
+        self.0.compared.fetch_add(1, Ordering::SeqCst);
         Some(tripwarden_core::FileAnalysis {
             path: path.clone(),
             sha256: Some(sha256),
@@ -150,6 +165,10 @@ impl Tools for FakeTools {
 
     fn broken(&self) -> bool {
         self.0.broken.load(Ordering::SeqCst)
+    }
+
+    fn paused(&self) -> bool {
+        self.0.paused.load(Ordering::SeqCst)
     }
 
     fn retry(&mut self) {
@@ -431,6 +450,44 @@ fn a_hanging_action_fails_and_refuses_the_others_until_it_ends() {
     assert!(start.elapsed() < Duration::from_millis(100));
     release.send(()).unwrap();
     wait_for("the end of the call", || proxy.enable_defender().is_ok());
+}
+
+#[test]
+fn an_action_that_ends_after_its_limit_is_reported_with_its_item() {
+    let (release, hang) = mpsc::channel();
+    let system = FakeSystem {
+        hang: Some(hang),
+        ..FakeSystem::default()
+    };
+    let limit = Duration::from_millis(100);
+    let queue = Arc::new(Queue::default());
+    let mut proxy = Proxy::start(system, limit, limit, queue).unwrap();
+    let (late, reported) = mpsc::channel();
+    proxy.on_late(move |text| late.send(text).unwrap());
+    let path = WinPath::new(r"C:\Users\user\held.exe");
+    let timeout = Failure::Other(WAIT_TIMEOUT as i32);
+    assert_eq!(proxy.quarantine(&path, &Sha256([0; 32])), Err(timeout));
+    assert!(reported.try_recv().is_err());
+    release.send(()).unwrap();
+    let text = reported.recv_timeout(SOON).unwrap();
+    assert!(
+        text.contains("held.exe") && text.contains("succeeded"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_large_file_is_given_longer() {
+    let mib = 1 << 20;
+    assert_eq!(super::actions::extra_time(0), Duration::ZERO);
+    assert_eq!(
+        super::actions::extra_time(600 * mib),
+        Duration::from_secs(60)
+    );
+    assert_eq!(
+        super::actions::extra_time(u64::MAX),
+        Duration::from_secs(600)
+    );
 }
 
 #[test]
@@ -960,6 +1017,33 @@ fn an_analyzer_program_that_cannot_work_stops_only_the_yara_rules() {
     assert_eq!(failed(&service), [Part::YaraRules]);
 
     service.analysis.repaired.store(true, Ordering::SeqCst);
+    wait_for("recovery", || failed(&service).is_empty());
+    service.stop();
+}
+
+#[test]
+fn files_met_while_the_analyzer_rests_are_compared_afterwards() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut service = start(dir.path());
+    let failed = |service: &Running| service.status().failed_parts;
+    service.analysis.rules.store(true, Ordering::SeqCst);
+    for wanted in [false, true] {
+        let change = Request::ChangeSetting(Setting::YaraRules(wanted));
+        assert_eq!(service.ask(change), Response::Done);
+    }
+    *service.analysis.analyzed.lock().unwrap() = Some(Sha256([1; 32]));
+    service.analysis.paused.store(true, Ordering::SeqCst);
+    suspect(&service, 1);
+    wait_for("the file", || {
+        service.analysis.defender.load(Ordering::SeqCst) == 1
+    });
+    wait_for("the failed part", || failed(&service) == [Part::YaraRules]);
+    assert_eq!(service.analysis.compared.load(Ordering::SeqCst), 0);
+
+    service.analysis.paused.store(false, Ordering::SeqCst);
+    wait_for("the comparison", || {
+        service.analysis.compared.load(Ordering::SeqCst) == 1
+    });
     wait_for("recovery", || failed(&service).is_empty());
     service.stop();
 }

@@ -49,6 +49,21 @@ Limite: 1% di CPU e 60 MB di memoria privata per la sola raccolta. Risultato: **
 
 Nelle prove da un minuto la CPU era tra il 2% e il 3%: quasi tutta serve a calcolare l'impronta dei programmi visti per la prima volta. Conviene quindi conservare i risultati anche tra un avvio e l'altro del servizio.
 
+## Servizio completo a riposo
+
+28 dicembre 2026, commit 4a4290b, versione ottimizzata, sola osservazione, senza regole YARA né elenchi di impronte. PC acceso con i programmi abituali, nessuna compilazione in corso. Secondo avvio, misura di 30 minuti a partire da 60 secondi dopo l'avvio.
+
+| Misura | Risultato | Obiettivo |
+|---|---|---|
+| CPU media | 0,42% di un core | 1% |
+| CPU, minuto peggiore | 1,20% di un core | |
+| Memoria privata | 12,7 MB all'inizio, 18,6 MB alla fine | 60 MB |
+| Eventi persi | 0 | 0 |
+| Primo esame | 22 s la prima volta (250 file letti), 1 s dopo un riavvio (2 file letti) | |
+| Arresto | 0,3-0,4 s | |
+
+La memoria sale nei primi 12 minuti, poi quasi non cambia. Una prova di molte ore deve escludere una crescita continua.
+
 ## Defender su richiesta
 
 `MpCmdRun.exe -Scan -ScanType 3 -File <file> -DisableRemediation`, su un file EICAR composto al momento in una cartella **esclusa** da Defender:

@@ -6,6 +6,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::ptr;
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 use tripwarden_core::{FileFacts, Sha256 as CoreSha256, Signature, WinPath};
@@ -54,6 +55,13 @@ const MAX_ZONE_IDENTIFIER_BYTES: u64 = 8 * 1024;
 
 /// Streaming buffer size for SHA-256 hashing.
 const HASH_BUFFER_SIZE: usize = 64 * 1024;
+
+/// Larger files are not read: their hash and their signature stay unknown.
+const MAX_EXAMINED_BYTES: u64 = 512 << 20;
+/// Longest time spent reading one file; beyond it its hash and signature stay unknown.
+const EXAMINE_TIME: Duration = Duration::from_secs(60);
+/// `FSCTL_WRITE_USN_CLOSE_RECORD`, whose module is not among those taken from `windows-sys`.
+const FSCTL_WRITE_USN_CLOSE_RECORD: u32 = 0x000900EF;
 
 /// Facts gathered directly from Windows about a file on disk.
 ///
@@ -131,14 +139,19 @@ pub fn file_facts(path: &Path) -> RawFileFacts {
         hidden: None,
     };
     // Nothing gives up, so the facts are always complete.
-    if let Some(read) = file_facts_unless(path, &|| false) {
+    if let Some(read) = file_facts_unless(path, &mut || false) {
         facts = read;
     }
     facts
 }
 
-/// [`file_facts`], or `None` when `give_up` said so while the content was being read.
-pub(crate) fn file_facts_unless(path: &Path, give_up: &dyn Fn() -> bool) -> Option<RawFileFacts> {
+/// [`file_facts`], or `None` when `give_up` said so while the content was being read. It is
+/// asked between one part of the content and the next, and can do something else meanwhile:
+/// the time it takes is not counted.
+pub(crate) fn file_facts_unless(
+    path: &Path,
+    give_up: &mut dyn FnMut() -> bool,
+) -> Option<RawFileFacts> {
     // One limit for every open of this file that another program may hold up.
     patience::new_file();
     let file_attrs = query_file_attributes(path);
@@ -165,7 +178,20 @@ pub(crate) fn file_facts_unless(path: &Path, give_up: &dyn Fn() -> bool) -> Opti
         return Some(unread);
     };
 
-    let sha256 = compute_sha256(&mut file, give_up);
+    // The size first: reading what is over the limit would be time given to whoever made it.
+    if file
+        .metadata()
+        .is_ok_and(|metadata| metadata.len() > MAX_EXAMINED_BYTES)
+    {
+        return Some(unread);
+    }
+    let sha256 = match compute_sha256(&mut file, EXAMINE_TIME, give_up) {
+        Hashed::Done(sha256) => Some(sha256),
+        Hashed::Unreadable => None,
+        // Checking the signature would read it all once more.
+        Hashed::TooMuch => return Some(unread),
+        Hashed::GivenUp => return None,
+    };
     if give_up() {
         return None;
     }
@@ -195,6 +221,33 @@ pub(crate) fn no_writer(path: &Path) -> bool {
             .open(path)
     })
     .is_ok()
+}
+
+/// Makes the change journal close its record of the file at `path`, and returns the number of
+/// the closing record; `None` where there is no journal. Without it, a file that some handle
+/// keeps open gets no new record for a kind of change already noted, and keeps its number
+/// while its content changes. It needs no right to read or write the file.
+pub(crate) fn close_record(path: &Path) -> Option<i64> {
+    let file = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .open(path)
+        .ok()?;
+    let mut number = 0i64;
+    let mut len = 0u32;
+    // SAFETY: the handle is open, the output has the size passed, and the call is synchronous.
+    let done = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            FSCTL_WRITE_USN_CLOSE_RECORD,
+            ptr::null(),
+            0,
+            (&raw mut number).cast(),
+            size_of::<i64>() as u32,
+            &raw mut len,
+            ptr::null_mut(),
+        )
+    } != 0;
+    (done && len as usize == size_of::<i64>()).then_some(number)
 }
 
 /// What the signature of an open file says; `path` is its path, which catalog checks need.
@@ -406,22 +459,41 @@ fn parse_zone_identifier(text: &str) -> Option<bool> {
     None
 }
 
-/// `None` also when `give_up` says so.
-fn compute_sha256(file: &mut File, give_up: &dyn Fn() -> bool) -> Option<[u8; 32]> {
+/// How reading the content of a file for its hash ended.
+enum Hashed {
+    Done([u8; 32]),
+    Unreadable,
+    /// It grew beyond [`MAX_EXAMINED_BYTES`], or reading it took longer than allowed.
+    TooMuch,
+    GivenUp,
+}
+
+fn compute_sha256(file: &mut File, limit: Duration, give_up: &mut dyn FnMut() -> bool) -> Hashed {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; HASH_BUFFER_SIZE];
+    let mut length = 0u64;
+    // Only the time of reading this file: `give_up` may do other work.
+    let mut spent = Duration::ZERO;
     loop {
         if give_up() {
-            return None;
+            return Hashed::GivenUp;
         }
+        let begun = Instant::now();
         match file.read(&mut buf) {
             Ok(0) => break,
-            Ok(n) => hasher.update(&buf[..n]),
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => return None,
+            Ok(n) => {
+                hasher.update(&buf[..n]);
+                length += n as u64;
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return Hashed::Unreadable,
+        }
+        spent += begun.elapsed();
+        if length > MAX_EXAMINED_BYTES || spent > limit {
+            return Hashed::TooMuch;
         }
     }
-    Some(hasher.finalize().into())
+    Hashed::Done(hasher.finalize().into())
 }
 
 struct WinTrustGuard {
@@ -858,9 +930,53 @@ fn extract_signer_name(state_data: HANDLE) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
+/// A file of `len` zeros that takes no room on the disk, for the tests.
+#[cfg(test)]
+pub(crate) fn sparse(path: &Path, len: u64) {
+    /// `FSCTL_SET_SPARSE`.
+    const SET_SPARSE: u32 = 0x000900C4;
+    let file = File::create(path).expect("create");
+    let mut returned = 0;
+    // SAFETY: the handle is open; the request takes no buffers.
+    let done = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            SET_SPARSE,
+            ptr::null(),
+            0,
+            ptr::null_mut(),
+            0,
+            &raw mut returned,
+            ptr::null_mut(),
+        )
+    };
+    assert_ne!(done, 0, "{}", io::Error::last_os_error());
+    file.set_len(len).expect("extend");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reading_one_file_has_a_time_limit() {
+        let path = std::env::temp_dir().join(format!("tripwarden-slow-{}", std::process::id()));
+        std::fs::write(&path, vec![7; 4 * HASH_BUFFER_SIZE]).expect("write");
+        let mut file = File::open(&path).expect("open");
+        let hashed = compute_sha256(&mut file, Duration::ZERO, &mut || false);
+        std::fs::remove_file(&path).expect("remove");
+        assert!(matches!(hashed, Hashed::TooMuch));
+    }
+
+    #[test]
+    fn a_file_too_large_to_read_is_of_unknown_hash_and_signature() {
+        let path = std::env::temp_dir().join(format!("tripwarden-large-{}", std::process::id()));
+        sparse(&path, (512 << 20) + 1);
+        let facts = file_facts(&path);
+        std::fs::remove_file(&path).expect("remove");
+        assert_eq!((facts.sha256, facts.signature), (None, None));
+        assert_eq!(facts.from_internet, Some(false));
+    }
 
     #[test]
     fn a_holder_that_never_answers_does_not_hold_up_the_facts() {

@@ -147,13 +147,15 @@ where
     M: FnMut() -> T + Send + 'static,
     A: Actor,
 {
-    let system = Proxy::start(
+    let mut system = Proxy::start(
         parts.actor,
         limits.action,
         limits.last_action(),
         Arc::clone(queue),
     )
     .map_err(|error| format!("the actions thread cannot start: {error}"))?;
+    let late = Arc::clone(log);
+    system.on_late(move |text| late.line(&text));
     let worker = Worker::start(
         parts.tools,
         limits.retry,

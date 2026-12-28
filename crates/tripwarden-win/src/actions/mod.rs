@@ -440,6 +440,8 @@ enum Stage {
     Restoring,
     /// The temporary file is whole, with its streams, security, times and attributes.
     Prepared,
+    /// The file that was found in its place has the content of the kept one.
+    Compared,
     /// The file has its name; the container is still there.
     Restored,
 }

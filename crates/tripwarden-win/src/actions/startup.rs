@@ -12,7 +12,7 @@ use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ
 use super::relative::{self, Missing, Open};
 use super::{Places, Undo, failure, file, protected, quarantine};
 use crate::autostart::com::Com;
-use crate::autostart::folders::read_folder;
+use crate::autostart::folders::read_folder_of;
 use crate::autostart::{Inventory, users, variables};
 use crate::winpath::patience::{bounded, exhausted};
 use crate::winpath::{canonical, literal};
@@ -45,10 +45,11 @@ pub(super) fn matches(places: &Places, entry: &AutostartEntry) -> Result<String,
     let mut found = Inventory::default();
     {
         let _com = Com::start();
-        // It opens the files of the folder itself. What it could not read it leaves out, which
-        // must not be taken for a change.
+        // It opens the one file of the entry: the others cannot hold up its removal. What it
+        // could not read it leaves out, which must not be taken for a change.
         bounded(|| {
-            read_folder(Path::new(&entry.location), &env, &mut found);
+            let location = Path::new(&entry.location);
+            read_folder_of(location, Some(&entry.name), &env, &mut found);
             Ok(())
         })
         .map_err(|error| failure(&error))?;

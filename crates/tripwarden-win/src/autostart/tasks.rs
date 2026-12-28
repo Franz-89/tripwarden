@@ -20,6 +20,8 @@ use tripwarden_core::{AutostartEntry, AutostartKind};
 use super::{Inventory, Variables};
 #[cfg(windows)]
 use crate::changes::under;
+#[cfg(windows)]
+use crate::winpath::patience::{self, Scan};
 
 /// One entry per action of the task `name`; none when `xml` is not a task definition.
 pub fn parse_task(name: &str, xml: &str) -> Vec<AutostartEntry> {
@@ -162,8 +164,14 @@ const MAX_DEPTH: usize = 32;
 /// Links are not followed.
 #[cfg(windows)]
 pub(super) fn read_folder(folder: &Path, name: &str, env: &Variables, found: &mut Inventory) {
+    walk(folder, name, env, &mut Scan::default(), found);
+}
+
+#[cfg(windows)]
+fn walk(folder: &Path, name: &str, env: &Variables, scan: &mut Scan, found: &mut Inventory) {
     let location = if name.is_empty() { r"\" } else { name };
-    let entries = match std::fs::read_dir(folder) {
+    patience::new_file();
+    let entries = match patience::bounded(|| std::fs::read_dir(folder)) {
         Ok(entries) => entries,
         Err(err) => return found.fail(location, err.to_string()),
     };
@@ -182,12 +190,12 @@ pub(super) fn read_folder(folder: &Path, name: &str, env: &Variables, found: &mu
         }
         if kind.is_dir() {
             if task.matches('\\').count() < MAX_DEPTH {
-                read_folder(&entry.path(), &task, env, found);
+                walk(&entry.path(), &task, env, scan, found);
             } else {
                 found.fail(&task, "folder too deep".to_owned());
             }
         } else {
-            read_task(&entry.path(), &task, env, found);
+            read_in(scan, &entry.path(), &task, env, found);
         }
     }
 }
@@ -203,6 +211,7 @@ pub(super) fn read_changed(
     found: &mut Inventory,
 ) -> Vec<String> {
     let mut read: Vec<String> = Vec::new();
+    let mut scan = Scan::default();
     for (relative, &structural) in changed {
         let name = format!(r"\{relative}");
         if read.iter().any(|folder| under(&name, folder)) {
@@ -213,8 +222,8 @@ pub(super) fn read_changed(
             Ok(meta) if meta.is_symlink() => continue,
             // A folder also changes when a file in it does, which is named on its own.
             Ok(meta) if meta.is_dir() && !structural => continue,
-            Ok(meta) if meta.is_dir() => read_folder(&path, &name, env, found),
-            Ok(_) => read_task(&path, &name, env, found),
+            Ok(meta) if meta.is_dir() => walk(&path, &name, env, &mut scan, found),
+            Ok(_) => read_in(&mut scan, &path, &name, env, found),
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => found.fail(&name, err.to_string()),
         }
@@ -223,11 +232,20 @@ pub(super) fn read_changed(
     read
 }
 
+/// One task of a scan: a user can hold up the file of a task of theirs.
+#[cfg(windows)]
+fn read_in(scan: &mut Scan, path: &Path, name: &str, env: &Variables, found: &mut Inventory) {
+    if scan.spent() {
+        return found.fail(name, "not read: other task files are held up".to_owned());
+    }
+    scan.file(|| read_task(path, name, env, found));
+}
+
 #[cfg(windows)]
 pub(crate) fn read_task(path: &Path, name: &str, env: &Variables, found: &mut Inventory) {
     let mut bytes = Vec::new();
-    let read =
-        File::open(path).and_then(|file| file.take(MAX_TASK_BYTES + 1).read_to_end(&mut bytes));
+    let read = patience::bounded(|| File::open(path))
+        .and_then(|file| file.take(MAX_TASK_BYTES + 1).read_to_end(&mut bytes));
     if let Err(err) = read {
         return found.fail(name, err.to_string());
     }
@@ -344,5 +362,31 @@ mod tests {
         ] {
             assert_eq!(parse_task(r"\T", bad), [], "{bad:?}");
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod held_tests {
+    use super::*;
+    use crate::winpath::{oplock::Oplock, oplock::held};
+
+    #[test]
+    fn task_files_that_are_held_are_waited_for_once() {
+        let folder = std::env::temp_dir().join(format!("tripwarden-tasks-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).expect("create folder");
+        let tasks = ["a", "b", "c"].map(|name| folder.join(name));
+        for task in &tasks {
+            std::fs::write(task, b"<Task/>").expect("write");
+        }
+        let _others = [Oplock::file(&tasks[1]), Oplock::file(&tasks[2])];
+        let limit = std::time::Duration::from_secs(9);
+        let found = held(Oplock::file(&tasks[0]), limit, || {
+            let mut found = Inventory::default();
+            read_folder(&folder, "", &Variables::default(), &mut found);
+            found
+        });
+        drop(_others);
+        std::fs::remove_dir_all(&folder).expect("remove folder");
+        assert_eq!(found.failed.len(), 3);
     }
 }

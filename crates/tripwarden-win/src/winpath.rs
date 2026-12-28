@@ -240,6 +240,37 @@ pub(crate) mod patience {
         call()
     }
 
+    /// A call shorter than this is nobody holding anything up, and costs a scan nothing.
+    const QUICK: Duration = Duration::from_millis(50);
+
+    /// The time others may hold up one scan of many files, all told: each file has its own
+    /// limit besides, and once this is spent the rest are not to be opened at all.
+    pub(crate) struct Scan(Duration);
+
+    impl Default for Scan {
+        fn default() -> Self {
+            Self(PATIENCE)
+        }
+    }
+
+    impl Scan {
+        pub(crate) fn spent(&self) -> bool {
+            self.0.is_zero()
+        }
+
+        /// Does the work on one file of the scan.
+        pub(crate) fn file<T>(&mut self, work: impl FnOnce() -> T) -> T {
+            new_file();
+            let begun = Instant::now();
+            let done = work();
+            let took = begun.elapsed();
+            if took >= QUICK {
+                self.0 = self.0.saturating_sub(took);
+            }
+            done
+        }
+    }
+
     struct Waiting {
         ticket: u64,
         thread: u32,

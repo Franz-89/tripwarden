@@ -32,7 +32,11 @@ Dipende da: parte I del Mac ([terzo giro](../handoff/third-round.md)).
 - [x] Alla partenza: inventario precedente dall'archivio, ultimo `id`, elementi ignorati.
 - [x] Conservare i fatti sui file tra un avvio e l'altro, con le stesse verifiche di identità della memoria attuale. Su questo PC il secondo avvio legge 2 file invece di 258.
 - [x] Correggere i punti rimasti della revisione del servizio: protezione attiva anche senza pipe, stato che dice sempre il vero, cartella dei dati sotto una cartella altrui, richieste degli utenti che rallentano gli eventi, azioni iniziate durante l'arresto.
-- [ ] Misurare il servizio completo a riposo per 30 minuti (versione ottimizzata): obiettivo 1% di CPU e 60 MB.
+- [x] Misurare il servizio completo a riposo per 30 minuti (versione ottimizzata): obiettivo 1% di CPU e 60 MB. Risultato: 0,42% e 18,6 MB ([misure](../bench.md)).
+- [x] Correggere i difetti della seconda revisione: fatti conservati di un file cambiato, file enormi, azioni che superano il limite, collegamenti trattenuti, pause dell'analizzatore.
+- [ ] Prova di molte ore: la memoria non deve crescere di continuo.
+- [ ] Un file troppo grande per essere esaminato (oltre 512 MiB) deve dare un indizio: oggi basta gonfiare un programma per sfuggire alle regole sui programmi non firmati. Serve una regola nuova in `tripwarden-core`, `tripwarden-rules` e protocollo: dopo il quarto giro del Mac.
+- [ ] Il motore non deve aspettare la fine di un'azione: una quarantena di un file grande lo ferma fino a 11 minuti. Serve un risultato in ritardo in `tripwarden-service`: dopo il quarto giro del Mac.
 - [x] Eventi veri di questo PC attraverso il motore per 30 minuti, senza installare nulla: [osservazione](../observation.md).
 
 ## Compito 2: analisi dei file

@@ -1,11 +1,12 @@
 //! Looks at one file at a time, on the only thread of the service that starts programs: the
 //! hash list, then the YARA rules in the analyzer program, then Defender.
 
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, Read, Seek};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -24,6 +25,8 @@ use super::queue::{Message, Queue};
 
 /// Larger files are not read to take their digest.
 const MAX_HASHED_BYTES: u64 = 256 << 20;
+/// Most files kept to be compared with the rules once the analyzer program is used again.
+const MAX_MISSED: usize = 100;
 
 /// What the analysis of one file uses.
 pub(crate) trait Tools: 'static {
@@ -38,6 +41,8 @@ pub(crate) trait Tools: 'static {
     fn defender(&mut self, path: &WinPath) -> DefenderScan;
     /// Whether the analyzer program keeps failing by itself, whatever the file.
     fn broken(&self) -> bool;
+    /// Whether it is being left alone for a while, and compares nothing.
+    fn paused(&self) -> bool;
     /// Tries the program again while it is broken.
     fn retry(&mut self);
 }
@@ -177,18 +182,32 @@ fn work<T: Tools>(
     let mut settings = None;
     // What was last said of the analyzer program.
     let mut broken = false;
+    // Files that were not compared with the rules because the program was left alone.
+    let mut missed: VecDeque<WinPath> = VecDeque::new();
     loop {
         // The job before this one is done.
         *since.lock() = None;
-        let now = tools.as_ref().is_some_and(T::broken);
+        let paused = tools.as_ref().is_some_and(T::paused);
+        // Either way the YARA rules are not working.
+        let now = paused || tools.as_ref().is_some_and(T::broken);
         if now != broken {
             broken = now;
             queue.push_result(Message::AnalyzerProgram { broken });
         }
         let next = if broken {
             jobs.recv_timeout(retry)
-        } else {
+        } else if missed.is_empty() {
             jobs.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        } else {
+            // What the service asks for goes first.
+            match jobs.try_recv() {
+                Ok(job) => Ok(job),
+                Err(TryRecvError::Disconnected) => return,
+                Err(TryRecvError::Empty) => match missed.pop_front() {
+                    Some(path) => Ok(Job::Analyze(path)),
+                    None => continue,
+                },
+            }
         };
         let job = match next {
             Ok(job) => job,
@@ -197,6 +216,7 @@ fn work<T: Tools>(
             Err(RecvTimeoutError::Timeout) => {
                 *since.lock() = Some(Instant::now());
                 if let Some(working) = &mut tools
+                    && working.broken()
                     && catch_unwind(AssertUnwindSafe(|| working.retry())).is_err()
                 {
                     log.line("the analysis failed unexpectedly");
@@ -245,6 +265,16 @@ fn work<T: Tools>(
         }
         if let Some(reason) = unknown {
             log.line(&format!("Defender gave no answer about a file: {reason}"));
+        }
+        if matches!(analysis.outcome, AnalysisOutcome::NotAnalyzed { .. })
+            && analysis.known.is_none()
+            && tools.as_ref().is_some_and(T::paused)
+            && !missed.contains(&analysis.path)
+        {
+            if missed.len() >= MAX_MISSED {
+                missed.pop_front();
+            }
+            missed.push_back(analysis.path.clone());
         }
         queue.push_result(Message::Analyzed(analysis));
     }
@@ -366,6 +396,10 @@ impl Tools for WindowsTools {
 
     fn broken(&self) -> bool {
         self.analyzer.as_ref().is_some_and(Analyzer::broken)
+    }
+
+    fn paused(&self) -> bool {
+        self.analyzer.as_ref().is_some_and(Analyzer::paused)
     }
 
     fn retry(&mut self) {

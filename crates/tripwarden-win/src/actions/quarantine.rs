@@ -448,8 +448,8 @@ pub(super) fn restore(
         let path = accepted(&WinPath::new(path))?;
         let (above, name) = relative::parent_of(&path, Missing::Fail)?;
         return match holds(above.last(), name, sha256, None)? {
-            Some(true) => Ok(()),
-            Some(false) => Err(Failure::Changed),
+            Some((true, _)) => Ok(()),
+            Some((false, _)) => Err(Failure::Changed),
             None => Err(Failure::AlreadyGone),
         };
     };
@@ -484,7 +484,14 @@ pub(super) fn restore(
 
     match holds(folder_of_file, name, metadata.sha256, Some(metadata.size)).map_err(changed)? {
         // With the same content only, it may be a copy that lacks what the kept one has.
-        Some(true) if as_kept(folder_of_file, name, container)? => {}
+        // Both comparisons are of the one file that was opened: the owner of the folder can put
+        // another under its name at any time.
+        Some((true, file)) => {
+            hook.reach(Stage::Compared)?;
+            if !as_kept(&file, container)? {
+                return Err(Failure::Changed);
+            }
+        }
         Some(_) => return Err(Failure::Changed),
         None => {
             let how = Open {
@@ -523,14 +530,14 @@ pub(super) fn restore(
     Ok(())
 }
 
-/// Whether the file `name` of `folder` has this content, and size when it is known; `None` when
-/// nothing is there.
+/// Whether the file `name` of `folder` has this content, and size when it is known, with the
+/// handle it was read through; `None` when nothing is there.
 fn holds(
     folder: &File,
     name: &str,
     sha256: Sha256,
     size: Option<u64>,
-) -> Result<Option<bool>, Failure> {
+) -> Result<Option<(bool, File)>, Failure> {
     let how = Open {
         access: GENERIC_READ,
         share: FILE_SHARE_READ | FILE_SHARE_DELETE,
@@ -548,32 +555,25 @@ fn holds(
     };
     let attributes = file::information(&file)?.dwFileAttributes;
     if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 || relative::redirects(&file)? {
-        return Ok(Some(false));
+        return Ok(Some((false, file)));
     }
     // A file of another size is told apart without reading it.
     let length = file::size(&file)?;
     if size.is_some_and(|size| size != length) || length > MAX_FILE_BYTES {
-        return Ok(Some(false));
+        return Ok(Some((false, file)));
     }
-    Ok(Some(file::digest(&mut file)?.0 == sha256))
+    let same = file::digest(&mut file)?.0 == sha256;
+    Ok(Some((same, file)))
 }
 
-/// Whether the file `name` of `folder` has the alternate streams and the permissions that
-/// `container` keeps.
-fn as_kept(folder: &File, name: &str, container: &Path) -> Result<bool, Failure> {
-    let how = Open {
-        access: GENERIC_READ,
-        share: FILE_SHARE_READ | FILE_SHARE_DELETE,
-        disposition: FILE_OPEN,
-        options: 0,
-    };
-    let file = relative::open_in(folder, name, &how).map_err(|error| failure(&error))?;
+/// Whether the open `file` has the alternate streams and the permissions that `container` keeps.
+fn as_kept(file: &File, container: &Path) -> Result<bool, Failure> {
     let container = File::open(container).map_err(|error| failure(&error))?;
     let mut kept = open(container, io::sink()).map_err(|error| damaged(&error))?;
-    let (mut streams, _held) = read_streams(&file)?;
+    let (mut streams, _held) = read_streams(file)?;
     streams.sort_by(|one, other| one.name.cmp(&other.name));
     kept.streams.sort_by(|one, other| one.name.cmp(&other.name));
-    Ok(streams == kept.streams && file::security(&file)? == kept.metadata.security)
+    Ok(streams == kept.streams && file::security(file)? == kept.metadata.security)
 }
 
 /// Writes the content of `container` to `output`, a new file of `folder`, and gives it its
