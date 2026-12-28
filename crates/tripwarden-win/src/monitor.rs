@@ -12,7 +12,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use tripwarden_core::{
-    AutostartEntry, AutostartKind, Change, Event, EventKind, ProcessKey, Timestamp, UserScope,
+    AutostartEntry, AutostartKind, Change, Event, EventKind, ProcessKey, Timestamp, Unexamined,
+    UserScope, WinPath,
 };
 
 use crate::autostart::folders::{self, NOT_ALL_READ, Part};
@@ -24,13 +25,14 @@ use crate::defender::{self, SeenDetections, defender_state, read_exclusions};
 use crate::event_log::{LogRecord, LogStatus, LogSubscription};
 use crate::facts_worker::FactsJob;
 use crate::places::{
-    Answer, Applied, GIVE_UP, MAX_USERS, Place, Places, Reading, Request, Worker, awake, read,
-    thread_cpu, user_scope,
+    Answer, Applied, GIVE_UP, MAX_USERS, Place, Places, Reading, Request, SLOW_READINGS, Worker,
+    awake, read, thread_cpu, user_scope,
 };
 use crate::powershell::{self, ScriptAssembler, ScriptBlock};
 use crate::process_table::ProcessTable;
 use crate::suspects::{RecentProcesses, suspects};
 use crate::watch::{Debounce, Files, Root, Target, Watcher};
+use crate::winpath::is_local;
 
 /// Room for what the sources say while a slow one is being read.
 pub(crate) const INBOX_CAPACITY: usize = 8192;
@@ -395,6 +397,14 @@ struct State {
     /// The folders still in the first round of their first reading: what they give was
     /// there.
     folders_first: HashSet<String>,
+    /// The startup folders told as not read whole, and why.
+    folders_unread: BTreeMap<String, (Change, Unexamined)>,
+    /// Readings in a row that the time alone left unfinished, and the change to say then.
+    folders_slow: BTreeMap<String, (u8, Change)>,
+    /// The startup folders read whole at least once in this run.
+    folders_whole: HashSet<String>,
+    /// Most files that one reading takes of a startup folder.
+    folder_most: usize,
     /// The files notified as changed in the startup folders and not yet read.
     folders_named: Vec<String>,
     /// The startup files in use, to be read again.
@@ -475,6 +485,10 @@ impl State {
             folder_turns: folders::Turns::new(),
             folder_due: None,
             folders_first: HashSet::new(),
+            folders_unread: BTreeMap::new(),
+            folders_slow: BTreeMap::new(),
+            folders_whole: HashSet::new(),
+            folder_most: folders::MAX_FOLDER_ENTRIES,
             folders_named: Vec::new(),
             folders_busy: Vec::new(),
             folders_owed: false,
@@ -1381,6 +1395,7 @@ impl State {
             named,
             ..
         } = request;
+        let first_reading = !self.folders.read();
         // What a check finds changed happened before its answer came.
         let at = if checking && !joined {
             Some(now_timestamp())
@@ -1518,6 +1533,89 @@ impl State {
             self.folders_first.remove(&part.location);
         }
         self.hold(changes, at);
+        let watched: Vec<&String> = users
+            .iter()
+            .filter_map(|u| u.startup.as_ref())
+            .chain(common.as_ref())
+            .collect();
+        for &location in &watched {
+            let part = parts.iter().find(|part| part.location == *location);
+            let told = self.folders_unread.get(location).copied();
+            let new = first_reading || new_folders.contains(&location);
+            let mut first = if new { Change::Present } else { Change::Added };
+            let reason = match folder_end(location, part, &failed, self.folder_most) {
+                FolderEnd::Whole => {
+                    self.folders_slow.remove(location);
+                    self.folders_unread.remove(location);
+                    let once = self.folders_whole.insert(location.clone());
+                    if let Some((_, reason)) = told {
+                        self.tell_folder(Change::Removed, location, reason, at);
+                    } else if once {
+                        // It may have been told in an earlier run, and emptied since.
+                        let reason = Unexamined::Unreadable;
+                        self.tell_folder(Change::Removed, location, reason, None);
+                    }
+                    continue;
+                }
+                FolderEnd::Unsaid => {
+                    self.folders_slow.remove(location);
+                    continue;
+                }
+                // A slow disk is no news until it has been slow for a while.
+                FolderEnd::Slow => {
+                    let slow = self.folders_slow.entry(location.clone());
+                    let slow = slow.or_insert((0, first));
+                    slow.0 = slow.0.saturating_add(1);
+                    if slow.0 < SLOW_READINGS {
+                        continue;
+                    }
+                    first = slow.1;
+                    Unexamined::Unreadable
+                }
+                FolderEnd::Left(reason) => {
+                    self.folders_slow.remove(location);
+                    reason
+                }
+            };
+            let change = told.map_or(first, |(change, _)| change);
+            if told.is_none_or(|(_, before)| before != reason) {
+                self.folders_unread
+                    .insert(location.clone(), (change, reason));
+                self.tell_folder(change, location, reason, at);
+            }
+        }
+        // Those of users that are gone, when all the users are known.
+        if !users_failed {
+            let gone: Vec<String> = self
+                .folders_unread
+                .keys()
+                .filter(|location| !watched.contains(location))
+                .cloned()
+                .collect();
+            for location in gone {
+                if let Some((_, reason)) = self.folders_unread.remove(&location) {
+                    self.tell_folder(Change::Removed, &location, reason, at);
+                }
+            }
+        }
+    }
+
+    fn tell_folder(
+        &mut self,
+        change: Change,
+        location: &str,
+        reason: Unexamined,
+        at: Option<Timestamp>,
+    ) {
+        let kind = EventKind::FolderUnread {
+            change,
+            location: WinPath::new(location),
+            reason,
+            suspects: Vec::new(),
+        };
+        // What was found so at the start happened at an unknown time.
+        let at = at.filter(|_| change != Change::Present);
+        self.queue(kind, at);
     }
 
     /// Takes out of `entries`, for each folder read in part that has more than are
@@ -1751,6 +1849,7 @@ impl State {
             | EventKind::BrowserExtension { suspects, .. }
             | EventKind::Hosts { suspects, .. }
             | EventKind::HostsUnread { suspects, .. }
+            | EventKind::FolderUnread { suspects, .. }
             | EventKind::Shortcut { suspects, .. } => *suspects = candidates,
             EventKind::Proxy {
                 change,
@@ -1917,6 +2016,49 @@ fn changed_shortcuts(files: Option<&BTreeMap<String, bool>>) -> Vec<String> {
 }
 
 /// The place and scope that an event of a place is about.
+/// How a reading of a startup folder ended.
+enum FolderEnd {
+    Whole,
+    /// Not read, in a way that only the status tells.
+    Unsaid,
+    /// The time ran out.
+    Slow,
+    Left(Unexamined),
+}
+
+fn folder_end(
+    location: &str,
+    part: Option<&Part>,
+    failed: &[SourceError],
+    most: usize,
+) -> FolderEnd {
+    if let Some(part) = part {
+        let files = part.files.as_ref();
+        return if files.is_some_and(|files| files.len() > most) {
+            FolderEnd::Left(Unexamined::TooLarge)
+        } else if part.next.is_some() || files.is_none() {
+            FolderEnd::Slow
+        } else {
+            FolderEnd::Whole
+        };
+    }
+    // One that could not be opened.
+    let Some(failed) = failed.iter().find(|failed| failed.source == location) else {
+        return FolderEnd::Whole;
+    };
+    let is = |code: u32| failed.error.ends_with(&format!("(os error {code})"));
+    // Sharing and lock violations, and a wait that was cancelled; then access denied.
+    if !is_local(location) {
+        FolderEnd::Unsaid
+    } else if is(32) || is(33) || is(995) {
+        FolderEnd::Left(Unexamined::Held)
+    } else if is(5) {
+        FolderEnd::Left(Unexamined::Unreadable)
+    } else {
+        FolderEnd::Unsaid
+    }
+}
+
 fn key_of(kind: &EventKind) -> Option<(Place, UserScope)> {
     Some(match kind {
         EventKind::BrowserExtension { extension, .. } => {
@@ -1927,6 +2069,8 @@ fn key_of(kind: &EventKind) -> Option<(Place, UserScope)> {
             (Place::Hosts, UserScope::Machine)
         }
         EventKind::Shortcut { shortcut, .. } => (Place::Shortcuts, shortcut.scope.clone()),
+        // It names no user: listed and read again with those of the machine.
+        EventKind::FolderUnread { .. } => (Place::Shortcuts, UserScope::Machine),
         _ => return None,
     })
 }
@@ -1950,6 +2094,9 @@ fn is_present(kind: &EventKind) -> bool {
             change: Change::Present,
             ..
         } | EventKind::HostsUnread {
+            change: Change::Present,
+            ..
+        } | EventKind::FolderUnread {
             change: Change::Present,
             ..
         } | EventKind::Shortcut {

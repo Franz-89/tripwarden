@@ -624,7 +624,16 @@ impl Tools for WindowsTools {
         let until = Instant::now() + FACTS_TIME;
         let mut too_long = || Instant::now() >= until;
         let raw = file_facts_unless(Path::new(&real), &mut too_long)?;
-        Some(tripwarden_win::to_file_facts(path.clone(), raw))
+        let moved = self.changed();
+        // An empty real path says that the file is where the event says. When that cannot be
+        // told, as with only its folder held, there are no facts.
+        let (asked, reached) = self.held.as_ref()?;
+        if moved || asked != path || !reached.file.metadata().is_ok_and(|held| held.is_file()) {
+            return None;
+        }
+        let mut facts = tripwarden_win::to_file_facts(path.clone(), raw);
+        facts.real_path = tripwarden_win::real_path_of(reached, &path.text);
+        Some(facts)
     }
 
     fn retry(&mut self) {

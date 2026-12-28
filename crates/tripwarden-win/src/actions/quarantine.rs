@@ -53,7 +53,7 @@ pub(super) fn prepare(path: &WinPath, sha256: Sha256) -> Result<super::Undo, Fai
     if let Err(error) = relative::open_unredirected(&path, false)
         && error.kind() == io::ErrorKind::Unsupported
     {
-        return Err(Failure::Refused);
+        return Err(Failure::Redirected);
     }
     Ok(super::Undo::Quarantine {
         item: u64::from_le_bytes(random()?),

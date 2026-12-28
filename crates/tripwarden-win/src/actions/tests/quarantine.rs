@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::{self, Write as _};
 use std::os::windows::fs::OpenOptionsExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -27,7 +28,8 @@ pub(super) fn elevated(sandbox: &Sandbox) -> bool {
     let path = sandbox.file("probe", b"probe");
     let done = act(&mut sandbox.system(), &quarantine(&path, b"probe")).map(|_| ());
     if done == Err(Failure::NotAllowed) {
-        println!("not an administrator: not tested");
+        // Past the capture of the test harness: a test that did nothing must be seen.
+        let _ = writeln!(io::stderr(), "not an administrator: not tested");
         return false;
     }
     true
@@ -52,7 +54,53 @@ fn a_file_behind_a_link_is_refused_before_anything_is_done() {
     sandbox.junction(&link, &sandbox.folder.join("files"));
     let action = quarantine(&link.join("a.exe"), CONTENT);
     let prepared = sandbox.system().prepare(&action);
-    assert_eq!(prepared.map(|_| ()), Err(Failure::Refused));
+    assert_eq!(prepared.map(|_| ()), Err(Failure::Redirected));
+}
+
+#[test]
+fn a_junction_put_into_the_real_path_is_told_as_redirected() {
+    let sandbox = Sandbox::new();
+    let real = sandbox.folder.join("files").join("real");
+    fs::create_dir(&real).expect("folder");
+    fs::write(real.join("a.exe"), CONTENT).expect("write");
+    let action = quarantine(&real.join("a.exe"), CONTENT);
+    sandbox.system().prepare(&action).expect("prepare");
+    let moved = sandbox.folder.join("files").join("moved");
+    fs::rename(&real, &moved).expect("rename");
+    sandbox.junction(&real, &moved);
+    let prepared = sandbox.system().prepare(&action);
+    assert_eq!(prepared.map(|_| ()), Err(Failure::Redirected));
+    fs::remove_dir(&real).expect("remove the junction");
+}
+
+/// The finding names the file where it really is: a link to it that is moved afterwards does
+/// not lead the action elsewhere.
+#[test]
+fn quarantine_of_a_real_path_moves_that_file_and_leaves_the_junction() {
+    let sandbox = Sandbox::new();
+    if !elevated(&sandbox) {
+        return;
+    }
+    let files = sandbox.folder.join("files");
+    let (real, other) = (files.join("real"), files.join("other"));
+    for folder in [&real, &other] {
+        fs::create_dir(folder).expect("folder");
+    }
+    fs::write(real.join("a.exe"), CONTENT).expect("write");
+    fs::write(other.join("a.exe"), b"of another").expect("write");
+    let link = files.join("link");
+    sandbox.junction(&link, &real);
+    let action = quarantine(&real.join("a.exe"), CONTENT);
+    fs::remove_dir(&link).expect("remove the junction");
+    sandbox.junction(&link, &other);
+    let mut system = sandbox.system();
+    let undo = act(&mut system, &action).expect("quarantine");
+    assert!(!real.join("a.exe").exists());
+    assert_eq!(fs::read(link.join("a.exe")).expect("read"), b"of another");
+    system.undo(&undo).expect("restore");
+    assert_eq!(fs::read(real.join("a.exe")).expect("read"), CONTENT);
+    assert_eq!(fs::read(link.join("a.exe")).expect("read"), b"of another");
+    fs::remove_dir(&link).expect("remove the junction");
 }
 
 /// Everything about a file that a restore must give back.
@@ -390,7 +438,7 @@ fn links_are_not_followed_to_where_nothing_is_touched() {
     if std::os::windows::fs::symlink_file(&target, &link).is_ok() {
         assert_eq!(
             act(&mut system, &quarantine(&link, CONTENT)),
-            Err(Failure::Refused)
+            Err(Failure::Redirected)
         );
         assert!(target.exists() && fs::symlink_metadata(&link).is_ok());
     } else {
@@ -404,7 +452,7 @@ fn links_are_not_followed_to_where_nothing_is_touched() {
     // Refused by its own path as part of Windows, and through the junction as behind a link.
     for (path, told) in [
         (inside.clone(), Failure::Refused),
-        (junction.join("system.bin"), Failure::Refused),
+        (junction.join("system.bin"), Failure::Redirected),
     ] {
         assert_eq!(
             act(&mut system, &quarantine(&path, CONTENT)),

@@ -10,7 +10,7 @@ use std::sync::mpsc::TrySendError;
 
 use tripwarden_core::{
     AutostartKind, BrowserExtension, BrowserShortcut, Change, Event, EventKind, ExclusionKind,
-    HostsEntry, ProxySetting, UserScope,
+    HostsEntry, ProxySetting, UserScope, WinPath,
 };
 
 use super::{EVERY_SOURCE, Item, State, Who};
@@ -222,6 +222,29 @@ impl State {
                 checking.failed.insert(entry.location.clone());
             }
         }
+        if matches!(source, Item::Users | Item::Folders) {
+            let unread: Vec<_> = self
+                .folders_unread
+                .iter()
+                .map(|(location, told)| (location.clone(), *told))
+                .collect();
+            for (location, (change, reason)) in unread {
+                let held = self.held.iter().any(|held| {
+                    matches!(&held.kind, EventKind::FolderUnread { location: at, .. } if at.text == location)
+                });
+                if !held {
+                    self.tell_present(
+                        checking,
+                        EventKind::FolderUnread {
+                            change,
+                            location: WinPath::new(location),
+                            reason,
+                            suspects: Vec::new(),
+                        },
+                    );
+                }
+            }
+        }
         // What was not read is not examined, however well it was known.
         let missing = self.folders_missing;
         entries.retain(|entry| !(missing && entry.kind == AutostartKind::StartupFolder));
@@ -407,6 +430,7 @@ enum Subject<'a> {
     Proxy(&'a ProxySetting),
     Hosts(&'a HostsEntry),
     HostsUnread,
+    FolderUnread(&'a str),
     Shortcut(&'a BrowserShortcut),
 }
 
@@ -417,6 +441,7 @@ impl<'a> Subject<'a> {
             EventKind::Proxy { proxy, .. } => Self::Proxy(proxy),
             EventKind::Hosts { entry, .. } => Self::Hosts(entry),
             EventKind::HostsUnread { .. } => Self::HostsUnread,
+            EventKind::FolderUnread { location, .. } => Self::FolderUnread(&location.text),
             EventKind::Shortcut { shortcut, .. } => Self::Shortcut(shortcut),
             _ => return None,
         })
@@ -437,7 +462,7 @@ mod tests {
 
     use tripwarden_core::{
         AutostartEntry, AutostartKind, BrowserShortcut, HostsEntry, ProcessKey, Timestamp,
-        UserScope, WinPath,
+        Unexamined, UserScope, WinPath,
     };
 
     use super::super::{
@@ -843,6 +868,64 @@ mod tests {
             waiting
         });
         assert_eq!(asked, Some((false, Some(Timestamp(2)))));
+    }
+
+    #[test]
+    fn a_startup_folder_not_read_whole_is_told_until_it_is() {
+        let (mut state, _received) = state();
+        state.folder_reads = Worker::new(GIVE_UP, |_, _| {});
+        state.folder_most = 2;
+        let request = || {
+            let mut request = folder_request(false, &[]);
+            request.users = vec![User {
+                sid: "S-1-5-21-0-0-0-1".to_owned(),
+                loaded: true,
+                env: Variables::default(),
+                startup: Some(r"C:\s".to_owned()),
+            }];
+            request
+        };
+        let part = |files: usize, next: Option<&str>| Part {
+            location: r"C:\s".to_owned(),
+            files: Some((0..files).map(|number| number.to_string()).collect()),
+            next: next.map(str::to_owned),
+        };
+        let mut read = |parts: &[Part], at| {
+            state.held.clear();
+            let mut request = request();
+            request.at = at;
+            state.apply_folders(request, Inventory::default(), parts);
+            state
+                .held
+                .iter()
+                .filter_map(|held| match &held.kind {
+                    EventKind::FolderUnread {
+                        change,
+                        reason,
+                        location,
+                        ..
+                    } if location.text == r"C:\s" => Some((*change, *reason)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let at = Some(Timestamp(5));
+        let (large, slow) = (Unexamined::TooLarge, Unexamined::Unreadable);
+        // Read whole at first: it may have been told in an earlier run.
+        assert_eq!(read(&[], None), [(Change::Removed, slow)]);
+        assert_eq!(read(&[], at), []);
+        assert_eq!(read(&[part(3, Some("2"))], at), [(Change::Added, large)]);
+        assert_eq!(read(&[part(3, Some("2"))], at), []);
+        // The round ends, and the folder is still more than one reading takes.
+        assert_eq!(read(&[part(3, None)], at), []);
+        assert_eq!(read(&[part(2, None)], at), [(Change::Removed, large)]);
+        // Only the time: told at the third reading in a row.
+        assert_eq!(read(&[part(2, Some("1"))], at), []);
+        assert_eq!(read(&[part(2, Some("1"))], at), []);
+        assert_eq!(read(&[part(2, None)], at), []);
+        assert_eq!(read(&[part(2, Some("1"))], at), []);
+        assert_eq!(read(&[part(2, Some("1"))], at), []);
+        assert_eq!(read(&[part(2, Some("1"))], at), [(Change::Added, slow)]);
     }
 
     #[test]

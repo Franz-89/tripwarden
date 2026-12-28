@@ -252,6 +252,7 @@ fn clues(change: &EventKind, processes: &RecentProcesses) -> Vec<Clue> {
         EventKind::Hosts { .. } | EventKind::HostsUnread { .. } => {
             texts.push(normalize(r"drivers\etc\hosts"));
         }
+        EventKind::FolderUnread { location, .. } => texts.push(normalize(&location.text)),
         EventKind::Shortcut { shortcut, .. } => {
             texts.push(normalize(&shortcut.path.text));
             texts.extend(shortcut.path.file_name().map(normalize));

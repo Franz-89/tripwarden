@@ -23,7 +23,8 @@ use tripwarden_rules::hosts_entry_site;
 
 #[cfg(windows)]
 pub(crate) use reader::{
-    Applied, GIVE_UP, MAX_USERS, Places, Reading, Request, awake, read, thread_cpu, user_scope,
+    Applied, GIVE_UP, MAX_USERS, Places, Reading, Request, SLOW_READINGS, awake, read, thread_cpu,
+    user_scope,
 };
 #[cfg(windows)]
 pub(crate) use worker::{Answer, Worker};

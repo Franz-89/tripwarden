@@ -333,7 +333,7 @@ fn a_path_that_leads_elsewhere_is_refused() {
     sandbox.junction(&link, &real);
     let mut system = sandbox.system();
     let action = quarantine(&link.join("x.bin"), CONTENT);
-    assert_eq!(act(&mut system, &action), Err(Failure::Refused));
+    assert_eq!(act(&mut system, &action), Err(Failure::Redirected));
     assert_eq!(fs::read(&path).expect("read"), CONTENT);
 }
 

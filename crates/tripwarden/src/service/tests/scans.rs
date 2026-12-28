@@ -5,7 +5,7 @@ use std::io::Write;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -26,7 +26,7 @@ use crate::service::log::Log;
 use crate::service::longest_answer;
 use crate::service::paths::final_path;
 use crate::service::pipe::limits;
-use crate::service::queue::Message;
+use crate::service::queue::{Asked, Message};
 use crate::service::requests::Requests;
 
 fn scan(path: &str) -> Request {
@@ -78,18 +78,32 @@ fn every_request_that_waits_is_answered_at_a_stop() {
     let mut service = start(dir.path());
     let (_release, hang) = mpsc::channel::<()>();
     *service.analysis.next.lock().unwrap() = Behaviour::Hang(hang);
-    thread::scope(|scope| {
-        let service = &service;
-        let waiting: Vec<_> = (1..=3)
-            .map(|number| scope.spawn(move || service.ask(scan(&demo(number)))))
-            .collect();
-        thread::sleep(Duration::from_millis(200));
-        service.queue.stop();
-        for request in waiting {
-            let why = report(request.join().unwrap()).not_examined;
-            assert!(why.is_some(), "{why:?}");
-        }
+    // Straight into the queue, to know when the core has them: one that comes after the stop is
+    // told "busy".
+    let waiting: Vec<_> = (1..=3)
+        .map(|number| {
+            let (reply, answer) = mpsc::sync_channel(1);
+            let claimed = Arc::new(AtomicBool::new(false));
+            let asked = Asked {
+                request: scan(&demo(number)),
+                caller: Caller::Administrator,
+                user: None,
+                reply,
+                claimed: Arc::clone(&claimed),
+            };
+            assert!(service.queue.push(Message::Request(asked), SOON));
+            (claimed, answer)
+        })
+        .collect();
+    wait_for("request taken by the core", || {
+        let mut claims = waiting.iter().map(|(claimed, _)| claimed);
+        claims.all(|claimed| claimed.load(Ordering::SeqCst))
     });
+    service.queue.stop();
+    for (_, answer) in waiting {
+        let why = report(answer.recv_timeout(SOON).unwrap()).not_examined;
+        assert!(why.is_some(), "{why:?}");
+    }
     service.ended();
 }
 
@@ -675,4 +689,61 @@ fn a_file_whose_only_client_left_is_still_read_and_what_it_finds_told() {
         }
         wait_for("every finding", || service.status().open_high == 9);
     });
+}
+
+#[test]
+fn what_is_found_behind_a_junction_is_told_with_where_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = real(dir.path());
+    let log = Arc::new(Log::open(dir.path()).unwrap());
+    let mut tools = WindowsTools::new(dir.path().join("none.exe"), dir.path(), log);
+    let (folder, link) = (format!(r"{root}\folder"), format!(r"{root}\link"));
+    std::fs::create_dir(&folder).unwrap();
+    let file = format!(r"{folder}\a.txt");
+    std::fs::write(&file, "x").unwrap();
+    junction(&link, &folder);
+
+    let through = WinPath::new(format!(r"{link}\a.txt"));
+    tools.hash(&through, false).unwrap();
+    let facts = tools.facts(&through).unwrap();
+    assert_eq!(facts.path, through);
+    let at = facts.real_path.map(|real| real.text.to_lowercase());
+    assert_eq!(at, Some(file.to_lowercase()));
+
+    let asked = WinPath::new(file);
+    tools.hash(&asked, true).unwrap();
+    assert_eq!(tools.facts(&asked).unwrap().real_path, None);
+    tools.done();
+    // With nothing held it cannot be told where the file is: no facts, so that no digest goes
+    // out as of a file that is where the event says.
+    assert_eq!(tools.facts(&through), None);
+    std::fs::remove_dir(&link).unwrap();
+}
+
+#[test]
+fn a_stream_is_told_to_be_where_its_file_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = real(dir.path());
+    let log = Arc::new(Log::open(dir.path()).unwrap());
+    let mut tools = WindowsTools::new(dir.path().join("none.exe"), dir.path(), log);
+    let (folder, link) = (format!(r"{root}\folder"), format!(r"{root}\link"));
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(format!(r"{folder}\data.txt"), "host").unwrap();
+    let file = format!(r"{folder}\data.txt:evil.exe");
+    std::fs::write(&file, "of the stream").unwrap();
+    junction(&link, &folder);
+
+    let through = WinPath::new(format!(r"{link}\data.txt:evil.exe"));
+    tools.hash(&through, false).unwrap();
+    let at = tools.facts(&through).unwrap().real_path;
+    assert_eq!(
+        at.map(|real| real.text.to_lowercase()),
+        Some(file.to_lowercase())
+    );
+
+    let direct = WinPath::new(file);
+    tools.hash(&direct, false).unwrap();
+    assert_eq!(tools.facts(&direct).unwrap().real_path, None);
+    tools.done();
+    std::fs::remove_dir(&link).unwrap();
 }

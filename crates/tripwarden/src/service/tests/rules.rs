@@ -291,3 +291,22 @@ fn the_analysis_takes_the_current_rules_or_those_written_by_hand() {
     fs::remove_file(by_hand).unwrap();
     assert_eq!(applied(true), (true, None));
 }
+
+/// Said of every folder read whole for the first time in a run, told before or not.
+#[test]
+fn a_folder_never_told_that_is_read_whole_is_no_news() {
+    use tripwarden_core::Engine as _;
+    let mut engine = tripwarden_rules::RulesEngine::new(Default::default());
+    let kind = tripwarden_core::EventKind::FolderUnread {
+        change: tripwarden_core::Change::Removed,
+        location: tripwarden_core::WinPath::new(r"C:\Users\user\Desktop"),
+        reason: tripwarden_core::Unexamined::Unreadable,
+        suspects: Vec::new(),
+    };
+    let at = tripwarden_core::Timestamp(1_000);
+    assert!(
+        engine
+            .observe(&tripwarden_core::Event { at, kind })
+            .is_empty()
+    );
+}

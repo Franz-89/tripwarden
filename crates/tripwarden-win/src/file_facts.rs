@@ -46,6 +46,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::core::GUID;
 
+#[cfg(windows)]
+use crate::actions::{Reached, file::final_path};
 use crate::facts_worker::FileStamp;
 use crate::winpath::{is_local, patience};
 
@@ -125,6 +127,24 @@ fn is_microsoft_signer(signer: &str) -> bool {
             | "Microsoft Windows Hardware Compatibility Publisher"
             | "Microsoft Windows Early Launch Anti-malware Publisher"
     )
+}
+
+/// Where the held file `reached` really is, when that is not at `told`. `None` means that the
+/// file is where `told` says and nothing else: the facts of a file whose place cannot be told
+/// must not be sent with it.
+#[cfg(windows)]
+pub fn real_path_of(reached: &Reached, told: &str) -> Option<Box<WinPath>> {
+    // The name comes from the handle, since the one it was opened by may be short. A disk
+    // without a letter has none such, and some have none at all: the way it was reached then.
+    // Windows names the file also when what is held is a stream of it.
+    let last = reached.path.rsplit('\\').next().unwrap_or_default();
+    let stream = last.find(':').map_or("", |at| &last[at..]);
+    let real = match final_path(&reached.file) {
+        Ok(real) if !reached.path.starts_with(r"\\?\Volume{") => real + stream,
+        _ => reached.path.clone(),
+    };
+    let real = WinPath::new(real);
+    (real != WinPath::new(told)).then(|| Box::new(real))
 }
 
 /// Converts [`RawFileFacts`] gathered from Windows into the shared [`FileFacts`] type.
@@ -1042,9 +1062,71 @@ pub(crate) fn sparse(path: &Path, len: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::actions::open_followed;
     use windows_sys::Win32::Storage::FileSystem::{
         DELETE, FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
     };
+
+    #[test]
+    fn the_real_path_comes_from_the_handle_and_not_from_how_it_was_reached() {
+        let temp = long_path(std::env::temp_dir().to_string_lossy().into_owned());
+        let temp = temp.trim_end_matches('\\');
+        let root = format!(r"{temp}\tripwarden-real-path-{}", std::process::id());
+        let folder = format!(r"{root}\a long folder of the test");
+        std::fs::create_dir_all(&folder).expect("folder");
+        let file = format!(r"{folder}\outil-é.exe");
+        std::fs::write(&file, b"a harmless file").expect("write");
+        // The junction names its target by its short name, where the disk makes them.
+        let short = |path: &str| {
+            let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
+            let mut buffer = [0u16; 1024];
+            // SAFETY: `wide` is NUL-terminated and `buffer` is as long as stated.
+            let length = unsafe {
+                windows_sys::Win32::Storage::FileSystem::GetShortPathNameW(
+                    wide.as_ptr(),
+                    buffer.as_mut_ptr(),
+                    1024,
+                )
+            };
+            String::from_utf16_lossy(&buffer[..length as usize])
+        };
+        let link = format!(r"{root}\link");
+        let made = std::process::Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/J", &link])
+            .arg(short(&folder).to_ascii_lowercase())
+            .output()
+            .expect("mklink");
+        assert!(made.status.success(), "{made:?}");
+        let real = |told: &str| {
+            let reached = open_followed(told, false).expect("open");
+            real_path_of(&reached, told).map(|real| real.text)
+        };
+        let through = real(&format!(r"{link}\OUTIL-é.EXE"));
+        // Case is folded as for every path, not only for ASCII letters.
+        let direct = real(&file.to_uppercase());
+        // A disk without a letter has only the name it was reached by.
+        let letterless = r"\\?\Volume{00000000-0000-0000-0000-000000000000}\tool.exe";
+        let reached = Reached {
+            file: File::open(&file).expect("open"),
+            path: letterless.to_owned(),
+        };
+        let volume = real_path_of(&reached, &file).map(|real| real.text);
+        // A handle that Windows names no path for: an empty answer would mean "where told".
+        let nameless = Reached {
+            file: File::open("NUL").expect("open"),
+            path: file.clone(),
+        };
+        let elsewhere = real_path_of(&nameless, r"C:\Users\user\tool.exe").map(|real| real.text);
+        std::fs::remove_dir(&link).expect("remove the link");
+        std::fs::remove_dir_all(&root).expect("remove the folders");
+        assert_eq!(
+            through.map(|path| path.to_ascii_lowercase()),
+            Some(file.to_ascii_lowercase())
+        );
+        assert_eq!(direct, None);
+        assert_eq!(volume.as_deref(), Some(letterless));
+        assert_eq!(elsewhere, Some(file));
+    }
 
     #[test]
     fn reading_one_file_has_a_time_limit() {

@@ -7,7 +7,7 @@
 //! their own.
 
 mod defender;
-mod file;
+pub(crate) mod file;
 mod manager;
 mod process;
 mod protected;

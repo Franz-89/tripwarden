@@ -168,6 +168,8 @@ write. It ends with 7 when some list it asked for was cut and nothing else tells
 
 In `show --json`, the `facts` of a file have a `real_path` when a folder on the way is a link to
 another: it is where the file is. The path of a `quarantine` action is that one.
+In words, `show` writes it as `really at:`, and the quarantine action of `show` and `act` adds
+`seen as` with the path through the link.
 
 ### Long command lines
 

@@ -37,8 +37,8 @@ use crate::check::CheckRun;
 use crate::collector::{Outbox, event_path, now_timestamp};
 #[cfg(windows)]
 use crate::file_facts::{
-    close_record, file_facts_unless, file_stamp, hidden_now, is_gone, no_writer, stamp_of,
-    to_file_facts, why_refused,
+    close_record, file_facts_unless, file_stamp, hidden_now, is_gone, no_writer, real_path_of,
+    stamp_of, to_file_facts, why_refused,
 };
 #[cfg(windows)]
 use crate::winpath::{literal, patience};
@@ -919,7 +919,8 @@ impl<N: Fn() -> Instant> Worker<'_, N> {
             // A mapping made to write the file since then may not show in the journal yet.
             if matches!(known, Lookup::Resend(_)) {
                 patience::new_file();
-                if !no_writer(&file) {
+                // Nor are they sent for a file put in its place since it was opened.
+                if !no_writer(&file) || !still_the_file(&reached.file, &file, stamp) {
                     known = Lookup::Examine;
                 }
             }
@@ -927,6 +928,8 @@ impl<N: Fn() -> Instant> Worker<'_, N> {
                 Lookup::Fresh => {}
                 Lookup::Resend(mut facts) => {
                     self.retries.forget(&path);
+                    // A folder above may have been renamed or linked elsewhere since.
+                    facts.real_path = real_path_of(&reached, &path);
                     facts.path = event_path(path);
                     // It also follows from the folder, which the stamp says nothing about.
                     facts.hidden = hidden_now(&file);
@@ -984,7 +987,13 @@ impl<N: Fn() -> Instant> Worker<'_, N> {
                         self.retries.add(&path, (self.now)());
                     }
                     if wanted {
+                        // Changing facts are of the held file, since its name still tells it;
+                        // without file numbers that cannot be said.
+                        let held_one = !moved
+                            || changing && stamp_of(&reached.file).is_some_and(|s| s.id.is_some());
+                        let real = held_one.then(|| real_path_of(&reached, &path));
                         let mut facts = to_file_facts(event_path(path), raw);
+                        facts.real_path = real.flatten();
                         if changing {
                             // What was read belongs to no one state of the file.
                             facts.sha256 = None;
@@ -1066,7 +1075,9 @@ impl<N: Fn() -> Instant> Worker<'_, N> {
         let mut examined = false;
         if raw.sha256.is_some() {
             self.progress.examined.fetch_add(1, Ordering::AcqRel);
-            let facts = to_file_facts(event_path(path), raw);
+            let real = real_path_of(&reached, &path);
+            let mut facts = to_file_facts(event_path(path), raw);
+            facts.real_path = real;
             let event = Event {
                 at: now_timestamp(),
                 kind: EventKind::FileFacts {
@@ -2184,6 +2195,169 @@ mod tests {
             }
             drop(outbox);
             writer_rx.iter().map(facts_of).collect()
+        }
+
+        #[test]
+        fn where_a_file_is_behind_a_link_is_told_again_when_that_changes() {
+            let root = temp("behind-a-link").to_string_lossy().into_owned();
+            let root = crate::file_facts::long_path(root);
+            let folder = |name: &str| {
+                let folder = format!(r"{root}\{name}");
+                std::fs::create_dir_all(&folder).expect("folder");
+                folder
+            };
+            let link = format!(r"{root}\link");
+            let point_at = |target: &str| {
+                let _ = std::fs::remove_dir(&link);
+                let made = std::process::Command::new("cmd")
+                    .args(["/d", "/c", "mklink", "/J", &link, target])
+                    .output()
+                    .expect("mklink");
+                assert!(made.status.success(), "{made:?}");
+            };
+            let first = folder("first");
+            std::fs::write(format!(r"{first}\tool.exe"), b"one").expect("write");
+            point_at(&first);
+            let (writer_tx, writer_rx) = mpsc::sync_channel(8);
+            let outbox = Outbox::new(writer_tx);
+            let (stopping, progress) = (AtomicBool::new(false), Progress::default());
+            let (start, later) = (Instant::now(), std::cell::Cell::new(0));
+            let day = Duration::from_secs(24 * 60 * 60);
+            let mut worker = Worker {
+                cache: FactsCache::default(),
+                outbox: &outbox,
+                now: || start + day * later.get(),
+                stopping: &stopping,
+                progress: &progress,
+                close_by: OnceCell::new(),
+                retries: Retries::default(),
+            };
+            let told = format!(r"{link}\tool.exe");
+            let mut read = || {
+                later.set(later.get() + 1);
+                worker.examine(FactsJob::Background(told.clone()), &mut || None);
+            };
+            read();
+            // The folder above is renamed: the file and its stamp are the same.
+            let second = format!(r"{root}\second");
+            std::fs::rename(&first, &second).expect("rename");
+            point_at(&second);
+            read();
+            assert_eq!(progress.cached.load(Ordering::Acquire), 1, "sent again");
+            // The link leads to another file.
+            let third = folder("third");
+            std::fs::write(format!(r"{third}\tool.exe"), b"two").expect("write");
+            point_at(&third);
+            read();
+            drop(outbox);
+            let sent: Vec<_> = writer_rx
+                .iter()
+                .map(|event| {
+                    let facts = facts_of(event);
+                    assert_eq!(facts.path.text, told);
+                    facts.real_path.map(|real| real.text.to_ascii_lowercase())
+                })
+                .collect();
+            std::fs::remove_dir(&link).expect("remove the link");
+            std::fs::remove_dir_all(&root).expect("remove the folders");
+            let expected = [first, second, third]
+                .map(|folder| Some(format!(r"{folder}\tool.exe").to_ascii_lowercase()));
+            assert_eq!(sent, expected);
+        }
+
+        /// A folder of the test with a junction `link` to its folder `folder`.
+        fn linked(name: &str) -> (String, String, String) {
+            let root = temp(name).to_string_lossy().into_owned();
+            let root = crate::file_facts::long_path(root);
+            let (folder, link) = (format!(r"{root}\folder"), format!(r"{root}\link"));
+            std::fs::create_dir_all(&folder).expect("folder");
+            let made = std::process::Command::new("cmd")
+                .args(["/d", "/c", "mklink", "/J", &link, &folder])
+                .output()
+                .expect("mklink");
+            assert!(made.status.success(), "{made:?}");
+            (root, folder, link)
+        }
+
+        fn unlink(root: &str) {
+            std::fs::remove_dir(format!(r"{root}\link")).expect("remove the link");
+            std::fs::remove_dir_all(root).expect("remove the folders");
+        }
+
+        fn places(sent: Vec<FileFacts>) -> Vec<Option<String>> {
+            let real = sent.into_iter().map(|facts| facts.real_path);
+            real.map(|real| real.map(|real| real.text.to_ascii_lowercase()))
+                .collect()
+        }
+
+        #[test]
+        fn a_stream_is_where_its_file_is_with_the_name_of_the_stream() {
+            let (root, folder, link) = linked("stream");
+            std::fs::write(format!(r"{folder}\data.txt"), b"host").expect("write");
+            let direct = format!(r"{folder}\data.txt:evil.exe");
+            std::fs::write(&direct, b"of the stream").expect("write");
+            let through = format!(r"{link}\data.txt:evil.exe");
+            let jobs = [&direct, &through].map(|path| FactsJob::Background(path.clone()));
+            let sent = sent_while(jobs.into(), || {});
+            unlink(&root);
+            assert_eq!(places(sent), [None, Some(direct.to_ascii_lowercase())]);
+        }
+
+        #[test]
+        fn a_file_still_changing_behind_a_link_is_told_with_where_it_is() {
+            let (root, folder, link) = linked("changing-behind");
+            let file = format!(r"{folder}\a.txt");
+            std::fs::write(&file, b"content").expect("write");
+            let name = format!(r"{link}\a.txt");
+            let mut jobs = vec![FactsJob::Background(name.clone())];
+            jobs.extend(RETRY_AFTER.map(|_| FactsJob::Retry(name.clone())));
+            let sent = sent_while(jobs, || {
+                let mut held = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&file)
+                    .expect("open");
+                held.write_all(b".").expect("write");
+            });
+            unlink(&root);
+            assert_eq!(places(sent), [Some(file.to_ascii_lowercase())]);
+        }
+
+        #[test]
+        fn facts_are_not_sent_again_for_a_file_swapped_as_it_is_looked_up() {
+            let path = temp("swapped-resend");
+            let moved = temp("swapped-resend-moved");
+            std::fs::write(&path, b"first").expect("write");
+            let (writer_tx, writer_rx) = mpsc::sync_channel(8);
+            let outbox = Outbox::new(writer_tx);
+            let (stopping, progress) = (AtomicBool::new(false), Progress::default());
+            let swap = std::cell::Cell::new(false);
+            let mut worker = Worker {
+                cache: FactsCache::default(),
+                outbox: &outbox,
+                // The time is asked for between the stamp and the lookup.
+                now: || {
+                    if swap.replace(false) {
+                        std::fs::rename(&path, &moved).expect("move");
+                        std::fs::write(&path, b"second").expect("write");
+                    }
+                    Instant::now()
+                },
+                stopping: &stopping,
+                progress: &progress,
+                close_by: OnceCell::new(),
+                retries: Retries::default(),
+            };
+            let name = path.to_string_lossy().into_owned();
+            worker.examine(FactsJob::Background(name.clone()), &mut || None);
+            swap.set(true);
+            worker.examine(FactsJob::Background(name), &mut || None);
+            let swapped = !swap.get();
+            drop(outbox);
+            let sent = writer_rx.iter().count();
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(&moved);
+            assert!(swapped);
+            assert_eq!(sent, 1);
         }
 
         #[test]

@@ -109,6 +109,10 @@ pub(crate) struct Reading {
     frozen: bool,
     /// Shortcut files and folders that could not be read.
     unread: Vec<String>,
+    /// The folders of shortcuts left before their end, and why.
+    partial: BTreeMap<String, shortcuts::Left>,
+    /// Those read to their end.
+    whole_folders: Vec<String>,
     /// What could not be read, and why.
     errors: BTreeMap<String, String>,
     folders: Option<shortcuts::UserFolders>,
@@ -151,6 +155,12 @@ pub(crate) struct Places {
     proxies: Known<ProxySetting>,
     hosts: KnownHosts,
     shortcuts: Known<BrowserShortcut>,
+    /// The folders of shortcuts told as not read whole, and why.
+    unread_folders: HashMap<(UserScope, String), (Change, Unexamined)>,
+    /// Readings in a row that the time alone left unfinished, and the change to say then.
+    slow_folders: HashMap<(UserScope, String), (u8, Change)>,
+    /// Those read whole at least once in this run.
+    whole_folders: HashSet<(UserScope, String)>,
     /// The folders each user had at their last reading.
     folders: BTreeMap<String, shortcuts::UserFolders>,
     turns: HashMap<(Place, UserScope), shortcuts::Turns>,
@@ -431,6 +441,8 @@ fn fill(request: &Request, reading: &mut Reading, deadline: Instant) {
             }
             reading.found = Items::Shortcuts(read.found);
             reading.unread = read.unread;
+            reading.partial = read.partial;
+            reading.whole_folders = read.whole;
             reading.turns = read.turns;
             reading.changed = read.changed;
             reading.missing = read.missing;
@@ -483,6 +495,8 @@ impl Reading {
             },
             frozen: false,
             unread: Vec::new(),
+            partial: BTreeMap::new(),
+            whole_folders: Vec::new(),
             errors: BTreeMap::new(),
             folders: None,
             changed: Vec::new(),
@@ -495,6 +509,9 @@ impl Reading {
         }
     }
 }
+
+/// Readings in a row that the time may leave unfinished before the folder is told.
+pub(crate) const SLOW_READINGS: u8 = 3;
 
 impl Places {
     /// What to ask in order to read `place` for `user`, or for the machine.
@@ -554,6 +571,8 @@ impl Places {
             found,
             frozen,
             unread,
+            partial,
+            whole_folders,
             errors,
             folders,
             changed,
@@ -584,6 +603,10 @@ impl Places {
                 self.listed.remove(&(Place::Shortcuts, scope.clone()));
             }
         }
+        let folder_events = match place {
+            Place::Shortcuts => self.folders_read(&scope, partial, &whole_folders, &unread, frozen),
+            _ => Vec::new(),
+        };
         let whole = !frozen && unread.is_empty() && errors.is_empty();
         let scopes = std::slice::from_ref(&scope);
         let events: Vec<EventKind> = match found {
@@ -676,6 +699,8 @@ impl Places {
                     .collect()
             }
         };
+        let mut events = events;
+        events.extend(folder_events);
         self.turns.insert((place, scope.clone()), turns);
         let of_place = self.errors.entry(place).or_default();
         if errors.is_empty() {
@@ -853,6 +878,77 @@ impl Places {
             .map(|(_, scope)| scope)
     }
 
+    /// What to say of the folders of shortcuts of `scope` after a reading: added when one is
+    /// left before its end, removed once it was read to it.
+    fn folders_read(
+        &mut self,
+        scope: &UserScope,
+        partial: BTreeMap<String, shortcuts::Left>,
+        whole: &[String],
+        unread: &[String],
+        frozen: bool,
+    ) -> Vec<EventKind> {
+        let change = if self.turns.contains_key(&(Place::Shortcuts, scope.clone())) {
+            Change::Added
+        } else {
+            Change::Present
+        };
+        let mut events = Vec::new();
+        for path in whole {
+            let key = (scope.clone(), path.clone());
+            let told = self.unread_folders.remove(&key);
+            // It may have been told in an earlier run, and emptied since.
+            if self.whole_folders.insert(key) || told.is_some() {
+                let reason = told.map_or(Unexamined::Unreadable, |(_, reason)| reason);
+                events.push(folder_event(Change::Removed, path, reason));
+            }
+        }
+        // A folder that is not configured any more, when it is known which are.
+        if !frozen {
+            let not_read = |path: &String| {
+                !whole.contains(path) && !partial.contains_key(path) && !unread.contains(path)
+            };
+            let told = self.unread_folders.keys();
+            let of_scope = told.filter(|(of, path)| of == scope && not_read(path));
+            let gone: Vec<(UserScope, String)> = of_scope.cloned().collect();
+            for key in gone {
+                if let Some((_, reason)) = self.unread_folders.remove(&key) {
+                    events.push(folder_event(Change::Removed, &key.1, reason));
+                }
+            }
+        }
+        self.slow_folders.retain(|(of, path), _| {
+            of != scope || partial.get(path) == Some(&shortcuts::Left::Slow)
+        });
+        for (path, left) in partial {
+            let key = (scope.clone(), path);
+            let mut change = change;
+            let reason = match left {
+                shortcuts::Left::Large => Unexamined::TooLarge,
+                shortcuts::Left::Held => Unexamined::Held,
+                shortcuts::Left::Denied => Unexamined::Unreadable,
+                // A slow disk is no news until it has been slow for a while.
+                shortcuts::Left::Slow => {
+                    let slow = self.slow_folders.entry(key.clone()).or_insert((0, change));
+                    slow.0 = slow.0.saturating_add(1);
+                    if slow.0 < SLOW_READINGS {
+                        continue;
+                    }
+                    change = slow.1;
+                    Unexamined::Unreadable
+                }
+            };
+            // While it lasts it is said with the change it was first said with.
+            let told = self.unread_folders.get(&key).copied();
+            let change = told.map_or(change, |(change, _)| change);
+            if told.is_none_or(|(_, before)| before != reason) {
+                events.push(folder_event(change, &key.1, reason));
+                self.unread_folders.insert(key, (change, reason));
+            }
+        }
+        events
+    }
+
     /// All that is known of `place`, as present.
     pub(crate) fn present(&self, place: Place) -> Vec<EventKind> {
         let change = Change::Present;
@@ -876,7 +972,12 @@ impl Places {
             }
             Place::Shortcuts => {
                 let items = self.shortcuts.items().iter().cloned();
-                items.map(|item| shortcut_event(change, item)).collect()
+                let folders = self.unread_folders.iter();
+                let folders = folders
+                    .map(|((_, path), &(change, reason))| folder_event(change, path, reason));
+                folders
+                    .chain(items.map(|item| shortcut_event(change, item)))
+                    .collect()
             }
         }
     }
@@ -991,6 +1092,15 @@ fn unread_event(change: Change, reason: Unexamined) -> EventKind {
     }
 }
 
+fn folder_event(change: Change, path: &str, reason: Unexamined) -> EventKind {
+    EventKind::FolderUnread {
+        change,
+        location: WinPath::new(path),
+        reason,
+        suspects: Vec::new(),
+    }
+}
+
 fn shortcut_event(change: Change, shortcut: BrowserShortcut) -> EventKind {
     EventKind::Shortcut {
         change,
@@ -1058,6 +1168,8 @@ mod tests {
             found,
             frozen: false,
             unread: Vec::new(),
+            partial: BTreeMap::new(),
+            whole_folders: Vec::new(),
             errors: BTreeMap::new(),
             folders: None,
             changed: Vec::new(),
@@ -1068,6 +1180,67 @@ mod tests {
             gone: false,
             cost: Duration::ZERO,
         }
+    }
+
+    #[test]
+    fn a_folder_of_shortcuts_not_read_whole_is_added_and_then_removed() {
+        let mut places = Places::default();
+        let folder = r"C:\Users\user\Desktop";
+        let read = |places: &mut Places, partial: bool| {
+            let mut reading = reading(Place::Shortcuts, Items::Shortcuts(Vec::new()));
+            if partial {
+                let why = (folder.to_owned(), shortcuts::Left::Large);
+                reading.partial = BTreeMap::from([why]);
+            } else {
+                reading.whole_folders = vec![folder.to_owned()];
+            }
+            let events = places.apply(reading).events;
+            events
+                .into_iter()
+                .map(|event| match event {
+                    EventKind::FolderUnread {
+                        change, location, ..
+                    } => (change, location.text),
+                    other => panic!("{other:?}"),
+                })
+                .collect::<Vec<_>>()
+        };
+        let told = |change| [(change, folder.to_owned())];
+        assert_eq!(read(&mut places, true), told(Change::Present));
+        assert_eq!(read(&mut places, true), []);
+        assert_eq!(places.present(Place::Shortcuts).len(), 1);
+        assert_eq!(read(&mut places, false), told(Change::Removed));
+        // The first whole reading has listed them: from now on it is new.
+        assert_eq!(read(&mut places, true), told(Change::Added));
+    }
+
+    #[test]
+    fn a_slow_folder_is_told_after_three_readings_and_a_whole_one_is_said_once() {
+        let mut places = Places::default();
+        let folder = r"C:\Users\user\Desktop";
+        let read = |places: &mut Places, left: Option<shortcuts::Left>| {
+            let mut reading = reading(Place::Shortcuts, Items::Shortcuts(Vec::new()));
+            match left {
+                Some(left) => reading.partial = BTreeMap::from([(folder.to_owned(), left)]),
+                None => reading.whole_folders = vec![folder.to_owned()],
+            }
+            let events = places.apply(reading).events;
+            let changes = events.into_iter().map(|event| match event {
+                EventKind::FolderUnread { change, .. } => change,
+                other => panic!("{other:?}"),
+            });
+            changes.collect::<Vec<_>>()
+        };
+        // Read whole at first: it may have been told in an earlier run.
+        assert_eq!(read(&mut places, None), [Change::Removed]);
+        assert_eq!(read(&mut places, None), []);
+        let slow = Some(shortcuts::Left::Slow);
+        assert_eq!(read(&mut places, slow), []);
+        assert_eq!(read(&mut places, slow), []);
+        assert_eq!(read(&mut places, None), []);
+        assert_eq!(read(&mut places, slow), []);
+        assert_eq!(read(&mut places, slow), []);
+        assert_eq!(read(&mut places, slow), [Change::Added]);
     }
 
     /// Only reads the system.
@@ -1381,7 +1554,17 @@ mod tests {
         let users = users(&env, &mut Inventory::default());
         let mut places = Places::default();
         for place in EVERY {
-            let events = read_all(&mut places, place, &env, &users);
+            let mut events = read_all(&mut places, place, &env, &users);
+            // A folder read whole is said once, in case an earlier run told it.
+            events.retain(|event| {
+                !matches!(
+                    event,
+                    EventKind::FolderUnread {
+                        change: Change::Removed,
+                        ..
+                    }
+                )
+            });
             assert_eq!(events.len(), places.present(place).len(), "{place:?}");
             assert_eq!(read_all(&mut places, place, &env, &users), [], "{place:?}");
         }

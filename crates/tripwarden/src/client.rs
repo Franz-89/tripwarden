@@ -104,17 +104,9 @@ pub(crate) fn connect_for_text(pipe: &str) -> Result<Connection, Failure> {
 
 /// The failure to connect as a person reads it, with what can be done about it.
 fn text_failure(error: LinkError) -> Failure {
-    let squatted = error == LinkError::NotTheService;
     let mut failure = Failure::from(error);
-    if squatted {
-        failure.message.push_str(
-            "\nAnother program answers under the name of Tripwarden's service, and it may be \
-             hostile: trust nothing it says. To find which it is, search for the handle named \
-             Tripwarden as administrator, with Process Explorer (Find, Find Handle or DLL) or \
-             Handle, both from Microsoft Sysinternals. Remove that program: the service takes \
-             the name as soon as it is free. The Windows event log (source Tripwarden) says \
-             when the name was found taken.",
-        );
+    if let Some(advice) = failure.advice() {
+        failure.message = format!("{}\n{advice}", failure.message);
     }
     failure
 }

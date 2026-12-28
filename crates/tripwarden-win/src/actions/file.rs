@@ -81,7 +81,7 @@ pub(super) fn information(file: &File) -> Result<BY_HANDLE_FILE_INFORMATION, Fai
 }
 
 /// Where the open file really is, as `X:\...`; refused when it is not on a drive.
-pub(super) fn final_path(file: &File) -> Result<String, Failure> {
+pub(crate) fn final_path(file: &File) -> Result<String, Failure> {
     let mut buffer = vec![0u16; 32 * 1024];
     // SAFETY: `buffer` holds the number of units passed; zero asks for the DOS name.
     let length = unsafe {

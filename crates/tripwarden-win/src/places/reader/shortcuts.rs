@@ -8,7 +8,7 @@ use std::fs::File;
 use std::io;
 use std::time::Instant;
 
-use tripwarden_core::{BrowserShortcut, UserScope};
+use tripwarden_core::{BrowserShortcut, Unexamined, UserScope};
 use windows_sys::Win32::Foundation::ERROR_MORE_DATA;
 use windows_sys::Win32::System::Registry::{HKEY, HKEY_LOCAL_MACHINE, HKEY_USERS};
 
@@ -20,6 +20,26 @@ use crate::autostart::{User, Variables};
 use crate::places::Place;
 use crate::watch::Target;
 use crate::winpath::{canonical, patience};
+
+/// Why the end of a folder was not reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Left {
+    /// The time of the reading ran out.
+    Slow,
+    /// It holds more than one reading takes.
+    Large,
+    Held,
+    Denied,
+}
+
+/// What an error that keeps a folder from being read says of it, if anything.
+fn refusal(error: &io::Error) -> Option<Left> {
+    match super::why(error) {
+        Unexamined::Held => Some(Left::Held),
+        _ if error.kind() == io::ErrorKind::PermissionDenied => Some(Left::Denied),
+        _ => None,
+    }
+}
 
 /// Most folders and shortcut files looked at, and shortcuts read, in each of the folders, so
 /// that one folder does not take the room of another. Other files cost only their listing.
@@ -86,6 +106,10 @@ pub(super) struct Gathered {
     pub unread: Vec<String>,
     /// The folders that take more readings, with where each goes on.
     pub turns: Turns,
+    /// Those folders, by why their end was not reached.
+    pub partial: BTreeMap<String, Left>,
+    /// The folders read from start to end at once.
+    pub whole: Vec<String>,
     /// The files asked for by name that were read.
     pub changed: Vec<String>,
     /// Known shortcuts that are not there any more.
@@ -261,6 +285,8 @@ pub(super) fn read(request: &Request, deadline: Instant, failures: &mut Failures
     }
     Gathered {
         found,
+        partial: walk.partial,
+        whole: walk.whole,
         unread: walk.unread,
         turns,
         changed: walk.changed,
@@ -295,6 +321,10 @@ struct Walk<'a> {
     cut: bool,
     /// A configured folder could not be read.
     frozen: bool,
+    partial: BTreeMap<String, Left>,
+    whole: Vec<String>,
+    /// Why the folder being walked was left before its end, when that is worth telling.
+    why: Option<Left>,
 }
 
 fn is_link_file(name: &str) -> bool {
@@ -333,6 +363,9 @@ impl<'a> Walk<'a> {
             most_kept: MAX_KEPT,
             cut: false,
             frozen: false,
+            partial: BTreeMap::new(),
+            whole: Vec::new(),
+            why: None,
         }
     }
 
@@ -354,7 +387,17 @@ impl<'a> Walk<'a> {
         for folder in folders {
             let from = turns.get(&folder.path).map_or(&[][..], Vec::as_slice);
             self.scan = patience::Scan::default();
-            if let Some(cursor) = self.folder(folder, from) {
+            let at_the_start = from.is_empty();
+            let left = self.folder(folder, from);
+            if left.is_some() || self.unread.contains(&folder.path) {
+                if let Some(why) = self.why {
+                    self.partial.insert(folder.path.clone(), why);
+                }
+            } else if at_the_start {
+                // The end of a round says nothing of a folder larger than one reading.
+                self.whole.push(folder.path.clone());
+            }
+            if let Some(cursor) = left {
                 next.insert(folder.path.clone(), cursor);
             }
         }
@@ -402,7 +445,9 @@ impl<'a> Walk<'a> {
     fn folder(&mut self, folder: &Folder, from: &[String]) -> Option<Cursor> {
         // What comes before is not looked at now: nothing that was known is taken back.
         self.cut |= !from.is_empty();
+        self.why = None;
         if self.out_of_time() {
+            self.why = Some(Left::Slow);
             self.cut = true;
             return Some(from.to_vec());
         }
@@ -415,7 +460,10 @@ impl<'a> Walk<'a> {
                 next
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(_) => {
+            // A folder on the network, missing its drive or behind a link is not watched, and
+            // the status says so: that is no news of a folder that someone keeps from us.
+            Err(error) => {
+                self.why = refusal(&error);
                 self.frozen = true;
                 self.unread.push(folder.path.clone());
                 (!from.is_empty()).then(|| from.to_vec())
@@ -439,9 +487,11 @@ impl<'a> Walk<'a> {
         // The first entries in order, one more than can be looked at so as to know the next.
         let most = self.most_entries.saturating_sub(count.entries) + 1;
         let mut first = BinaryHeap::new();
+        let mut late = false;
         let listed = held::entries(opened, |name, is_folder| {
             if Instant::now() >= self.deadline {
                 self.cut = true;
+                late = true;
                 return false;
             }
             let taken = if is_folder {
@@ -464,22 +514,32 @@ impl<'a> Walk<'a> {
             }
             true
         });
-        if listed.is_err() {
+        if let Err(error) = listed {
             self.frozen |= depth == 0;
             self.unread.push(path.to_owned());
+            if depth == 0 {
+                self.why = refusal(&error);
+            }
+        }
+        // The names that were not listed may come before those that were.
+        if late {
+            self.why = Some(Left::Slow);
+            return Some(from.to_vec());
         }
         for (_, name, is_folder) in first.into_sorted_vec() {
             let rest = match from.split_first() {
                 Some((at, rest)) if *at == name => rest,
                 _ => &[],
             };
-            if self.out_of_time()
+            let late = self.out_of_time();
+            if late
                 || count.entries >= self.most_entries
                 || (!is_folder
                     && (count.files >= self.most_files
                         || self.fresh >= self.most_kept
                         || self.fresh_bytes >= MAX_KEPT_BYTES))
             {
+                self.why = Some(if late { Left::Slow } else { Left::Large });
                 return Some([&[name], rest].concat());
             }
             count.entries += 1;
@@ -667,6 +727,71 @@ mod tests {
         let next = walk.all(&at_the_top(root), turns, changed, known);
         let found = walk.kept().into_iter().map(|found| found.path.text);
         (found.collect(), next)
+    }
+
+    #[test]
+    fn a_folder_left_before_its_end_is_told_until_it_is_read_to_it() {
+        let root = temp("left");
+        browser_shortcuts(&root, 3);
+        let (env, told) = (Variables::default(), |_: &str| false);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let top = at_the_top(&root);
+        let mut walk = Walk::new(&UserScope::Machine, &env, &told, deadline);
+        walk.most_files = 2;
+        let next = walk.all(&top, &Turns::new(), &[], &[]);
+        let path = top[0].path.clone();
+        assert_eq!(walk.partial.get(&path), Some(&Left::Large));
+        assert!(walk.whole.is_empty());
+        let mut walk = Walk::new(&UserScope::Machine, &env, &told, deadline);
+        walk.most_files = 2;
+        walk.all(&top, &next, &[], &[]);
+        // The round has ended, but the folder is still more than one reading takes.
+        assert!(walk.partial.is_empty() && walk.whole.is_empty());
+        let mut walk = Walk::new(&UserScope::Machine, &env, &told, deadline);
+        walk.all(&top, &Turns::new(), &[], &[]);
+        assert_eq!(walk.whole, [path]);
+        std::fs::remove_dir_all(&root).expect("remove the folder");
+    }
+
+    #[test]
+    fn a_folder_that_is_never_watched_is_not_one_left_before_its_end() {
+        let root = temp("not-watched");
+        let real = root.join("real");
+        std::fs::create_dir_all(&real).expect("folder");
+        let link = root.join("link");
+        let made = std::process::Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/J"])
+            .args([&link, &real])
+            .output()
+            .expect("mklink");
+        assert!(made.status.success(), "{made:?}");
+        let (env, told) = (Variables::default(), |_: &str| false);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        for path in [link.as_path(), Path::new(r"\\server\share\Desktop")] {
+            let folders = at_the_top(path);
+            let mut walk = Walk::new(&UserScope::Machine, &env, &told, deadline);
+            walk.all(&folders, &Turns::new(), &[], &[]);
+            assert!(walk.partial.is_empty(), "{path:?}");
+            // The status still says that it is not read.
+            assert_eq!(walk.unread, [folders[0].path.clone()]);
+            assert!(walk.whole.is_empty());
+        }
+        std::fs::remove_dir(&link).expect("remove the link");
+        std::fs::remove_dir_all(&root).expect("remove the folders");
+    }
+
+    #[test]
+    fn a_listing_cut_by_the_time_is_not_a_folder_read_whole() {
+        let root = temp("cut-listing");
+        browser_shortcuts(&root, 1);
+        let (env, told) = (Variables::default(), |_: &str| false);
+        let path = at_the_top(&root)[0].path.clone();
+        let opened = held::folder(&path).expect("open");
+        let mut walk = Walk::new(&UserScope::Machine, &env, &told, Instant::now());
+        let next = walk.directory(false, &opened, &path, 0, &[], &mut Count::default());
+        drop(opened);
+        std::fs::remove_dir_all(&root).expect("remove the folder");
+        assert_eq!((next, walk.why), (Some(Vec::new()), Some(Left::Slow)));
     }
 
     #[test]

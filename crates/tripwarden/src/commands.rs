@@ -6,7 +6,7 @@ use std::sync::atomic::AtomicBool;
 
 use tripwarden_cli::{
     Approval, COMMAND_CHARS, Choice, Exit, Failure, Link, NAME_CHARS, Task, command_lines,
-    sentence, shown,
+    failure_words, sentence, shown,
 };
 use tripwarden_core::{
     Action, AutostartEntry, AutostartKind, BrowserExtension, BrowserShortcut, Change, Clue,
@@ -473,6 +473,8 @@ fn facts(facts: Option<&FileFacts>) -> Vec<String> {
         format!("hidden: {}", yes_no(facts.and_then(|facts| facts.hidden))),
     ];
     lines.extend(unexamined);
+    let real = facts.and_then(|facts| facts.real_path.as_deref());
+    lines.extend(real.map(|real| format!("really at: {}", path(real))));
     lines
 }
 
@@ -569,6 +571,27 @@ fn shortcut(shortcut: &BrowserShortcut) -> Vec<String> {
     ]
 }
 
+/// The paths by which the finding saw the file that is at `real`, through a link.
+fn seen_as<'a>(
+    finding: Option<&'a Finding>,
+    real: &'a WinPath,
+) -> impl Iterator<Item = &'a WinPath> {
+    let files = finding.into_iter().flat_map(|finding| {
+        let run = finding.programs.iter();
+        let run = run.filter_map(|program| program.facts.as_ref());
+        finding.files.iter().chain(run)
+    });
+    let mut told = Vec::new();
+    files.filter_map(move |facts| {
+        let at = facts.real_path.as_deref()?;
+        let new = at == real && !told.contains(&&facts.path);
+        new.then(|| {
+            told.push(&facts.path);
+            &facts.path
+        })
+    })
+}
+
 /// What an action does, then its target, one value on a line.
 fn action_lines(action: &Action, finding: Option<&Finding>) -> Vec<String> {
     let (what, mut target) = match action {
@@ -591,10 +614,12 @@ fn action_lines(action: &Action, finding: Option<&Finding>) -> Vec<String> {
                 .collect();
             (what, target)
         }
-        Action::Quarantine { path: file, sha256 } => (
-            "move the file to quarantine".to_owned(),
-            vec![format!("file: {}", path(file)), format!("sha256: {sha256}")],
-        ),
+        Action::Quarantine { path: file, sha256 } => {
+            let mut target = vec![format!("file: {}", path(file))];
+            target.extend(seen_as(finding, file).map(|link| format!("seen as {}", path(link))));
+            target.push(format!("sha256: {sha256}"));
+            ("move the file to quarantine".to_owned(), target)
+        }
         Action::RemoveAutostart(entry) => {
             ("remove the autostart entry".to_owned(), autostart(entry))
         }
@@ -740,18 +765,6 @@ fn act(
     match change(client, request)? {
         Response::Ran(run) => write_outcomes(&run, numbers.len(), &view.finding, out),
         other => Err(unexpected(&other)),
-    }
-}
-
-fn failure_words(failure: StepFailure) -> String {
-    match failure {
-        StepFailure::AlreadyGone => "it was already gone".to_owned(),
-        StepFailure::Changed => "what it was about has changed since it was seen".to_owned(),
-        StepFailure::Refused => "refused as not safe to do".to_owned(),
-        StepFailure::Redirected => tripwarden_cli::failure_words(failure),
-        StepFailure::Managed => "it is managed by the organisation of this PC".to_owned(),
-        StepFailure::NotAllowed => "Windows did not allow it".to_owned(),
-        StepFailure::Other(code) => format!("Windows error {code}"),
     }
 }
 
@@ -1516,6 +1529,32 @@ mod tests {
             );
             assert!(changes(&service).is_empty(), "{typed:?}");
         }
+    }
+
+    #[test]
+    fn a_file_behind_a_link_is_told_with_both_its_paths() {
+        let (link, real) = (r"C:\Users\user\link\a.exe", r"C:\Users\other\é.exe");
+        let behind = || {
+            let action = Action::Quarantine {
+                path: WinPath::new(real),
+                sha256: Sha256([0xab; 32]),
+            };
+            let Response::Finding(mut view) = view(7, vec![action]) else {
+                panic!("a finding");
+            };
+            let facts = view.finding.programs[0].facts.as_mut().unwrap();
+            facts.path = WinPath::new(link);
+            facts.real_path = Some(Box::new(WinPath::new(real.to_uppercase())));
+            Response::Finding(view)
+        };
+        let mut service = fake([behind()]);
+        let (_, shown) = ran_with(&mut service, &["show", "3"], "", true);
+        let at = format!("really at: {}", real.to_uppercase());
+        assert!(shown.contains(&at), "{shown}");
+        assert!(shown.contains(&format!("seen as {link}")), "{shown}");
+        let mut service = fake([behind(), status(false)]);
+        let (_, asked) = ran_with(&mut service, &["act", "3", "1"], "no\n", true);
+        assert!(asked.contains(&format!("seen as {link}")), "{asked}");
     }
 
     #[test]

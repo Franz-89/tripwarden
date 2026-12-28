@@ -78,6 +78,8 @@ pub use collector::{Collector, CollectorCounters, CollectorOptions, CollectorSta
 #[cfg(windows)]
 pub use facts_worker::FactsCounts;
 #[cfg(windows)]
+pub use file_facts::real_path_of;
+#[cfg(windows)]
 pub use file_facts::{RawFileFacts, RawSignature, file_facts, map_signature, to_file_facts};
 #[cfg(windows)]
 pub use places::Place;
