@@ -76,7 +76,6 @@ N (richiesta 31), O (30) e R (32) sono unite in `initial-development`. La revisi
 
 Da correggere:
 
-- **La segnalazione dell'ondata non viene mai nominata** durante un'ondata di segnalazioni `High`: in `notify.rs` `tick` nomina la più alta di `held` e `add` nomina l'ultima arrivata, mentre l'ondata ha il numero 0. Quando aspetta, va nominata lei e le altre contate in `more`.
 - **Opzioni dei collegamenti nascoste con le virgolette.** `tokens()` non legge gli argomenti come Windows: `--x=\" --load-extension=C:\evil` e `' --load-extension=C:\evil` non danno nulla. Per i collegamenti serve la divisione di Windows (barra rovesciata e virgolette, nessun apice singolo), poi togliere gli spazi ai lati di ogni argomento.
 - **Mettere in quarantena il programma di un proxy lascia il PC senza web:** l'impostazione resta e punta a una porta chiusa. Finché non c'è un'azione annullabile che toglie il proxy, il testo dell'azione deve dirlo.
 - **Manca l'utente** nei quattro tipi nuovi. Proxy, estensioni e collegamenti sono per utente e il servizio li legge tutti: due utenti con `127.0.0.1:8080` serviti da programmi diversi condividono la chiave, e la rimozione dell'uno cancella l'altro. Serve l'ambito (tutto il PC, oppure un utente con il suo identificativo) nei tipi e nelle chiavi. Il primo agente aspetta questo prima di scrivere la lettura da Windows.
@@ -88,11 +87,18 @@ Da correggere:
 
 Minori:
 
-- Una segnalazione chiusa come risolta che si riapre per un'azione nuova deve essere notificata (`judge_shared` in `findings.rs`; oggi vale solo per quelle chiuse a mano).
-- Un archivio versione 1 che non si è potuto convertire non deve ricevere voci che la versione 1 non conosce.
-- Un file chiesto da due segnalazioni e uscito dalla coda ricorda solo la seconda: chiusa quella, la prima non lo richiede più.
 - Opzioni pericolose da valutare: `ssl-key-log-file`, `allow-running-insecure-content`, `marionette` per Firefox.
 - "Notificato" si scrive quando la notifica è emessa, non quando qualcuno la riceve: da decidere insieme all'interfaccia, per ora solo un appunto nella richiesta.
+
+## T. Correzioni a P e Q
+
+Le richieste 33, 34 e 35 sono unite. Il primo agente ha già corretto lì due cose: un controllo chiesto con privilegi di amministratore non si ferma senza, e `tripwarden check` dice come è finito il controllo anche se il servizio si arresta. Il lavoro fuori dal filo del motore, in `tripwarden` e `tripwarden-win`, lo sta facendo il primo agente, insieme a `Execute` che parte ancora dopo che le azioni sono state spente (`actions.rs`): non toccare quei punti.
+
+- Se durante un'azione la segnalazione viene unita a una nuova, `may_begin` e `end_run` guardano ancora il numero vecchio: seguire `supersedes`.
+- Un annullamento perso o scaduto può avere rimesso il file al suo posto: la segnalazione deve riaprirsi anche quando l'esito è sconosciuto.
+- `StopCheck` senza numero può fermare il controllo successivo: aggiungerlo, facoltativo.
+- Un controllo non ha una durata massima, e ora solo l'autore o un amministratore lo ferma: oltre un limite deve finire come `Incomplete`.
+- `analyses_waiting` non conta i file rimasti fuori dalla coda: contarli o dire che è un minimo.
 
 ## Consegna
 
