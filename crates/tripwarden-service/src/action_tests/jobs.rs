@@ -438,31 +438,129 @@ fn a_store_opened_again_between_two_jobs_has_the_whole_run() {
     }
 }
 
+/// The ways in which no further step may begin.
+#[derive(Debug, Clone, Copy)]
+enum Halt {
+    Off,
+    Request,
+    /// The service manager stops the service.
+    Service,
+}
+
+const HALTS: [Halt; 3] = [Halt::Off, Halt::Request, Halt::Service];
+
+fn halt(core: &mut Core, now: Timestamp, how: Halt) -> Vec<Output> {
+    let request = match how {
+        Halt::Off => Request::ChangeSetting(Setting::ObserveOnly(true)),
+        Halt::Request => Request::StopProtection,
+        Halt::Service => return core.stop(now),
+    };
+    let (reply, outputs) = core.handle(&request, Caller::Administrator, now);
+    assert_eq!(reply, Reply::Now(Response::Done));
+    outputs
+}
+
 #[test]
-fn turning_the_actions_off_or_stopping_lets_only_the_step_under_way_end() {
-    let off = Request::ChangeSetting(Setting::ObserveOnly(true));
-    for request in [off, Request::StopProtection] {
+fn turning_the_actions_off_or_stopping_lets_only_a_change_under_way_end() {
+    for how in HALTS {
         for done in 0..RUN_JOBS {
             let dir = tempfile::tempdir().unwrap();
             let (mut core, mut pc) = infected(dir.path());
             let run = everything(&core);
             let (_, job) = begin(&mut core, at(10), &run);
             let job = advance(&mut core, &mut pc, at(10), job, done);
-            assert_eq!(code(&mut core, at(11), &request), None);
+            assert_eq!(job_in(&halt(&mut core, at(11), how)), None);
             let run = ran(finish(&mut core, &mut pc, at(12), &job).0);
-            let ended = done / 2 + 1;
-            assert_eq!(outcomes(&run)[..ended], [DONE; 4][..ended], "{done}");
-            assert_eq!(outcomes(&run)[ended..], [REFUSED; 4][ended..], "{done}");
-            assert_eq!(pc.calls, u32::try_from(ended).unwrap());
-            assert_eq!(history(&mut core)[0].steps, run.steps[..ended]);
-            let expected = if ended == 4 {
+            // A change that was handed out ends. After a mere preparation nothing is changed,
+            // and its step is recorded as refused.
+            let changed = done.div_ceil(2);
+            let recorded = done / 2 + 1;
+            let name = format!("{how:?} {done}");
+            assert_eq!(outcomes(&run)[..changed], [DONE; 4][..changed], "{name}");
+            assert_eq!(outcomes(&run)[changed..], [REFUSED; 4][changed..], "{name}");
+            assert_eq!(pc.calls, u32::try_from(changed).unwrap(), "{name}");
+            assert_eq!(history(&mut core)[0].steps, run.steps[..recorded]);
+            assert!(run.steps[changed..].iter().all(|step| !step.can_undo));
+            let expected = if changed == 4 {
                 State::Resolved
             } else {
                 State::Open
             };
-            assert_eq!(state(&mut core, 1), expected);
+            assert_eq!(state(&mut core, 1), expected, "{name}");
         }
     }
+}
+
+#[test]
+fn a_step_that_waited_behind_a_measurement_is_refused_when_nothing_may_begin() {
+    for how in HALTS {
+        let dir = tempfile::tempdir().unwrap();
+        let (core, mut pc) = quarantined(dir.path(), 1);
+        assert!(core.close(at(10)));
+        let mut core = open(dir.path(), at(11));
+        let id = news(&see(&mut core, at(11), autostart(Change::Added, "Demo")))[0].id;
+        let measure = job_in(&core.tick(at(12))).unwrap();
+        let request = Request::RunActions {
+            finding: id,
+            revision: finding(&core, id).0,
+            actions: vec![0],
+        };
+        let (reply, outputs) = core.handle(&request, Caller::Administrator, at(13));
+        let Reply::Later(number) = reply else {
+            panic!("{reply:?}");
+        };
+        assert_eq!(job_in(&outputs), None);
+
+        // Answered at once: it does not wait for the measurement.
+        let outputs = halt(&mut core, at(14), how);
+        assert_eq!(job_in(&outputs), None, "{how:?}");
+        let [(answered, response)] = &answers_in(&outputs)[..] else {
+            panic!("{how:?}: {outputs:?}");
+        };
+        assert_eq!(*answered, number);
+        let run = ran(response.clone());
+        assert_eq!(outcomes(&run), [REFUSED], "{how:?}");
+        assert_eq!(history(&mut core)[0].steps, run.steps);
+        assert_eq!(state(&mut core, id), State::Open);
+        assert_eq!(job_in(&core.job_done(measure.run(&mut pc), at(15))), None);
+    }
+}
+
+#[test]
+fn an_undo_that_waited_behind_a_measurement_is_refused_by_a_stop() {
+    for delete in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (core, mut pc) = quarantined(dir.path(), 2);
+        assert!(core.close(at(10)));
+        let mut core = open(dir.path(), at(11));
+        let measure = job_in(&core.tick(at(12))).unwrap();
+        let item = quarantine(&mut core, &mut pc)[0].item;
+        let request = if delete {
+            Request::DeleteQuarantined { item }
+        } else {
+            Request::RestoreQuarantined { item }
+        };
+        let (reply, _) = core.handle(&request, Caller::Administrator, at(13));
+        assert!(matches!(reply, Reply::Later(_)), "{reply:?}");
+
+        let outputs = core.stop(at(14));
+        assert_eq!(job_in(&outputs), None);
+        assert_eq!(answers_in(&outputs).len(), 1, "{delete}");
+        assert_eq!(job_in(&core.job_done(measure.run(&mut pc), at(15))), None);
+        assert_eq!(pc.things.containers.len(), 2);
+        assert_eq!(quarantine(&mut core, &mut pc).len(), 2);
+    }
+}
+
+#[test]
+fn once_stopping_no_size_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = quarantined(dir.path(), 1);
+    assert!(core.close(at(10)));
+    let mut core = open(dir.path(), at(11));
+    core.stop(at(12));
+    assert_eq!(job_in(&core.tick(at(13))), None);
+    assert!(!core.status().protecting);
 }
 
 // --- Jobs without a result ----------------------------------------------------------------------

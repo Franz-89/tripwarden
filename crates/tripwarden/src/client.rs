@@ -11,7 +11,7 @@ use tripwarden_protocol::{
 use tripwarden_win::pipe::{Client, ClientError};
 
 use crate::commands::sentence;
-use crate::service::{date, one_line};
+use crate::service::{date, longest_answer, one_line};
 
 const WAIT: Duration = Duration::from_secs(120);
 /// How long `check` waits for news before it looks around.
@@ -282,9 +282,15 @@ pub(crate) fn connect(pipe: &str) -> Result<Client, String> {
     })
 }
 
+/// How long to wait for the answer: an action goes on for as long as the service lets it.
+fn wait_for(request: &Request) -> Duration {
+    longest_answer(request).map_or(WAIT, |longest| longest.max(WAIT))
+}
+
 fn ask(client: &mut Client, request: Request) -> Result<Response, String> {
+    let wait = wait_for(&request);
     client
-        .call(request, WAIT)
+        .call(request, wait)
         .map_err(|error| one_line(&error.to_string()))
 }
 
@@ -457,6 +463,28 @@ pub(crate) mod tests {
         let started = Instant::now();
         follow(fake, interrupted, &mut out).unwrap();
         (String::from_utf8(out).unwrap(), started.elapsed())
+    }
+
+    #[test]
+    fn an_action_is_waited_for_as_long_as_the_service_lets_it_run() {
+        let run = Request::RunActions {
+            finding: 1,
+            revision: 1,
+            actions: vec![0, 1],
+        };
+        // Preparing and moving a large file takes eleven minutes each.
+        assert!(wait_for(&run) > Duration::from_secs(4 * 11 * 60));
+        for request in [
+            Request::Undo {
+                run: 1,
+                steps: vec![0, 1, 2],
+            },
+            Request::RestoreQuarantined { item: 1 },
+            Request::DeleteQuarantined { item: 1 },
+        ] {
+            assert!(wait_for(&request) > WAIT, "{request:?}");
+        }
+        assert_eq!(wait_for(&Request::Status), WAIT);
     }
 
     #[test]

@@ -32,6 +32,8 @@ impl Core {
         let reply = self
             .answer(request, &who, now, &mut out)
             .unwrap_or_else(|code| Reply::Now(Response::Error(code)));
+        // Turning the actions off, or stopping, also ends what had not begun.
+        self.refuse_waiting(now, &mut out);
         self.tell_status(&mut out);
         self.hand_out(false, &mut out);
         (reply, out)

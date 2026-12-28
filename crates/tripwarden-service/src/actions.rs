@@ -294,11 +294,17 @@ impl Core {
         now: Timestamp,
         out: &mut Vec<Output>,
     ) -> Option<Result<Response, ErrorCode>> {
-        let same_step = answer.and_then(|answer| self.take_answer(&mut work, answer, now, out));
         // An administrator who turns the actions off, or stops the service, does not have to wait
         // for the steps still to come.
         let turned_off = self.settings.observe_only && matches!(work.doing, Doing::Run { .. });
-        let next = if same_step.is_some() || lost || self.stopping || turned_off {
+        let halted = self.stopping || turned_off;
+        // What was only prepared has changed nothing: its change does not begin either.
+        let answer = answer.map(|answer| match answer {
+            Answer::Prepared(Ok(_)) if halted => Answer::Prepared(Err(actions::Failure::Refused)),
+            answer => answer,
+        });
+        let same_step = answer.and_then(|answer| self.take_answer(&mut work, answer, now, out));
+        let next = if same_step.is_some() || lost || halted {
             same_step
         } else {
             self.next_step(&mut work, now)
