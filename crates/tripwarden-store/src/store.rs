@@ -69,6 +69,20 @@ impl Store {
         Ok((store, problems))
     }
 
+    /// Whether the file is still of an older version. Until it is converted nothing is written
+    /// to it: that version would not understand it, and would no longer read all of its store.
+    pub fn needs_conversion(&self) -> bool {
+        self.old_format
+    }
+
+    /// Converts a file of an older version, if the opening could not.
+    pub fn convert(&mut self) -> Result<(), Error> {
+        if self.old_format {
+            self.rewrite()?;
+        }
+        Ok(())
+    }
+
     /// The highest finding id ever used, even if its finding is gone: new ones start above it.
     pub fn last_id(&self) -> u64 {
         self.index.id
@@ -437,6 +451,9 @@ impl Store {
         record: Record,
         durable: bool,
     ) -> Result<(), Error> {
+        if self.old_format {
+            return Err(Error::NotConverted);
+        }
         let entry = Entry {
             revision,
             id,

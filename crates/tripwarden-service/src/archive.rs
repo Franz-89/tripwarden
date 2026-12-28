@@ -1,5 +1,6 @@
 //! The store with what can go wrong with it: findings that could not be saved are kept in
-//! memory and tried again, and a store that stopped accepting writes is opened again.
+//! memory and tried again, a store that stopped accepting writes is opened again, and one of an
+//! older version is converted as soon as it can be.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -131,6 +132,7 @@ impl Archive {
     /// Whether something cannot be saved.
     pub fn is_failing(&self) -> bool {
         self.store.is_none()
+            || self.store.as_ref().is_some_and(Store::needs_conversion)
             || self.broken
             || self.write_failed
             || !self.outdated.is_empty()
@@ -506,8 +508,9 @@ impl Archive {
         if self.unusable {
             return false;
         }
-        if self.store.is_some() && !self.broken {
-            if self.write_failed {
+        if let Some(store) = self.store.as_mut().filter(|_| !self.broken) {
+            // Until it is converted every write is refused.
+            if store.convert().is_ok() && self.write_failed {
                 // Moves a number forward, to find out whether there is room again.
                 let _ = self.start_run();
             }

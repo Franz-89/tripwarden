@@ -864,3 +864,39 @@ fn hostile_values_never_panic() {
     }
     core.close(at(0));
 }
+
+#[test]
+fn a_store_of_an_older_version_is_only_read_until_it_can_be_converted() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    see(&mut core, at(1), exclusion(Change::Added, r"C:\"));
+    core.inventory_read();
+    assert!(core.close(at(2)));
+
+    let log = dir.path().join("store-1.log");
+    let bytes = std::fs::read(&log).unwrap();
+    let rest = bytes.iter().position(|&byte| byte == b'\n').unwrap() + 1;
+    // The first line as the older version wrote it.
+    let header = r#"{"revision":0,"id":0,"record":{"header":{"version":1}}}"#;
+    let mut old = format!("{} e80af02f5d7dbd4a {header}\n", header.len()).into_bytes();
+    old.extend_from_slice(&bytes[rest..]);
+    std::fs::write(&log, &old).unwrap();
+    // Something in the way of the new file.
+    let in_the_way = dir.path().join("store-2.log");
+    std::fs::create_dir(&in_the_way).unwrap();
+
+    let mut core = open(dir.path(), at(10));
+    assert_eq!(core.status().failed_parts, [Part::Store]);
+    let outputs = see(&mut core, at(11), autostart(Change::Added, "Demo"));
+    assert_eq!(notified(&outputs).len(), 1);
+    core.tick(at(30));
+    assert_eq!(core.status().failed_parts, [Part::Store]);
+    assert_eq!(std::fs::read(&log).unwrap(), old);
+
+    std::fs::remove_dir(&in_the_way).unwrap();
+    core.tick(at(50));
+    assert_eq!(core.status().failed_parts, []);
+    assert!(core.close(at(51)));
+    assert_eq!(ids_in(dir.path(), State::Open), [1, 2]);
+    assert!(!log.exists());
+}

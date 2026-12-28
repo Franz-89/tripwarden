@@ -291,7 +291,8 @@ pub(crate) fn unfit(error: FrameError) -> ErrorCode {
 
 pub(crate) fn code(error: &Error) -> ErrorCode {
     match error {
-        Error::Full(_) | Error::TooLarge => ErrorCode::StorageFull,
+        // Most likely there is no room for the converted copy.
+        Error::Full(_) | Error::TooLarge | Error::NotConverted => ErrorCode::StorageFull,
         Error::Io(error)
             if matches!(
                 error.kind(),
