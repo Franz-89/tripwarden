@@ -122,6 +122,21 @@ fn wrong_use_is_told_as_json_when_json_was_asked() {
 }
 
 #[test]
+fn the_characters_missing_from_a_command_line_are_told() {
+    let said = |line: Option<&str>, omitted| {
+        let mut view = view();
+        view.finding.programs[0].command_line = line.map(Into::into);
+        view.finding.programs[0].command_omitted = omitted;
+        let fake = Fake::answering([Response::Finding(Box::new(view))]);
+        document(&ran("show 7 --json", &fake).0)["data"]["programs"][0]["command_omitted"].clone()
+    };
+    assert_eq!(said(Some("a … b"), 3_208), 3_208);
+    assert_eq!(said(Some("a … b"), 0), 0);
+    // Nothing is known of a line that is not known.
+    assert_eq!(said(None, 0), Value::Null);
+}
+
+#[test]
 fn a_folder_that_was_not_read_whole_is_named() {
     let mut view = view();
     view.finding.clues[0].rule = RuleId::UnreadFolder;

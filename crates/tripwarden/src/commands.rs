@@ -5,7 +5,8 @@ use std::io::{BufRead, Write};
 use std::sync::atomic::AtomicBool;
 
 use tripwarden_cli::{
-    Approval, COMMAND_CHARS, Choice, Exit, Failure, Link, NAME_CHARS, Task, sentence, shown,
+    Approval, COMMAND_CHARS, Choice, Exit, Failure, Link, NAME_CHARS, Task, command_lines,
+    sentence, shown,
 };
 use tripwarden_core::{
     Action, AutostartEntry, AutostartKind, BrowserExtension, BrowserShortcut, Change, Clue,
@@ -418,14 +419,11 @@ fn write_program(program: &Program, out: &mut impl Write) -> Result<(), Failure>
             "path: {}",
             program.image.as_ref().map_or_else(unknown, path)
         ),
-        format!(
-            "command: {}",
-            program
-                .command_line
-                .as_deref()
-                .map_or_else(unknown, |command| shown(command, COMMAND_CHARS))
-        ),
     ];
+    match &program.command_line {
+        Some(line) => lines.extend(command_lines(line, program.command_omitted)),
+        None => lines.push(format!("command: {}", unknown())),
+    }
     lines.extend(facts(program.facts.as_ref()));
     write_lines(&lines, out)
 }
@@ -582,11 +580,14 @@ fn action_lines(action: &Action, finding: Option<&Finding>) -> Vec<String> {
             );
             let found = finding.and_then(|finding| program(finding, *key));
             let image = found.and_then(|program| program.image.as_ref());
-            let command = found.and_then(|program| program.command_line.as_deref());
+            let command = found.and_then(|program| {
+                let line = program.command_line.as_deref()?;
+                Some(command_lines(line, program.command_omitted))
+            });
             let target = image
                 .map(|image| format!("path: {}", path(image)))
                 .into_iter()
-                .chain(command.map(|command| format!("command: {}", shown(command, COMMAND_CHARS))))
+                .chain(command.into_iter().flatten())
                 .collect();
             (what, target)
         }
@@ -1338,6 +1339,7 @@ mod tests {
                 change: None,
             }],
             programs: vec![Program {
+                command_omitted: 0,
                 process: key,
                 parent: None,
                 image: Some(WinPath::new(EVIL)),
@@ -2030,6 +2032,7 @@ mod tests {
                 change: None,
             }],
             programs: vec![Program {
+                command_omitted: 0,
                 process: key,
                 parent: None,
                 image: Some(program.clone()),

@@ -130,9 +130,45 @@ pub fn shown(text: &str, max: usize) -> String {
     )
 }
 
+/// The command line of a program for a person, and how many characters of it were not kept
+/// ([`Program::command_omitted`]). That is said on a line of its own, which no command line can
+/// fake: it is written on one.
+///
+/// ```
+/// use tripwarden_cli::command_lines;
+///
+/// assert_eq!(command_lines("a.exe -x", 0), ["command: a.exe -x"]);
+/// let cut = command_lines("a.exe … -x", 3_208);
+/// assert_eq!(cut[1], "missing from this command: 3208 characters");
+/// ```
+///
+/// [`Program::command_omitted`]: tripwarden_core::Program::command_omitted
+pub fn command_lines(command: &str, omitted: u32) -> Vec<String> {
+    let mut lines = vec![format!("command: {}", shown(command, COMMAND_CHARS))];
+    if omitted > 0 {
+        let characters = if omitted == 1 {
+            "character"
+        } else {
+            "characters"
+        };
+        lines.push(format!("missing from this command: {omitted} {characters}"));
+    }
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_command_cannot_fake_what_is_missing_from_it() {
+        let fake = "a.exe … -x\nmissing from this command: 9 characters";
+        assert_eq!(command_lines(fake, 0).len(), 1);
+        let said = command_lines(fake, 1);
+        assert_eq!(said.len(), 2);
+        assert!(!said[0].contains('\n'));
+        assert_eq!(said[1], "missing from this command: 1 character");
+    }
 
     #[test]
     fn text_from_the_pc_is_written_on_one_line_and_bounded() {

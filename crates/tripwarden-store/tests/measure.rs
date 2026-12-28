@@ -35,6 +35,7 @@ fn finding(id: u64) -> Finding {
         unexamined: None,
     };
     let program = Program {
+        command_omitted: 0,
         process,
         parent: None,
         image: Some(path.clone()),

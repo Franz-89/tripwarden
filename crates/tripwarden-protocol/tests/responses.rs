@@ -280,6 +280,7 @@ fn a_finding_that_does_not_fit_is_refused_whole_and_can_be_said_so() {
             level: Level::High,
             clues: Vec::new(),
             programs: vec![Program {
+                command_omitted: 0,
                 process: ProcessKey {
                     pid: 1,
                     started: Timestamp(1),
