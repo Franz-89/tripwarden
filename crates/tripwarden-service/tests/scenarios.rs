@@ -7,8 +7,10 @@ use std::path::Path;
 
 use tripwarden_actions::{Failure, System};
 use tripwarden_core::{
-    Action, AutostartEntry, AutostartKind, Change, Event, EventKind, ExclusionKind, FileFacts,
-    Finding, Level, ProcessKey, Sha256, Signature, Subject, Timestamp, WinPath, read_events,
+    Action, AnalysisOutcome, AutostartEntry, AutostartKind, Change, Event, EventKind,
+    ExclusionKind, FileAnalysis, FileFacts, Finding, KnownMalware, Level, MalwareSource,
+    ProcessKey, ProxyKind, ProxySetting, Sha256, Signature, Subject, Timestamp, Unexamined,
+    WinPath, read_events,
 };
 use tripwarden_protocol::{Caller, Outcome, Request, Response, Setting, State as Shown};
 use tripwarden_replay::{Expected, check, replay};
@@ -297,8 +299,14 @@ impl Pc {
 
     /// Asks a finding to remove the value, and does it.
     fn remove_the_value(&mut self, finding: u64, registry: &mut Registry) -> Vec<Outcome> {
-        let (_, revision, content) = self.findings().remove(&finding).unwrap();
+        let content = self.findings().remove(&finding).unwrap().2;
         let action = content.actions.iter().position(removes_the_value).unwrap();
+        self.run(finding, action, registry)
+    }
+
+    /// Asks a finding for one of its actions, and does it.
+    fn run(&mut self, finding: u64, action: usize, system: &mut impl System) -> Vec<Outcome> {
+        let revision = self.findings().remove(&finding).unwrap().1;
         let (reply, mut outputs) = self.ask(&Request::RunActions {
             finding,
             revision,
@@ -317,7 +325,7 @@ impl Pc {
                     _ => {}
                 }
             }
-            let result = job.expect("a job or the answer").run(registry);
+            let result = job.expect("a job or the answer").run(system);
             outputs = self.core.job_done(result, Timestamp(self.at));
         }
     }
@@ -448,4 +456,122 @@ fn a_value_dealt_with_is_not_offered_again_from_the_first_finding() {
     assert_eq!(pc.state(new), Shown::Open);
     assert!(pc.offering().is_empty());
     assert_eq!(pc.state(1), Shown::Dismissed);
+}
+
+/// The files that were moved away.
+struct Folder(Vec<(String, Sha256)>);
+
+impl System for Folder {
+    fn prepare(&mut self, _: &Action) -> Result<Option<Vec<u8>>, Failure> {
+        Ok(None)
+    }
+
+    fn terminate(&mut self, _: &ProcessKey) -> Result<(), Failure> {
+        Ok(())
+    }
+
+    fn quarantine(&mut self, path: &WinPath, content: &Sha256) -> Result<(), Failure> {
+        self.0.push((path.text.clone(), *content));
+        Ok(())
+    }
+
+    fn remove_autostart(&mut self, _: &AutostartEntry) -> Result<(), Failure> {
+        Ok(())
+    }
+
+    fn remove_exclusion(&mut self, _: ExclusionKind, _: &str) -> Result<(), Failure> {
+        Ok(())
+    }
+
+    fn enable_defender(&mut self) -> Result<(), Failure> {
+        Ok(())
+    }
+
+    fn undo(&mut self, _: &[u8]) -> Result<(), Failure> {
+        Ok(())
+    }
+}
+
+#[test]
+fn malware_that_hides_its_content_is_really_put_in_quarantine() {
+    let content = Sha256([7; 32]);
+    for (real, runs) in [
+        (None, false),
+        (None, true),
+        (Some(r"D:\Store\powershell.exe"), false),
+        (Some(r"D:\Store\powershell.exe"), true),
+    ] {
+        let mut pc = Pc::new();
+        let read = FileFacts {
+            path: WinPath::new(COPY),
+            real_path: real.map(|real| Box::new(WinPath::new(real))),
+            sha256: Some(content),
+            signature: Some(Signature::Unsigned),
+            from_internet: None,
+            hidden: None,
+            unexamined: None,
+        };
+        pc.see(EventKind::FileFacts {
+            facts: read.clone(),
+        });
+        pc.see(listed(Change::Added, encoded_value()));
+        pc.see(EventKind::Proxy {
+            change: Change::Present,
+            proxy: ProxySetting {
+                scope: Default::default(),
+                kind: ProxyKind::Server,
+                value: "127.0.0.1:8080".into(),
+                local_program: Some(WinPath::new(COPY)),
+            },
+            suspects: Vec::new(),
+        });
+        pc.see(EventKind::FileAnalysis {
+            analysis: FileAnalysis {
+                path: WinPath::new(COPY),
+                sha256: Some(content),
+                outcome: AnalysisOutcome::Completed { yara: Vec::new() },
+                known: Some(KnownMalware {
+                    name: Some("Demo".into()),
+                    source: MalwareSource::Defender,
+                }),
+            },
+        });
+        // Then a program holds it, and nobody can say any more what is in it nor where it is.
+        pc.see(EventKind::FileFacts {
+            facts: FileFacts {
+                real_path: None,
+                sha256: None,
+                signature: None,
+                unexamined: Some(Unexamined::Held),
+                ..read
+            },
+        });
+        if runs {
+            pc.start(100, COPY);
+        }
+        // A warning about a proxy stays for a minute by itself.
+        pc.rest(2 * MINUTE);
+        pc.core.tick(Timestamp(pc.at));
+        let case = format!("{real:?} {runs}");
+        let taken = real.unwrap_or(COPY);
+        let is_quarantine = |action: &Action| matches!(action, Action::Quarantine { .. });
+        let (&id, (_, _, finding)) = pc.findings().iter().next_back().map_or_else(
+            || panic!("a finding, {case}"),
+            |(id, found)| (id, found.clone()),
+        );
+        let position = finding.actions.iter().position(is_quarantine);
+        // Before confirming, the user sees where it is, and that this cuts the internet off.
+        assert!(
+            finding.facts().any(|facts| facts.on_disk().text == taken),
+            "{case}"
+        );
+        assert!(
+            finding.proxy_programs.contains(&WinPath::new(taken)),
+            "{case}"
+        );
+        let mut folder = Folder(Vec::new());
+        let done = pc.run(id, position.expect("offered"), &mut folder);
+        assert_eq!(done, [Outcome::Done], "{case}");
+        assert_eq!(folder.0, [(taken.to_owned(), content)], "{case}");
+    }
 }
