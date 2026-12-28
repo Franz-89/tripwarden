@@ -585,7 +585,7 @@ pub(crate) fn launches_hidden_interpreter(command: &str, target: Option<&WinPath
     let target = target.map_or("", program_name);
     let text = unescaped(command);
     let (mut runs_one, mut runs_powershell, mut runs_address_one) = (false, false, false);
-    for (text, split) in readings(&text, is_pwsh(target)) {
+    for (text, split) in readings(&text, false) {
         let tokens = command_tokens(&text, split);
         let first = tokens.first().map_or("", |token| name_in(token));
         let names = |list: &[&str]| {
