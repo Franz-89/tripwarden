@@ -7,7 +7,7 @@ use tripwarden_core::{
 use tripwarden_protocol::{Caller, Outcome, Request, Response};
 use tripwarden_store::State;
 
-use crate::action_tests::{ask, finding, infected, run_some};
+use crate::action_tests::{allow, ask, finding, infected, run_some};
 use crate::room_tests::accept;
 use crate::tests::{
     answer, asked, at, exclusion, ids_in, news, notified, open, process, see, unsigned,
@@ -33,7 +33,7 @@ fn program(key: ProcessKey, path: &str) -> Program {
         process: key,
         parent: None,
         image: Some(WinPath::new(path)),
-        command_line: Some(format!("run {}", key.pid)),
+        command_line: Some("run".into()),
         command_omitted: 0,
         facts: Some(facts(path)),
         suspected: false,
@@ -547,6 +547,160 @@ fn what_happens_to_a_finding_while_it_is_dealt_with_does_not_wait() {
     };
     core.handle(&request, Caller::Administrator, at(10));
     assert_eq!(ids(&see(&mut core, at(11), again(11))), [1]);
+}
+
+/// Like [`started`], with the command line of each process.
+fn with_lines(processes: &[(u32, &str)]) -> Finding {
+    let pids: Vec<u32> = processes.iter().map(|&(pid, _)| pid).collect();
+    let mut finding = started(1, &pids);
+    for (program, (_, line)) in finding.programs.iter_mut().zip(processes) {
+        program.command_line = Some((*line).to_owned());
+    }
+    finding
+}
+
+/// The lines of a finding as everybody sees it.
+fn lines(core: &Core) -> Vec<String> {
+    let programs = finding(core, 1).1.programs.into_iter();
+    programs
+        .filter_map(|program| program.command_line)
+        .collect()
+}
+
+#[test]
+fn a_command_line_never_seen_goes_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    accept(&mut core, with_lines(&[(1, "p -File a.ps1")]), 1);
+    let same = [(1, "p -File a.ps1"), (2, "p -File a.ps1")];
+    assert_eq!(accept(&mut core, with_lines(&same), 2), []);
+    let attack = [same[0], same[1], (3, "p -enc AAAA")];
+    assert_eq!(ids(&accept(&mut core, with_lines(&attack), 3)), [1]);
+    // It is on the disk: a sudden stop does not lose it.
+    drop(core);
+    let core = open(dir.path(), at(4));
+    assert!(lines(&core).contains(&"p -enc AAAA".to_owned()));
+}
+
+#[test]
+fn a_program_that_no_clue_names_can_have_any_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    accept(&mut core, with_lines(&[(1, "a"), (2, "b")]), 1);
+    let mut other = with_lines(&[(1, "a"), (2, "b"), (3, "c")]);
+    other.clues.pop();
+    assert_eq!(accept(&mut core, other, 2), []);
+}
+
+#[test]
+fn a_line_cut_for_lack_of_memory_is_not_a_new_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    let whole = format!("powershell {} -c iex", "a".repeat(1_000));
+    let short = format!("powershell {} … {} -c iex", "a".repeat(149), "a".repeat(57));
+    accept(&mut core, with_lines(&[(1, &whole)]), 1);
+    // Of one that was saved, and of one that waits.
+    assert_eq!(
+        accept(&mut core, with_lines(&[(1, &whole), (2, &whole)]), 2),
+        []
+    );
+    assert_eq!(
+        accept(&mut core, with_lines(&[(1, &short), (2, &whole)]), 3),
+        []
+    );
+    assert_eq!(
+        accept(&mut core, with_lines(&[(1, &short), (2, &short)]), 4),
+        []
+    );
+    core.tick(at(61));
+    assert_eq!(lines(&core)[0], whole);
+}
+
+/// Findings with one more process each time, whose line is another each time.
+fn different(core: &mut Core, seconds: std::ops::Range<i64>) -> usize {
+    let mut told = 0;
+    for second in seconds {
+        let pid = u32::try_from(second).unwrap();
+        let finding = with_lines(&[(1, "a"), (pid, &format!("job {second}"))]);
+        told += ids(&accept(core, finding, second)).len();
+        told += ids(&core.tick(at(second))).len();
+    }
+    told
+}
+
+#[test]
+fn lines_that_are_always_new_go_at_once_only_a_few_times() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    accept(&mut core, with_lines(&[(1, "a")]), 1);
+    assert_eq!(different(&mut core, 2..40), 16);
+    // Then at the pace of the other details, for as long as they go on.
+    assert_eq!(different(&mut core, 40..637), 10);
+    // Each minute without a new line gives one back: three here.
+    for second in 637..830 {
+        core.tick(at(second));
+    }
+    accept(&mut core, with_lines(&[(1, "a")]), 830);
+    assert_eq!(different(&mut core, 831..850), 3);
+    // After a long rest all of them.
+    for second in 850..2_000 {
+        core.tick(at(second));
+    }
+    accept(&mut core, with_lines(&[(1, "a")]), 2_000);
+    assert_eq!(different(&mut core, 2_001..2_040), 16);
+}
+
+#[test]
+fn a_process_the_user_has_not_seen_keeps_the_finding_open() {
+    for (line, closes) in [("p -File a.ps1", true), ("p -enc AAAA", false)] {
+        for dismissed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut core = open(dir.path(), at(0));
+            allow(&mut core);
+            let first = |other: Option<(u32, &str)>| {
+                let mut processes = vec![(1, "p -File a.ps1")];
+                processes.extend(other);
+                let mut finding = with_lines(&processes);
+                // The second one has ended already: there is nothing to do about it.
+                finding.actions = vec![Action::TerminateProcess(process(1))];
+                finding
+            };
+            accept(&mut core, first(None), 1);
+            // No room is left for lines never seen.
+            core.pace.spend_lines(1, at(1));
+            assert_eq!(accept(&mut core, first(Some((2, line))), 2), []);
+            let revision = finding(&core, 1).0;
+            let request = if dismissed {
+                Request::Dismiss {
+                    finding: 1,
+                    revision,
+                }
+            } else {
+                Request::RunActions {
+                    finding: 1,
+                    revision,
+                    actions: vec![0],
+                }
+            };
+            let mut pc = crate::action_tests::Pc::running(process(1));
+            let (response, _) = ask(&mut core, &mut pc, at(3), request);
+            assert!(
+                matches!(response, Response::Ran(_) | Response::Done),
+                "{response:?}"
+            );
+            let expected = match (closes, dismissed) {
+                (false, _) => State::Open,
+                (true, false) => State::Resolved,
+                (true, true) => State::Dismissed,
+            };
+            assert_eq!(core.findings.state(1), Some(expected), "{line} {dismissed}");
+            // And it is there to be read, also after a sudden stop.
+            drop(core);
+            let core = open(dir.path(), at(4));
+            assert!(lines(&core).contains(&line.to_owned()));
+            assert_eq!(seen(&core, 1).contains(&2), !(closes && dismissed));
+        }
+    }
 }
 
 #[test]

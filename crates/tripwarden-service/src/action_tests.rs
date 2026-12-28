@@ -55,6 +55,13 @@ pub(crate) struct Pc {
 }
 
 impl Pc {
+    /// A PC with one process.
+    pub(crate) fn running(process: ProcessKey) -> Self {
+        let mut pc = Self::default();
+        pc.things.processes.insert(process);
+        pc
+    }
+
     /// A PC with one file.
     pub(crate) fn holding(path: &str, content: Sha256) -> Self {
         let mut pc = Self::default();

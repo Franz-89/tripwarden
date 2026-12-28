@@ -2,7 +2,7 @@
 
 use std::io::ErrorKind;
 
-use tripwarden_core::Timestamp;
+use tripwarden_core::{Finding, Timestamp};
 use tripwarden_protocol::{
     ErrorCode, FindingView, FrameError, IgnoreTarget, IgnoredItem, NotExamined, Page, PageLimit,
     Request, Response, Setting, Who, authorize,
@@ -268,8 +268,26 @@ impl Core {
         if self.archive.is_unsaved(id) {
             return Err(ErrorCode::StorageFull);
         }
-        self.close_finding(id, State::Dismissed, now, out)?;
+        self.close_seen(&stored.finding, State::Dismissed, now, out)?;
         self.forget_moved(id);
+        Ok(())
+    }
+
+    /// Closes a finding of which the user has seen this version. What waits may name a process that
+    /// is not in it, with a command line that is not either: it opens the finding again at once,
+    /// because nobody has decided about that.
+    pub(crate) fn close_seen(
+        &mut self,
+        seen: &Finding,
+        state: State,
+        now: Timestamp,
+        out: &mut Vec<Output>,
+    ) -> Result<(), ErrorCode> {
+        let unseen = self.pace.hides_a_line(seen.id, seen);
+        self.close_finding(seen.id, state, now, out)?;
+        if unseen {
+            self.accept_held(seen.id, now, out);
+        }
         Ok(())
     }
 

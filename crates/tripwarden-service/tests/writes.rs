@@ -138,14 +138,15 @@ fn two_hours(
 fn a_program_that_keeps_starting_is_not_written_whole_every_time() {
     const TOOL: &str = r"C:\Users\user\AppData\Local\Temp\build\tool.exe";
     let explorer = key(4, START);
-    let command = format!("tool.exe {}", "--define name=value ".repeat(25));
-    let of = |process, _| started(process, explorer, TOOL, command.clone());
+    // As long whatever the number, which makes each line another one.
+    let command = |index| format!("tool.exe {index:04} {}", "--define name=value ".repeat(25));
+    let of = |process, index| started(process, explorer, TOOL, command(index));
     let (view, bytes, told) = two_hours(of, vec![facts(TOOL, Signature::Unsigned)]);
     println!("information: {bytes} bytes, told {told} times");
     assert_eq!(view.finding.level, Level::Info);
     assert_eq!(view.finding.programs.len(), 100);
     assert!(bytes < 15 * MB, "{bytes}");
-    assert!(told <= 125, "{told}");
+    assert!(told <= 140, "{told}");
 }
 
 #[test]
@@ -175,5 +176,5 @@ fn a_finding_to_review_that_keeps_changing_is_not_either() {
     assert_eq!(view.finding.level, Level::Review);
     assert!(view.finding.programs.len() >= 100);
     assert!(bytes < 15 * MB, "{bytes}");
-    assert!(told <= 125, "{told}");
+    assert!(told <= 140, "{told}");
 }

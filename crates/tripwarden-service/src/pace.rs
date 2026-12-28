@@ -4,11 +4,13 @@
 //! written on the disk and told to who listens. Until a version is accepted everybody sees the
 //! last one that was: the requests, the actions and the notifications agree with what is saved.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 
-use tripwarden_core::{Action, FileAnalysis, Finding, Level, RuleId, Subject, Timestamp};
+use tripwarden_core::{
+    Action, FileAnalysis, Finding, Level, ProcessKey, Program, RuleId, Subject, Timestamp,
+};
 
 use crate::clock::Timer;
 use crate::core::{Core, Output};
@@ -22,6 +24,20 @@ const MAX_HELD: usize = 8 << 20;
 /// Most that what the latest versions said takes, for all findings. One that has no room here
 /// is never held back.
 const MAX_SAID: usize = 2 << 20;
+/// Versions of a finding that do not wait because of a command line never seen, before the others
+/// do. Any line can be the attack, but whoever changes it every time must not have the finding
+/// written every time.
+const NEW_LINES: u32 = 16;
+/// Findings of which it is remembered that some of those were spent. Beyond them no version with
+/// a new line waits.
+const MAX_SPENT: usize = 4_096;
+
+/// How many versions of a finding with a new line have gone at once.
+struct Spent {
+    count: u32,
+    /// Since the last new line, and since one was given back.
+    since: Timer,
+}
 
 struct Held {
     finding: Finding,
@@ -45,6 +61,8 @@ pub(crate) struct Pace {
     held: usize,
     /// How many things are remembered as said.
     said: usize,
+    /// Longer than the finding is in `recent`: a pause does not give all of them back.
+    spent: BTreeMap<u64, Spent>,
     orders: u64,
 }
 
@@ -54,6 +72,62 @@ impl Pace {
         self.recent.get_mut(&id).is_some_and(|recent| {
             !recent.accepted.passed(now, PACE)
                 && all.iter().all(|one| recent.said.binary_search(one).is_ok())
+        })
+    }
+
+    /// Whether a version goes at once for the command lines of the processes that its clues name:
+    /// one was never seen, and not too many were lately. `None` when all of them were seen.
+    ///
+    /// A process has one line, so one that was seen has no new line, whatever it looks like now:
+    /// the rules cut long ones when memory is short.
+    fn new_line(&mut self, id: u64, now: Timestamp, finding: &Finding) -> Option<bool> {
+        let recent = self.recent.get_mut(&id)?;
+        let mut is_new = false;
+        for program in named(finding) {
+            let process = digest(&(7, program.process));
+            let Err(place) = recent.said.binary_search(&process) else {
+                continue;
+            };
+            if recent.said.binary_search(&line(program)).is_err() {
+                is_new = true;
+            } else if program.command_line.is_some() {
+                recent.said.insert(place, process);
+                self.said += 1;
+            }
+        }
+        is_new.then(|| self.spend_line(id, now))
+    }
+
+    /// Whether one more version of this finding can go at once for a new line.
+    fn spend_line(&mut self, id: u64, now: Timestamp) -> bool {
+        if self.spent.len() >= MAX_SPENT && !self.spent.contains_key(&id) {
+            return true;
+        }
+        let spent = self.spent.entry(id).or_insert_with(|| Spent {
+            count: 0,
+            since: Timer::started(now),
+        });
+        spent.since = Timer::started(now);
+        let left = spent.count < NEW_LINES;
+        spent.count += u32::from(left);
+        left
+    }
+
+    /// Leaves none for new lines.
+    #[cfg(test)]
+    pub fn spend_lines(&mut self, id: u64, now: Timestamp) {
+        while self.spend_line(id, now) {}
+    }
+
+    /// Whether the version of this finding that waits names a process that `seen` does not, with
+    /// a command line that is not there either.
+    pub fn hides_a_line(&self, id: u64, seen: &Finding) -> bool {
+        let held = self.recent.get(&id).and_then(|recent| recent.held.as_ref());
+        held.is_some_and(|held| {
+            let known: HashSet<_> = named(seen).map(|program| program.process).collect();
+            let lines: HashSet<u64> = named(seen).map(line).collect();
+            named(&held.finding)
+                .any(|program| !known.contains(&program.process) && !lines.contains(&line(program)))
         })
     }
 
@@ -98,6 +172,13 @@ impl Pace {
     /// The findings whose minute has passed, or all of them. Those with nothing that waits are
     /// forgotten.
     fn due(&mut self, now: Timestamp, all: bool) -> Vec<u64> {
+        self.spent.retain(|_, spent| {
+            if spent.since.passed(now, PACE) {
+                spent.count -= 1;
+                spent.since = Timer::started(now);
+            }
+            spent.count > 0
+        });
         let mut due = Vec::new();
         let said = &mut self.said;
         self.recent.retain(|&id, recent| {
@@ -138,55 +219,62 @@ impl Pace {
     }
 }
 
+fn digest(what: &impl Hash) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    what.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// The programs of the processes that the clues are about.
+fn named(finding: &Finding) -> impl Iterator<Item = &Program> {
+    let clues = finding.clues.iter();
+    let processes: HashSet<ProcessKey> = clues
+        .filter_map(|clue| match clue.subject {
+            Subject::Process(key) => Some(key),
+            _ => None,
+        })
+        .collect();
+    let programs = finding.programs.iter();
+    programs.filter(move |program| processes.contains(&program.process))
+}
+
+/// The command line of a program, as something said.
+fn line(program: &Program) -> u64 {
+    digest(&(8, &program.command_line, program.command_omitted))
+}
+
 /// What a finding says that the user, or an analysis, must not wait a minute for, sorted: the
 /// kinds of clue, the files with what is known of them, what is configured, the actions. One more
 /// process of the same file is none of these, and neither is ending it.
 fn said(finding: &Finding) -> Vec<u64> {
-    let digest = |what: &dyn Fn(&mut DefaultHasher)| {
-        let mut hasher = DefaultHasher::new();
-        what(&mut hasher);
-        hasher.finish()
-    };
     let programs = finding.programs.iter();
     let images: HashMap<_, _> = programs
         .filter_map(|program| Some((program.process, program.image.as_ref()?)))
         .collect();
     let mut said = Vec::new();
     for clue in &finding.clues {
-        said.push(digest(&|hasher| {
-            (0, clue.rule, clue.weight, &clue.detail).hash(hasher);
-            // Whether a proxy is on is told by the warnings of the finding.
-            if clue.rule != RuleId::UnsignedProxy {
-                clue.change.hash(hasher);
-            }
-            match &clue.subject {
-                Subject::Process(key) => images.get(key).hash(hasher),
-                subject => subject.hash(hasher),
-            }
-        }));
+        // Whether a proxy is on is told by the warnings of the finding.
+        let change = clue.change.filter(|_| clue.rule != RuleId::UnsignedProxy);
+        let what = (0, clue.rule, clue.weight, &clue.detail, change);
+        said.push(match &clue.subject {
+            Subject::Process(key) => digest(&(what, images.get(key))),
+            subject => digest(&(what, subject)),
+        });
     }
     for program in &finding.programs {
-        said.push(digest(&|hasher| {
-            (1, &program.image, program.suspected).hash(hasher);
-        }));
+        said.push(digest(&(1, &program.image, program.suspected)));
     }
-    said.extend(
-        finding
-            .facts()
-            .map(|facts| digest(&|hasher| (2, facts).hash(hasher))),
-    );
+    said.extend(finding.facts().map(|facts| digest(&(2, facts))));
     for action in &finding.actions {
-        said.push(digest(&|hasher| match action {
+        said.push(match action {
             Action::TerminateProcess(key) => match images.get(key) {
-                Some(image) => (3, image).hash(hasher),
-                None => (4, key).hash(hasher),
+                Some(image) => digest(&(3, image)),
+                None => digest(&(4, key)),
             },
-            action => (5, action).hash(hasher),
-        }));
+            action => digest(&(5, action)),
+        });
     }
-    for id in &finding.supersedes {
-        said.push(digest(&|hasher| (6, id).hash(hasher)));
-    }
+    said.extend(finding.supersedes.iter().map(|id| digest(&(6, id))));
     said.sort_unstable();
     said.dedup();
     said
@@ -255,11 +343,22 @@ impl Core {
             && (finding.level == Level::Info || finding.level <= verdict.told)
             && self.findings.warns_of_all(finding)
             && !self.findings.replaces_more(id, facts)
+            // The last question, because the answer is spent.
+            && self.pace.new_line(id, now, finding) != Some(true)
     }
 
     /// Remembers what was just accepted, from which a minute begins.
     pub(crate) fn note_accepted(&mut self, finding: &Finding, now: Timestamp) {
-        self.pace.accepted(finding.id, said(finding), now);
+        let mut said = said(finding);
+        for program in named(finding) {
+            said.push(line(program));
+            if program.command_line.is_some() {
+                said.push(digest(&(7, program.process)));
+            }
+        }
+        said.sort_unstable();
+        said.dedup();
+        self.pace.accepted(finding.id, said, now);
     }
 
     /// Accepts the version of this finding that waits, if any, before something is decided from
@@ -300,5 +399,21 @@ mod tests {
         // It is all given back.
         assert_eq!(pace.due(later, false), [0; 0]);
         assert_eq!((pace.said, pace.held, pace.recent.len()), (0, 0, 0));
+    }
+
+    #[test]
+    fn beyond_the_limit_of_findings_a_new_line_never_waits() {
+        let now = Timestamp(1_800_000_000_000);
+        let mut pace = Pace::default();
+        for id in 0..MAX_SPENT as u64 {
+            pace.spend_lines(id, now);
+        }
+        assert!((0..100).all(|_| pace.spend_line(9_999, now)));
+        assert!(!pace.spend_line(0, now), "the others are still counted");
+        assert_eq!(pace.spent.len(), MAX_SPENT);
+        for minute in 1..=i64::from(NEW_LINES) {
+            pace.due(Timestamp(now.0 + minute * PACE), false);
+        }
+        assert!(pace.spent.is_empty());
     }
 }

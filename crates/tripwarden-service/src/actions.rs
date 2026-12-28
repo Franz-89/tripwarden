@@ -35,6 +35,9 @@ enum Doing {
         /// The first step that counts for closing the finding: something new was found after
         /// those before it.
         counted: u32,
+        /// When it was asked for the finding had a process, with a command line, that the user
+        /// had not seen: they have not decided about all of it, so this does not close it.
+        unseen: bool,
     },
     Undo {
         undoing: Undoing,
@@ -251,7 +254,7 @@ impl Core {
         }
         if finding.actions.is_empty() {
             // Nothing can be done about it: the user has seen it, and closes it.
-            self.close_finding(id, State::Resolved, now, out)?;
+            self.close_seen(&finding, State::Resolved, now, out)?;
             return Ok(Reply::Now(Response::Done));
         }
 
@@ -262,12 +265,14 @@ impl Core {
         let run = self.archive.start_run().map_err(|error| code(&error))?;
         // The plan is of what the user saw. From here on the finding is compared with what is
         // done, so it must say all that is known of it.
+        let unseen = self.pace.hides_a_line(id, &finding);
         self.accept_held(id, now, out);
         let doing = Doing::Run {
             refused: refused.cloned().collect(),
             running: Running::new(plan),
             seen: self.findings.dealt_with(id),
             counted: 0,
+            unseen,
         };
         self.begin(run, id, doing, now, out)
     }
@@ -336,8 +341,12 @@ impl Core {
                 running,
                 refused,
                 counted,
+                unseen,
                 ..
-            } => self.end_run(log, running, &refused, counted, now, out),
+            } => {
+                let counted = (!unseen).then_some(counted);
+                self.end_run(log, running, &refused, counted, now, out)
+            }
             Doing::Undo { undoing, chosen } => {
                 let items = chosen.iter().filter_map(|c| history::item(log.run, c.step));
                 self.jobs.sizes.want(items);
@@ -514,7 +523,7 @@ impl Core {
         mut log: Log,
         running: Running,
         refused_actions: &[Action],
-        counted: u32,
+        counted: Option<u32>,
         now: Timestamp,
         out: &mut Vec<Output>,
     ) -> Result<Response, ErrorCode> {
@@ -558,7 +567,7 @@ impl Core {
         // As it is now, which may be more than what was asked for.
         if let Ok(Some(stored)) = self.archive.finding(id)
             && !is_closed(self.findings.state(id).unwrap_or(stored.entry.state))
-            && self.is_all_done(&stored.finding, log.run, counted)
+            && counted.is_some_and(|counted| self.is_all_done(&stored.finding, log.run, counted))
             && self.set_state(id, State::Resolved, now, out).is_ok()
         {
             // The steps are on the disk. If this is not, the finding is open after a power cut.
