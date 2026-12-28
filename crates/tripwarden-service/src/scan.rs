@@ -1,0 +1,319 @@
+//! Files read because somebody asked.
+
+use std::collections::HashMap;
+use std::num::NonZeroU64;
+
+use tripwarden_core::{
+    AnalysisOutcome, FileAnalysis, Finding, RuleId, Signature, Subject, Timestamp, WinPath,
+};
+use tripwarden_protocol::{ErrorCode, NotExamined, Part, Response, ScanReport};
+use tripwarden_store::path_digest;
+
+use crate::analysis::is_on_a_disk;
+use crate::clock::Timer;
+use crate::core::{Core, Output};
+use crate::jobs::Reply;
+
+/// Requests that wait at a time at most, for all callers together.
+const MAX_ASKED: usize = 8;
+/// After this long a request is answered without a result, and its place is free again.
+const PATIENCE: i64 = 5 * 60_000;
+/// Longest path that Windows takes, in UTF-16 units.
+const MAX_PATH_UNITS: usize = 32_767;
+/// Characters kept of why a file was not examined.
+const MAX_REASON: usize = 500;
+/// Files remembered to have a finding about what is in them. Beyond them all are forgotten: at
+/// worst an answer does not name a finding that told the user nothing new.
+const MAX_FOUND: usize = 5_000;
+
+struct Asked {
+    request: u64,
+    path: WinPath,
+    since: Timer,
+    /// The reading that will answer it has begun.
+    reading: bool,
+}
+
+/// The requests for files, and the one being read for them.
+#[derive(Default)]
+pub(crate) struct Scans {
+    /// The first asked first.
+    asked: Vec<Asked>,
+    running: Option<(WinPath, Timer)>,
+    /// The last file handed out was a requested one: one of the findings goes next.
+    had_turn: bool,
+    /// The finding about what is in a file, by the digest of its path. The rules say nothing the
+    /// second time they see the same, so it cannot be asked of them.
+    found: HashMap<NonZeroU64, u64>,
+}
+
+impl Scans {
+    pub fn is_reading(&self) -> bool {
+        self.running.is_some()
+    }
+
+    /// Whether the next file to read is a requested one. `others` when files of findings wait.
+    pub fn takes_turn(&self, others: bool) -> bool {
+        let waiting = self.asked.iter().any(|asked| !asked.reading);
+        waiting && self.running.is_none() && !(self.had_turn && others)
+    }
+
+    /// Begins the reading for the first request that waits, and for those of the same file.
+    pub fn next(&mut self, now: Timestamp) -> Option<WinPath> {
+        let path = self.asked.iter().find(|asked| !asked.reading)?.path.clone();
+        for asked in &mut self.asked {
+            asked.reading |= asked.path == path;
+        }
+        self.had_turn = true;
+        self.running = Some((path.clone(), Timer::started(now)));
+        Some(path)
+    }
+
+    /// A file of a finding was handed out.
+    pub fn gave_way(&mut self) {
+        self.had_turn = false;
+    }
+
+    /// The requests answered by a result for this path; `None` when it was not read for any.
+    pub fn take(&mut self, path: &WinPath) -> Option<Vec<u64>> {
+        self.running.take_if(|(running, _)| running == path)?;
+        Some(self.remove(|asked| asked.reading))
+    }
+
+    /// The requests that waited too long. A reading that does not come back leaves its place.
+    pub fn expired(&mut self, now: Timestamp) -> Vec<u64> {
+        if let Some((_, since)) = &mut self.running
+            && since.passed(now, PATIENCE)
+        {
+            self.running = None;
+        }
+        self.remove(|asked| asked.since.passed(now, PATIENCE))
+    }
+
+    /// Every request. The reading under way stays: the next one still waits for it.
+    fn take_all(&mut self) -> Vec<u64> {
+        self.remove(|_| true)
+    }
+
+    fn remove(&mut self, mut is_over: impl FnMut(&mut Asked) -> bool) -> Vec<u64> {
+        let over = self.asked.extract_if(.., |asked| is_over(asked));
+        over.map(|asked| asked.request).collect()
+    }
+
+    /// Remembers which files a finding has something to say about the content of.
+    pub fn note(&mut self, finding: &Finding) {
+        for clue in &finding.clues {
+            if !matches!(clue.rule, RuleId::KnownMalware | RuleId::YaraMatch) {
+                continue;
+            }
+            let path = match &clue.subject {
+                Subject::File(path) => Some(path),
+                Subject::Process(key) => finding
+                    .programs
+                    .iter()
+                    .find(|program| program.process == *key)
+                    .and_then(|program| program.image.as_ref()),
+                _ => None,
+            };
+            if let Some(path) = path {
+                if self.found.len() >= MAX_FOUND {
+                    self.found.clear();
+                }
+                self.found.insert(path_digest(path), finding.id);
+            }
+        }
+    }
+}
+
+/// Whether the service reads a file that was asked for by this path: an absolute one on a disk,
+/// written as it is. Network paths and devices do not begin with a drive; the rest refuses
+/// streams, relative parts, patterns, folders and the names that Windows gives to devices.
+fn may_read(path: &WinPath) -> bool {
+    let text = &path.text;
+    is_on_a_disk(path)
+        && text.encode_utf16().count() <= MAX_PATH_UNITS
+        // What a lossy conversion leaves: the name is not the real one.
+        && !text.contains('\u{fffd}')
+        && text.get(2..).and_then(|rest| rest.strip_prefix('\\')).is_some_and(|rest| {
+            rest.split('\\').all(|part| {
+                !part.trim_end_matches(['.', ' ']).is_empty()
+                    && !part.contains(|c: char| c.is_control() || r#"/:*?"<>|"#.contains(c))
+                    && !is_device(part)
+            })
+        })
+}
+
+fn is_device(name: &str) -> bool {
+    let name = name.trim_end_matches(' ').to_ascii_uppercase();
+    matches!(name.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || matches!(
+            name.as_bytes(),
+            [b'C', b'O', b'M', b'1'..=b'9'] | [b'L', b'P', b'T', b'1'..=b'9']
+        )
+}
+
+impl Core {
+    pub(crate) fn scan_file(
+        &mut self,
+        path: &str,
+        now: Timestamp,
+        out: &mut Vec<Output>,
+    ) -> Result<Reply, ErrorCode> {
+        let path = WinPath::new(path);
+        if !may_read(&path) {
+            return Err(ErrorCode::InvalidRequest);
+        }
+        if self.stopping {
+            return Err(ErrorCode::Busy);
+        }
+        if self.analyses.stopped {
+            let report = self.not_examined(NotExamined::AnalyzerStopped);
+            return Ok(Reply::Now(scanned(report)));
+        }
+        if self.scans.asked.len() >= MAX_ASKED {
+            return Err(ErrorCode::Busy);
+        }
+        let request = self.jobs.number();
+        self.scans.asked.push(Asked {
+            request,
+            path,
+            since: Timer::started(now),
+            reading: false,
+        });
+        self.ask_for_analysis(now, out);
+        Ok(Reply::Later(request))
+    }
+
+    /// Takes the result of a reading made for these requests. Only what has something in it goes
+    /// to the rules: a walk through a folder must not fill what they remember of files.
+    pub(crate) fn take_requested(
+        &mut self,
+        requests: Vec<u64>,
+        analysis: FileAnalysis,
+        now: Timestamp,
+        out: &mut Vec<Output>,
+    ) {
+        let (yara, not_examined) = match &analysis.outcome {
+            AnalysisOutcome::Completed { yara } => (yara.clone(), None),
+            AnalysisOutcome::NotAnalyzed { reason } => {
+                let reason = reason.chars().take(MAX_REASON).collect();
+                (Vec::new(), Some(NotExamined::Failed { reason }))
+            }
+        };
+        let found = analysis.known.is_some() || !yara.is_empty();
+        if found {
+            self.analyses.was_read(&analysis);
+            self.take_analysis(now, analysis.clone(), now, out);
+        }
+        if requests.is_empty() {
+            return;
+        }
+        let finding = found.then(|| self.scans.found.get(&path_digest(&analysis.path)));
+        let finding = finding
+            .flatten()
+            .map(|&id| self.findings.current(id))
+            .filter(|&id| self.findings.has(id));
+        let report = ScanReport {
+            sha256: analysis.sha256,
+            signature: finding.and_then(|id| self.signature(id, &analysis)),
+            known: analysis.known,
+            yara,
+            finding,
+            ..self.report(not_examined)
+        };
+        answer(requests, &report, out);
+    }
+
+    /// The signature that a finding gives for the content that was just read.
+    fn signature(&self, finding: u64, analysis: &FileAnalysis) -> Option<Signature> {
+        let stored = self.archive.finding(finding).ok().flatten()?;
+        let programs = stored.finding.programs.into_iter();
+        let run = programs.filter_map(|program| program.facts);
+        stored
+            .finding
+            .files
+            .into_iter()
+            .chain(run)
+            .filter(|facts| facts.path == analysis.path && facts.sha256 == analysis.sha256)
+            .find_map(|facts| facts.signature)
+    }
+
+    /// Answers these requests without a result.
+    pub(crate) fn give_up(&self, requests: Vec<u64>, why: NotExamined, out: &mut Vec<Output>) {
+        answer(requests, &self.not_examined(why), out);
+    }
+
+    pub(crate) fn give_up_all(&mut self, why: NotExamined, out: &mut Vec<Output>) {
+        let requests = self.scans.take_all();
+        self.give_up(requests, why, out);
+    }
+
+    fn not_examined(&self, why: NotExamined) -> ScanReport {
+        self.report(Some(why))
+    }
+
+    /// A report that says which sources were on, and nothing about the file.
+    fn report(&self, not_examined: Option<NotExamined>) -> ScanReport {
+        let status = self.status();
+        let works = |part: Part| !status.failed_parts.contains(&part);
+        ScanReport {
+            sha256: None,
+            signature: None,
+            known: None,
+            yara: Vec::new(),
+            not_examined,
+            hash_lists: status.settings.hash_lists && works(Part::HashLists),
+            yara_rules: status.settings.yara_rules && works(Part::YaraRules),
+            finding: None,
+        }
+    }
+}
+
+fn scanned(report: ScanReport) -> Response {
+    Response::Scanned(Box::new(report))
+}
+
+/// Who asked comes before who only listens.
+fn answer(requests: Vec<u64>, report: &ScanReport, out: &mut Vec<Output>) {
+    let answers = requests.into_iter().map(|request| Output::Answer {
+        request,
+        response: scanned(report.clone()),
+    });
+    out.splice(0..0, answers);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{at, open};
+    use tripwarden_protocol::{Caller, Request};
+
+    #[test]
+    fn requests_waiting_take_little_memory_however_long_their_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = open(dir.path(), at(0));
+        let mut taken = 0;
+        for number in 0..1_000 {
+            // Three bytes each in UTF-8, one unit in UTF-16: the most a path can take.
+            let path = format!(r"C:\{number:03}{}", "€".repeat(MAX_PATH_UNITS - 6));
+            let request = Request::ScanFile { path };
+            let (reply, _) = core.handle(&request, Caller::Administrator, at(1));
+            taken += usize::from(matches!(reply, Reply::Later(_)));
+        }
+        assert_eq!(taken, MAX_ASKED);
+        let paths = core
+            .scans
+            .asked
+            .iter()
+            .map(|asked| asked.path.text.capacity());
+        let running = core
+            .scans
+            .running
+            .iter()
+            .map(|(path, _)| path.text.capacity());
+        let bytes: usize =
+            paths.chain(running).sum::<usize>() + core.scans.asked.capacity() * size_of::<Asked>();
+        println!("{bytes} bytes held for {taken} requests");
+        assert!(bytes < 1 << 20, "{bytes}");
+    }
+}

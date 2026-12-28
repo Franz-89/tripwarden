@@ -413,6 +413,11 @@ impl Analyses {
         u32::try_from(all).unwrap_or(u32::MAX)
     }
 
+    #[cfg(test)]
+    pub fn remembered(&self) -> usize {
+        self.contents.len()
+    }
+
     /// Nobody waits for the files of a finding any more.
     pub fn forget(&mut self, finding: u64) {
         self.left_out.remove(&finding);
@@ -434,15 +439,25 @@ impl Analyses {
         }
     }
 
-    /// The next file to analyse, if none is being analysed.
-    pub fn next(&mut self, now: Timestamp) -> Option<WinPath> {
+    /// Whether a file is being analysed.
+    pub fn is_running(&self) -> bool {
+        self.running.is_some()
+    }
+
+    pub fn has_waiting(&self) -> bool {
+        !self.waiting.is_empty()
+    }
+
+    /// The next file to analyse, if none is being analysed and the analyzer is not `busy` with
+    /// another.
+    pub fn next(&mut self, now: Timestamp, busy: bool) -> Option<WinPath> {
         if let Some((_, since)) = &mut self.running
             && since.passed(now, PATIENCE)
             && let Some((lost, _)) = self.running.take()
         {
             self.try_a_copy(lost);
         }
-        if self.stopped || self.running.is_some() {
+        if self.stopped || busy || self.running.is_some() {
             return None;
         }
         let first = (0..self.waiting.len()).max_by_key(|&at| self.waiting[at].rank())?;
@@ -480,6 +495,12 @@ impl Analyses {
             (None, None) => return Vec::new(),
         };
         self.settle(key, analysis)
+    }
+
+    /// A file was read for a request. A finding about it that does not know its content need not
+    /// have it read again.
+    pub fn was_read(&mut self, analysis: &FileAnalysis) {
+        self.settle(Key::Path(analysis.path.clone()), analysis);
     }
 
     fn settle(&mut self, key: Key, analysis: &FileAnalysis) -> Vec<FileAnalysis> {
@@ -593,12 +614,17 @@ fn at_path(analysis: &FileAnalysis, path: &WinPath) -> FileAnalysis {
 }
 
 /// Only files on a disk of this PC: opening a network path would hand over the credentials of
-/// the service. Files of Microsoft are never suspected.
-fn is_worth_analysing(facts: &FileFacts) -> bool {
-    let bytes = facts.path.text.as_bytes();
-    let on_a_disk =
+/// the service.
+pub(crate) fn is_on_a_disk(path: &WinPath) -> bool {
+    let bytes = path.text.as_bytes();
+    let on_a_drive =
         matches!(bytes, [drive, b':', b'\\' | b'/', _, ..] if drive.is_ascii_alphabetic());
-    on_a_disk && !facts.path.lossy && facts.signature != Some(Signature::Microsoft)
+    on_a_drive && !path.lossy
+}
+
+/// Files of Microsoft are never suspected.
+fn is_worth_analysing(facts: &FileFacts) -> bool {
+    is_on_a_disk(&facts.path) && facts.signature != Some(Signature::Microsoft)
 }
 
 #[cfg(test)]
@@ -687,7 +713,7 @@ mod tests {
     /// Every file asked for, answering each at once.
     fn asked(analyses: &mut Analyses) -> Vec<String> {
         let mut asked = Vec::new();
-        while let Some(path) = analyses.next(NOW) {
+        while let Some(path) = analyses.next(NOW, false) {
             analyses.answer(&answer(&path.text, None));
             asked.push(path.text);
         }
@@ -717,7 +743,7 @@ mod tests {
         ];
         let mut analyses = Analyses::default();
         analyses.want(&finding(Level::Review, Weight::Weak, files.clone()));
-        assert_eq!(analyses.next(NOW), None);
+        assert_eq!(analyses.next(NOW, false), None);
         analyses.want(&medium(files));
         let found = asked(&mut analyses);
         assert_eq!(found, [r"C:\Demo\unread.exe", "d:/demo/good.exe"]);
@@ -729,10 +755,10 @@ mod tests {
         let first = medium(vec![facts(r"C:\Demo\a.exe", 1)]);
         analyses.want(&first);
         analyses.want(&first);
-        assert!(analyses.next(NOW).is_some());
+        assert!(analyses.next(NOW, false).is_some());
         // Seen while the first is being analysed.
         analyses.want(&medium(vec![facts(r"C:\Demo\b.exe", 1)]));
-        assert_eq!(analyses.next(NOW), None);
+        assert_eq!(analyses.next(NOW, false), None);
         let result = answer(r"C:\Demo\a.exe", Some(1));
         let told = analyses.answer(&result);
         assert_eq!(told, [answer(r"C:\Demo\b.exe", Some(1))]);
@@ -741,10 +767,10 @@ mod tests {
         let third = medium(vec![facts(r"C:\Demo\c.exe", 1)]);
         assert_eq!(analyses.want(&third), [answer(r"C:\Demo\c.exe", Some(1))]);
         assert_eq!(analyses.want(&third), []);
-        assert_eq!(analyses.next(NOW), None);
+        assert_eq!(analyses.next(NOW, false), None);
         // Other content in a known place is another file.
         analyses.want(&medium(vec![facts(r"C:\Demo\a.exe", 2)]));
-        assert!(analyses.next(NOW).is_some());
+        assert!(analyses.next(NOW, false).is_some());
     }
 
     #[test]
@@ -755,13 +781,13 @@ mod tests {
                 facts(r"C:\Demo\a.exe", 1),
                 facts(r"C:\Demo\b.exe", 1),
             ]));
-            assert_eq!(analyses.next(NOW).unwrap().text, r"C:\Demo\a.exe");
+            assert_eq!(analyses.next(NOW, false).unwrap().text, r"C:\Demo\a.exe");
             assert_eq!(analyses.answer(&answer(r"C:\Demo\a.exe", reply)), []);
-            assert_eq!(analyses.next(NOW).unwrap().text, r"C:\Demo\b.exe");
+            assert_eq!(analyses.next(NOW, false).unwrap().text, r"C:\Demo\b.exe");
             analyses.answer(&answer(r"C:\Demo\b.exe", None));
             // Neither is asked for again.
             analyses.want(&medium(vec![facts(r"C:\Demo\a.exe", 1)]));
-            assert_eq!(analyses.next(NOW), None);
+            assert_eq!(analyses.next(NOW, false), None);
         }
     }
 
@@ -781,7 +807,7 @@ mod tests {
         let bad = finding(Level::High, Weight::Strong, vec![file(1_000)]);
         analyses.want(&bad);
         assert_eq!(analyses.waiting.len(), MAX_WAITING);
-        assert_eq!(analyses.next(NOW).unwrap().text, name(1_000));
+        assert_eq!(analyses.next(NOW, false).unwrap().text, name(1_000));
         analyses.answer(&answer(&name(1_000), None));
         // The others in the order they were asked; what was dropped can be asked for again.
         let found = asked(&mut analyses);
@@ -862,7 +888,7 @@ mod tests {
             // The last one of those that were kept.
             let last = format!(r"C:\Demo\{}.exe", MAX_COPIES - 1);
             analyses.want(&started_by_itself(facts(&last, 1)));
-            assert!(analyses.next(NOW).is_some());
+            assert!(analyses.next(NOW, false).is_some());
             let result = answer(r"C:\Demo\0.exe", Some(1));
             let mut told = Vec::new();
             if answered_first {
@@ -889,12 +915,12 @@ mod tests {
             facts(r"C:\Demo\b.exe", 2),
         ]));
         analyses.stopped = true;
-        assert_eq!(analyses.next(NOW), None);
+        assert_eq!(analyses.next(NOW, false), None);
         analyses.stopped = false;
-        assert_eq!(analyses.next(NOW).unwrap().text, r"C:\Demo\a.exe");
-        assert_eq!(analyses.next(Timestamp(NOW.0 + PATIENCE - 1)), None);
+        assert_eq!(analyses.next(NOW, false).unwrap().text, r"C:\Demo\a.exe");
+        assert_eq!(analyses.next(Timestamp(NOW.0 + PATIENCE - 1), false), None);
         let late = Timestamp(NOW.0 + PATIENCE);
-        assert_eq!(analyses.next(late).unwrap().text, r"C:\Demo\b.exe");
+        assert_eq!(analyses.next(late, false).unwrap().text, r"C:\Demo\b.exe");
         // The late answer counts all the same.
         analyses.answer(&answer(r"C:\Demo\a.exe", Some(1)));
         let copy = medium(vec![facts(r"C:\Demo\c.exe", 1)]);
@@ -924,7 +950,7 @@ mod tests {
                     finding.id = id;
                     analyses.want(&finding);
                     if id % 40 == 0
-                        && let Some(path) = analyses.next(NOW)
+                        && let Some(path) = analyses.next(NOW, false)
                     {
                         analyses.answer(&answer(&path.text, None));
                     }
@@ -935,7 +961,7 @@ mod tests {
             assert!(!analyses.waiting.is_empty());
             // Whoever found no place is not forgotten.
             assert!(!analyses.left_out.is_empty() || !analyses.crowd.is_empty());
-            while let Some(path) = analyses.next(NOW) {
+            while let Some(path) = analyses.next(NOW, false) {
                 analyses.answer(&answer(&path.text, Some(9)));
             }
             assert_eq!(analyses.bytes, bytes(&analyses));

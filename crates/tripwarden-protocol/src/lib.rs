@@ -43,6 +43,7 @@ pub use request::{
 };
 pub use response::{ClosingReason, ErrorCode, News, Page, Response, ServerMessage};
 pub use view::{
-    CheckOutcome, CheckResult, Failure, FindingSummary, FindingView, IgnoredItem, Outcome, Part,
-    QuarantinedItem, Run, Settings, Starter, State, Status, Step, StoppedBy, UndoResult,
+    CheckOutcome, CheckResult, Failure, FindingSummary, FindingView, IgnoredItem, NotExamined,
+    Outcome, Part, QuarantinedItem, Run, ScanReport, Settings, Starter, State, Status, Step,
+    StoppedBy, UndoResult,
 };

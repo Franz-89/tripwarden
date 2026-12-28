@@ -303,6 +303,7 @@ impl Core {
         out: &mut Vec<Output>,
     ) -> Vec<FileAnalysis> {
         let id = finding.id;
+        self.scans.note(&finding);
         let facts = facts::of(&finding);
         let sorted = facts::remembered(facts.clone());
         let mut replaces = self.findings.said_by(&sorted);
