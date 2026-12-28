@@ -5,7 +5,10 @@ use tripwarden_core::{Finding, Timestamp};
 
 use crate::types::{ActionEntry, Ignored, Inventory, Settings, State};
 
-pub(crate) const VERSION: u32 = 1;
+/// Raised when an older version would read a file wrongly: it skips the lines it does not know,
+/// and would show as open what was closed in a state it has never heard of. A file of version 1
+/// is read as it is, and converted at the opening.
+pub(crate) const VERSION: u32 = 2;
 
 /// One line, one operation: after an interruption it is wholly there or not at all.
 #[derive(Serialize, Deserialize)]

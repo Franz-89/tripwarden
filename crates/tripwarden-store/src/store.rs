@@ -32,6 +32,8 @@ pub struct Store {
     pub(crate) dir: PathBuf,
     pub(crate) generation: u64,
     pub(crate) damaged: bool,
+    /// The file is still in the format of an older version.
+    pub(crate) old_format: bool,
     /// The latest time the caller has given.
     pub(crate) now: Timestamp,
     pub(crate) retry_at: u64,
@@ -49,12 +51,17 @@ impl Store {
             dir: dir.to_owned(),
             generation: opened.generation,
             damaged: opened.damaged,
+            old_format: opened.old_format,
             now,
             retry_at: 0,
-            problems: Vec::new(),
+            problems: opened.problems,
         };
         store.index.prune(now);
-        Ok((store, opened.problems))
+        if store.old_format {
+            store.rewrite_if_due();
+        }
+        let problems = store.take_problems();
+        Ok((store, problems))
     }
 
     /// The highest finding id ever used, even if its finding is gone: new ones start above it.
@@ -367,7 +374,7 @@ impl Store {
         };
         self.journal.append(&line, durable)?;
         self.index.apply(entry, place);
-        self.rewrite_if_long();
+        self.rewrite_if_due();
         Ok(())
     }
 }
