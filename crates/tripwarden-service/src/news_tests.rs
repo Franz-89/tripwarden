@@ -209,7 +209,9 @@ fn one_open_finding_keeps_open_the_one_that_takes_its_place() {
             core.accept(finding, at(1), &mut Vec::new());
             core.set_state(id, state, at(2), &mut Vec::new()).unwrap();
         }
-        assert!(core.close(at(3)));
+        // Whoever waited to be told of is told now.
+        core.tick(at(62));
+        assert!(core.close(at(63)));
         let mut core = open(dir.path(), at(100));
         // Read again from a log: the same fact, which the user knows.
         let seen = accept(&mut core, about_a_file(3, 1, Some(1)), 101);

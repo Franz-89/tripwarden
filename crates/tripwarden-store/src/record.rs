@@ -1,11 +1,14 @@
 //! What the lines of the store say.
 
 use serde::{Deserialize, Serialize};
-use tripwarden_core::{Finding, Timestamp};
+use tripwarden_core::{Finding, Level, Timestamp};
 
 use crate::types::{ActionEntry, Ignored, Inventory, Settings, State};
 
-pub(crate) const VERSION: u32 = 1;
+/// Raised when an older version would read a file wrongly: it skips the lines it does not know,
+/// and would show as open what was closed in a state it has never heard of. A file of version 1
+/// is read as it is, and converted at the opening.
+pub(crate) const VERSION: u32 = 2;
 
 /// One line, one operation: after an interruption it is wholly there or not at all.
 #[derive(Serialize, Deserialize)]
@@ -36,6 +39,9 @@ pub(crate) enum Record {
         superseded: Vec<(u64, u64)>,
         /// Closed findings this write removes to make room.
         removed: Vec<u64>,
+        /// The user has still to be told of it, as something of this level.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        untold: Option<Level>,
         finding: Box<Finding>,
     },
     State {
@@ -51,4 +57,6 @@ pub(crate) enum Record {
     Settings(Settings),
     /// How many findings were set aside so far, those removed since included.
     SetAside(u64),
+    /// The user was told of every finding that waited for it at this level.
+    Told(Level),
 }

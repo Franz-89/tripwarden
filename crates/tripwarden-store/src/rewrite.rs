@@ -20,11 +20,12 @@ const JOURNAL_LIMIT: u64 = 8 << 20;
 const RETRY_AFTER: u64 = 1 << 20;
 
 impl Store {
-    /// Rewrites the file if it is due. The operation that made it so is already saved, so a
-    /// failure is a problem to report and not an error of that operation.
-    pub(crate) fn rewrite_if_long(&mut self) {
+    /// Rewrites the file if it is long, or of an older version. The operation that made it so is
+    /// already saved, so a failure is a problem to report and not an error of that operation. A
+    /// file that cannot be converted goes on as it is: better than a service without a store.
+    pub(crate) fn rewrite_if_due(&mut self) {
         let long = self.journal.len.saturating_sub(self.index.snapshot_end) > JOURNAL_LIMIT;
-        if !long || self.journal.len < self.retry_at {
+        if !(long || self.old_format) || self.journal.len < self.retry_at {
             return;
         }
         if let Err(error) = self.rewrite() {
@@ -58,6 +59,7 @@ impl Store {
                 open::dispose(&self.dir, self.generation, damaged, &mut self.problems);
                 self.generation = generation;
                 self.retry_at = 0;
+                self.old_format = false;
                 file::sync_folder(&self.dir);
                 Ok(())
             }
@@ -107,6 +109,7 @@ impl Store {
                     changed: finding.changed,
                     superseded: Vec::new(),
                     removed: Vec::new(),
+                    untold: finding.untold,
                     finding: content,
                 };
                 add(journal, &mut new, old.entry(record))?;

@@ -86,6 +86,7 @@ texts! {
         unexamined_autostart_added: String,
         unexamined_autostart_present: String,
         recurring_detection: String,
+        findings_flood: String,
     }
     Actions {
         terminate: String,

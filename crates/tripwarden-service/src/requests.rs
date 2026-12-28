@@ -212,9 +212,7 @@ impl Core {
             return Err(ErrorCode::StorageFull);
         }
         self.close_finding(id, State::Dismissed, now, out)?;
-        if let Some(files) = self.moved_away().get(&id) {
-            self.findings.forget_files(&stored.finding, files);
-        }
+        self.forget_moved(id);
         Ok(())
     }
 
@@ -229,8 +227,7 @@ impl Core {
         out: &mut Vec<Output>,
     ) -> Result<(), ErrorCode> {
         self.archive
-            .set_state(id, state, now)
-            .and_then(|_| self.archive.sync())
+            .close(id, state, now)
             .map_err(|error| code(&error))?;
         self.note_state(id, state, now, out);
         Ok(())

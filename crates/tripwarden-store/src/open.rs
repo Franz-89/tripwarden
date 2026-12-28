@@ -23,11 +23,14 @@ pub(crate) struct Opened {
     pub generation: u64,
     /// Lines were skipped: the file must not be deleted when it is replaced.
     pub damaged: bool,
+    /// The file is not of this version, or does not say which one it is of.
+    pub old_format: bool,
     pub problems: Vec<Problem>,
 }
 
 struct Loaded {
     generation: u64,
+    version: Option<u32>,
     state: Index,
     complete: bool,
     /// Length up to the last newline, and what follows it.
@@ -89,11 +92,13 @@ pub(crate) fn open(dir: &Path) -> Result<Opened, Error> {
     let mut problems = Vec::new();
     // The chosen file has its whole snapshot and no damaged line: nothing is missing from it.
     let mut whole = false;
+    let mut old_format = false;
     let (journal, generation, state, damaged) = match chosen {
         Some(index) => {
             let file = files.remove(index);
             let mut journal = Journal::open(&file::path(dir, file.generation))?;
             whole = file.complete && file.damaged.is_empty();
+            old_format = file.end > 0 && file.version != Some(VERSION);
             // Numbers that are not in any line of this file yet.
             let behind = counters.revision > file.state.revision || counters.id > file.state.id;
             let mut state = file.state;
@@ -144,6 +149,7 @@ pub(crate) fn open(dir: &Path) -> Result<Opened, Error> {
         state,
         generation,
         damaged,
+        old_format,
         problems,
     })
 }
@@ -205,6 +211,7 @@ fn load(dir: &Path, generation: u64) -> Result<Loaded, Error> {
     let mut buffer = Vec::new();
     let mut loaded = Loaded {
         generation,
+        version: None,
         state: Index::default(),
         complete: false,
         end: 0,
@@ -225,7 +232,7 @@ fn load(dir: &Path, generation: u64) -> Result<Loaded, Error> {
             Next::Line { size, short } => {
                 let json = short.then(|| line::decode(&buffer)).flatten();
                 if loaded.end == 0 {
-                    check_version(json)?;
+                    loaded.version = version(json)?;
                 }
                 match json.and_then(|json| serde_json::from_slice::<Entry>(json).ok()) {
                     Some(entry) => {
@@ -252,7 +259,7 @@ fn load(dir: &Path, generation: u64) -> Result<Loaded, Error> {
 }
 
 /// A newer format may change everything but the first line, so only that much is assumed.
-fn check_version(json: Option<&[u8]>) -> Result<(), Error> {
+fn version(json: Option<&[u8]>) -> Result<Option<u32>, Error> {
     #[derive(serde::Deserialize)]
     struct First {
         record: Kind,
@@ -269,6 +276,6 @@ fn check_version(json: Option<&[u8]>) -> Result<(), Error> {
         Some(first) if first.record.header.version > VERSION => Err(Error::NewerVersion {
             version: first.record.header.version,
         }),
-        _ => Ok(()),
+        first => Ok(first.map(|first| first.record.header.version)),
     }
 }

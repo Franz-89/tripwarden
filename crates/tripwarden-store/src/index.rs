@@ -2,11 +2,12 @@
 //! line change it through the same function, so a reopened store is the one that was closed.
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU64;
 
-use tripwarden_core::Timestamp;
+use tripwarden_core::{Action, Level, Timestamp};
 
 use crate::record::{Entry, Record};
-use crate::types::{Ignored, Outcome, Settings, State, StepEvent};
+use crate::types::{Ignored, Outcome, Settings, State, StepEvent, path_digest};
 
 /// How long closed findings and finished actions are kept.
 const KEEP_MS: i64 = 90 * 86_400_000;
@@ -23,6 +24,8 @@ pub(crate) struct FindingIndex {
     pub revision: u64,
     pub state: State,
     pub changed: Timestamp,
+    /// The level at which the user has still to be told of it.
+    pub untold: Option<Level>,
     pub place: Place,
 }
 
@@ -30,6 +33,8 @@ pub(crate) struct StepIndex {
     pub finding: u64,
     pub at: Timestamp,
     pub undoable: bool,
+    /// The file it moved to quarantine, or may have, and when.
+    pub moved: Option<(NonZeroU64, Timestamp)>,
     pub places: Vec<Place>,
 }
 
@@ -80,12 +85,14 @@ impl Index {
                 changed,
                 superseded,
                 removed,
+                untold,
                 finding,
             } => {
                 let index = FindingIndex {
                     revision,
                     state,
                     changed,
+                    untold,
                     place,
                 };
                 self.findings.insert(finding.id, index);
@@ -112,9 +119,23 @@ impl Index {
                         finding: action.finding,
                         at: action.at,
                         undoable: false,
+                        moved: None,
                         places: Vec::new(),
                     });
                 step.at = action.at;
+                match (&action.action, &action.event) {
+                    // From the start, as below.
+                    (Action::Quarantine { path, .. }, StepEvent::Started { .. }) => {
+                        step.moved = Some((path_digest(path), action.at));
+                    }
+                    (
+                        _,
+                        StepEvent::Finished(Outcome::Failed(_)) | StepEvent::UndoFinished(Ok(())),
+                    ) => {
+                        step.moved = None;
+                    }
+                    _ => {}
+                }
                 match action.event {
                     // From the start: an interrupted action may have changed something.
                     StepEvent::Started { undo: Some(_) } => step.undoable = true,
@@ -127,6 +148,11 @@ impl Index {
             Record::Inventory(_) => self.inventory = Some(place),
             Record::Settings(settings) => self.settings = Some(settings),
             Record::SetAside(total) => self.set_aside = total,
+            Record::Told(level) => {
+                for finding in self.findings.values_mut() {
+                    finding.untold = finding.untold.filter(|&untold| untold != level);
+                }
+            }
         }
     }
 
@@ -135,6 +161,11 @@ impl Index {
             finding.revision = revision;
             finding.state = state;
             finding.changed = changed;
+            // Nothing is left to say about what the user has closed. Setting it aside was not
+            // the user's choice.
+            if !matches!(state, State::Open | State::SetAside) {
+                finding.untold = None;
+            }
         }
     }
 

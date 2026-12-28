@@ -248,7 +248,9 @@ fn restarting_many_times_leaves_one_finding_and_no_notification() {
         see(&mut core, at(1), kind);
     }
     core.inventory_read();
-    assert!(core.close(at(2)));
+    // The second one was waiting.
+    assert_eq!(notified(&core.tick(at(62))).len(), 1);
+    assert!(core.close(at(63)));
     for run in 1..5 {
         let mut core = open(dir.path(), at(run * 1_000));
         for kind in kinds.clone() {

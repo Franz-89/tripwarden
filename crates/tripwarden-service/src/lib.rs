@@ -44,6 +44,7 @@ mod clock;
 mod core;
 mod facts;
 mod findings;
+mod flood;
 mod history;
 mod ignore;
 mod inventory;
@@ -55,7 +56,11 @@ pub use core::{CheckProgress, Core, CoreConfig, OpenError, Output};
 #[cfg(test)]
 mod action_tests;
 #[cfg(test)]
+mod analysis_tests;
+#[cfg(test)]
 mod dismiss_tests;
+#[cfg(test)]
+mod flood_tests;
 #[cfg(test)]
 mod news_tests;
 #[cfg(test)]

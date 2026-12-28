@@ -56,10 +56,27 @@ impl Notifier {
             }
         };
         let told = channel.release(finding, level, now);
-        if told.is_none() && channel.held.len() < MAX_HELD {
-            channel.held.insert(finding);
+        if told.is_none() {
+            self.wait(finding, level);
         }
         told
+    }
+
+    /// The user is still to be told of a finding.
+    pub fn wait(&mut self, finding: u64, level: Level) {
+        let channel = match level {
+            Level::Info => return,
+            Level::Review => &mut self.review,
+            Level::High => &mut self.high,
+        };
+        if channel.held.len() < MAX_HELD {
+            channel.held.insert(finding);
+        }
+    }
+
+    /// Whether the user is still to be told of a finding.
+    pub fn is_waiting(&self, finding: u64) -> bool {
+        self.review.held.contains(&finding) || self.high.held.contains(&finding)
     }
 
     /// There is nothing left to say about a finding.

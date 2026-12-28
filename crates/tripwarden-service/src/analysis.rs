@@ -1,18 +1,22 @@
 //! Which files are looked at more closely, one at a time and each content once.
 
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use tripwarden_core::{
-    FileAnalysis, FileFacts, Finding, Level, Sha256, Signature, Subject, Timestamp, Weight, WinPath,
+    AnalysisOutcome, FileAnalysis, FileFacts, Finding, Level, Sha256, Signature, Subject,
+    Timestamp, Weight, WinPath,
 };
 
 use crate::clock::Timer;
 
-/// Files waiting to be analysed at most: about half a megabyte with paths of ordinary length.
-/// Only one is analysed at a time, so a flood of harmless programs must not push out what comes
-/// after it.
+/// Files waiting to be analysed at most. Only one is analysed at a time. The findings of those
+/// that find no place are read again when half of the queue is free.
 const MAX_WAITING: usize = 1_000;
+/// Bytes that the queue and what is remembered of the files may take. A full queue and every
+/// content remembered fit in it when paths are of ordinary length; without a limit, a hundred
+/// copies of each waiting file took from 28 MB up.
+const MAX_BYTES: usize = 4 << 20;
 /// After this long an answer is no longer expected.
 const PATIENCE: i64 = 5 * 60_000;
 /// Contents remembered. Beyond them all are forgotten: at worst a file is analysed again.
@@ -26,6 +30,15 @@ enum Key {
     Content(Sha256),
     /// The content could not be read.
     Path(WinPath),
+}
+
+impl Key {
+    fn text(&self) -> usize {
+        match self {
+            Self::Content(_) => 0,
+            Self::Path(path) => path.text.capacity(),
+        }
+    }
 }
 
 /// What goes first: the level of the finding, then whether an autostart entry runs the file.
@@ -43,12 +56,20 @@ impl Wanted {
     fn rank(&self) -> (Importance, Reverse<u64>) {
         (self.importance, Reverse(self.order))
     }
+
+    fn bytes(&self) -> usize {
+        size_of::<Self>() + self.key.text() + self.path.text.capacity()
+    }
 }
 
 struct Place {
     path: WinPath,
     /// An autostart entry runs it.
     autostart: bool,
+    /// The last finding that asked for it.
+    finding: u64,
+    /// Nothing was asked for it, because another place was waiting already.
+    untried: bool,
 }
 
 #[derive(Default)]
@@ -56,19 +77,71 @@ struct Content {
     /// In a box, because most of those that wait have none.
     result: Option<Box<FileAnalysis>>,
     /// Every place where it was found.
-    paths: Vec<Place>,
-    /// Places for which nothing was asked, because another one was waiting already.
-    copies: Vec<WinPath>,
+    places: Vec<Place>,
     /// Waiting, or being analysed.
     pending: bool,
+    /// It was found in more places than can be remembered.
+    crowded: bool,
+}
+
+impl Content {
+    fn bytes(&self) -> usize {
+        let paths = self.places.iter().map(|place| place.path.text.capacity());
+        let result = self.result.as_deref().map_or(0, |result| {
+            let text = match &result.outcome {
+                AnalysisOutcome::Completed { yara } => yara
+                    .iter()
+                    .map(|found| {
+                        let author = found.author.as_ref().map_or(0, String::capacity);
+                        size_of_val(found) + found.rule.capacity() + author
+                    })
+                    .sum(),
+                AnalysisOutcome::NotAnalyzed { reason } => reason.capacity(),
+            };
+            let name = result.known.as_ref().and_then(|known| known.name.as_ref());
+            let name = name.map_or(0, String::capacity);
+            size_of_val(result) + result.path.text.capacity() + text + name
+        });
+        self.places.capacity() * size_of::<Place>() + paths.sum::<usize>() + result
+    }
+}
+
+/// What a content takes besides what [`Content::bytes`] counts. A table keeps up to one empty
+/// place for each full one.
+fn entry_bytes(key: &Key) -> usize {
+    2 * size_of::<(Key, Content)>() + key.text()
+}
+
+/// A finding with files that found no place in the queue.
+struct LeftOut {
+    /// An autostart entry runs one of the files.
+    autostart: bool,
+    /// The first left out is the first read again.
+    order: u64,
+    /// The first of its files to ask for: those before it have been.
+    from: usize,
+}
+
+/// What came of asking for one file.
+enum Asked {
+    /// It waits, or nothing more can be learned about it.
+    Taken,
+    Known(FileAnalysis),
+    NoRoom,
 }
 
 #[derive(Default)]
 pub(crate) struct Analyses {
     contents: HashMap<Key, Content>,
     waiting: Vec<Wanted>,
+    /// What `contents` and `waiting` take.
+    bytes: usize,
     /// What was asked, and since when.
     running: Option<(Wanted, Timer)>,
+    /// Findings to be read again, because some of their files were not asked for.
+    left_out: BTreeMap<u64, LeftOut>,
+    /// Findings to be read again when more is known about a content found in too many places.
+    crowd: BTreeSet<u64>,
     asked: u64,
     /// The analyzer does not work: what waits stays where it is.
     pub stopped: bool,
@@ -79,6 +152,17 @@ impl Analyses {
     /// known for files with the same content in another place: the engine ties a result to a
     /// path, and a copy would otherwise go unnoticed.
     pub fn want(&mut self, finding: &Finding) -> Vec<FileAnalysis> {
+        self.forget(finding.id);
+        self.want_from(finding, 0)
+    }
+
+    /// Asks for the files of a finding that were left out.
+    pub fn want_again(&mut self, finding: &Finding) -> Vec<FileAnalysis> {
+        let left = self.left_out.remove(&finding.id);
+        self.want_from(finding, left.map_or(0, |left| left.from))
+    }
+
+    fn want_from(&mut self, finding: &Finding, from: usize) -> Vec<FileAnalysis> {
         if !finding
             .clues
             .iter()
@@ -87,83 +171,237 @@ impl Analyses {
             return Vec::new();
         }
         let of_programs = finding.programs.iter().filter_map(|p| p.facts.as_ref());
-        let mut known = Vec::new();
-        for facts in of_programs.chain(&finding.files) {
-            if is_worth_analysing(facts) {
+        let mut files: Vec<(bool, &FileFacts)> = of_programs
+            .chain(&finding.files)
+            .filter(|facts| is_worth_analysing(facts))
+            .map(|facts| {
                 let autostart = finding.clues.iter().any(|clue| {
                     matches!(&clue.subject, Subject::Autostart(entry)
                         if entry.target.as_ref() == Some(&facts.path))
                 });
-                known.extend(self.want_file(facts, (finding.level, autostart)));
+                (autostart, facts)
+            })
+            .collect();
+        files.sort_by_key(|&(autostart, _)| Reverse(autostart));
+
+        let mut known = Vec::new();
+        let mut room = true;
+        for (at, (autostart, facts)) in files.into_iter().enumerate().skip(from) {
+            let importance = (finding.level, autostart);
+            match self.want_file(finding.id, facts, importance, room) {
+                Asked::Taken => {}
+                Asked::Known(result) => known.push(result),
+                // The others are less important still; what is known is given all the same.
+                Asked::NoRoom if room => {
+                    room = false;
+                    self.leave_out(finding.id, autostart, at);
+                }
+                Asked::NoRoom => {}
             }
         }
         known
     }
 
-    fn want_file(&mut self, facts: &FileFacts, importance: Importance) -> Option<FileAnalysis> {
+    /// `room` when the file may enter the queue.
+    fn want_file(
+        &mut self,
+        finding: u64,
+        facts: &FileFacts,
+        importance: Importance,
+        room: bool,
+    ) -> Asked {
         let path = &facts.path;
         let (_, autostart) = importance;
         let key = match facts.sha256 {
             Some(sha256) => Key::Content(sha256),
             None => Key::Path(path.clone()),
         };
+        let place = Place {
+            path: path.clone(),
+            autostart,
+            finding,
+            untried: false,
+        };
+        let Some(content) = self.contents.get_mut(&key) else {
+            return if room && self.enqueue(key, vec![place], importance) {
+                Asked::Taken
+            } else {
+                Asked::NoRoom
+            };
+        };
         // One analysis answers for every copy, so the most important one says when.
-        let pending = self.contents.get(&key).is_some_and(|known| known.pending);
-        if pending && let Some(waiting) = self.waiting.iter_mut().find(|wanted| wanted.key == key) {
+        if content.pending
+            && let Some(waiting) = self.waiting.iter_mut().find(|wanted| wanted.key == key)
+        {
             let (level, by_itself) = waiting.importance;
             waiting.importance = (level.max(importance.0), by_itself || autostart);
         }
-        let content = self.content(key.clone());
-        if let Some(place) = content.paths.iter_mut().find(|place| place.path == *path) {
-            place.autostart |= autostart;
-            return None;
+        if let Some(known) = content.places.iter_mut().find(|known| known.path == *path) {
+            known.autostart |= autostart;
+            known.finding = finding;
+            return Asked::Taken;
         }
-        if content.paths.len() >= MAX_COPIES {
-            if !autostart {
-                return None;
+        let result = content
+            .result
+            .as_deref()
+            .map(|result| at_path(result, path));
+        let pending = content.pending;
+        if result.is_none() && !pending {
+            // Nothing was learned from the others: this one is worth a try.
+            if !room {
+                return Asked::NoRoom;
             }
-            // The latest of the others gives up its place, or the first of all: when the result
-            // is known they have it already.
-            let gone = content.paths.iter().rposition(|place| !place.autostart);
-            let gone = content.paths.remove(gone.unwrap_or(0)).path;
-            content.copies.retain(|copy| *copy != gone);
+            let mut places = self
+                .remove(&key)
+                .map_or(Vec::new(), |content| content.places);
+            if places.len() >= MAX_COPIES {
+                places.swap_remove(0);
+            }
+            places.push(place);
+            return if self.enqueue(key, places, importance) {
+                Asked::Taken
+            } else {
+                Asked::NoRoom
+            };
         }
-        if content.paths.is_empty() {
-            // Most contents are in one place only.
-            content.paths.reserve_exact(1);
+        let place = Place {
+            untried: pending,
+            ..place
+        };
+        if !self.add_place(&key, place) {
+            // It gets the result when there is one, because its finding is read again.
+            self.crowd.extend(pending.then_some(finding));
         }
-        content.paths.push(Place {
-            path: path.clone(),
-            autostart,
-        });
-        if let Some(result) = &content.result {
-            return Some(at_path(result, path));
-        }
-        if content.pending {
-            content.copies.push(path.clone());
-        } else {
-            self.enqueue(key, path.clone(), importance);
-        }
-        None
+        result.map_or(Asked::Taken, Asked::Known)
     }
 
-    /// When the queue is full the least important file leaves it. It can be asked for again.
-    fn enqueue(&mut self, key: Key, path: WinPath, importance: Importance) {
+    /// Remembers one more place of a content; `false` when there is no room for it.
+    fn add_place(&mut self, key: &Key, place: Place) -> bool {
+        let too_long = self.bytes + size_of::<Place>() + place.path.text.capacity() > MAX_BYTES;
+        let mut displaced = None;
+        let added = self.change(key, |content| {
+            let full = content.places.len() >= MAX_COPIES;
+            if too_long || (full && !place.autostart) {
+                content.crowded |= content.pending;
+                return false;
+            }
+            if full {
+                // The latest of the others gives up its place, or the first of all.
+                let gone = content.places.iter().rposition(|place| !place.autostart);
+                let gone = content.places.remove(gone.unwrap_or(0));
+                content.crowded |= content.pending;
+                displaced = content.pending.then_some(gone.finding);
+            }
+            content.places.push(place);
+            true
+        });
+        self.crowd.extend(displaced);
+        added.unwrap_or(false)
+    }
+
+    /// Puts a file at the end of the queue. The least important one leaves it when there is no
+    /// room; `false` when that is the new one.
+    fn enqueue(&mut self, key: Key, mut places: Vec<Place>, importance: Importance) -> bool {
+        // Most contents are in one place only.
+        places.shrink_to_fit();
+        let Some(path) = places.last().map(|place| place.path.clone()) else {
+            return false;
+        };
         self.asked += 1;
-        if let Some(content) = self.contents.get_mut(&key) {
-            content.pending = true;
-        }
-        self.waiting.push(Wanted {
-            key,
+        let wanted = Wanted {
+            key: key.clone(),
             path,
             importance,
             order: self.asked,
+        };
+        let content = Content {
+            places,
+            pending: true,
+            ..Content::default()
+        };
+        let more = wanted.bytes() + entry_bytes(&key) + content.bytes();
+        if self.bytes + more > MAX_BYTES || self.contents.len() >= MAX_CONTENTS {
+            self.forget_settled();
+        }
+        while self.waiting.len() >= MAX_WAITING || self.bytes + more > MAX_BYTES {
+            let all = 0..self.waiting.len();
+            let Some(least) = all.min_by_key(|&at| self.waiting[at].rank()) else {
+                // Alone in the queue, it is taken however long it is.
+                break;
+            };
+            if self.waiting[least].rank() > wanted.rank() {
+                return false;
+            }
+            let dropped = self.take(least);
+            let Some(content) = self.remove(&dropped.key) else {
+                continue;
+            };
+            for place in content.places {
+                self.leave_out(place.finding, place.autostart, 0);
+            }
+            self.release(content.crowded);
+        }
+        self.bytes += more;
+        self.contents.insert(key, content);
+        self.waiting.push(wanted);
+        true
+    }
+
+    fn leave_out(&mut self, finding: u64, autostart: bool, from: usize) {
+        self.asked += 1;
+        let order = self.asked;
+        let left = self.left_out.entry(finding).or_insert(LeftOut {
+            autostart,
+            order,
+            from,
         });
-        if self.waiting.len() > MAX_WAITING
-            && let Some(least) = (0..self.waiting.len()).min_by_key(|&at| self.waiting[at].rank())
-        {
-            let dropped = self.waiting.swap_remove(least);
-            self.contents.remove(&dropped.key);
+        left.autostart |= autostart;
+        left.from = left.from.min(from);
+    }
+
+    /// Whether files were left out and most of the queue is free: not at every free place, or
+    /// findings would be read again all the time.
+    pub fn has_room(&self) -> bool {
+        if self.left_out.is_empty() || self.waiting.len() > MAX_WAITING / 2 {
+            return false;
+        }
+        let bytes = self.waiting.iter().map(|wanted| {
+            let content = self.contents.get(&wanted.key).map_or(0, Content::bytes);
+            wanted.bytes() + entry_bytes(&wanted.key) + content
+        });
+        bytes.sum::<usize>() <= MAX_BYTES / 2
+    }
+
+    /// Whether enough files wait for now: then no more findings are read again.
+    pub fn is_filled(&self) -> bool {
+        self.waiting.len() > MAX_WAITING / 4 * 3
+    }
+
+    /// The findings to be read again. At the same level the greatest of what comes with them
+    /// goes first.
+    pub fn left_out(&self) -> impl Iterator<Item = (u64, (bool, Reverse<u64>))> {
+        let all = self.left_out.iter();
+        all.map(|(&id, left)| (id, (left.autostart, Reverse(left.order))))
+    }
+
+    /// Nobody waits for the files of a finding any more.
+    pub fn forget(&mut self, finding: u64) {
+        self.left_out.remove(&finding);
+        self.crowd.remove(&finding);
+    }
+
+    /// Keeps only the findings that are still known.
+    pub fn retain(&mut self, is_known: impl Fn(u64) -> bool) {
+        self.left_out.retain(|&id, _| is_known(id));
+        self.crowd.retain(|&id| is_known(id));
+    }
+
+    /// The findings that waited for a crowded content are read again.
+    fn release(&mut self, crowded: bool) {
+        if crowded {
+            for finding in std::mem::take(&mut self.crowd) {
+                self.leave_out(finding, false, 0);
+            }
         }
     }
 
@@ -179,7 +417,7 @@ impl Analyses {
             return None;
         }
         let first = (0..self.waiting.len()).max_by_key(|&at| self.waiting[at].rank())?;
-        let wanted = self.waiting.swap_remove(first);
+        let wanted = self.take(first);
         let path = wanted.path.clone();
         self.running = Some((wanted, Timer::started(now)));
         Some(path)
@@ -217,48 +455,103 @@ impl Analyses {
 
     fn settle(&mut self, key: Key, analysis: &FileAnalysis) -> Vec<FileAnalysis> {
         // The same content may be waiting in another place.
-        self.waiting.retain(|wanted| wanted.key != key);
-        let content = self.content(key);
-        content.pending = false;
-        content.copies.clear();
-        let known = content.result.as_ref().is_some_and(|result| {
-            result.outcome == analysis.outcome && result.known == analysis.known
-        });
-        content.result = Some(Box::new(analysis.clone()));
-        let paths = content.paths.iter().map(|place| &place.path);
-        let known_place = paths.clone().any(|path| *path == analysis.path);
-        let others = paths.filter(|&path| *path != analysis.path);
-        let told = if known {
-            Vec::new()
-        } else {
-            others.map(|path| at_path(analysis, path)).collect()
+        if let Some(at) = self.waiting.iter().position(|wanted| wanted.key == key) {
+            self.take(at);
+        }
+        if !self.contents.contains_key(&key) {
+            if self.contents.len() >= MAX_CONTENTS || self.bytes > MAX_BYTES {
+                self.forget_settled();
+            }
+            self.bytes += entry_bytes(&key);
+            self.contents.insert(key.clone(), Content::default());
+        }
+        let place = Place {
+            path: analysis.path.clone(),
+            autostart: false,
+            finding: 0,
+            untried: false,
         };
-        if !known_place && content.paths.len() < MAX_COPIES {
-            content.paths.push(Place {
-                path: analysis.path.clone(),
-                autostart: false,
+        let settled = self.change(&key, |content| {
+            content.pending = false;
+            let known = content.result.as_ref().is_some_and(|result| {
+                result.outcome == analysis.outcome && result.known == analysis.known
             });
-        }
+            content.result = Some(Box::new(analysis.clone()));
+            let mut told = Vec::new();
+            for place in &mut content.places {
+                place.untried = false;
+                if !known && place.path != analysis.path {
+                    told.push(at_path(analysis, &place.path));
+                }
+            }
+            let mut paths = content.places.iter().map(|place| &place.path);
+            if !paths.any(|path| *path == analysis.path) && content.places.len() < MAX_COPIES {
+                content.places.push(place);
+            }
+            (told, std::mem::take(&mut content.crowded))
+        });
+        let (told, crowded) = settled.unwrap_or_default();
+        self.release(crowded);
         told
-    }
-
-    /// What is remembered of one content, making room for it if needed.
-    fn content(&mut self, key: Key) -> &mut Content {
-        if self.contents.len() >= MAX_CONTENTS && !self.contents.contains_key(&key) {
-            self.contents.retain(|_, content| content.pending);
-        }
-        self.contents.entry(key).or_default()
     }
 
     /// Nothing was learned from one place: the same content may be somewhere else.
     fn try_a_copy(&mut self, wanted: Wanted) {
-        let Some(content) = self.contents.get_mut(&wanted.key) else {
+        let copy = self.change(&wanted.key, |content| {
+            content.pending = false;
+            let copy = content.places.iter_mut().rfind(|place| place.untried)?;
+            copy.untried = false;
+            content.pending = true;
+            Some(copy.path.clone())
+        });
+        if let Some(path) = copy.flatten() {
+            // After the others: many copies that are gone must not keep them waiting. The file
+            // just analysed has left its place, so there is room.
+            self.asked += 1;
+            let wanted = Wanted {
+                path,
+                order: self.asked,
+                ..wanted
+            };
+            self.bytes += wanted.bytes();
+            self.waiting.push(wanted);
             return;
-        };
-        content.pending = false;
-        if let Some(path) = content.copies.pop() {
-            self.enqueue(wanted.key, path, wanted.importance);
         }
+        let crowded = self.change(&wanted.key, |c| std::mem::take(&mut c.crowded));
+        self.release(crowded.unwrap_or(false));
+    }
+
+    /// Changes what is remembered of a content, and counts what it takes now.
+    fn change<T>(&mut self, key: &Key, change: impl FnOnce(&mut Content) -> T) -> Option<T> {
+        let content = self.contents.get_mut(key)?;
+        self.bytes -= content.bytes();
+        let result = change(content);
+        self.bytes += content.bytes();
+        Some(result)
+    }
+
+    fn remove(&mut self, key: &Key) -> Option<Content> {
+        let content = self.contents.remove(key)?;
+        self.bytes -= entry_bytes(key) + content.bytes();
+        Some(content)
+    }
+
+    fn take(&mut self, at: usize) -> Wanted {
+        let wanted = self.waiting.swap_remove(at);
+        self.bytes -= wanted.bytes();
+        wanted
+    }
+
+    /// Forgets the contents that nothing is being asked about.
+    fn forget_settled(&mut self) {
+        let mut freed = 0;
+        self.contents.retain(|key, content| {
+            if !content.pending {
+                freed += entry_bytes(key) + content.bytes();
+            }
+            content.pending
+        });
+        self.bytes -= freed;
     }
 }
 
@@ -536,7 +829,7 @@ mod tests {
             assert!(told.contains(&answer(r"C:\Demo\copy.exe", Some(1))));
             assert!(told.contains(&answer(&last, Some(1))));
             assert_eq!(analyses.want(&copy), [], "told once");
-            let paths = analyses.contents.values().map(|c| c.paths.len()).max();
+            let paths = analyses.contents.values().map(|c| c.places.len()).max();
             assert_eq!(paths, Some(MAX_COPIES));
         }
     }
@@ -561,6 +854,82 @@ mod tests {
         assert_eq!(analyses.want(&copy).len(), 1);
     }
 
+    /// Counted again from scratch.
+    fn bytes(analyses: &Analyses) -> usize {
+        let contents = analyses.contents.iter();
+        let contents = contents.map(|(key, content)| entry_bytes(key) + content.bytes());
+        contents.sum::<usize>() + analyses.waiting.iter().map(Wanted::bytes).sum::<usize>()
+    }
+
+    #[test]
+    fn long_paths_and_many_copies_take_a_limited_amount_of_memory() {
+        for (contents, copies, length) in [(1_500, 1, 100), (100, 110, 1_000), (30, 3, 98_000)] {
+            let mut analyses = Analyses::default();
+            let mut id = 0;
+            for content in 0..contents {
+                for copy in 0..copies {
+                    id += 1;
+                    let path = format!(r"C:\Demo\{content}\{copy}\{}", "x".repeat(length));
+                    let mut file = facts(&path, 0);
+                    file.sha256.as_mut().unwrap().0[..4]
+                        .copy_from_slice(&u32::try_from(content).unwrap().to_le_bytes());
+                    let mut finding = medium(vec![file]);
+                    finding.id = id;
+                    analyses.want(&finding);
+                    if id % 40 == 0
+                        && let Some(path) = analyses.next(NOW)
+                    {
+                        analyses.answer(&answer(&path.text, None));
+                    }
+                }
+            }
+            assert_eq!(analyses.bytes, bytes(&analyses));
+            assert!(analyses.bytes <= MAX_BYTES, "{length}: {}", analyses.bytes);
+            assert!(!analyses.waiting.is_empty());
+            // Whoever found no place is not forgotten.
+            assert!(!analyses.left_out.is_empty() || !analyses.crowd.is_empty());
+            while let Some(path) = analyses.next(NOW) {
+                analyses.answer(&answer(&path.text, Some(9)));
+            }
+            assert_eq!(analyses.bytes, bytes(&analyses));
+        }
+    }
+
+    #[test]
+    fn a_finding_with_very_long_paths_is_asked_for_a_few_files_at_a_time() {
+        let long = |number| format!(r"C:\Demo\{number}\{}", "x".repeat(90_000));
+        let files: Vec<FileFacts> = (0..60)
+            .map(|number| {
+                let mut file = facts(&long(number), 0);
+                file.sha256 = None;
+                file
+            })
+            .collect();
+        let finding = medium(files);
+        let mut analyses = Analyses::default();
+        analyses.want(&finding);
+        let mut found = asked(&mut analyses);
+        assert!(found.len() < 60);
+        for _ in 0..10 {
+            if analyses.has_room() {
+                analyses.want_again(&finding);
+            }
+            found.extend(asked(&mut analyses));
+        }
+        assert_eq!(found, (0..60).map(long).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_copy_is_tried_when_nothing_was_learned_from_many_others() {
+        let mut analyses = Analyses::default();
+        for number in 0..MAX_COPIES {
+            analyses.want(&medium(vec![facts(&format!(r"C:\Demo\{number}.exe"), 1)]));
+        }
+        assert_eq!(asked(&mut analyses).len(), MAX_COPIES);
+        analyses.want(&medium(vec![facts(r"C:\Demo\real.exe", 1)]));
+        assert_eq!(asked(&mut analyses), [r"C:\Demo\real.exe"]);
+    }
+
     #[test]
     fn what_is_remembered_is_limited() {
         let mut analyses = Analyses::default();
@@ -578,7 +947,7 @@ mod tests {
         let content = analyses
             .contents
             .values()
-            .map(|content| content.paths.len());
+            .map(|content| content.places.len());
         assert_eq!(content.max(), Some(MAX_COPIES));
     }
 }
