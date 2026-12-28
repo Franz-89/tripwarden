@@ -915,3 +915,66 @@ fn a_policy_on_a_pc_that_may_be_managed_is_not_a_removal() {
     assert!(bench.send(forced(None)).is_empty());
     assert!(bench.send(forced(Some(false))).is_empty());
 }
+
+// --- A hosts file that was not read --------------------------------------------------------------
+
+fn unread(change: Change, reason: Unexamined, suspects: Vec<ProcessKey>) -> EventKind {
+    EventKind::HostsUnread {
+        change,
+        reason,
+        suspects,
+    }
+}
+
+#[test]
+fn a_hosts_file_that_cannot_be_read_is_said() {
+    let cases = [
+        (Unexamined::TooLarge, Review, Weight::Medium),
+        (Unexamined::Held, Info, Weight::Weak),
+        (Unexamined::Unreadable, Info, Weight::Weak),
+    ];
+    for (reason, level, weight) in cases {
+        let found = Bench::new().send(unread(Change::Present, reason, Vec::new()));
+        assert_eq!(
+            judged(&found),
+            Some((level, vec![(RuleId::UnreadHosts, weight)]))
+        );
+        assert_eq!(found[0].clues[0].subject, Subject::HostsUnread(reason));
+    }
+
+    let mut bench = Bench::new();
+    let held = unread(Change::Added, Unexamined::Held, Vec::new());
+    assert!(!bench.send(held.clone()).is_empty());
+    assert!(bench.send(held.clone()).is_empty());
+    let large = bench.send(unread(Change::Added, Unexamined::TooLarge, Vec::new()));
+    assert_eq!(
+        judged(&large),
+        Some((Review, vec![(RuleId::UnreadHosts, Weight::Medium)]))
+    );
+    bench.send(unread(Change::Removed, Unexamined::TooLarge, Vec::new()));
+    assert!(!bench.send(held).is_empty());
+}
+
+#[test]
+fn an_unread_hosts_file_keeps_what_was_read_and_does_not_count_twice() {
+    let suspects = vec![ProcessKey {
+        pid: 7,
+        started: Timestamp(T0),
+    }];
+    let line = EventKind::Hosts {
+        change: Change::Added,
+        entry: HostsEntry {
+            address: "192.0.2.1".into(),
+            host: "paypal.com".into(),
+        },
+        suspects: suspects.clone(),
+    };
+    let found = play(vec![
+        line,
+        unread(Change::Added, Unexamined::Held, suspects),
+    ]);
+    // The same place: one rule of the two, however weak the second.
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].level, Review);
+    assert_eq!(found[0].clues.len(), 2);
+}

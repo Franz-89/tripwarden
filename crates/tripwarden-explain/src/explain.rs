@@ -6,8 +6,8 @@ use serde::Serialize;
 use tripwarden_core::{
     Action, AutostartEntry, AutostartKind, Browser, BrowserExtension, BrowserShortcut, Change,
     Clue, ExclusionKind, ExtensionSource, FileFacts, Finding, HostsEntry, Level, ProcessKey,
-    Program, ProxyKind, ProxySetting, RuleId, Signature, Subject, Timestamp, UserScope, Weight,
-    WinPath,
+    Program, ProxyKind, ProxySetting, RuleId, Signature, Subject, Timestamp, Unexamined, UserScope,
+    Weight, WinPath,
 };
 
 use crate::redact::{INPUT_CHARS, Placeholders, Redactor, hands_address_to_script_host};
@@ -278,6 +278,7 @@ impl Writer<'_> {
             | Subject::Tripwarden
             | Subject::Extension(_)
             | Subject::Hosts(_)
+            | Subject::HostsUnread(_)
             | Subject::Shortcut(_) => None,
             Subject::Proxy(proxy) => self.file_name(proxy.local_program.as_ref()?),
         }
@@ -362,6 +363,11 @@ impl Writer<'_> {
                     pick(&t.shortcut_address_added, &t.shortcut_address_present)
                 }
             }
+            RuleId::UnreadHosts => match clue.subject {
+                Subject::HostsUnread(Unexamined::TooLarge) => &t.hosts_too_large,
+                Subject::HostsUnread(Unexamined::Held) => &t.hosts_held,
+                _ => &t.hosts_unreadable,
+            },
             RuleId::FindingsFlood => &t.findings_flood,
             RuleId::UnexaminedProgram => match clue.subject {
                 Subject::Autostart(_) => pick(
@@ -486,6 +492,7 @@ impl Writer<'_> {
                         | Subject::Extension(_)
                         | Subject::Proxy(_)
                         | Subject::Hosts(_)
+                        | Subject::HostsUnread(_)
                         | Subject::Shortcut(_)
                         | Subject::Tripwarden
                 )
@@ -837,7 +844,10 @@ impl Writer<'_> {
                 Subject::Proxy(proxy) => sections.push(self.proxy_section(proxy)),
                 Subject::Hosts(line) => sections.push(self.hosts_section(line)),
                 Subject::Shortcut(shortcut) => sections.push(self.shortcut_section(shortcut)),
-                Subject::Process(_) | Subject::Defender | Subject::Tripwarden => {}
+                Subject::Process(_)
+                | Subject::Defender
+                | Subject::HostsUnread(_)
+                | Subject::Tripwarden => {}
             }
         }
         sections.extend(self.source_section(RuleId::KnownMalware, &d.source));

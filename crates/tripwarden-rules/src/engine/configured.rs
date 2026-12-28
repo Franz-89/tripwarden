@@ -4,7 +4,7 @@
 use sha2::Digest;
 use tripwarden_core::{
     BrowserExtension, BrowserShortcut, Change, ExtensionSource, HostsEntry, ProcessKey,
-    ProxySetting, RuleId, Sha256, Subject, UserScope, WinPath,
+    ProxySetting, RuleId, Sha256, Subject, Unexamined, UserScope, Weight, WinPath,
 };
 
 use super::{Entry, RulesEngine, Setting, is_unexamined, is_unsigned, shorten_to, signature};
@@ -141,6 +141,27 @@ impl RulesEngine {
         self.raise_configured(setting, change, entry, suspects);
     }
 
+    pub(super) fn hosts_unread(
+        &mut self,
+        at: i64,
+        change: Change,
+        reason: Unexamined,
+        suspects: &[ProcessKey],
+    ) {
+        if change == Change::Removed {
+            self.setting_removed(&Setting::HostsUnread);
+            return;
+        }
+        let subject = Subject::HostsUnread(reason);
+        let mut entry = Entry::new(RuleId::UnreadHosts, at, subject);
+        // No real list comes near the limit, while a file held or unreadable can be the doing
+        // of a tool that protects it.
+        if reason == Unexamined::TooLarge {
+            entry.clue.weight = Weight::Medium;
+        }
+        self.raise_configured(Setting::HostsUnread, change, entry, suspects);
+    }
+
     pub(super) fn shortcut(
         &mut self,
         at: i64,
@@ -248,9 +269,10 @@ impl RulesEngine {
             entries.filter(|entry| Setting::of(&entry.clue).as_ref() == Some(setting))
         };
         match setting {
-            Setting::Extension(..) | Setting::Proxy(..) | Setting::Shortcut(..) => {
-                about().any(|entry| entry.clue.subject != *subject)
-            }
+            Setting::Extension(..)
+            | Setting::Proxy(..)
+            | Setting::Shortcut(..)
+            | Setting::HostsUnread => about().any(|entry| entry.clue.subject != *subject),
             // One line stands for all those about a site, but not once it is ignored.
             Setting::Hosts(..) => {
                 let ignores = self

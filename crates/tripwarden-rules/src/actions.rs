@@ -58,7 +58,8 @@ impl RulesEngine {
                 | Subject::Extension(_)
                 | Subject::Proxy(_)
                 | Subject::Hosts(_)
-                | Subject::Shortcut(_) => {}
+                | Subject::Shortcut(_)
+                | Subject::HostsUnread(_) => {}
                 Subject::File(path) => {
                     let facts = self.facts_of(path);
                     if is_unsigned(facts) || is_known_malware(clues, &clue.subject) {

@@ -21,6 +21,7 @@ pub(crate) const RULES: &[(RuleId, Weight)] = &[
     (RuleId::UnsignedProxy, Weight::Medium),
     (RuleId::HostsRedirect, Weight::Medium),
     (RuleId::BrowserShortcut, Weight::Medium),
+    (RuleId::UnreadHosts, Weight::Weak),
 ];
 
 /// Host of each browser's store of extensions, and how the path of its update address starts.
@@ -286,7 +287,7 @@ mod tests {
             assert!(RULES[index + 1..].iter().all(|(other, _)| other != rule));
             assert_eq!(weight(*rule), *expected);
         }
-        assert_eq!(RULES.len(), 17);
+        assert_eq!(RULES.len(), 18);
         assert_eq!(weight(RuleId::DefenderNarrowExclusion), Weight::Weak);
         assert_eq!(weight(RuleId::YaraMatch), Weight::Medium);
         assert_eq!(weight(RuleId::RecurringDetection), Weight::Strong);

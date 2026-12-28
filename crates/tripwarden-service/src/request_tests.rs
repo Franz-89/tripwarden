@@ -378,7 +378,8 @@ fn events_of(rule: RuleId, place: &str) -> Vec<EventKind> {
         | RuleId::OutsideExtension
         | RuleId::UnsignedProxy
         | RuleId::HostsRedirect
-        | RuleId::BrowserShortcut => Vec::new(),
+        | RuleId::BrowserShortcut
+        | RuleId::UnreadHosts => Vec::new(),
     }
 }
 

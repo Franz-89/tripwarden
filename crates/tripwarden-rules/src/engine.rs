@@ -245,6 +245,7 @@ pub(crate) enum Setting {
     Proxy(ProxyKind, String, UserScope),
     /// A listed site, and whether the lines only block it.
     Hosts(&'static str, bool),
+    HostsUnread,
     Shortcut(WinPath, UserScope),
 }
 
@@ -421,6 +422,11 @@ impl Engine for RulesEngine {
                 shortcut,
                 suspects,
             } => self.shortcut(at, *change, shortcut, suspects),
+            EventKind::HostsUnread {
+                change,
+                reason,
+                suspects,
+            } => self.hosts_unread(at, *change, *reason, suspects),
             EventKind::FileFacts { facts } => self.file_facts(at, facts),
             EventKind::FileAnalysis { analysis } => self.file_analysis(at, analysis),
             EventKind::EventsLost { .. } => {}
@@ -2380,6 +2386,7 @@ impl Setting {
                 hosts_site(line).map(|(site, blocked)| Self::Hosts(site, blocked))
             }
             Subject::Shortcut(shortcut) => Some(Self::shortcut(shortcut)),
+            Subject::HostsUnread(_) => Some(Self::HostsUnread),
             Subject::Process(_)
             | Subject::File(_)
             | Subject::Autostart(_)
@@ -2457,6 +2464,8 @@ fn level(clues: &[Clue]) -> Level {
     for clue in clues {
         let rule = match clue.rule {
             RuleId::UnexaminedProgram => RuleId::UnsignedUnusualFolder,
+            // The same place as its lines.
+            RuleId::UnreadHosts => RuleId::HostsRedirect,
             rule => rule,
         };
         let weight = rules.entry(rule).or_insert(clue.weight);

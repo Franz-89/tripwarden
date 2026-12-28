@@ -30,7 +30,9 @@ pub(crate) fn finding(finding: &Finding) -> usize {
 
 pub(crate) fn clue(clue: &Clue) -> usize {
     let subject = match &clue.subject {
-        Subject::Process(_) | Subject::Defender | Subject::Tripwarden => 0,
+        Subject::Process(_) | Subject::Defender | Subject::HostsUnread(_) | Subject::Tripwarden => {
+            0
+        }
         Subject::File(path) => text(&path.text),
         Subject::Exclusion { value, .. } => text(value),
         Subject::Autostart(entry) => autostart(entry),

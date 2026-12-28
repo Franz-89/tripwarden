@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::action::Action;
 use crate::event::{AutostartEntry, Change, Event, ExclusionKind, ProcessKey, Timestamp, WinPath};
-use crate::file::FileFacts;
+use crate::file::{FileFacts, Unexamined};
 use crate::places::{BrowserExtension, BrowserShortcut, HostsEntry, ProxySetting};
 
 /// Strength of a single detection clue (`Weak < Medium < Strong`).
@@ -48,6 +48,8 @@ pub enum RuleId {
     UnsignedProxy,
     HostsRedirect,
     BrowserShortcut,
+    /// The `hosts` file could not be read.
+    UnreadHosts,
 }
 
 /// Tagged entity that a [`Clue`] concerns.
@@ -66,6 +68,8 @@ pub enum Subject {
     Proxy(ProxySetting),
     Hosts(HostsEntry),
     Shortcut(BrowserShortcut),
+    /// The `hosts` file as a whole, when it could not be read, and why.
+    HostsUnread(Unexamined),
     /// Tripwarden itself, when something is done against it.
     Tripwarden,
 }
@@ -164,6 +168,7 @@ mod tests {
             (RuleId::UnsignedProxy, "\"unsigned-proxy\""),
             (RuleId::HostsRedirect, "\"hosts-redirect\""),
             (RuleId::BrowserShortcut, "\"browser-shortcut\""),
+            (RuleId::UnreadHosts, "\"unread-hosts\""),
             (RuleId::FindingsFlood, "\"findings-flood\""),
         ];
         for (rule, json) in cases {

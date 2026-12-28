@@ -538,6 +538,9 @@ fn write_clue(
         Subject::Proxy(found) => vec![proxy(found)],
         Subject::Hosts(line) => vec![hosts(line)],
         Subject::Shortcut(found) => shortcut(found),
+        Subject::HostsUnread(reason) => {
+            vec![format!("about: the hosts file, not read: {reason:?}")]
+        }
         Subject::Tripwarden => vec!["about: Tripwarden itself".to_owned()],
     };
     write_lines(&about, out)?;
@@ -1229,7 +1232,8 @@ fn responsible_file<'a>(
         | RuleId::OutsideExtension
         | RuleId::UnsignedProxy
         | RuleId::HostsRedirect
-        | RuleId::BrowserShortcut => return None,
+        | RuleId::BrowserShortcut
+        | RuleId::UnreadHosts => return None,
     };
     match &clue.subject {
         Subject::Process(key) => {

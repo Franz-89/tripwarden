@@ -4,7 +4,7 @@ use std::hash::{Hash, Hasher};
 
 use serde::{Deserialize, Serialize};
 
-use crate::file::{FileAnalysis, FileFacts};
+use crate::file::{FileAnalysis, FileFacts, Unexamined};
 use crate::places::{BrowserExtension, BrowserShortcut, HostsEntry, ProxySetting};
 
 /// Milliseconds since the Unix epoch (1970-01-01T00:00:00Z, UTC).
@@ -256,6 +256,16 @@ pub enum EventKind {
         #[serde(default)]
         suspects: Vec<ProcessKey>,
     },
+    /// The `hosts` file is there and was not read, so what it says now is not known; `removed`
+    /// once it is read again. What was learnt from its lines stays. Real files, even the largest
+    /// public blocking lists, take a few megabytes: the collector reads at least 64 MiB before
+    /// it says [`Unexamined::TooLarge`].
+    HostsUnread {
+        change: Change,
+        reason: Unexamined,
+        #[serde(default)]
+        suspects: Vec<ProcessKey>,
+    },
     /// Added again with other arguments or another program when it changes.
     Shortcut {
         change: Change,
@@ -377,6 +387,11 @@ mod tests {
                     address: "0.0.0.0".into(),
                     host: "example.invalid".into(),
                 },
+                suspects: vec![p],
+            },
+            EventKind::HostsUnread {
+                change: Change::Present,
+                reason: crate::Unexamined::TooLarge,
                 suspects: vec![p],
             },
             EventKind::Shortcut {
