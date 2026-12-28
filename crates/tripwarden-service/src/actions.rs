@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use tripwarden_actions::{self as actions, Record, StepEvent, System, plan};
+use tripwarden_actions::{self as actions, Answer, Record, Running, StepEvent, Undoing, plan};
 use tripwarden_core::{Action, Finding, Timestamp};
 use tripwarden_protocol::{
     ErrorCode, Failure, Outcome, Page, PageLimit, QuarantinedItem, Response, Run, Step, UndoResult,
@@ -12,46 +12,95 @@ use tripwarden_store::{ActionEntry, State, Store};
 
 use crate::archive::Archive;
 use crate::core::{Core, Output};
+use crate::findings::{Known, is_closed};
 use crate::history::{self, Past};
+use crate::jobs::Reply;
 use crate::requests::{code, unfit};
 
+/// What an administrator asked for, while it is carried out one job at a time.
+pub(crate) struct Work {
+    /// The number that its answer carries.
+    pub request: u64,
+    pub finding: u64,
+    log: Log,
+    doing: Doing,
+}
+
+enum Doing {
+    Run {
+        running: Running,
+        /// The actions left out by the checks.
+        refused: Vec<Action>,
+        /// The finding as it was when something new was last found about it, or at the start.
+        seen: Option<Known>,
+        /// The first step that counts for closing the finding: something new was found after
+        /// those before it.
+        counted: u32,
+    },
+    Undo {
+        undoing: Undoing,
+        chosen: Vec<Chosen>,
+    },
+    Delete {
+        step: u32,
+        action: Action,
+        /// What the container is found with, until the deletion begins.
+        undo: Option<Vec<u8>>,
+        deleted: bool,
+    },
+}
+
+/// A step that was asked to be undone.
+struct Chosen {
+    /// Its number in the request.
+    position: u32,
+    step: u32,
+    /// What to answer when there was nothing to try.
+    untried: Option<Failure>,
+}
+
 /// Writes down what happens to the steps of one run.
-struct Recorder<'a> {
-    archive: &'a mut Archive,
+struct Log {
     run: u64,
     finding: u64,
-    now: Timestamp,
+    /// When the first step was recorded.
+    at: Option<Timestamp>,
     /// Steps whose start is on the disk with the data to undo them.
     undoable: BTreeSet<u32>,
     /// Why the first record that failed did.
     error: Option<ErrorCode>,
 }
 
-impl<'a> Recorder<'a> {
-    fn new(archive: &'a mut Archive, run: u64, finding: u64, now: Timestamp) -> Self {
+impl Log {
+    fn new(run: u64, finding: u64) -> Self {
         Self {
-            archive,
             run,
             finding,
-            now,
+            at: None,
             undoable: BTreeSet::new(),
             error: None,
         }
     }
 
-    fn record(&mut self, record: &Record) -> Result<(), ErrorCode> {
+    fn record(
+        &mut self,
+        archive: &mut Archive,
+        now: Timestamp,
+        record: &Record,
+    ) -> Result<(), ErrorCode> {
         let entry = ActionEntry {
             run: self.run,
             step: record.step,
             finding: self.finding,
             action: record.action.clone(),
-            at: self.now,
+            at: now,
             event: history::to_store(&record.event),
         };
-        self.archive.record_action(entry).map_err(|error| {
+        archive.record_action(entry).map_err(|error| {
             let code = code(&error);
             *self.error.get_or_insert(code)
         })?;
+        self.at.get_or_insert(now);
         if matches!(record.event, StepEvent::Started { undo: Some(_) }) {
             self.undoable.insert(record.step);
         }
@@ -59,14 +108,21 @@ impl<'a> Recorder<'a> {
     }
 
     /// Records a step that was refused before running; `false` when the history does not have it.
-    fn refuse(&mut self, step: u32, action: &Action) -> bool {
+    fn refuse(
+        &mut self,
+        archive: &mut Archive,
+        now: Timestamp,
+        step: u32,
+        action: &Action,
+    ) -> bool {
         let mut record = |event| {
             let action = action.clone();
-            self.record(&Record {
+            let record = Record {
                 step,
                 action,
                 event,
-            })
+            };
+            self.record(archive, now, &record)
         };
         let refused = actions::Outcome::Failed(actions::Failure::Refused);
         let started = record(StepEvent::Started { undo: None }).is_ok();
@@ -109,15 +165,16 @@ impl Core {
         failed.map_or(Ok(Response::History(page)), Err)
     }
 
-    /// The files put in quarantine that can still be restored, latest first.
+    /// The files put in quarantine that can still be restored, latest first. Their sizes are those
+    /// last read; reading them again is left for later.
     pub(crate) fn list_quarantine(
-        &self,
+        &mut self,
         cursor: Option<u64>,
         limit: PageLimit,
-        system: &mut impl System,
     ) -> Result<Response, ErrorCode> {
         let store = self.store()?;
         let mut failed = None;
+        let mut looked_at = Vec::new();
         let items = store
             .steps(cursor.map(history::place), usize::MAX)
             .into_iter()
@@ -129,13 +186,10 @@ impl Core {
             })
             .filter_map(|(run, past)| {
                 let past = past?;
-                let size = match system.held_size(past.quarantined()?) {
-                    Ok(size) => size,
-                    Err(actions::Failure::AlreadyGone) => return None,
-                    // The file is there: better a wrong size than a file nobody can find.
-                    Err(_) => 0,
-                };
+                past.quarantined()?;
                 let item = history::item(run, past.step)?;
+                looked_at.push(item);
+                let size = self.jobs.sizes.of(item)?;
                 let Action::Quarantine { path, sha256 } = past.action else {
                     return None;
                 };
@@ -149,6 +203,7 @@ impl Core {
                 })
             });
         let page = Page::fill(items, limit, |item| item.item).map_err(unfit)?;
+        self.jobs.sizes.want(looked_at);
         failed.map_or(Ok(Response::QuarantineList(page)), Err)
     }
 
@@ -157,10 +212,9 @@ impl Core {
         id: u64,
         revision: u64,
         chosen: &[u32],
-        system: &mut impl System,
         now: Timestamp,
         out: &mut Vec<Output>,
-    ) -> Result<Response, ErrorCode> {
+    ) -> Result<Reply, ErrorCode> {
         if self.settings.observe_only {
             return Err(ErrorCode::ObserveOnly);
         }
@@ -174,8 +228,7 @@ impl Core {
         }
         let finding = stored.finding;
         let state = self.findings.state(id).unwrap_or(stored.entry.state);
-        let pending = matches!(state, State::Open | State::SetAside);
-        let chosen = positions(chosen, finding.actions.len()).filter(|_| pending);
+        let chosen = positions(chosen, finding.actions.len()).filter(|_| !is_closed(state));
         let chosen = chosen.ok_or(ErrorCode::InvalidRequest)?;
         if chosen.is_empty() && !finding.actions.is_empty() {
             return Err(ErrorCode::InvalidRequest);
@@ -186,25 +239,234 @@ impl Core {
         if finding.actions.is_empty() {
             // Nothing can be done about it: the user has seen it, and closes it.
             self.close_finding(id, State::Resolved, now, out)?;
-            return Ok(Response::Done);
+            return Ok(Reply::Now(Response::Done));
         }
 
         let chosen: Vec<usize> = chosen.into_iter().collect();
         let plan = plan(&finding, &chosen, &self.windows).map_err(|_| ErrorCode::Internal)?;
+        let refused = plan.refused().iter();
+        let refused = refused.filter_map(|refusal| finding.actions.get(refusal.position));
+        let doing = Doing::Run {
+            refused: refused.cloned().collect(),
+            running: Running::new(plan),
+            seen: self.findings.dealt_with(id),
+            counted: 0,
+        };
         let run = self.archive.start_run().map_err(|error| code(&error))?;
-        let mut recorder = Recorder::new(&mut self.archive, run, id, now);
-        let report = actions::run(&plan, system, |record| recorder.record(record));
+        self.begin(run, id, doing, now, out)
+    }
 
+    fn begin(
+        &mut self,
+        run: u64,
+        finding: u64,
+        doing: Doing,
+        now: Timestamp,
+        out: &mut Vec<Output>,
+    ) -> Result<Reply, ErrorCode> {
+        let request = self.jobs.number();
+        let work = Work {
+            request,
+            finding,
+            log: Log::new(run, finding),
+            doing,
+        };
+        let result = self.go_on(work, None, false, now, out);
+        result.map_or(Ok(Reply::Later(request)), |ended| ended.map(Reply::Now))
+    }
+
+    /// Takes the `answer` to the last job of the work, if there was one, and goes on until the
+    /// next. When there is none returns what to answer to who asked. After a job that was `lost`
+    /// nothing more is begun: it may still be running.
+    pub(crate) fn go_on(
+        &mut self,
+        mut work: Work,
+        answer: Option<Answer>,
+        lost: bool,
+        now: Timestamp,
+        out: &mut Vec<Output>,
+    ) -> Option<Result<Response, ErrorCode>> {
+        let same_step = answer.and_then(|answer| self.take_answer(&mut work, answer, now, out));
+        // An administrator who turns the actions off, or stops the service, does not have to wait
+        // for the steps still to come.
+        let turned_off = self.settings.observe_only && matches!(work.doing, Doing::Run { .. });
+        let next = if same_step.is_some() || lost || self.stopping || turned_off {
+            same_step
+        } else {
+            self.next_step(&mut work, now)
+        };
+        if let Some(job) = next {
+            self.wait_for(work, job);
+            return None;
+        }
+        Some(self.end(work, now, out))
+    }
+
+    /// What to answer now that there is nothing left to do.
+    fn end(
+        &mut self,
+        work: Work,
+        now: Timestamp,
+        out: &mut Vec<Output>,
+    ) -> Result<Response, ErrorCode> {
+        let Work { log, doing, .. } = work;
+        match doing {
+            Doing::Run {
+                running,
+                refused,
+                counted,
+                ..
+            } => self.end_run(log, running, &refused, counted, now, out),
+            Doing::Undo { undoing, chosen } => {
+                let items = chosen.iter().filter_map(|c| history::item(log.run, c.step));
+                self.jobs.sizes.want(items);
+                end_undo(&log, undoing, &chosen)
+            }
+            Doing::Delete { deleted: true, .. } => Ok(Response::Done),
+            Doing::Delete { step, .. } => {
+                self.jobs.sizes.want(history::item(log.run, step));
+                Err(log.error.unwrap_or(ErrorCode::Internal))
+            }
+        }
+    }
+
+    /// Begins the next step of the work, or does not when it cannot be recorded.
+    fn next_step(&mut self, work: &mut Work, now: Timestamp) -> Option<actions::Job> {
+        let Work { log, doing, .. } = work;
+        let mut record = |record: &Record| log.record(&mut self.archive, now, record);
+        match doing {
+            Doing::Run { running, .. } => running.next_job(),
+            Doing::Undo { undoing, .. } => undoing.next_job(record),
+            Doing::Delete {
+                step, action, undo, ..
+            } => {
+                let undo = undo.take()?;
+                // It begins like an undo, which can be left half done: until the end is recorded,
+                // the system says whether the file is still there.
+                let begun = record(&Record {
+                    step: *step,
+                    action: action.clone(),
+                    event: StepEvent::UndoStarted,
+                });
+                begun.ok().map(|()| actions::Job::Discard(undo))
+            }
+        }
+    }
+
+    /// Records how the last job of the work ended. Returns the one that goes on with the same
+    /// step, if any.
+    fn take_answer(
+        &mut self,
+        work: &mut Work,
+        answer: Answer,
+        now: Timestamp,
+        out: &mut Vec<Output>,
+    ) -> Option<actions::Job> {
+        let Work {
+            finding,
+            log,
+            doing,
+            ..
+        } = work;
+        let (finding, run) = (*finding, log.run);
+        match doing {
+            Doing::Run {
+                running,
+                seen,
+                counted,
+                ..
+            } => {
+                let step = running.step();
+                let ended = matches!(answer, Answer::Ended(_));
+                if self.has_news(finding, seen.as_ref(), now) {
+                    // It may have come after what this step did, too.
+                    *counted = step.saturating_add(u32::from(ended));
+                    *seen = self.findings.dealt_with(finding);
+                }
+                let next =
+                    running.take(answer, |record| log.record(&mut self.archive, now, record));
+                if let Some(item) = history::item(run, step) {
+                    let sizes = &mut self.jobs.sizes;
+                    if matches!(next, Some(actions::Job::Execute(Action::Quarantine { .. }))) {
+                        sizes.absent(item);
+                    } else if ended {
+                        sizes.forget(item);
+                        sizes.want([item]);
+                    }
+                }
+                if ended {
+                    self.forget_moved_by(run);
+                }
+                next
+            }
+            Doing::Undo { undoing, .. } => {
+                let restored = answer == Answer::Ended(Ok(()));
+                undoing.take(answer, |record| log.record(&mut self.archive, now, record));
+                // Before going on: an interruption must not leave closed what is back.
+                if restored
+                    && self.findings.state(finding) == Some(State::Resolved)
+                    && self.set_state(finding, State::Open, now, out).is_ok()
+                {
+                    let _ = self.archive.sync();
+                }
+                None
+            }
+            Doing::Delete {
+                step,
+                action,
+                deleted,
+                ..
+            } => {
+                let mut record = |event| {
+                    let record = Record {
+                        step: *step,
+                        action: action.clone(),
+                        event,
+                    };
+                    let _ = log.record(&mut self.archive, now, &record);
+                };
+                match answer {
+                    Answer::Ended(Ok(()) | Err(actions::Failure::AlreadyGone)) => {
+                        // When this is not recorded the file is gone all the same, and not listed.
+                        record(StepEvent::Finished(actions::Outcome::AlreadyGone));
+                        *deleted = true;
+                        if let Some(item) = history::item(run, *step) {
+                            self.jobs.sizes.absent(item);
+                        }
+                    }
+                    Answer::Ended(Err(failure)) if !failure.is_unknown() => {
+                        record(StepEvent::UndoFinished(Err(failure)));
+                    }
+                    // Left half done: nobody knows whether the file is still there.
+                    _ => {}
+                }
+                None
+            }
+        }
+    }
+
+    /// Closes the finding when everything was done, and tells what was.
+    fn end_run(
+        &mut self,
+        mut log: Log,
+        running: Running,
+        refused_actions: &[Action],
+        counted: u32,
+        now: Timestamp,
+        out: &mut Vec<Output>,
+    ) -> Result<Response, ErrorCode> {
+        let report = running.report();
         // First the steps that the history has, so that positions are the same in both.
         let mut steps = Vec::new();
         let mut not_run = Vec::new();
+        let planned = report.steps.len();
         for step in report.steps {
             let started = step.outcome.is_some();
             let outcome = step.outcome.filter(|_| step.recorded);
             let outcome = outcome.map(|outcome| history::outcome(&outcome));
             let shown = Step {
                 can_undo: matches!(outcome, None | Some(Outcome::Done))
-                    && recorder.undoable.contains(&step.step),
+                    && log.undoable.contains(&step.step),
                 action: step.action,
                 outcome,
                 undone: false,
@@ -215,33 +477,34 @@ impl Core {
                 not_run.push(refused(shown.action));
             }
         }
-        for (step, refusal) in (0u32..).skip(plan.steps().len()).zip(plan.refused()) {
-            let Some(action) = finding.actions.get(refusal.position) else {
-                continue;
-            };
-            if recorder.refuse(step, action) {
+        for (step, action) in (0u32..).skip(planned).zip(refused_actions) {
+            if log.refuse(&mut self.archive, now, step, action) {
                 steps.push(refused(action.clone()));
             } else {
                 not_run.push(refused(action.clone()));
             }
         }
         if steps.is_empty()
-            && let Some(error) = recorder.error
+            && let Some(error) = log.error
         {
             return Err(error);
         }
         steps.extend(not_run);
 
-        self.forget_moved_by(run);
-        if self.is_all_done(&finding, run) && self.set_state(id, State::Resolved, now, out).is_ok()
+        let id = log.finding;
+        // As it is now, which may be more than what was asked for.
+        if let Ok(Some(stored)) = self.archive.finding(id)
+            && !is_closed(self.findings.state(id).unwrap_or(stored.entry.state))
+            && self.is_all_done(&stored.finding, log.run, counted)
+            && self.set_state(id, State::Resolved, now, out).is_ok()
         {
             // The steps are on the disk. If this is not, the finding is open after a power cut.
             let _ = self.archive.sync();
         }
         Ok(Response::Ran(Run {
-            run,
+            run: log.run,
             finding: id,
-            at: now,
+            at: log.at.unwrap_or(now),
             steps,
         }))
     }
@@ -260,8 +523,9 @@ impl Core {
         }
     }
 
-    /// Whether everything a finding proposes was done, by `run` or before, and still holds.
-    fn is_all_done(&self, finding: &Finding, run: u64) -> bool {
+    /// Whether everything a finding proposes was done, by `run` from its step `counted` on or
+    /// before it, and still holds.
+    fn is_all_done(&self, finding: &Finding, run: u64, counted: u32) -> bool {
         let Ok(store) = self.store() else {
             return false;
         };
@@ -277,7 +541,11 @@ impl Core {
             .filter(|entry| entry.finding == finding.id)
             .filter_map(|entry| {
                 let past = history::step(store, entry.run, entry.step).ok()??;
-                let counts = entry.run == run || Some(past.ended) >= latest;
+                let counts = if entry.run == run {
+                    entry.step >= counted
+                } else {
+                    Some(past.ended) >= latest
+                };
                 (counts && past.is_done()).then_some(past.action)
             })
             .collect();
@@ -288,10 +556,9 @@ impl Core {
         &mut self,
         run: u64,
         steps: &[u32],
-        system: &mut impl System,
         now: Timestamp,
         out: &mut Vec<Output>,
-    ) -> Result<Response, ErrorCode> {
+    ) -> Result<Reply, ErrorCode> {
         let past = history::steps(self.store()?, run).map_err(|error| code(&error))?;
         if past.is_empty() {
             return Err(ErrorCode::NotFound);
@@ -299,23 +566,22 @@ impl Core {
         let chosen = positions(steps, past.len())
             .filter(|chosen| !chosen.is_empty())
             .ok_or(ErrorCode::InvalidRequest)?;
-        self.undo_steps(run, &past, &chosen, system, now, out)
+        self.undo_steps(run, &past, &chosen, now, out)
     }
 
     pub(crate) fn restore(
         &mut self,
         item: u64,
-        system: &mut impl System,
         now: Timestamp,
         out: &mut Vec<Output>,
-    ) -> Result<Response, ErrorCode> {
+    ) -> Result<Reply, ErrorCode> {
         let (run, step) = history::place(item);
         let past = history::steps(self.store()?, run).map_err(|error| code(&error))?;
         let position = past
             .iter()
             .position(|past| past.step == step && past.quarantined().is_some())
             .ok_or(ErrorCode::NotFound)?;
-        self.undo_steps(run, &past, &BTreeSet::from([position]), system, now, out)
+        self.undo_steps(run, &past, &BTreeSet::from([position]), now, out)
     }
 
     /// Undoes the steps at the `chosen` positions of a run.
@@ -324,10 +590,9 @@ impl Core {
         run: u64,
         past: &[Past],
         chosen: &BTreeSet<usize>,
-        system: &mut impl System,
         now: Timestamp,
         out: &mut Vec<Output>,
-    ) -> Result<Response, ErrorCode> {
+    ) -> Result<Reply, ErrorCode> {
         let chosen = || {
             (0u32..)
                 .zip(past)
@@ -346,75 +611,71 @@ impl Core {
                 })
             })
             .collect();
+        let doing = Doing::Undo {
+            undoing: Undoing::new(&records, None),
+            chosen: chosen()
+                .map(|(position, past)| Chosen {
+                    position,
+                    step: past.step,
+                    untried: if past.undone {
+                        None
+                    } else if past.deleted {
+                        Some(Failure::AlreadyGone)
+                    } else {
+                        Some(Failure::Refused)
+                    },
+                })
+                .collect(),
+        };
         let finding = past.first().map_or(0, |past| past.finding);
-        let mut recorder = Recorder::new(&mut self.archive, run, finding, now);
-        let report = actions::undo(&records, None, system, |record| recorder.record(record));
-        let ran = |result| matches!(result, actions::UndoResult::Finished(_));
-        let nothing_ran = !report.steps.iter().any(|step| ran(step.result));
-        if nothing_ran && let Some(error) = recorder.error {
-            return Err(error);
-        }
-
-        let results = chosen().map(|(position, past)| {
-            let result = report.steps.iter().find(|step| step.step == past.step);
-            let failed = match result.map(|step| step.result) {
-                Some(actions::UndoResult::Finished(result)) => result.err().map(history::failure),
-                None if past.undone => None,
-                None if past.deleted => Some(Failure::AlreadyGone),
-                _ => Some(Failure::Refused),
-            };
-            UndoResult {
-                step: position,
-                failed,
-            }
-        });
-        let response = Response::Undone(results.collect());
-        let restored =
-            |step: &actions::UndoStep| matches!(step.result, actions::UndoResult::Finished(Ok(())));
-        if report.steps.iter().any(restored)
-            && self.findings.state(finding) == Some(State::Resolved)
-            && self.set_state(finding, State::Open, now, out).is_ok()
-        {
-            let _ = self.archive.sync();
-        }
-        Ok(response)
+        self.begin(run, finding, doing, now, out)
     }
 
     /// Deletes a quarantined file for good.
     pub(crate) fn delete(
         &mut self,
         item: u64,
-        system: &mut impl System,
         now: Timestamp,
-    ) -> Result<(), ErrorCode> {
+        out: &mut Vec<Output>,
+    ) -> Result<Reply, ErrorCode> {
         let (run, step) = history::place(item);
         let past = history::step(self.store()?, run, step)
             .map_err(|error| code(&error))?
             .ok_or(ErrorCode::NotFound)?;
-        let undo = past.quarantined().ok_or(ErrorCode::NotFound)?;
-        let mut recorder = Recorder::new(&mut self.archive, run, past.finding, now);
-        let mut record = |event| {
-            recorder.record(&Record {
-                step,
-                action: past.action.clone(),
-                event,
-            })
+        let undo = past.quarantined().ok_or(ErrorCode::NotFound)?.to_vec();
+        let doing = Doing::Delete {
+            step,
+            action: past.action,
+            undo: Some(undo),
+            deleted: false,
         };
-        // It begins like an undo, which can be left half done: until the end is recorded, the
-        // system says whether the file is still there.
-        record(StepEvent::UndoStarted)?;
-        match system.discard(undo) {
-            Ok(()) | Err(actions::Failure::AlreadyGone) => {
-                // When this is not recorded the file is gone all the same, and not listed.
-                let _ = record(StepEvent::Finished(actions::Outcome::AlreadyGone));
-                Ok(())
-            }
-            Err(failure) => {
-                let _ = record(StepEvent::UndoFinished(Err(failure)));
-                Err(ErrorCode::Internal)
-            }
-        }
+        self.begin(run, past.finding, doing, now, out)
     }
+}
+
+/// What to answer about each step that was asked to be undone.
+fn end_undo(log: &Log, undoing: Undoing, chosen: &[Chosen]) -> Result<Response, ErrorCode> {
+    let steps = undoing.report().steps;
+    let result = |step: &actions::UndoStep| match step.result {
+        actions::UndoResult::Finished(result) => Some(result),
+        _ => None,
+    };
+    if !steps.iter().any(|step| result(step).is_some())
+        && let Some(error) = log.error
+    {
+        return Err(error);
+    }
+    let results = chosen.iter().map(|chosen| {
+        let step = steps.iter().find(|step| step.step == chosen.step);
+        UndoResult {
+            step: chosen.position,
+            failed: match step.and_then(result) {
+                Some(result) => result.err().map(history::failure),
+                None => chosen.untried,
+            },
+        }
+    });
+    Ok(Response::Undone(results.collect()))
 }
 
 /// The chosen positions, each once; `None` when one is not among `count`.

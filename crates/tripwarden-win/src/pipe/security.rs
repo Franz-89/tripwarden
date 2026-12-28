@@ -4,7 +4,7 @@ use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr;
 
-use tripwarden_protocol::Caller;
+use tripwarden_protocol::{Caller, UserId, Who};
 use windows_sys::Win32::Foundation::{HANDLE, LocalFree};
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
@@ -187,13 +187,13 @@ impl Drop for Impersonation {
     }
 }
 
-/// The role in the token that Windows associates with the connection. Something must have been
-/// read from the pipe before.
+/// The role and user in the token that Windows associates with the connection. Something must
+/// have been read from the pipe before.
 ///
 /// The caller chooses how Windows tracks its identity, and by default it is taken when the pipe
 /// is opened: it is that of who opened it, not necessarily of the process that writes into it
 /// later, which may have been handed the handle.
-pub(super) fn client_role(pipe: HANDLE) -> io::Result<Caller> {
+pub(super) fn client_role(pipe: HANDLE) -> io::Result<Who> {
     let token = {
         // SAFETY: the pipe is open and connected.
         check(unsafe { ImpersonateNamedPipeClient(pipe) })?;
@@ -205,7 +205,10 @@ pub(super) fn client_role(pipe: HANDLE) -> io::Result<Caller> {
         // SAFETY: the call succeeded, so the handle is new.
         unsafe { owned(token)? }
     };
-    role_of(&token)
+    Ok(Who {
+        caller: role_of(&token)?,
+        user: user_of(&token).ok().map(UserId::new),
+    })
 }
 
 fn process_token(process: HANDLE) -> io::Result<OwnedHandle> {

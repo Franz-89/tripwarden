@@ -68,6 +68,8 @@ struct Place {
     autostart: bool,
     /// The last finding that asked for it.
     finding: u64,
+    /// Other findings asked for it before that one: only they themselves know which.
+    shared: bool,
     /// Nothing was asked for it, because another place was waiting already.
     untried: bool,
 }
@@ -142,6 +144,8 @@ pub(crate) struct Analyses {
     left_out: BTreeMap<u64, LeftOut>,
     /// Findings to be read again when more is known about a content found in too many places.
     crowd: BTreeSet<u64>,
+    /// A file that more than one finding wants left the queue: they are all to be read again.
+    lost_shared: bool,
     asked: u64,
     /// The analyzer does not work: what waits stays where it is.
     pub stopped: bool,
@@ -220,6 +224,7 @@ impl Analyses {
             path: path.clone(),
             autostart,
             finding,
+            shared: false,
             untried: false,
         };
         let Some(content) = self.contents.get_mut(&key) else {
@@ -238,6 +243,7 @@ impl Analyses {
         }
         if let Some(known) = content.places.iter_mut().find(|known| known.path == *path) {
             known.autostart |= autostart;
+            known.shared |= known.finding != finding;
             known.finding = finding;
             return Asked::Taken;
         }
@@ -290,12 +296,15 @@ impl Analyses {
                 let gone = content.places.iter().rposition(|place| !place.autostart);
                 let gone = content.places.remove(gone.unwrap_or(0));
                 content.crowded |= content.pending;
-                displaced = content.pending.then_some(gone.finding);
+                displaced = content.pending.then_some((gone.finding, gone.shared));
             }
             content.places.push(place);
             true
         });
-        self.crowd.extend(displaced);
+        if let Some((finding, shared)) = displaced {
+            self.crowd.insert(finding);
+            self.lost_shared |= shared;
+        }
         added.unwrap_or(false)
     }
 
@@ -337,6 +346,7 @@ impl Analyses {
                 continue;
             };
             for place in content.places {
+                self.lost_shared |= place.shared;
                 self.leave_out(place.finding, place.autostart, 0);
             }
             self.release(content.crowded);
@@ -359,10 +369,23 @@ impl Analyses {
         left.from = left.from.min(from);
     }
 
+    /// Whether a file that more than one finding wants has left the queue since this was last
+    /// asked. No list of those findings is kept, which could be long for every file: the open
+    /// ones are read again, a few at a time.
+    pub fn take_lost_shared(&mut self) -> bool {
+        std::mem::take(&mut self.lost_shared)
+    }
+
+    /// Reads all the files of a finding again when there is room.
+    pub fn read_again(&mut self, finding: u64) {
+        self.leave_out(finding, false, 0);
+    }
+
     /// Whether files were left out and most of the queue is free: not at every free place, or
     /// findings would be read again all the time.
     pub fn has_room(&self) -> bool {
-        if self.left_out.is_empty() || self.waiting.len() > MAX_WAITING / 2 {
+        let none = self.left_out.is_empty() && !self.lost_shared;
+        if none || self.waiting.len() > MAX_WAITING / 2 {
             return false;
         }
         let bytes = self.waiting.iter().map(|wanted| {
@@ -382,6 +405,12 @@ impl Analyses {
     pub fn left_out(&self) -> impl Iterator<Item = (u64, (bool, Reverse<u64>))> {
         let all = self.left_out.iter();
         all.map(|(&id, left)| (id, (left.autostart, Reverse(left.order))))
+    }
+
+    /// How many files are in the queue, the one being analyzed among them.
+    pub fn queued(&self) -> u32 {
+        let all = self.waiting.len() + usize::from(self.running.is_some());
+        u32::try_from(all).unwrap_or(u32::MAX)
     }
 
     /// Nobody waits for the files of a finding any more.
@@ -469,6 +498,7 @@ impl Analyses {
             path: analysis.path.clone(),
             autostart: false,
             finding: 0,
+            shared: false,
             untried: false,
         };
         let settled = self.change(&key, |content| {
@@ -802,6 +832,23 @@ mod tests {
             r"C:\Demo\c.exe",
         ];
         assert_eq!(found[..5], first);
+    }
+
+    #[test]
+    fn a_file_of_two_findings_that_gives_up_its_place_is_looked_for_again() {
+        let mut analyses = Analyses::default();
+        // As many copies as are remembered, the last one wanted by two findings.
+        for number in 0..MAX_COPIES {
+            analyses.want(&medium(vec![facts(&format!(r"C:\Demo\{number}.exe"), 1)]));
+        }
+        let last = facts(&format!(r"C:\Demo\{}.exe", MAX_COPIES - 1), 1);
+        analyses.want(&Finding {
+            id: 2,
+            ..medium(vec![last])
+        });
+        assert!(!analyses.take_lost_shared());
+        analyses.want(&started_by_itself(facts(r"C:\Demo\copy.exe", 1)));
+        assert!(analyses.take_lost_shared());
     }
 
     #[test]

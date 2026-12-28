@@ -5,9 +5,10 @@ use tripwarden_core::{
     Timestamp, WinPath,
 };
 use tripwarden_protocol::{
-    ClosingReason, ErrorCode, Failure, FindingSummary, FindingView, FrameError, IgnoredItem,
-    MAX_RESPONSE_BYTES, News, Outcome, Page, PageLimit, Part, QuarantinedItem, Response, Run,
-    ServerMessage, Settings, State, Status, Step, UndoResult, read_frame, write_frame,
+    CheckOutcome, CheckResult, ClosingReason, ErrorCode, Failure, FindingSummary, FindingView,
+    FrameError, IgnoredItem, MAX_RESPONSE_BYTES, News, Outcome, Page, PageLimit, Part,
+    QuarantinedItem, Response, Run, ServerMessage, Settings, Starter, State, Status, Step,
+    StoppedBy, UndoResult, read_frame, write_frame,
 };
 
 fn send(message: &ServerMessage) -> Result<Vec<u8>, FrameError> {
@@ -111,12 +112,37 @@ fn every_message_of_the_service_is_read_back() {
         sha256: Sha256([1; 32]),
         size: 10,
     };
+    let check = CheckResult {
+        number: 3,
+        by: Starter::Administrator,
+        outcome: CheckOutcome::Stopped(StoppedBy::Author),
+        items_read: 4,
+        items_not_read: 5,
+        analyses_waiting: 6,
+    };
     let limit = PageLimit::new(5).unwrap();
     let messages = [
         ServerMessage::News(News::Finding(summary.clone())),
         ServerMessage::News(News::Status(status.clone())),
         ServerMessage::News(News::CheckProgress { done: 1, total: 2 }),
         ServerMessage::News(News::Closing(ClosingReason::TooMuchNews)),
+        ServerMessage::News(News::CheckEnded(check)),
+        reply(Response::CheckStarted { number: 1 }),
+        reply(Response::CheckRunning {
+            number: 2,
+            by: Starter::Service,
+            yours: false,
+        }),
+        reply(Response::CheckTooSoon { seconds: 299 }),
+        reply(Response::LastCheck {
+            check: Some(check),
+            yours: true,
+        }),
+        reply(Response::LastCheck {
+            check: None,
+            yours: false,
+        }),
+        reply(Response::Error(ErrorCode::OthersCheck)),
         reply(Response::Status(status)),
         reply(Response::Findings(
             Page::fill([summary], limit, |s| s.id).unwrap(),

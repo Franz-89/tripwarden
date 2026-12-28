@@ -1,7 +1,7 @@
 //! The core thread: the only owner of [`Core`]. It takes one message at a time from the queue,
 //! calls `tick` about once a second also under load, and does what the core asks for.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
@@ -10,9 +10,9 @@ use std::time::{Duration, Instant};
 
 use tripwarden_core::{Event, EventKind};
 use tripwarden_protocol::{
-    Caller, ClosingReason, ErrorCode, News, Part, Request, Response, Settings,
+    Caller, ClosingReason, ErrorCode, News, Part, Request, Response, Settings, Who,
 };
-use tripwarden_service::{CheckProgress, Core, CoreConfig, Output};
+use tripwarden_service::{CheckProgress, Core, CoreConfig, Output, Reply};
 use tripwarden_win::{Baseline, CheckEnd, CheckReport};
 
 use super::actions::{Actor, Proxy};
@@ -187,6 +187,7 @@ where
         worker,
         rules_expected: updates.is_some(),
         updates,
+        waiting: None,
         settings: None,
         subscribers: Vec::new(),
         log: Arc::clone(log),
@@ -265,6 +266,8 @@ struct Engine<A> {
     updates: Option<Updates>,
     /// An update is still to be tried: having no rules is not yet a failure.
     rules_expected: bool,
+    /// Who waits for the end of the action under way, with the number of the request.
+    waiting: Option<(u64, SyncSender<Response>)>,
     /// The settings last applied.
     settings: Option<Settings>,
     subscribers: Vec<Box<dyn Subscriber>>,
@@ -392,7 +395,7 @@ impl<A: Actor> Engine<A> {
             FromSource::Done => {
                 self.collected = true;
                 let mut outputs = if std::mem::take(&mut self.checking) {
-                    self.core.check(CheckProgress::Stopped)
+                    self.core.check(self.cut_off())
                 } else {
                     Vec::new()
                 };
@@ -421,7 +424,7 @@ impl<A: Actor> Engine<A> {
         self.checking = false;
         let (how, progress) = match end {
             CheckEnd::Complete => ("complete", CheckProgress::Complete),
-            CheckEnd::Stopped => ("stopped", CheckProgress::Stopped),
+            CheckEnd::Stopped => ("stopped", self.cut_off()),
         };
         outputs.extend(self.core.check(progress));
         self.log.line(&format!(
@@ -436,6 +439,15 @@ impl<A: Actor> Engine<A> {
             counts.places_unread
         ));
         outputs
+    }
+
+    /// How a check that did not read everything ended.
+    fn cut_off(&self) -> CheckProgress {
+        if self.stopping() {
+            CheckProgress::ServiceStopping
+        } else {
+            CheckProgress::Stopped
+        }
     }
 
     fn sources(&mut self, status: Vec<(&'static str, Option<String>)>) -> Vec<Output> {
@@ -477,13 +489,17 @@ impl<A: Actor> Engine<A> {
             let _ = asked.reply.send(Response::Error(ErrorCode::Busy));
             return;
         }
-        if let Request::RunActions { finding, .. } = asked.request {
-            self.system.set_finding(finding);
+        let who = Who {
+            caller: asked.caller,
+            user: asked.user,
+        };
+        let (reply, outputs) = self.core.handle(&asked.request, who, now());
+        match reply {
+            Reply::Now(response) => {
+                let _ = asked.reply.send(response);
+            }
+            Reply::Later(number) => self.waiting = Some((number, asked.reply)),
         }
-        let (response, outputs) =
-            self.core
-                .handle(&asked.request, asked.caller, &mut self.system, now());
-        let _ = asked.reply.send(response);
         self.act(outputs);
     }
 
@@ -493,10 +509,8 @@ impl<A: Actor> Engine<A> {
             return;
         }
         // A subscriber that is gone shows it only when something is sent to it.
-        let (response, _) =
-            self.core
-                .handle(&Request::Status, Caller::User, &mut self.system, now());
-        if let Response::Status(status) = response {
+        let (reply, _) = self.core.handle(&Request::Status, Caller::User, now());
+        if let Reply::Now(Response::Status(status)) = reply {
             self.tell(&News::Status(status));
         }
     }
@@ -513,8 +527,20 @@ impl<A: Actor> Engine<A> {
     }
 
     fn act(&mut self, outputs: Vec<Output>) {
-        for output in outputs {
+        let mut outputs = VecDeque::from(outputs);
+        while let Some(output) = outputs.pop_front() {
             match output {
+                Output::Job(job) => {
+                    self.system.set_finding(job.finding());
+                    let result = job.run(&mut self.system);
+                    outputs.extend(self.core.job_done(result, now()));
+                }
+                Output::Answer { request, response } => {
+                    if let Some((_, reply)) = self.waiting.take_if(|(number, _)| *number == request)
+                    {
+                        let _ = reply.send(response);
+                    }
+                }
                 Output::News(news) => self.tell(&news),
                 Output::Notify {
                     finding,
@@ -569,6 +595,11 @@ impl<A: Actor> Engine<A> {
     }
 
     fn close(mut self) {
+        // The collector never said how the check ended.
+        if std::mem::take(&mut self.checking) {
+            let outputs = self.core.check(CheckProgress::ServiceStopping);
+            self.act(outputs);
+        }
         if self.lost > self.lost_told {
             self.tell_losses();
         }

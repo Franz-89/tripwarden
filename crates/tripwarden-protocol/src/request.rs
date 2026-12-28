@@ -47,8 +47,12 @@ pub enum Request {
     },
     /// Asks for [`News`](crate::News) on this connection.
     Subscribe,
+    /// Begins a full check of the PC. It goes on also when the caller disconnects.
     StartCheck,
+    /// Ends the check under way: only for who asked for it, or an administrator.
     StopCheck,
+    /// How the last check that ended went.
+    LastCheck,
     /// `actions` are positions in the actions of the finding, as it was at `revision`.
     RunActions {
         finding: u64,
@@ -100,7 +104,8 @@ impl Request {
             | Self::QuarantineList { .. }
             | Self::Subscribe
             | Self::StartCheck
-            | Self::StopCheck => false,
+            | Self::StopCheck
+            | Self::LastCheck => false,
             Self::RunActions { .. }
             | Self::Dismiss { .. }
             | Self::Undo { .. }
@@ -173,6 +178,37 @@ impl From<PageLimit> for u32 {
 pub enum Caller {
     User,
     Administrator,
+}
+
+/// A user as the system identifies them, such as by a Windows SID. It has no serialized form and
+/// does not show itself in a log: it stays in the service.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct UserId(String);
+
+impl UserId {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+}
+
+impl fmt::Debug for UserId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("UserId(..)")
+    }
+}
+
+/// The role of a caller and, when the system tells it, which user it is. A caller whose user is
+/// not known is not taken to be the one who asked for anything before.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Who {
+    pub caller: Caller,
+    pub user: Option<UserId>,
+}
+
+impl From<Caller> for Who {
+    fn from(caller: Caller) -> Self {
+        Self { caller, user: None }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

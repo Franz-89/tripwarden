@@ -7,15 +7,17 @@ use std::path::PathBuf;
 
 use tripwarden_actions::plan;
 use tripwarden_core::{Engine, Event, EventKind, FileAnalysis, Finding, Level, Timestamp, WinPath};
-use tripwarden_protocol::{News, Part, Settings, Status};
+use tripwarden_protocol::{News, Part, Response, Settings, Status};
 use tripwarden_rules::{Config, RulesEngine, SystemFolders};
 use tripwarden_store::{Error, FindingEntry, Inventory, Problem, State};
 
 use crate::analysis::Analyses;
 use crate::archive::Archive;
+use crate::check::Checks;
 use crate::findings::Findings;
 use crate::flood::{FLOOD, Flood};
 use crate::inventory;
+use crate::jobs::{Job, Jobs};
 use crate::notify::Notifier;
 
 /// How the service behaves until the user changes it.
@@ -85,6 +87,13 @@ pub enum Output {
     /// Analyse a file and give the result to [`Core::analyzed`], also when it could not be
     /// analysed: the next file is asked for only then.
     Analyze { path: WinPath },
+    /// Do this on the PC and give the result to [`Core::job_done`]. There is only one at a time.
+    Job(Job),
+    /// The answer to a request that had to wait for its jobs: see [`Reply::Later`]. Who asked may
+    /// be gone.
+    ///
+    /// [`Reply::Later`]: crate::Reply::Later
+    Answer { request: u64, response: Response },
     /// Begin a full check of the PC and follow it with [`Core::check`]; when it cannot begin,
     /// say that it stopped.
     StartCheck,
@@ -105,6 +114,8 @@ pub enum CheckProgress {
     Complete,
     /// It ended before reading everything.
     Stopped,
+    /// The service is stopping and leaves it.
+    ServiceStopping,
 }
 
 /// Joins rules, store and messages. It has no clock, thread or network of its own: the time
@@ -117,6 +128,7 @@ pub struct Core {
     pub(crate) notifier: Notifier,
     pub(crate) flood: Flood,
     pub(crate) analyses: Analyses,
+    pub(crate) jobs: Jobs,
     pub(crate) settings: Settings,
     /// The Windows folder, whose content no action touches.
     pub(crate) windows: String,
@@ -127,8 +139,7 @@ pub struct Core {
     lost: u64,
     /// Of the lost events, those that the reading under way makes up for.
     lost_before: u64,
-    /// The check under way.
-    check: Option<(u32, u32)>,
+    pub(crate) checks: Checks,
     /// The status last told.
     told: Status,
 }
@@ -164,13 +175,14 @@ impl Core {
             notifier: Notifier::default(),
             flood: Flood::default(),
             analyses: Analyses::default(),
+            jobs: Jobs::default(),
             settings: DEFAULTS,
             windows,
             stopping: false,
             failed: Vec::new(),
             lost: 0,
             lost_before: 0,
-            check: None,
+            checks: Checks::default(),
             told: Status {
                 protecting: true,
                 check_running: false,
@@ -215,6 +227,7 @@ impl Core {
         self.inventory.load(store.inventory().unwrap_or_default());
         self.settings = store.settings().map_or(DEFAULTS, from_store);
         self.apply_ignored();
+        self.measure_all();
     }
 
     /// Makes a store just opened again say what everyone was told: a line that was refused, and
@@ -371,6 +384,13 @@ impl Core {
         if !self.analyses.has_room() {
             return;
         }
+        if self.analyses.take_lost_shared() {
+            for state in [State::Open, State::SetAside] {
+                for id in self.findings.in_state(state) {
+                    self.analyses.read_again(id);
+                }
+            }
+        }
         let mut waiting = Vec::new();
         let mut closed = Vec::new();
         for (id, order) in self.analyses.left_out() {
@@ -429,34 +449,26 @@ impl Core {
     /// Follows a full check of the PC.
     pub fn check(&mut self, progress: CheckProgress) -> Vec<Output> {
         let mut out = Vec::new();
-        match progress {
-            CheckProgress::Running { done, total } => {
-                if self.check.is_none() {
-                    self.begin_check();
-                }
-                if self.check != Some((done, total)) {
-                    self.check = Some((done, total));
-                    out.push(Output::News(News::CheckProgress { done, total }));
-                }
+        if let CheckProgress::Running { done, total } = progress {
+            if self.checks.found_running() {
+                self.note_check_start();
             }
-            CheckProgress::Complete => {
-                // What was lost while it read may be about what it had read already.
-                if self.check.take().is_some() {
-                    self.lost = self.lost.saturating_sub(self.lost_before);
-                }
+            if self.checks.advance(done, total) {
+                out.push(Output::News(News::CheckProgress { done, total }));
             }
-            CheckProgress::Stopped => self.check = None,
+        } else if let Some(result) = self.checks.end(progress, self.analyses.queued()) {
+            // What was lost while it read may be about what it had read already.
+            if progress == CheckProgress::Complete {
+                self.lost = self.lost.saturating_sub(self.lost_before);
+            }
+            out.push(Output::News(News::CheckEnded(result)));
         }
         self.tell_status(&mut out);
         out
     }
 
-    pub(crate) fn is_checking(&self) -> bool {
-        self.check.is_some()
-    }
-
-    pub(crate) fn begin_check(&mut self) {
-        self.check = Some((0, 0));
+    /// The events lost so far are made up for if the check that begins now reads everything.
+    pub(crate) fn note_check_start(&mut self) {
         self.lost_before = self.lost;
     }
 
@@ -488,6 +500,7 @@ impl Core {
         self.ask_again(now, &mut out);
         self.ask_for_analysis(now, &mut out);
         self.tell_status(&mut out);
+        self.hand_out(true, &mut out);
         out
     }
 
@@ -506,6 +519,9 @@ impl Core {
     }
 
     /// Saves what is still in memory; `false` when something could not be saved.
+    ///
+    /// If a job has not come back, its step is on the disk as half done: the next start finds it
+    /// so, and repeats nothing. Who asked for it gets no answer.
     pub fn close(mut self, now: Timestamp) -> bool {
         self.save_waiting(now, &mut Vec::new());
         if self.inventory.is_unsaved() {
@@ -521,7 +537,7 @@ impl Core {
         let (open_review, open_high) = self.findings.open();
         Status {
             protecting: !self.stopping && !self.failed.contains(&Part::Collector),
-            check_running: self.check.is_some(),
+            check_running: self.checks.is_running(),
             open_review,
             open_high,
             lost_events: self.lost,

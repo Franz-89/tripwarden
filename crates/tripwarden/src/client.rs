@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use tripwarden_protocol::{
-    ErrorCode, FindingSummary, News, PageLimit, Request, Response, State, Status,
+    CheckOutcome, CheckResult, FindingSummary, News, PageLimit, Request, Response, State, Status,
+    StoppedBy,
 };
 use tripwarden_win::pipe::{Client, ClientError};
 
@@ -76,33 +77,45 @@ fn follow(
     let written = |error: std::io::Error| error.to_string();
     accepted(client.ask(Request::Subscribe)?)?;
     // Only the command that started a check stops it on Ctrl+C.
-    let own = match client.ask(Request::StartCheck)? {
+    let (own, number) = match client.ask(Request::StartCheck)? {
+        Response::CheckStarted { number } => (true, number),
         // One is under way already: it is followed instead.
-        Response::Error(ErrorCode::Busy) if running(client)? => {
+        Response::CheckRunning { number, .. } => {
             writeln!(out, "a check is running already").map_err(written)?;
-            false
+            (false, number)
         }
-        response => {
-            accepted(response)?;
-            true
+        Response::CheckTooSoon { seconds } => {
+            return Err(format!(
+                "a check was asked for too recently: try again in {seconds} seconds"
+            ));
         }
+        other => return Err(refused(&other)),
     };
 
-    let (mut done, mut total) = (0, 0);
+    let mut total = 0;
     let mut asked_to_stop = false;
     let mut look = Instant::now();
     // Set once the check is over: until when to listen.
     let mut ended: Option<Instant> = None;
+    // How it ended, when the service tells it by itself.
+    let mut told = None;
     loop {
         let news = client.news(NEWS_WAIT)?;
         let quiet = news.is_none();
-        if let Some(News::CheckProgress { done: d, total: t }) = news {
-            (done, total) = (d, t);
+        if let Some(News::CheckProgress { done, total: t }) = news {
+            total = t;
             if total > 0 {
                 write!(out, "\rchecking: {done} of {total}")
                     .and_then(|()| out.flush())
                     .map_err(written)?;
             }
+        }
+        // A service that stops says no more after this.
+        if let Some(News::CheckEnded(check)) = news
+            && check.number == number
+        {
+            told = Some(check);
+            break;
         }
         if interrupted.load(Ordering::SeqCst) && !asked_to_stop {
             if ended.is_some() {
@@ -138,7 +151,17 @@ fn follow(
     if total > 0 {
         writeln!(out).map_err(written)?;
     }
-    write_outcome(done, total, asked_to_stop, out).map_err(written)?;
+    if told.is_none() {
+        told = match client.ask(Request::LastCheck)? {
+            // Another may have ended meanwhile.
+            Response::LastCheck { check, .. } => check.filter(|check| check.number == number),
+            other => return Err(refused(&other)),
+        };
+    }
+    write_outcome(told, out).map_err(written)?;
+    if told.is_some_and(|check| check.outcome == CheckOutcome::ServiceStopping) {
+        return Err("the findings cannot be listed: the service is stopping".to_owned());
+    }
     // A Ctrl+C from here on cuts the list short.
     let before = interrupted.load(Ordering::SeqCst);
     let left = || !before && interrupted.load(Ordering::SeqCst);
@@ -173,29 +196,35 @@ fn accepted(response: Response) -> Result<(), String> {
 
 /// The service tells how many of the items it examined, not why the others were not: what is
 /// left is never called clean.
-fn write_outcome(
-    done: u32,
-    total: u32,
-    stopped: bool,
-    out: &mut impl Write,
-) -> std::io::Result<()> {
-    let left = total.saturating_sub(done);
-    match (total, stopped) {
-        (0, true) => writeln!(out, "check stopped before anything was examined")?,
-        (0, false) => writeln!(
+fn write_outcome(check: Option<CheckResult>, out: &mut impl Write) -> std::io::Result<()> {
+    let Some(check) = check else {
+        return writeln!(
             out,
-            "the check ended without telling what it examined: see the log of the service"
-        )?,
-        (_, true) => writeln!(out, "check stopped: {done} of {total} items examined")?,
-        (_, false) => writeln!(
+            "the check ended without telling how: see the log of the service"
+        );
+    };
+    let how = match check.outcome {
+        CheckOutcome::Complete => "check ended",
+        CheckOutcome::Stopped(StoppedBy::Author) => "check stopped",
+        CheckOutcome::Stopped(StoppedBy::Administrator) => "check stopped by an administrator",
+        CheckOutcome::Incomplete => "check ended early",
+        CheckOutcome::ServiceStopping => "check cut off because the service stopped",
+    };
+    let (read, left) = (check.items_read, check.items_not_read);
+    let total = read.saturating_add(left);
+    if total == 0 {
+        writeln!(out, "{how} before anything was examined")?;
+    } else {
+        writeln!(
             out,
-            "check ended: {done} of {total} items examined, \
+            "{how}: {read} of {total} items examined, \
              {left} could not be examined or were not reached"
-        )?,
+        )?;
     }
     writeln!(
         out,
-        "files with clues are analyzed afterwards: a finding can still appear or rise"
+        "files still to be analyzed: {}; a finding can still appear or rise",
+        check.analyses_waiting
     )
 }
 
@@ -311,24 +340,39 @@ pub(crate) mod tests {
     use std::collections::VecDeque;
     use std::sync::Arc;
 
-    use tripwarden_protocol::{Page, Settings};
+    use tripwarden_protocol::{Page, Settings, Starter};
 
     use super::*;
 
-    fn outcome(done: u32, total: u32, stopped: bool) -> String {
+    fn ended(outcome: CheckOutcome, items_read: u32, items_not_read: u32) -> CheckResult {
+        CheckResult {
+            number: 1,
+            by: Starter::User,
+            outcome,
+            items_read,
+            items_not_read,
+            analyses_waiting: 2,
+        }
+    }
+
+    fn said(check: Option<CheckResult>) -> String {
         let mut out = Vec::new();
-        write_outcome(done, total, stopped, &mut out).unwrap();
+        write_outcome(check, &mut out).unwrap();
         String::from_utf8(out).unwrap()
     }
 
     #[test]
     fn what_was_not_examined_is_said_and_nothing_is_called_clean() {
-        let ended = outcome(7, 10, false);
-        assert!(ended.starts_with("check ended: 7 of 10 items examined, 3 could not"));
-        assert!(outcome(7, 10, true).starts_with("check stopped: 7 of 10"));
-        assert!(outcome(0, 0, true).starts_with("check stopped before"));
-        assert!(!outcome(0, 0, false).contains("examined,"));
-        assert!(!ended.contains("clean"));
+        let complete = said(Some(ended(CheckOutcome::Complete, 7, 3)));
+        assert!(complete.starts_with("check ended: 7 of 10 items examined, 3 could not"));
+        assert!(complete.contains("analyzed: 2"), "{complete}");
+        assert!(!complete.contains("clean"));
+        let stopped = CheckOutcome::Stopped(StoppedBy::Administrator);
+        let stopped = said(Some(ended(stopped, 7, 3)));
+        assert!(stopped.starts_with("check stopped by an administrator: 7 of 10"));
+        let nothing = said(Some(ended(CheckOutcome::Incomplete, 0, 0)));
+        assert!(nothing.starts_with("check ended early before anything"));
+        assert!(said(None).contains("without telling how"));
     }
 
     /// A service that is scripted. Its news never stop, as when findings keep changing.
@@ -344,6 +388,8 @@ pub(crate) mod tests {
         pub(crate) interrupt_at_end: Option<Arc<AtomicBool>>,
         pub(crate) asked: Vec<Request>,
         pub(crate) news: u32,
+        /// News given before those that never stop.
+        pub(crate) first: VecDeque<News>,
     }
 
     impl Link for Fake {
@@ -353,7 +399,16 @@ pub(crate) mod tests {
                 return scripted;
             }
             let response = match &request {
-                Request::StartCheck if self.busy => Response::Error(ErrorCode::Busy),
+                Request::StartCheck if self.busy => Response::CheckRunning {
+                    number: 1,
+                    by: Starter::User,
+                    yours: false,
+                },
+                Request::StartCheck => Response::CheckStarted { number: 1 },
+                Request::LastCheck => Response::LastCheck {
+                    check: Some(ended(CheckOutcome::Complete, 1, 0)),
+                    yours: true,
+                },
                 Request::Status => {
                     let running = self.running_for > 0;
                     self.running_for = self.running_for.saturating_sub(1);
@@ -388,6 +443,9 @@ pub(crate) mod tests {
         fn news(&mut self, _: Duration) -> Result<Option<News>, String> {
             std::thread::sleep(Duration::from_millis(5));
             self.news += 1;
+            if let Some(news) = self.first.pop_front() {
+                return Ok(Some(news));
+            }
             // Silence at last, so that a loop with no bound fails instead of hanging.
             Ok((self.news < 600).then_some(News::CheckProgress { done: 1, total: 1 }))
         }
@@ -407,6 +465,27 @@ pub(crate) mod tests {
         let (out, took) = followed(&mut fake, &AtomicBool::new(false));
         assert!(took < Duration::from_secs(2), "{took:?}");
         assert!(out.contains("check ended: 1 of 1"));
+    }
+
+    #[test]
+    fn a_service_that_stops_still_tells_how_its_check_ended() {
+        let another = CheckResult {
+            number: 2,
+            ..ended(CheckOutcome::Complete, 9, 0)
+        };
+        let cut = ended(CheckOutcome::ServiceStopping, 3, 4);
+        let mut fake = Fake {
+            running_for: 100,
+            first: [another, cut].map(News::CheckEnded).into(),
+            ..Fake::default()
+        };
+        let mut out = Vec::new();
+        let error = follow(&mut fake, &AtomicBool::new(false), &mut out).unwrap_err();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("because the service stopped: 3 of 7"), "{out}");
+        assert!(error.contains("stopping"), "{error}");
+        // A service that stops answers nothing more.
+        assert!(!fake.asked.contains(&Request::LastCheck));
     }
 
     #[test]

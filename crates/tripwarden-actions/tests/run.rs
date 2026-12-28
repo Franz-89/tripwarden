@@ -2,8 +2,8 @@ use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use tripwarden_actions::{
-    Failure, Outcome, Phase, Plan, Record, Report, Skip, StepEvent, System, UndoReport, UndoResult,
-    plan, resume, run, undo,
+    Answer, Failure, Job, Outcome, Phase, Plan, Record, Report, Running, Skip, StepEvent, System,
+    UndoReport, UndoResult, Undoing, plan, resume, run, undo,
 };
 use tripwarden_core::{
     Action, AutostartEntry, AutostartKind, ExclusionKind, FileFacts, Finding, Level, ProcessKey,
@@ -876,4 +876,96 @@ fn an_action_whose_outcome_is_not_known_stays_half_done() {
         });
         assert!(!ended, "an outcome nobody knows was recorded");
     }
+}
+
+/// Hands out jobs until the `count`-th, for which no answer comes, and leaves the rest.
+fn run_until_lost(world: &mut World, count: usize) -> Report {
+    world.with(|system, record| {
+        let mut running = Running::new(full_plan());
+        let mut next = running.next_job();
+        for number in 0.. {
+            let job = next.unwrap();
+            if number == count {
+                running.take(job.lost(), &mut *record);
+                break;
+            }
+            next = running.take(job.run(system), &mut *record);
+            next = next.or_else(|| running.next_job());
+        }
+        running.report()
+    })
+}
+
+#[test]
+fn a_job_without_an_answer_leaves_its_step_half_done_and_the_others_not_run() {
+    for count in 0..2 * STEPS {
+        let mut world = World::default();
+        let report = run_until_lost(&mut world, count);
+        assert!(!report.succeeded());
+        assert_eq!(report.steps.len(), STEPS);
+        world.assert_every_call_was_announced();
+        let (lost, executing) = (count / 2, count % 2 == 1);
+        for (number, step) in report.steps.iter().enumerate() {
+            let expected = match number {
+                _ if number < lost => (Some(Outcome::Done), true),
+                // A preparation changes nothing: its step did not run, and that is known.
+                _ if number == lost => (Some(Outcome::Failed(Failure::Other(258))), !executing),
+                _ => (None, false),
+            };
+            assert_eq!((step.outcome.clone(), step.recorded), expected, "{count}");
+        }
+        let half_done: Vec<_> = resume(&world.history())
+            .iter()
+            .map(|left| (left.step as usize, left.phase))
+            .collect();
+        let expected = executing.then_some((lost, Phase::Execution));
+        assert_eq!(half_done, Vec::from_iter(expected), "{count}");
+    }
+}
+
+#[test]
+fn an_undo_whose_end_is_not_known_stays_half_done_and_is_tried_again() {
+    let history = good_history();
+    for failure in [Failure::Other(258), Failure::Other(1359)] {
+        let mut world = World::default();
+        world.failing.insert(0, failure);
+        let report = world.undo(&history, Some(&[1]));
+        assert_eq!(results(&report), [(1, UndoResult::Finished(Err(failure)))]);
+        assert!(!report.steps[0].recorded);
+        let all = [history.clone(), world.history()].concat();
+        assert_eq!(resume(&all)[0].phase, Phase::Undo);
+        assert!(world.undo(&all, Some(&[1])).succeeded());
+    }
+}
+
+#[test]
+fn the_answer_to_another_job_is_not_taken_for_a_success() {
+    let mut records = Vec::new();
+    let mut save = |record: &Record| {
+        records.push(record.clone());
+        Ok::<(), ()>(())
+    };
+    let mut running = Running::new(full_plan());
+    assert!(matches!(running.next_job(), Some(Job::Prepare(_))));
+    assert_eq!(running.take(Answer::Ended(Ok(())), &mut save), None);
+    let job = running.take(Answer::Prepared(Ok(None)), &mut save);
+    assert!(matches!(job, Some(Job::Execute(_))));
+    assert_eq!(running.take(Answer::Measured(Vec::new()), &mut save), None);
+    let report = running.report();
+    let unknown = Some(Outcome::Failed(Failure::Other(258)));
+    let outcomes: Vec<_> = report.steps.into_iter().map(|step| step.outcome).collect();
+    assert_eq!(outcomes, [None, unknown, None, None, None]);
+
+    let mut undoing = Undoing::new(&good_history(), Some(&[1]));
+    // Nothing was handed out yet.
+    undoing.take(Answer::Ended(Ok(())), &mut save);
+    assert_eq!(undoing.next_job(&mut save), Some(Job::Undo(vec![1])));
+    undoing.take(Answer::Prepared(Ok(None)), &mut save);
+    let failed = UndoResult::Finished(Err(Failure::Other(258)));
+    assert_eq!(results(&undoing.report()), [(1, failed)]);
+    let events: Vec<_> = records.into_iter().map(|record| record.event).collect();
+    assert_eq!(
+        events,
+        [StepEvent::Started { undo: None }, StepEvent::UndoStarted]
+    );
 }

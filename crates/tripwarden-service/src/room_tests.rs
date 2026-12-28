@@ -9,7 +9,7 @@ use tripwarden_store::{MAX_FINDINGS, State};
 
 use crate::archive::MAX_UNSAVED;
 use crate::findings::MAX_OPEN_REVIEW;
-use crate::tests::{at, ids_in, news, notified, open, see, stored, unsigned};
+use crate::tests::{answer, at, ids_in, news, notified, open, see, stored, unsigned};
 use crate::{Core, Output};
 
 /// A finding about a process of its own, with an action.
@@ -72,12 +72,8 @@ pub(crate) fn count(findings: usize) -> u64 {
 
 /// The state of a finding as a program that asks for it sees it.
 fn shown(core: &mut Core, id: u64) -> tripwarden_protocol::State {
-    let system = &mut crate::action_tests::Pc::default();
     let caller = tripwarden_protocol::Caller::User;
-    match core
-        .handle(&Request::Finding { id }, caller, system, at(0))
-        .0
-    {
+    match answer(core, at(0), &Request::Finding { id }, caller).0 {
         Response::Finding(view) => view.state,
         other => panic!("{other:?}"),
     }
@@ -113,8 +109,7 @@ fn there_is_always_a_place_for_high_risk() {
     assert_eq!(stored(dir.path()).len(), MAX_FINDINGS + 1);
     let mut core = open(dir.path(), at(10));
     let caller = tripwarden_protocol::Caller::User;
-    let system = &mut crate::action_tests::Pc::default();
-    let (response, _) = core.handle(&Request::SetAside, caller, system, at(10));
+    let (response, _) = answer(&mut core, at(10), &Request::SetAside, caller);
     assert_eq!(response, Response::SetAside(reviews - still_open));
 }
 
@@ -252,8 +247,7 @@ fn the_user_can_still_decide_about_a_finding_set_aside() {
         actions: Vec::new(),
     };
     let caller = tripwarden_protocol::Caller::Administrator;
-    let system = &mut crate::action_tests::Pc::default();
-    let (response, _) = core.handle(&request, caller, system, at(3));
+    let (response, _) = answer(&mut core, at(3), &request, caller);
     assert_eq!(response, Response::Done);
     assert_eq!(core.findings.state(1), Some(State::Resolved));
 }
@@ -286,8 +280,7 @@ fn a_finding_with_very_long_text_is_saved_and_can_be_read() {
     assert_eq!(shown(&mut core, 1), tripwarden_protocol::State::Open);
     let request = Request::Finding { id: 1 };
     let caller = tripwarden_protocol::Caller::User;
-    let system = &mut crate::action_tests::Pc::default();
-    let (response, _) = core.handle(&request, caller, system, at(2));
+    let (response, _) = answer(&mut core, at(2), &request, caller);
     let message = tripwarden_protocol::ServerMessage::Reply { id: 1, response };
     let limit = tripwarden_protocol::MAX_RESPONSE_BYTES;
     tripwarden_protocol::write_frame(&mut Vec::new(), &message, limit).unwrap();

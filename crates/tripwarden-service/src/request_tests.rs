@@ -2,58 +2,26 @@
 
 use std::path::Path;
 
-use tripwarden_actions::System;
 use tripwarden_core::{
-    Action, AnalysisOutcome, AutostartEntry, AutostartKind, Browser, BrowserExtension,
-    BrowserShortcut, Change, EventKind, ExclusionKind, ExtensionSource, FileAnalysis, FileFacts,
-    HostsEntry, KnownMalware, Level, MalwareSource, ProcessKey, ProxyKind, ProxySetting, RuleId,
-    Sha256, Signature, Timestamp, UserScope, Weight, WinPath, YaraMatch,
+    AnalysisOutcome, AutostartEntry, AutostartKind, Browser, BrowserExtension, BrowserShortcut,
+    Change, EventKind, ExtensionSource, FileAnalysis, FileFacts, HostsEntry, KnownMalware, Level,
+    MalwareSource, ProxyKind, ProxySetting, RuleId, Sha256, Signature, Timestamp, UserScope,
+    Weight, WinPath, YaraMatch,
 };
 use tripwarden_protocol::{
     Caller, ErrorCode, FindingView, IgnoreTarget, IgnoredItem, News, PageLimit, Part, Request,
-    Response, Setting, State,
+    Response, Setting, Starter, State,
 };
 use tripwarden_store::Store;
 
 use crate::tests::{
-    DAY, at, autostart, config, exclusion, hidden_powershell, ids_in, news, notified, open,
+    DAY, answer, at, autostart, config, exclusion, hidden_powershell, ids_in, news, notified, open,
     process, see, statuses, unsigned,
 };
 use crate::{CheckProgress, Core, Output};
 
-/// No request of these tests may reach the system.
-struct Untouched;
-
-impl System for Untouched {
-    fn prepare(&mut self, _: &Action) -> Result<Option<Vec<u8>>, tripwarden_actions::Failure> {
-        unreachable!()
-    }
-    fn terminate(&mut self, _: &ProcessKey) -> Result<(), tripwarden_actions::Failure> {
-        unreachable!()
-    }
-    fn quarantine(&mut self, _: &WinPath, _: &Sha256) -> Result<(), tripwarden_actions::Failure> {
-        unreachable!()
-    }
-    fn remove_autostart(&mut self, _: &AutostartEntry) -> Result<(), tripwarden_actions::Failure> {
-        unreachable!()
-    }
-    fn remove_exclusion(
-        &mut self,
-        _: ExclusionKind,
-        _: &str,
-    ) -> Result<(), tripwarden_actions::Failure> {
-        unreachable!()
-    }
-    fn enable_defender(&mut self) -> Result<(), tripwarden_actions::Failure> {
-        unreachable!()
-    }
-    fn undo(&mut self, _: &[u8]) -> Result<(), tripwarden_actions::Failure> {
-        unreachable!()
-    }
-}
-
 fn ask(core: &mut Core, now: Timestamp, request: Request) -> (Response, Vec<Output>) {
-    core.handle(&request, Caller::Administrator, &mut Untouched, now)
+    answer(core, now, &request, Caller::Administrator)
 }
 
 fn limit(items: u32) -> PageLimit {
@@ -149,7 +117,7 @@ fn a_user_gets_no_answer_and_no_effect_from_what_needs_an_administrator() {
             see(&mut core, at(1), autostart(Change::Added, "Demo"));
             core.tick(at(2));
             let before = core.status();
-            let (response, outputs) = core.handle(&request, caller, &mut Untouched, at(3));
+            let (response, outputs) = answer(&mut core, at(3), &request, caller);
             let refused = response == Response::Error(ErrorCode::NotAuthorized);
             let expected = caller == Caller::User && request.needs_administrator();
             assert_eq!(refused, expected, "{request:?} {caller:?}");
@@ -791,12 +759,19 @@ fn a_check_is_started_followed_and_stopped() {
     core.lost(5);
     core.tick(at(1));
     let (response, outputs) = ask(&mut core, at(2), Request::StartCheck);
-    assert_eq!(response, Response::Done);
+    assert_eq!(response, Response::CheckStarted { number: 1 });
     assert_eq!(outputs[0], Output::StartCheck);
     assert!(statuses(&outputs)[0].check_running);
     assert_eq!(
         ask(&mut core, at(3), Request::StartCheck),
-        (Response::Error(ErrorCode::Busy), Vec::new())
+        (
+            Response::CheckRunning {
+                number: 1,
+                by: Starter::Administrator,
+                yours: false
+            },
+            Vec::new()
+        )
     );
     // Lost after it began: what the check has read already may lack it.
     core.lost(2);

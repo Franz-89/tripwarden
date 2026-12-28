@@ -1,6 +1,6 @@
 //! Running and undoing actions on an imaginary PC, with a real store, and with one that fails.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -19,7 +19,9 @@ use tripwarden_store::MAX_FINDINGS;
 use crate::tests::{
     DAY, at, autostart, exclusion, news, notified, open, process, see, statuses, unsigned,
 };
-use crate::{Core, Output};
+use crate::{Core, Output, Reply};
+
+mod jobs;
 
 /// What the actions can change.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -257,7 +259,47 @@ pub(crate) fn infected(dir: &Path) -> (Core, Pc) {
 }
 
 fn ask(core: &mut Core, pc: &mut Pc, now: Timestamp, request: Request) -> (Response, Vec<Output>) {
-    core.handle(&request, Caller::Administrator, pc, now)
+    let (reply, outputs) = core.handle(&request, Caller::Administrator, now);
+    let (mut answers, outputs) = act(core, pc, now, outputs);
+    let response = match reply {
+        Reply::Now(response) => response,
+        Reply::Later(number) => {
+            let place = answers.iter().position(|(request, _)| *request == number);
+            answers
+                .remove(place.expect("the answer comes with the last job"))
+                .1
+        }
+    };
+    assert_eq!(answers, []);
+    (response, outputs)
+}
+
+/// Does on `pc` what the core asks for, until it asks for nothing more. Returns the answers to
+/// the requests that waited for it, and the other outputs.
+fn act(
+    core: &mut Core,
+    pc: &mut Pc,
+    now: Timestamp,
+    outputs: Vec<Output>,
+) -> (Vec<(u64, Response)>, Vec<Output>) {
+    let mut outputs = VecDeque::from(outputs);
+    let (mut answers, mut others) = (Vec::new(), Vec::new());
+    while let Some(output) = outputs.pop_front() {
+        match output {
+            Output::Job(job) => outputs.extend(core.job_done(job.run(pc), now)),
+            Output::Answer { request, response } => answers.push((request, response)),
+            other => others.push(other),
+        }
+    }
+    (answers, others)
+}
+
+/// A second passes, and what the core asks for then is done.
+fn tick(core: &mut Core, pc: &mut Pc, now: Timestamp) -> Vec<Output> {
+    let outputs = core.tick(now);
+    let (answers, outputs) = act(core, pc, now, outputs);
+    assert_eq!(answers, []);
+    outputs
 }
 
 pub(crate) fn allow(core: &mut Core) {
@@ -639,7 +681,7 @@ fn a_finding_without_actions_stays_open_when_closing_it_does_not_reach_the_disk(
     assert_eq!(core.findings.state(1), Some(tripwarden_store::State::Open));
 
     core.archive.fault.sync = false;
-    repair(&mut core, &mut 60);
+    repair(&mut core, &mut pc, &mut 60);
     let (response, _) = run_some(&mut core, &mut pc, at(200), 1, Vec::new());
     assert_eq!(response, Response::Done);
     assert_eq!(state(&mut core, 1), State::Resolved);
@@ -868,13 +910,30 @@ fn a_damaged_step_does_not_hide_the_others() {
 fn a_file_is_listed_while_it_is_there_even_if_its_size_is_not_known() {
     let dir = tempfile::tempdir().unwrap();
     let (mut core, mut pc) = quarantined(dir.path(), 3);
+    let sizes = |core: &mut Core, pc: &mut Pc| -> Vec<u64> {
+        let files = quarantine(core, pc);
+        files.iter().map(|file| file.size).collect()
+    };
     pc.no_sizes = true;
+    // A size that was read once is still true.
+    assert_eq!(sizes(&mut core, &mut pc), [103, 102, 101]);
+    tick(&mut core, &mut pc, at(10));
+    assert_eq!(sizes(&mut core, &mut pc), [103, 102, 101]);
+    assert!(core.close(at(11)));
+
+    // Neither before the PC was asked, nor after it refused to say.
+    let mut core = open(dir.path(), at(12));
+    assert_eq!(sizes(&mut core, &mut pc), [0, 0, 0]);
+    tick(&mut core, &mut pc, at(13));
+    assert_eq!(sizes(&mut core, &mut pc), [0, 0, 0]);
     let files = quarantine(&mut core, &mut pc);
-    let sizes: Vec<u64> = files.iter().map(|file| file.size).collect();
-    assert_eq!(sizes, [0, 0, 0]);
-    // Somebody removed a container.
+    // Somebody removed a container: a second after a list, nobody is told of it any more.
     pc.things.containers.pop_first();
+    tick(&mut core, &mut pc, at(14));
     assert_eq!(quarantine(&mut core, &mut pc), files[..2]);
+    pc.no_sizes = false;
+    tick(&mut core, &mut pc, at(15));
+    assert_eq!(sizes(&mut core, &mut pc), [103, 102]);
 }
 
 #[test]
@@ -998,7 +1057,7 @@ fn a_restart_at_any_point_repeats_nothing_and_loses_nothing() {
         let mut core = open(moment.dir.path(), at(20));
         let mut pc = Pc::restarted(moment.things.clone());
         for seconds in 20..40 {
-            core.tick(at(seconds));
+            tick(&mut core, &mut pc, at(seconds));
         }
         assert_eq!((pc.calls, &pc.things), (0, &moment.things), "{number}");
         assert!(
@@ -1037,6 +1096,7 @@ fn a_restart_while_deleting_leaves_the_file_listed_or_gone() {
     for (number, moment) in pc.moments.into_iter().enumerate() {
         let mut core = open(moment.dir.path(), at(30));
         let mut pc = Pc::restarted(moment.things);
+        tick(&mut core, &mut pc, at(30));
         let listed = quarantine(&mut core, &mut pc);
         let there = pc.things.containers.len();
         assert_eq!(listed.len(), there, "{number}");
@@ -1053,10 +1113,10 @@ fn a_restart_while_deleting_leaves_the_file_listed_or_gone() {
 }
 
 /// Makes the disk big enough again and lets the core notice.
-fn repair(core: &mut Core, seconds: &mut i64) {
+fn repair(core: &mut Core, pc: &mut Pc, seconds: &mut i64) {
     core.archive.fault.room = None;
     *seconds += 20;
-    core.tick(at(*seconds));
+    tick(core, pc, at(*seconds));
     assert!(!core.archive.is_failing());
 }
 
@@ -1096,7 +1156,7 @@ fn a_disk_full_at_any_write_of_a_run_and_of_its_undo_leaves_nothing_untold() {
                 }
             }
         }
-        repair(&mut core, &mut seconds);
+        repair(&mut core, &mut pc, &mut seconds);
 
         core.archive.fault.room = Some(room);
         for run in history(&mut core) {
@@ -1114,7 +1174,7 @@ fn a_disk_full_at_any_write_of_a_run_and_of_its_undo_leaves_nothing_untold() {
                 "room {room}"
             );
         }
-        repair(&mut core, &mut seconds);
+        repair(&mut core, &mut pc, &mut seconds);
         undo_all(&mut core, &mut pc);
         let restored = Things {
             processes: pc.things.processes.clone(),
@@ -1145,7 +1205,7 @@ fn a_file_is_not_deleted_when_that_cannot_be_recorded() {
             assert_eq!(response, Response::Done);
         }
         let mut seconds = 21;
-        repair(&mut core, &mut seconds);
+        repair(&mut core, &mut pc, &mut seconds);
         ask(&mut core, &mut pc, at(50), request);
         assert_eq!(quarantine(&mut core, &mut pc), [], "room {room}");
         assert_eq!(pc.things.containers.len(), 0);
