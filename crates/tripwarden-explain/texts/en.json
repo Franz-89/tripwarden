@@ -80,6 +80,7 @@
     "shortcut_address_present": "the shortcut “{name}” opens the address “{detail}” along with the browser"
   },
   "actions": {
+    "proxy_left": "The browser will not reach the internet until you remove the proxy setting by hand, in Windows: Settings > Network & internet > Proxy.",
     "terminate": "Closes “{program}” (process {pid}). This cannot be undone: any unsaved work in that program is lost.",
     "quarantine": "Moves “{path}” to quarantine, where it can no longer start. It can be restored.",
     "remove_autostart": "Removes the automatic start “{name}”. It can be restored.",

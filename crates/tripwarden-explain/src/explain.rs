@@ -868,6 +868,22 @@ impl Writer<'_> {
 
     // Actions.
 
+    /// Adds to the text of an action on a program that serves a proxy what will happen: the
+    /// setting stays, and nothing here can remove it yet.
+    fn warn_of_proxy(&self, mut text: String, program: Option<&WinPath>) -> String {
+        let serves = program.is_some_and(|program| {
+            self.finding.clues.iter().any(|clue| {
+                matches!(&clue.subject, Subject::Proxy(proxy)
+                    if proxy.local_program.as_ref() == Some(program))
+            })
+        });
+        if serves {
+            text.push(' ');
+            text.push_str(&self.texts.actions.proxy_left);
+        }
+        text
+    }
+
     fn action(&self, action: &Action) -> String {
         let t = &self.texts.actions;
         match action {
@@ -877,15 +893,20 @@ impl Writer<'_> {
                 if program.is_none() {
                     template = template.replace("“{program}”", &self.texts.clues.unknown_program);
                 }
-                fill(
+                let text = fill(
                     &template,
                     &[
                         ("program", &program.unwrap_or_default()),
                         ("pid", &process.pid.to_string()),
                     ],
-                )
+                );
+                let image = self.program(*process).and_then(|p| p.image.as_ref());
+                self.warn_of_proxy(text, image)
             }
-            Action::Quarantine { path, .. } => fill(&t.quarantine, &[("path", &self.path(path))]),
+            Action::Quarantine { path, .. } => {
+                let text = fill(&t.quarantine, &[("path", &self.path(path))]);
+                self.warn_of_proxy(text, Some(path))
+            }
             Action::RemoveAutostart(entry) => {
                 let name = self.or_unknown(self.name(&entry.name));
                 fill(&t.remove_autostart, &[("name", &name)])

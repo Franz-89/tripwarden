@@ -108,6 +108,7 @@ texts! {
         findings_flood: String,
     }
     Actions {
+        proxy_left: String,
         terminate: String,
         quarantine: String,
         remove_autostart: String,

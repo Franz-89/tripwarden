@@ -1,9 +1,9 @@
 //! What the other places where a program can settle do to the reader.
 
 use tripwarden_core::{
-    Browser, BrowserExtension, BrowserShortcut, Change, Clue, ExtensionSource, FileFacts, Finding,
-    HostsEntry, Level, ProxyKind, ProxySetting, RuleId, Subject, Timestamp, UserScope, Weight,
-    WinPath,
+    Action, Browser, BrowserExtension, BrowserShortcut, Change, Clue, ExtensionSource, FileFacts,
+    Finding, HostsEntry, Level, ProcessKey, Program, ProxyKind, ProxySetting, RuleId, Sha256,
+    Subject, Timestamp, UserScope, Weight, WinPath,
 };
 use tripwarden_explain::{Context, Explanation, Language, explain, request_text};
 
@@ -369,5 +369,72 @@ fn whom_a_setting_is_for_is_said_without_naming_them() {
             let shown = format!("{explanation:?}{request}");
             assert!(!shown.contains("1111-2222"), "{shown}");
         }
+    }
+}
+
+#[test]
+fn closing_or_moving_away_a_proxy_program_warns_that_the_browser_stops() {
+    let program = WinPath::new(r"C:\Users\giulia\AppData\Roaming\net\proxy.exe");
+    let other = WinPath::new(r"C:\Users\giulia\Downloads\other.exe");
+    let process = |pid| ProcessKey {
+        pid,
+        started: Timestamp(1_700_000_000_000),
+    };
+    let running = |pid, image: &WinPath| Program {
+        process: process(pid),
+        parent: None,
+        image: Some(image.clone()),
+        command_line: None,
+        facts: None,
+        suspected: false,
+    };
+    let moved = |path: &WinPath| Action::Quarantine {
+        path: path.clone(),
+        sha256: Sha256([1; 32]),
+    };
+    let finding = Finding {
+        id: 1,
+        level: Level::Review,
+        clues: vec![Clue {
+            rule: RuleId::UnsignedProxy,
+            weight: Weight::Medium,
+            at: Timestamp(1_700_000_000_000),
+            subject: Subject::Proxy(ProxySetting {
+                scope: UserScope::Machine,
+                kind: ProxyKind::Server,
+                value: "127.0.0.1:8080".into(),
+                // Windows ignores case.
+                local_program: Some(WinPath::new(program.text.to_uppercase())),
+            }),
+            detail: None,
+            change: Some(Change::Added),
+        }],
+        programs: vec![running(1, &program), running(2, &other)],
+        files: Vec::new(),
+        actions: vec![
+            Action::TerminateProcess(process(1)),
+            moved(&program),
+            Action::TerminateProcess(process(2)),
+            moved(&other),
+        ],
+        supersedes: Vec::new(),
+    };
+    for (language, warning) in [
+        (Language::Italian, "Impostazioni > Rete e Internet > Proxy"),
+        (Language::English, "Settings > Network & internet > Proxy"),
+    ] {
+        let context = Context {
+            user_name: "giulia".into(),
+            computer_name: "PC-DEMO".into(),
+            now: Timestamp(1_700_000_100_000),
+            utc_offset_minutes: 0,
+            language,
+        };
+        let warned: Vec<bool> = explain(&finding, &context)
+            .actions
+            .iter()
+            .map(|action| action.text.contains(warning))
+            .collect();
+        assert_eq!(warned, [true, true, false, false], "{language:?}");
     }
 }
