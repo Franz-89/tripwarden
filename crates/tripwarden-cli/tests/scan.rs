@@ -888,3 +888,14 @@ fn which_sources_were_used_is_said_by_the_files_that_were_examined() {
     assert!(!out.contains("Nothing was compared"), "{out}");
     assert_eq!(exit, Exit::CheckIncomplete);
 }
+
+#[test]
+fn a_folder_swapped_while_it_is_opened_is_not_taken_for_the_one_found() {
+    // What the link leads to is empty: no file would give it away.
+    let fake = Fake::default();
+    fake.2.folder(r"C:\d", &[]);
+    fake.2.swap(r"C:\d", r"C:\d", Link);
+    let (out, _) = ran(r"scan C:\d --json", &fake);
+    assert_eq!(ended(&out)["folders_not_listed"], 1, "{out}");
+    assert_eq!(lines(&out)[0]["data"]["why"], "changed", "{out}");
+}
