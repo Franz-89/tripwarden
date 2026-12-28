@@ -33,6 +33,8 @@ pub(crate) struct StepIndex {
     pub finding: u64,
     pub at: Timestamp,
     pub undoable: bool,
+    /// The last thing recorded is that an undo, or a deletion, began.
+    pub half_undone: bool,
     /// The file it moved to quarantine, or may have, and when.
     pub moved: Option<(NonZeroU64, Timestamp)>,
     pub places: Vec<Place>,
@@ -119,6 +121,7 @@ impl Index {
                         finding: action.finding,
                         at: action.at,
                         undoable: false,
+                        half_undone: false,
                         moved: None,
                         places: Vec::new(),
                     });
@@ -143,6 +146,7 @@ impl Index {
                     | StepEvent::UndoFinished(Ok(())) => step.undoable = false,
                     _ => {}
                 }
+                step.half_undone = matches!(action.event, StepEvent::UndoStarted);
                 step.places.push(place);
             }
             Record::Inventory(_) => self.inventory = Some(place),

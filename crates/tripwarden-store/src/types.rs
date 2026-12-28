@@ -148,6 +148,8 @@ pub struct StepEntry {
     /// It holds undo data that may still be needed: the change was made, or may have been made
     /// in part, and has not been undone.
     pub undoable: bool,
+    /// An undo, or the deletion of what it kept, began and nothing was recorded of its end.
+    pub half_undone: bool,
 }
 
 /// A file that an action put in quarantine, or may have, and that was not put back since.

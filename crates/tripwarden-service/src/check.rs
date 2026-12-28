@@ -3,7 +3,7 @@
 
 use tripwarden_core::Timestamp;
 use tripwarden_protocol::{
-    Caller, CheckOutcome, CheckResult, Response, Starter, StoppedBy, UserId, Who,
+    Caller, CheckOutcome, CheckResult, ErrorCode, Response, Starter, StoppedBy, UserId, Who,
 };
 
 use crate::core::CheckProgress;
@@ -16,6 +16,13 @@ const WAIT: i64 = 5 * 60_000;
 /// Users remembered while they wait. While all places are taken, one more user waits too: making
 /// room would let many users make the service forget one of them.
 const MAX_WAITING: usize = 64;
+/// How long a check may take before it is given up. One takes about 25 seconds on a PC with a
+/// fast disk; this leaves room for a slow one full of files, seventy times as long, and still
+/// ends a check that hangs while the user may care to ask for another.
+const LONGEST: i64 = 30 * 60_000;
+/// The most that is counted between two ticks, which come every second: what a clock that jumps
+/// ahead, or a PC that sleeps, adds to it was not spent reading.
+const MOST_PER_TICK: i64 = 10_000;
 
 struct Running {
     number: u64,
@@ -24,6 +31,9 @@ struct Running {
     stopped: Option<StoppedBy>,
     done: u32,
     total: u32,
+    /// How long it has taken so far, and when that was last counted.
+    spent: i64,
+    counted: Option<Timestamp>,
 }
 
 #[derive(Default)]
@@ -35,6 +45,8 @@ pub(crate) struct Checks {
     /// Who asked for one lately, and when. A caller without identifier has a place too: all of
     /// them share it.
     waiting: Vec<(Option<UserId>, Timestamp)>,
+    /// A check was given up and its end has not been heard of.
+    given_up: bool,
 }
 
 /// Whether `who` is the user who asked. Without an identifier nobody is.
@@ -97,6 +109,8 @@ impl Checks {
 
     fn begin(&mut self, by: Starter, author: Option<UserId>) -> u64 {
         self.last_number += 1;
+        // What is told from now on is about the new one.
+        self.given_up = false;
         self.running = Some(Running {
             number: self.last_number,
             by,
@@ -104,6 +118,8 @@ impl Checks {
             stopped: None,
             done: 0,
             total: 0,
+            spent: 0,
+            counted: None,
         });
         self.last_number
     }
@@ -117,6 +133,27 @@ impl Checks {
         new
     }
 
+    /// Counts the time the check under way takes. `true` when it has taken too long: then the
+    /// caller gives it up with [`Checks::end`], and what is still told of it is not listened to.
+    pub fn is_overdue(&mut self, now: Timestamp) -> bool {
+        let Some(running) = &mut self.running else {
+            return false;
+        };
+        let since = running.counted.replace(now).unwrap_or(now);
+        running.spent += now.0.saturating_sub(since.0).clamp(0, MOST_PER_TICK);
+        let overdue = running.spent >= LONGEST;
+        self.given_up |= overdue;
+        overdue
+    }
+
+    /// Whether `progress` is about a check that was given up: until it is said to have ended, or
+    /// a new one is asked for.
+    pub fn is_late(&mut self, progress: CheckProgress) -> bool {
+        let late = self.given_up;
+        self.given_up &= matches!(progress, CheckProgress::Running { .. });
+        late
+    }
+
     /// `true` when there is something new to tell.
     pub fn advance(&mut self, done: u32, total: u32) -> bool {
         let Some(running) = &mut self.running else {
@@ -127,9 +164,13 @@ impl Checks {
         new
     }
 
-    /// `who` wants the check ended: `Ok(true)` when there is one to end, `Err` when it is not
-    /// for them to do.
-    pub fn stop(&mut self, who: &Who) -> Result<bool, ()> {
+    /// `who` wants the check ended, the one with `number` if they say which: `Ok(true)` when
+    /// there is one to end, `Err` when it is not under way or not for them to do.
+    pub fn stop(&mut self, who: &Who, number: Option<u64>) -> Result<bool, ErrorCode> {
+        let under_way = self.running.as_ref().map(|running| running.number);
+        if number.is_some() && number != under_way {
+            return Err(ErrorCode::NotFound);
+        }
         let Some(running) = &mut self.running else {
             return Ok(false);
         };
@@ -141,7 +182,7 @@ impl Checks {
         } else if who.caller == Caller::Administrator {
             StoppedBy::Administrator
         } else {
-            return Err(());
+            return Err(ErrorCode::OthersCheck);
         };
         running.stopped.get_or_insert(by);
         Ok(true)
