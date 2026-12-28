@@ -421,59 +421,49 @@ impl RulesEngine {
             let setting = Setting::proxy(&proxy);
             let mut entry = Entry::new(RuleId::UnsignedProxy, at, Subject::Proxy(proxy));
             entry.presumed = unexamined;
-            if !self.is_ignored(&entry) {
-                self.share_port_finding(&setting, program);
-            }
-            self.raise_configured(setting, change, entry, &suspects);
+            self.raise_configured(setting.clone(), change, entry, &suspects);
+            self.limit_port_findings(&setting);
         }
     }
 
     /// Each program that serves a proxy has its own finding, so that the next one takes nothing
-    /// from it. When too many are known only for that, the new program takes the place of the
+    /// from it. When too many are known only for that, the new finding takes the place of the
     /// latest: the first stay, and so does any finding that says something else.
-    fn share_port_finding(&mut self, setting: &Setting, program: &WinPath) {
-        let has_one = self.proxies.iter().any(|known| {
-            known.setting.local_program.as_ref() == Some(program)
-                && self
-                    .settings
-                    .get(&Setting::proxy(&known.setting))
-                    .is_some_and(|slot| self.is_open(slot.group))
-        });
-        if has_one {
-            return;
-        }
+    fn limit_port_findings(&mut self, setting: &Setting) {
         let Setting::Proxy(_, _, user) = setting else {
             return;
         };
+        let Some(id) = self.settings.get(setting).and_then(|slot| slot.group) else {
+            return;
+        };
+        let only = |id: u64, said: &dyn Fn(&Entry) -> bool| {
+            let group = self.groups.get(&id);
+            group.is_some_and(|group| group.entries.iter().all(said))
+        };
+        if !only(id, &|entry| entry.clue.rule == RuleId::UnsignedProxy) {
+            return;
+        }
         // Neither the clues about another user nor one still in force can be given up.
         let given_up = |entry: &Entry| {
             matches!(&entry.clue.subject, Subject::Proxy(proxy) if folded(&proxy.scope) == *user)
                 && !self.is_set(&entry.clue)
         };
-        let only_past = |id: &u64| {
-            let group = self.groups.get(id);
-            group.is_some_and(|group| group.entries.iter().all(given_up))
-        };
-        let shared: BTreeSet<u64> = self
+        let past: BTreeSet<u64> = self
             .settings
             .iter()
             .filter(|(known, _)| known.same_proxy(setting))
             .filter_map(|(_, slot)| slot.group)
-            .filter(only_past)
+            .filter(|&other| other != id && only(other, &given_up))
             .collect();
-        let Some(&latest) = shared.last().filter(|_| shared.len() >= MAX_PORT_FINDINGS) else {
+        if past.len() < MAX_PORT_FINDINGS {
             return;
-        };
-        self.drop_clues(Some(latest), |_| true);
-        for slot in self.settings.values_mut() {
-            if slot.group == Some(latest) {
-                slot.group = None;
-            }
         }
-        let slot = self.settings.entry(setting.clone()).or_default();
-        slot.group = Some(latest);
-        // Not said yet in that finding.
-        slot.change = Some(Change::Removed);
+        if let Some(&latest) = past.last()
+            && let Some(group) = self.groups.get_mut(&id)
+        {
+            group.supersedes.insert(latest);
+            self.close_group(latest);
+        }
     }
 
     fn raise_configured(
