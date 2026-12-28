@@ -1,13 +1,12 @@
 //! Files read because somebody asked.
 
 use std::collections::HashMap;
-use std::num::NonZeroU64;
+use std::hash::{BuildHasher, RandomState};
 
 use tripwarden_core::{
     AnalysisOutcome, FileAnalysis, Finding, RuleId, Signature, Subject, Timestamp, WinPath,
 };
 use tripwarden_protocol::{ErrorCode, NotExamined, Part, Response, ScanReport};
-use tripwarden_store::path_digest;
 
 use crate::analysis::is_on_a_disk;
 use crate::clock::Timer;
@@ -42,9 +41,11 @@ pub(crate) struct Scans {
     running: Option<(WinPath, Timer)>,
     /// The last file handed out was a requested one: one of the findings goes next.
     had_turn: bool,
-    /// The finding about what is in a file, by the digest of its path. The rules say nothing the
-    /// second time they see the same, so it cannot be asked of them.
-    found: HashMap<NonZeroU64, u64>,
+    /// The finding about what is in a file, by a hash of the exact text of its path. The rules
+    /// say nothing the second time they see the same, so it cannot be asked of them. The hash
+    /// has a key of its own, so that no path can be chosen to have that of another.
+    found: HashMap<u64, u64>,
+    hasher: RandomState,
 }
 
 impl Scans {
@@ -58,11 +59,15 @@ impl Scans {
         waiting && self.running.is_none() && !(self.had_turn && others)
     }
 
-    /// Begins the reading for the first request that waits, and for those of the same file.
+    /// Begins the reading for the first request that waits, and for those of the same path.
+    ///
+    /// A path is the same here only when its text is: the rules take `ſetup.exe` for
+    /// `setup.exe`, and a folder can tell capital letters apart, so one reading for two
+    /// spellings could give a malicious file the answer of another.
     pub fn next(&mut self, now: Timestamp) -> Option<WinPath> {
         let path = self.asked.iter().find(|asked| !asked.reading)?.path.clone();
         for asked in &mut self.asked {
-            asked.reading |= asked.path == path;
+            asked.reading |= asked.path.text == path.text;
         }
         self.had_turn = true;
         self.running = Some((path.clone(), Timer::started(now)));
@@ -76,7 +81,8 @@ impl Scans {
 
     /// The requests answered by a result for this path; `None` when it was not read for any.
     pub fn take(&mut self, path: &WinPath) -> Option<Vec<u64>> {
-        self.running.take_if(|(running, _)| running == path)?;
+        self.running
+            .take_if(|(running, _)| running.text == path.text)?;
         Some(self.remove(|asked| asked.reading))
     }
 
@@ -119,9 +125,15 @@ impl Scans {
                 if self.found.len() >= MAX_FOUND {
                     self.found.clear();
                 }
-                self.found.insert(path_digest(path), finding.id);
+                self.found
+                    .insert(self.hasher.hash_one(&path.text), finding.id);
             }
         }
+    }
+
+    /// The finding about what is in the file of this path.
+    fn found_in(&self, path: &WinPath) -> Option<u64> {
+        self.found.get(&self.hasher.hash_one(&path.text)).copied()
     }
 }
 
@@ -208,10 +220,10 @@ impl Core {
         if requests.is_empty() {
             return;
         }
-        let finding = found.then(|| self.scans.found.get(&path_digest(&analysis.path)));
+        let finding = found.then(|| self.scans.found_in(&analysis.path));
         let finding = finding
             .flatten()
-            .map(|&id| self.findings.current(id))
+            .map(|id| self.findings.current(id))
             .filter(|&id| self.findings.has(id));
         let report = ScanReport {
             sha256: analysis.sha256,
@@ -234,7 +246,9 @@ impl Core {
             .files
             .into_iter()
             .chain(run)
-            .filter(|facts| facts.path == analysis.path && facts.sha256 == analysis.sha256)
+            .filter(|facts| {
+                facts.path.text == analysis.path.text && facts.sha256 == analysis.sha256
+            })
             .find_map(|facts| facts.signature)
     }
 

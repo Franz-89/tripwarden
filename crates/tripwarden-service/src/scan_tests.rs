@@ -233,7 +233,7 @@ fn a_reading_answers_only_those_who_asked_before_it_began() {
     let (first, _) = later(&mut core, 1, r"C:\S\a");
     // The reading of the first has begun: the file may have changed since.
     let (second, _) = later(&mut core, 1, r"C:\S\a");
-    let (third, _) = later(&mut core, 1, r"C:\s\A");
+    let (third, _) = later(&mut core, 1, r"C:\S\a");
 
     let outputs = core.analyzed(read(r"C:\S\a"), at(2));
     assert_eq!(reports(&outputs).len(), 1);
@@ -493,4 +493,94 @@ fn a_late_result_of_a_request_given_up_still_raises_its_finding() {
     let outputs = core.analyzed(malware(r"C:\S\bad"), at(303));
     assert!(reports(&outputs).is_empty());
     assert_eq!(notified(&outputs).len(), 1);
+}
+
+/// To the file system these are two files; the rules compare them as one.
+const PLAIN: &str = r"C:\Demo\setup.exe";
+const LONG_S: &str = "C:\\Demo\\\u{17f}etup.exe";
+
+#[test]
+fn files_that_differ_only_in_what_the_rules_ignore_do_not_share_a_reading() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    later(&mut core, 1, r"C:\Demo\first.exe");
+    let (plain, _) = later(&mut core, 1, PLAIN);
+    let (twin, _) = later(&mut core, 1, LONG_S);
+    core.analyzed(read(r"C:\Demo\first.exe"), at(2));
+
+    let outputs = core.analyzed(read(PLAIN), at(3));
+    let answered: Vec<u64> = reports(&outputs).iter().map(|(id, _)| *id).collect();
+    assert_eq!(answered, [plain]);
+    assert_eq!(asked(&outputs), [LONG_S]);
+    let outputs = core.analyzed(malware(LONG_S), at(4));
+    assert_eq!(reports(&outputs)[0].0, twin);
+    assert!(reports(&outputs)[0].1.known.is_some());
+}
+
+#[test]
+fn a_result_for_another_spelling_answers_nobody() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    later(&mut core, 1, PLAIN);
+    let outputs = core.analyzed(read(LONG_S), at(2));
+    assert!(reports(&outputs).is_empty());
+}
+
+#[test]
+fn an_answer_does_not_name_the_finding_of_another_spelling() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    later(&mut core, 1, PLAIN);
+    let outputs = core.analyzed(malware(PLAIN), at(2));
+    assert!(reports(&outputs)[0].1.finding.is_some());
+
+    later(&mut core, 3, LONG_S);
+    let outputs = core.analyzed(malware(LONG_S), at(4));
+    assert_eq!(reports(&outputs)[0].1.finding, None);
+}
+
+#[test]
+fn results_of_two_spellings_both_reach_the_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    // Two contents that are known already: one matches nothing, the other a rule.
+    wanting(&mut core, 1, &[r"C:\F\clean", r"C:\F\odd"]);
+    core.tick(at(1));
+    core.analyzed(
+        FileAnalysis {
+            sha256: Some(Sha256([100; 32])),
+            ..read(r"C:\F\clean")
+        },
+        at(1),
+    );
+    let matched = AnalysisOutcome::Completed {
+        yara: vec![YaraMatch {
+            rule: "demo_rule".into(),
+            weight: Weight::Medium,
+            author: None,
+        }],
+    };
+    core.analyzed(
+        FileAnalysis {
+            sha256: Some(Sha256([101; 32])),
+            outcome: matched,
+            ..read(r"C:\F\odd")
+        },
+        at(1),
+    );
+
+    let mut two = finding(20, Level::Review);
+    two.clues[0].weight = Weight::Medium;
+    let file = two.files.remove(0);
+    for (path, content) in [(PLAIN, 100), (LONG_S, 101)] {
+        let mut file = file.clone();
+        file.path = WinPath::new(path);
+        file.sha256 = Some(Sha256([content; 32]));
+        two.files.push(file);
+    }
+    let mut outputs = Vec::new();
+    let known = core.accept(two, at(2), &mut outputs);
+    core.give(known, at(2), at(2), &mut outputs);
+    let found: Vec<_> = news(&outputs).iter().map(|summary| summary.id).collect();
+    assert!(found.iter().any(|&id| id != 20), "{found:?}");
 }

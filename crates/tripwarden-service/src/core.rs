@@ -385,7 +385,7 @@ impl Core {
 
     /// Gives to the rules the results known for some files, and for those of the findings that
     /// come of it.
-    fn give(
+    pub(crate) fn give(
         &mut self,
         results: Vec<FileAnalysis>,
         at: Timestamp,
@@ -393,10 +393,10 @@ impl Core {
         out: &mut Vec<Output>,
     ) {
         let mut results = VecDeque::from(results);
-        // Each file once, so this ends.
+        // Each path once, so this ends; two that the rules take for one may differ in content.
         let mut given = HashSet::new();
         while let Some(analysis) = results.pop_front() {
-            if !given.insert(analysis.path.clone()) {
+            if !given.insert(analysis.path.text.clone()) {
                 continue;
             }
             let kind = EventKind::FileAnalysis { analysis };
