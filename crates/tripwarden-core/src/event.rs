@@ -5,6 +5,7 @@ use std::hash::{Hash, Hasher};
 use serde::{Deserialize, Serialize};
 
 use crate::file::{FileAnalysis, FileFacts};
+use crate::places::BrowserExtension;
 
 /// Milliseconds since the Unix epoch (1970-01-01T00:00:00Z, UTC).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -233,6 +234,16 @@ pub enum EventKind {
         #[serde(default)]
         suspects: Vec<ProcessKey>,
     },
+    /// Added again with another content when it changes, as for an autostart entry.
+    BrowserExtension {
+        change: Change,
+        extension: BrowserExtension,
+        /// Whether an organisation manages this PC.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        managed: Option<bool>,
+        #[serde(default)]
+        suspects: Vec<ProcessKey>,
+    },
     FileFacts {
         facts: FileFacts,
     },
@@ -329,6 +340,17 @@ mod tests {
                 },
             },
             EventKind::EventsLost { count: 7 },
+            EventKind::BrowserExtension {
+                change: Change::Added,
+                extension: crate::BrowserExtension {
+                    browser: crate::Browser::Edge,
+                    id: "abcdefghijklmnop".into(),
+                    source: crate::ExtensionSource::Policy,
+                    update_url: Some("https://ext.invalid/update".into()),
+                },
+                managed: Some(false),
+                suspects: vec![p],
+            },
         ];
         for (i, kind) in kinds.into_iter().enumerate() {
             let ev = Event {

@@ -86,6 +86,10 @@ texts! {
         unexamined_autostart_added: String,
         unexamined_autostart_present: String,
         recurring_detection: String,
+        extension_policy_added: String,
+        extension_policy_present: String,
+        extension_outside_added: String,
+        extension_outside_present: String,
     }
     Actions {
         terminate: String,
@@ -127,6 +131,14 @@ texts! {
         source: String,
         yara_rule: String,
         threat: String,
+        extension: String,
+        browser: String,
+        identifier: String,
+        installed_by: String,
+        source_policy: String,
+        source_registry: String,
+        source_file: String,
+        update_address: String,
         omitted: Counted,
     }
 }

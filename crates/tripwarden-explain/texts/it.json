@@ -57,7 +57,11 @@
     "recurring_detection": "Defender ha rilevato “{detail}” almeno tre volte in 30 giorni: qualcosa potrebbe farlo tornare",
     "unexamined_program": "non è stato possibile controllare “{program}”, perché è troppo grande o non si riesce a leggere: non si sa se è firmato",
     "unexamined_autostart_added": "è stato creato un avvio automatico, “{name}”, per “{program}”, che non è stato possibile controllare",
-    "unexamined_autostart_present": "c'è un avvio automatico, “{name}”, per “{program}”, che non è stato possibile controllare"
+    "unexamined_autostart_present": "c'è un avvio automatico, “{name}”, per “{program}”, che non è stato possibile controllare",
+    "extension_policy_added": "una regola di quelle usate dalle aziende ha imposto a {browser} l'estensione “{value}”, su un PC che nessuna organizzazione gestisce: può leggere e cambiare le pagine che visiti",
+    "extension_policy_present": "una regola di quelle usate dalle aziende impone a {browser} l'estensione “{value}”, su un PC che nessuna organizzazione gestisce: può leggere e cambiare le pagine che visiti",
+    "extension_outside_added": "a {browser} è stata aggiunta dall'esterno l'estensione “{value}”, che si aggiorna da un indirizzo diverso dal negozio del browser: può leggere e cambiare le pagine che visiti",
+    "extension_outside_present": "{browser} ha l'estensione “{value}”, aggiunta dall'esterno, che si aggiorna da un indirizzo diverso dal negozio del browser: può leggere e cambiare le pagine che visiti"
   },
   "actions": {
     "terminate": "Chiude “{program}” (processo {pid}). Non si può annullare: eventuale lavoro non salvato in quel programma va perso.",
@@ -99,6 +103,14 @@
     "source": "Riconosciuto come",
     "yara_rule": "Regola YARA",
     "threat": "Minaccia rilevata",
+    "extension": "Estensione del browser",
+    "browser": "Browser",
+    "identifier": "Identificativo",
+    "installed_by": "Installata da",
+    "source_policy": "criterio di gruppo",
+    "source_registry": "registro di Windows",
+    "source_file": "file",
+    "update_address": "Si aggiorna da",
     "omitted": { "one": "1 altro elemento non mostrato", "many": "altri {count} elementi non mostrati" }
   },
   "request": {

@@ -1,0 +1,125 @@
+//! What the other places where a program can settle do to the reader.
+
+use tripwarden_core::{
+    Browser, BrowserExtension, Change, Clue, ExtensionSource, FileFacts, Finding, Level, RuleId,
+    Subject, Timestamp, Weight,
+};
+use tripwarden_explain::{Context, Explanation, Language, explain};
+
+fn say(subject: Subject, rule: RuleId, detail: Option<&str>, change: Change) -> [Explanation; 2] {
+    say_with(subject, rule, detail, change, Vec::new())
+}
+
+fn say_with(
+    subject: Subject,
+    rule: RuleId,
+    detail: Option<&str>,
+    change: Change,
+    files: Vec<FileFacts>,
+) -> [Explanation; 2] {
+    let finding = Finding {
+        id: 1,
+        level: Level::Review,
+        clues: vec![Clue {
+            rule,
+            weight: Weight::Medium,
+            at: Timestamp(1_700_000_000_000),
+            subject,
+            detail: detail.map(Into::into),
+            change: Some(change),
+        }],
+        programs: Vec::new(),
+        files,
+        actions: Vec::new(),
+        supersedes: Vec::new(),
+    };
+    [Language::Italian, Language::English].map(|language| {
+        explain(
+            &finding,
+            &Context {
+                user_name: "giulia".into(),
+                computer_name: "PC-DEMO".into(),
+                now: Timestamp(1_700_000_100_000),
+                utc_offset_minutes: 0,
+                language,
+            },
+        )
+    })
+}
+
+fn section(explanation: &Explanation, title: &str) -> Vec<(String, String)> {
+    let section = explanation
+        .details
+        .iter()
+        .find(|section| section.title == title)
+        .unwrap_or_else(|| panic!("no section {title}: {:?}", explanation.details));
+    section
+        .lines
+        .iter()
+        .map(|line| (line.label.clone(), line.value.clone()))
+        .collect()
+}
+
+fn owned(lines: &[(&str, &str)]) -> Vec<(String, String)> {
+    lines
+        .iter()
+        .map(|(label, value)| (label.to_string(), value.to_string()))
+        .collect()
+}
+
+#[test]
+fn an_extension_installed_from_outside() {
+    let extension = |source, url: Option<&str>| {
+        Subject::Extension(BrowserExtension {
+            browser: Browser::Edge,
+            id: "abcdefgh".into(),
+            source,
+            update_url: url.map(Into::into),
+        })
+    };
+    let cases = [
+        (
+            ExtensionSource::Policy,
+            Change::Added,
+            "Una regola di quelle usate dalle aziende ha imposto a Edge l'estensione “abcdefgh”, su un PC che nessuna organizzazione gestisce: può leggere e cambiare le pagine che visiti.",
+            "A rule of the kind companies use forced the extension “abcdefgh” into Edge, on a PC that no organisation manages: it can read and change the pages you visit.",
+        ),
+        (
+            ExtensionSource::Policy,
+            Change::Present,
+            "Una regola di quelle usate dalle aziende impone a Edge l'estensione “abcdefgh”, su un PC che nessuna organizzazione gestisce: può leggere e cambiare le pagine che visiti.",
+            "A rule of the kind companies use is forcing the extension “abcdefgh” into Edge, on a PC that no organisation manages: it can read and change the pages you visit.",
+        ),
+        (
+            ExtensionSource::Registry,
+            Change::Added,
+            "A Edge è stata aggiunta dall'esterno l'estensione “abcdefgh”, che si aggiorna da un indirizzo diverso dal negozio del browser: può leggere e cambiare le pagine che visiti.",
+            "The extension “abcdefgh” was added to Edge from outside, and updates itself from an address that is not the browser's store: it can read and change the pages you visit.",
+        ),
+        (
+            ExtensionSource::File,
+            Change::Present,
+            "Edge ha l'estensione “abcdefgh”, aggiunta dall'esterno, che si aggiorna da un indirizzo diverso dal negozio del browser: può leggere e cambiare le pagine che visiti.",
+            "Edge has the extension “abcdefgh”, added from outside, which updates itself from an address that is not the browser's store: it can read and change the pages you visit.",
+        ),
+    ];
+    for (source, change, italian, english) in cases {
+        let subject = extension(source, Some("https://ext.invalid/u"));
+        let [it, en] = say(subject, RuleId::OutsideExtension, None, change);
+        assert_eq!(it.summary, italian);
+        assert_eq!(en.summary, english);
+    }
+
+    let subject = extension(ExtensionSource::Policy, Some("https://ext.invalid/u"));
+    let [it, en] = say(subject, RuleId::OutsideExtension, None, Change::Added);
+    assert_eq!(
+        section(&en, "Browser extension"),
+        owned(&[
+            ("Browser", "Edge"),
+            ("Identifier", "abcdefgh"),
+            ("Installed by", "group policy"),
+            ("Updates from", "https://ext.invalid/u"),
+        ])
+    );
+    assert_eq!(section(&it, "Estensione del browser").len(), 4);
+}

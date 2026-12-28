@@ -3,10 +3,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
+mod configured;
+
 use tripwarden_core::{
-    Action, AnalysisOutcome, AutostartEntry, AutostartKind, Change, Clue, Engine, Event, EventKind,
-    ExclusionKind, FileAnalysis, FileFacts, Finding, IgnoreEntry, Level, ProcessKey, Program,
-    RuleId, Signature, Subject, Timestamp, Unexamined, Weight, WinPath,
+    Action, AnalysisOutcome, AutostartEntry, AutostartKind, Browser, Change, Clue, Engine, Event,
+    EventKind, ExclusionKind, ExtensionSource, FileAnalysis, FileFacts, Finding, IgnoreEntry,
+    Level, ProcessKey, Program, RuleId, Signature, Subject, Timestamp, Unexamined, Weight, WinPath,
 };
 
 use crate::actions::is_about_starter;
@@ -236,6 +238,7 @@ pub(crate) enum Setting {
     DefenderOff,
     Exclusion(ExclusionKind, String),
     Threat(String),
+    Extension(Browser, String, ExtensionSource),
 }
 
 /// Links something that lasts to the finding it belongs to.
@@ -390,6 +393,12 @@ impl Engine for RulesEngine {
                 entry,
                 suspects,
             } => self.autostart(at, *change, entry, suspects),
+            EventKind::BrowserExtension {
+                change,
+                extension,
+                managed,
+                suspects,
+            } => self.extension(at, *change, extension, *managed, suspects),
             EventKind::FileFacts { facts } => self.file_facts(at, facts),
             EventKind::FileAnalysis { analysis } => self.file_analysis(at, analysis),
             EventKind::EventsLost { .. } => {}
@@ -1091,13 +1100,15 @@ impl RulesEngine {
         let now = self.stamp;
         let slot = self.settings.entry(setting.clone()).or_default();
         slot.seen = now;
-        let home = slot.group;
-        if home.is_some() {
-            let repeated = matches!(setting, Setting::Threat(_));
-            if !repeated && !slot.is_renewed_by(change) {
-                return;
-            }
+        let (home, renewed) = (slot.group, slot.is_renewed_by(change));
+        if let Some(home) = home
+            && !renewed
+            && !matches!(setting, Setting::Threat(_))
+            && !self.says_otherwise(home, &setting, &entry.clue.subject)
+        {
+            return;
         }
+        let slot = self.settings.entry(setting.clone()).or_default();
         slot.change = Some(change);
         let expired = slot.expired.take();
         self.drop_clues(home, |clue| {
@@ -2313,6 +2324,7 @@ impl Setting {
                 .as_ref()
                 .map(|threat| Self::Threat(threat.to_lowercase())),
             Subject::Defender => Some(Self::DefenderOff),
+            Subject::Extension(extension) => Some(Self::extension(extension)),
             Subject::Process(_) | Subject::File(_) | Subject::Autostart(_) => None,
         }
     }
@@ -2411,9 +2423,13 @@ fn digest(finding: &Finding) -> u64 {
 
 /// Keeps the beginning of very long command lines.
 fn shorten(command: &str) -> String {
-    match command.char_indices().nth(MAX_COMMAND_CHARS) {
-        Some((end, _)) => format!("{}…", &command[..end]),
-        None => command.to_owned(),
+    shorten_to(command, MAX_COMMAND_CHARS)
+}
+
+fn shorten_to(text: &str, chars: usize) -> String {
+    match text.char_indices().nth(chars) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_owned(),
     }
 }
 

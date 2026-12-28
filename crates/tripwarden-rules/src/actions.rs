@@ -1,8 +1,8 @@
 //! Proposed actions and the clues the user chose to ignore.
 
 use tripwarden_core::{
-    Action, AutostartEntry, Clue, FileFacts, IgnoreScope, Level, Program, RuleId, Signature,
-    Subject, Weight, WinPath,
+    Action, AutostartEntry, BrowserExtension, Clue, FileFacts, IgnoreScope, Level, Program, RuleId,
+    Signature, Subject, Weight, WinPath,
 };
 
 use crate::definitions::{
@@ -51,7 +51,8 @@ impl RulesEngine {
 
         for clue in clues {
             match &clue.subject {
-                Subject::Process(_) => {}
+                // Nothing here can be undone yet.
+                Subject::Process(_) | Subject::Extension(_) => {}
                 Subject::File(path) => {
                     let facts = self.facts_of(path);
                     if is_unsigned(facts) || is_known_malware(clues, &clue.subject) {
@@ -127,6 +128,9 @@ impl RulesEngine {
                         value: clue_value,
                     },
                 ) => Setting::exclusion(*kind, value) == Setting::exclusion(*clue_kind, clue_value),
+                (IgnoreScope::Extension(ignored), Subject::Extension(extension)) => {
+                    same_extension(ignored, extension)
+                }
                 (IgnoreScope::File { path, sha256 }, _) => {
                     self.responsible_file(clue).is_some_and(|(image, facts)| {
                         image == path && facts.and_then(|facts| facts.sha256) == Some(*sha256)
@@ -192,6 +196,12 @@ pub(crate) fn is_about_starter(rule: RuleId) -> bool {
             | RuleId::SuspiciousPowershell
             | RuleId::DocumentSpawnsInterpreter
     )
+}
+
+/// Same extension from the same place, ignoring case.
+fn same_extension(first: &BrowserExtension, second: &BrowserExtension) -> bool {
+    let url = |extension: &BrowserExtension| extension.update_url.as_deref().map(str::to_lowercase);
+    Setting::extension(first) == Setting::extension(second) && url(first) == url(second)
 }
 
 fn is_known_malware(clues: &[Clue], subject: &Subject) -> bool {

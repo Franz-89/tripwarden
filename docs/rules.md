@@ -34,6 +34,7 @@ I confronti ignorano maiuscole e minuscole. `Windows`, `Program Files`, `Users` 
 | `yara-match` | Una corrispondenza in `FileAnalysis`, con il peso indicato lì |
 | `unsigned-unusual-folder` | Si avvia un programma non firmato da una cartella insolita |
 | `recurring-detection` | Terzo `DefenderDetection` con la stessa `threat` in 30 giorni |
+| `outside-extension` | Estensione di Chrome, Edge o Firefox installata da un criterio di gruppo su un PC che nessuna organizzazione gestisce: **media**. Installata da registro o file con un indirizzo di aggiornamento che non è il negozio di quel browser (Edge accetta anche quello di Chrome): **debole**. Se non si sa se il PC è gestito, il criterio non conta |
 | `unexamined-program` | Un file che c'è ma non si è potuto esaminare (troppo grande, trattenuto, illeggibile: firma sconosciuta): si avvia da una cartella scrivibile dall'utente, oppure lo esegue un avvio automatico. **Debole** |
 
 **Programmi non esaminati.** Sono comuni i giochi e i programmi di installazione grandi e legittimi: l'indizio da solo, o ripetuto, resta `Info`. Nel livello conta come la stessa regola di `unsigned-unusual-folder` (un grande installatore estrae spesso aiutanti non firmati: insieme restano `Info`); con un indizio di un'altra regola si somma, e un programma non esaminato vale come non firmato per `abused-windows-tool` (se sta in una cartella scrivibile o ha un avvio automatico) e per unire gli indizi sullo stesso file. Un file che non c'è più non ha un motivo e non fa scattare nulla. Se la firma viene letta dopo, ciò che si era presunto non conta più: se resta solo quello, la segnalazione rimane, `Info` e senza azioni. Una firma `Microsoft` o `Trusted` letta dopo non vale per ciò che era partito se il file era troppo grande (è un altro file) o se arriva oltre 2 minuti dopo l'avvio.
@@ -83,6 +84,7 @@ Solo per `Review` e `High`.
 | `known-malware` | Come sopra, anche se la firma è `Trusted` |
 | Interprete o strumento abusato nel gruppo, ancora attivo | `TerminateProcess` |
 | `recurring-detection` | Nessuna |
+| Estensione di un browser | Nessuna: non si sa ancora annullare |
 
 Mai proposte:
 - `Quarantine` con firma `Microsoft` o sconosciuta, impronta sconosciuta, percorso in `Windows` o `lossy`;
@@ -100,5 +102,6 @@ Mai proposte:
 | `autostart-unsigned`, `autostart-hidden-interpreter` | Quell'avvio automatico, con lo stesso comando |
 | `defender-narrow-exclusion`, `defender-weakened` per un'esclusione | Quell'esclusione |
 | `defender-weakened` per Defender spento, `recurring-detection` | Niente |
+| `outside-extension` | Quell'estensione, dalla stessa origine e con lo stesso indirizzo |
 
 Una cartella ignorata vale solo per gli indizi deboli e medi.

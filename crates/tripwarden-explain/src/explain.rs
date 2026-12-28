@@ -4,8 +4,9 @@ use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 use tripwarden_core::{
-    Action, AutostartEntry, AutostartKind, Change, Clue, ExclusionKind, FileFacts, Finding, Level,
-    ProcessKey, Program, RuleId, Signature, Subject, Timestamp, Weight, WinPath,
+    Action, AutostartEntry, AutostartKind, Browser, BrowserExtension, Change, Clue, ExclusionKind,
+    ExtensionSource, FileFacts, Finding, Level, ProcessKey, Program, RuleId, Signature, Subject,
+    Timestamp, Weight, WinPath,
 };
 
 use crate::redact::{INPUT_CHARS, Placeholders, Redactor, hands_address_to_script_host};
@@ -138,6 +139,15 @@ pub fn explain(finding: &Finding, context: &Context) -> Explanation {
     }
 }
 
+/// A product name, the same in every language.
+fn browser_name(browser: Browser) -> &'static str {
+    match browser {
+        Browser::Chrome => "Chrome",
+        Browser::Edge => "Edge",
+        Browser::Firefox => "Firefox",
+    }
+}
+
 fn is_dated(clue: &Clue) -> bool {
     clue.change != Some(Change::Present)
 }
@@ -262,7 +272,7 @@ impl Writer<'_> {
             Subject::Process(process) => self.process_name(*process),
             Subject::File(path) => self.file_name(path),
             Subject::Autostart(entry) => self.file_name(entry.target.as_ref()?),
-            Subject::Exclusion { .. } | Subject::Defender => None,
+            Subject::Exclusion { .. } | Subject::Defender | Subject::Extension(_) => None,
         }
     }
 
@@ -315,6 +325,12 @@ impl Writer<'_> {
             RuleId::YaraMatch => &t.yara_match,
             RuleId::UnsignedUnusualFolder => &t.unsigned_unusual_folder,
             RuleId::RecurringDetection => &t.recurring_detection,
+            RuleId::OutsideExtension => match &clue.subject {
+                Subject::Extension(extension) if extension.source == ExtensionSource::Policy => {
+                    pick(&t.extension_policy_added, &t.extension_policy_present)
+                }
+                _ => pick(&t.extension_outside_added, &t.extension_outside_present),
+            },
             RuleId::UnexaminedProgram => match clue.subject {
                 Subject::Autostart(_) => pick(
                     &t.unexamined_autostart_added,
@@ -327,7 +343,12 @@ impl Writer<'_> {
         let program = self.subject_name(&clue.subject);
         let value = match &clue.subject {
             Subject::Exclusion { kind, value } => self.exclusion_value(*kind, value),
+            Subject::Extension(extension) => self.name(&extension.id),
             _ => String::new(),
+        };
+        let browser = match &clue.subject {
+            Subject::Extension(extension) => browser_name(extension.browser),
+            _ => "",
         };
         let name = match &clue.subject {
             Subject::Autostart(entry) => self.name(&entry.name),
@@ -353,6 +374,7 @@ impl Writer<'_> {
                 ("detail", &detail.unwrap_or_default()),
                 ("value", &self.or_unknown(value)),
                 ("name", &self.or_unknown(name)),
+                ("browser", browser),
             ],
         )
     }
@@ -424,7 +446,10 @@ impl Writer<'_> {
             && clues.iter().any(|(clue, _)| {
                 matches!(
                     clue.subject,
-                    Subject::Exclusion { .. } | Subject::Autostart(_) | Subject::Defender
+                    Subject::Exclusion { .. }
+                        | Subject::Autostart(_)
+                        | Subject::Defender
+                        | Subject::Extension(_)
                 )
             });
         if unattributed {
@@ -637,6 +662,28 @@ impl Writer<'_> {
         }
     }
 
+    fn extension_section(&self, extension: &BrowserExtension) -> Section {
+        let d = &self.texts.details;
+        let source = match extension.source {
+            ExtensionSource::Policy => &d.source_policy,
+            ExtensionSource::Registry => &d.source_registry,
+            ExtensionSource::File => &d.source_file,
+        };
+        let url = extension.update_url.as_deref();
+        Section {
+            title: d.extension.clone(),
+            lines: vec![
+                Self::line(&d.browser, browser_name(extension.browser)),
+                Self::line(&d.identifier, self.or_unknown(self.name(&extension.id))),
+                Self::line(&d.installed_by, source.as_str()),
+                Self::line(
+                    &d.update_address,
+                    url.map_or_else(|| d.unknown.clone(), |url| self.command(url)),
+                ),
+            ],
+        }
+    }
+
     /// The names the sources gave to what the clues of `rule` found.
     fn source_section(&self, rule: RuleId, title: &str) -> Option<Section> {
         let mut seen = HashSet::new();
@@ -692,6 +739,7 @@ impl Writer<'_> {
                 Subject::Exclusion { kind, value } => {
                     sections.push(self.exclusion_section(*kind, value));
                 }
+                Subject::Extension(extension) => sections.push(self.extension_section(extension)),
                 Subject::Process(_) | Subject::Defender => {}
             }
         }

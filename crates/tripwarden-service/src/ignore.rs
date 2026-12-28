@@ -90,7 +90,8 @@ fn responsible_file<'a>(
         | RuleId::AutostartHiddenInterpreter
         | RuleId::DefenderNarrowExclusion
         | RuleId::DefenderWeakened
-        | RuleId::RecurringDetection => return None,
+        | RuleId::RecurringDetection
+        | RuleId::OutsideExtension => return None,
     };
     let program = |key: ProcessKey| finding.programs.iter().find(|p| p.process == key);
     match &clue.subject {

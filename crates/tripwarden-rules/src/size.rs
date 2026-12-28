@@ -33,6 +33,9 @@ pub(crate) fn clue(clue: &Clue) -> usize {
         Subject::File(path) => text(&path.text),
         Subject::Exclusion { value, .. } => text(value),
         Subject::Autostart(entry) => autostart(entry),
+        Subject::Extension(extension) => {
+            text(&extension.id) + extension.update_url.as_deref().map_or(0, text)
+        }
     };
     ITEM + subject + clue.detail.as_deref().map_or(0, text)
 }

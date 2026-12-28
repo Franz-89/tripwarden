@@ -6,6 +6,7 @@
 mod actions;
 mod definitions;
 mod engine;
+mod places;
 mod size;
 mod tables;
 

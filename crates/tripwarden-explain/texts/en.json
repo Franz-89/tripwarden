@@ -57,7 +57,11 @@
     "recurring_detection": "Defender detected “{detail}” at least three times in 30 days: something may be bringing it back",
     "unexamined_program": "“{program}” could not be checked, because it is too large or cannot be read: whether it is signed is not known",
     "unexamined_autostart_added": "“{program}”, which could not be checked, was set to start by itself as “{name}”",
-    "unexamined_autostart_present": "“{program}”, which could not be checked, is set to start by itself as “{name}”"
+    "unexamined_autostart_present": "“{program}”, which could not be checked, is set to start by itself as “{name}”",
+    "extension_policy_added": "a rule of the kind companies use forced the extension “{value}” into {browser}, on a PC that no organisation manages: it can read and change the pages you visit",
+    "extension_policy_present": "a rule of the kind companies use is forcing the extension “{value}” into {browser}, on a PC that no organisation manages: it can read and change the pages you visit",
+    "extension_outside_added": "the extension “{value}” was added to {browser} from outside, and updates itself from an address that is not the browser's store: it can read and change the pages you visit",
+    "extension_outside_present": "{browser} has the extension “{value}”, added from outside, which updates itself from an address that is not the browser's store: it can read and change the pages you visit"
   },
   "actions": {
     "terminate": "Closes “{program}” (process {pid}). This cannot be undone: any unsaved work in that program is lost.",
@@ -99,6 +103,14 @@
     "source": "Recognised as",
     "yara_rule": "YARA rule",
     "threat": "Detected threat",
+    "extension": "Browser extension",
+    "browser": "Browser",
+    "identifier": "Identifier",
+    "installed_by": "Installed by",
+    "source_policy": "group policy",
+    "source_registry": "Windows registry",
+    "source_file": "file",
+    "update_address": "Updates from",
     "omitted": { "one": "1 more item not shown", "many": "{count} more items not shown" }
   },
   "request": {

@@ -17,7 +17,13 @@ pub(crate) const RULES: &[(RuleId, Weight)] = &[
     (RuleId::UnsignedUnusualFolder, Weight::Weak),
     (RuleId::RecurringDetection, Weight::Strong),
     (RuleId::UnexaminedProgram, Weight::Weak),
+    (RuleId::OutsideExtension, Weight::Medium),
 ];
+
+/// Host of each browser's store of extensions, and how the path of its update address starts.
+pub(crate) const CHROME_STORE: (&str, &str) = ("clients2.google.com", "/service/update2/crx");
+pub(crate) const EDGE_STORE: (&str, &str) = ("edge.microsoft.com", "/extensionwebstorebase/v1/crx");
+pub(crate) const ADDONS_STORE: (&str, &str) = ("addons.mozilla.org", "/");
 
 /// `suspicious-powershell` when encoding is all there is to say and the program that started
 /// PowerShell has a trusted signature: development tools encode ordinary commands.
@@ -183,7 +189,7 @@ mod tests {
             assert!(RULES[index + 1..].iter().all(|(other, _)| other != rule));
             assert_eq!(weight(*rule), *expected);
         }
-        assert_eq!(RULES.len(), 13);
+        assert_eq!(RULES.len(), 14);
         assert_eq!(weight(RuleId::DefenderNarrowExclusion), Weight::Weak);
         assert_eq!(weight(RuleId::YaraMatch), Weight::Medium);
         assert_eq!(weight(RuleId::RecurringDetection), Weight::Strong);
