@@ -1172,16 +1172,54 @@ fn a_moment_or_a_jump_of_the_clock_is_not_long() {
         assert!(read_at(&mut bench, seconds, held).is_empty(), "{seconds}");
     }
     assert_eq!(read_at(&mut bench, 70, held)[0].level, Review);
-    // Read once, what was counted starts again.
+}
+
+/// The `hosts` file is read again, and it is said once.
+fn read_again(bench: &mut Bench, seconds: i64) {
+    bench.at = T0 + seconds * 1_000 - 1_000;
+    bench.send(unread(Change::Removed, Unexamined::Held, Vec::new()));
+}
+
+#[test]
+fn letting_go_of_the_hosts_file_for_a_moment_does_not_start_the_count_again() {
+    let held = Unexamined::Held;
+    let mut bench = Bench::new();
+    for n in 0..4 {
+        read_at(&mut bench, 120 * n, held);
+        read_again(&mut bench, 120 * n + 60);
+    }
+    let fifth = read_at(&mut bench, 480, held);
+    assert_eq!(fifth[0].level, Review);
+
+    // Also just short of the time that counts as let go, and when the clock goes back.
+    for back_at in [180 + 299, -400] {
+        let mut bench = Bench::new();
+        for n in 0..4 {
+            read_at(&mut bench, 60 * n, held);
+        }
+        read_again(&mut bench, 180);
+        let mut found = read_at(&mut bench, back_at, held);
+        found.extend(read_at(&mut bench, back_at + 60, held));
+        let last = found.last().map(|finding| finding.level);
+        assert_eq!(last, Some(Review), "{back_at}");
+    }
+}
+
+#[test]
+fn a_hosts_file_read_for_some_minutes_starts_the_count_again() {
+    let held = Unexamined::Held;
     let mut bench = Bench::new();
     for n in 0..4 {
         read_at(&mut bench, 60 * n, held);
     }
-    bench.send(unread(Change::Removed, held, Vec::new()));
-    for n in 4..8 {
-        let found = read_at(&mut bench, 60 * n, held);
+    // Said more than once, the first time counts.
+    read_again(&mut bench, 180);
+    read_again(&mut bench, 400);
+    for n in 0..4 {
+        let found = read_at(&mut bench, 480 + 60 * n, held);
         assert!(found.iter().all(|f| f.level == Info), "{found:?}");
     }
+    assert_eq!(read_at(&mut bench, 720, held)[0].level, Review);
 }
 
 // --- Actions on a program that serves a proxy ---------------------------------------------------
