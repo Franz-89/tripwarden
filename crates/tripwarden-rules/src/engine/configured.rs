@@ -1,6 +1,8 @@
 //! Events about the other places where a program can settle. Like an exclusion, each is
 //! something configured: listed at every start, changed, removed.
 
+use std::collections::BTreeSet;
+
 use sha2::Digest;
 use tripwarden_core::{
     Action, BrowserExtension, BrowserShortcut, Change, ExtensionSource, Finding, HostsEntry,
@@ -25,6 +27,9 @@ pub(super) const MAX_VALUE_CHARS: usize = 2_048;
 /// Proxy settings remembered for the facts about their program to arrive: Windows has one of each
 /// kind for each user.
 const MAX_PROXIES: usize = 64;
+/// Open findings about one address of a proxy, each of a program of which nothing else is known.
+/// Whoever can start programs chooses how many serve it in turn.
+const MAX_PORT_FINDINGS: usize = 4;
 /// Failed readings of the `hosts` file, each a minute or more after the one counted before, from
 /// which holding it weighs more. Whoever only has it open for a moment is gone by the next one,
 /// and a jump of the clock adds one reading, not the time it spans.
@@ -110,21 +115,20 @@ impl RulesEngine {
             // listening there, or another may.
             let (gone, kept) = std::mem::take(&mut self.proxies)
                 .into_iter()
-                .partition::<Vec<_>, _>(|known| Setting::proxy(&known.setting) == setting);
+                .partition::<Vec<_>, _>(|known| {
+                    Setting::proxy(&known.setting).same_proxy(&setting)
+                });
             self.proxies = kept;
             for known in gone {
                 self.proxy_changed(known.setting.local_program.as_ref());
             }
-            self.setting_removed(&setting);
+            self.proxies_removed(|known| known.same_proxy(&setting));
             return;
         }
-        self.proxy_replaced(&proxy);
+        self.proxy_replaced(&proxy, change);
         self.proxy_changed(proxy.local_program.as_ref());
         // Elsewhere, a proxy says nothing by itself.
         let Some(program) = proxy.local_program.clone() else {
-            if change == Change::Added {
-                self.setting_removed(&setting);
-            }
             return;
         };
         self.proxies.push(Proxy {
@@ -140,8 +144,9 @@ impl RulesEngine {
     }
 
     /// Forgets what this one takes the place of: the other values of the same user and kind are
-    /// no longer in force, as if removed, and setting one again is news.
-    fn proxy_replaced(&mut self, proxy: &ProxySetting) {
+    /// no longer in force, as if removed, and setting one again is news. So is the same value
+    /// served by another program, but not one listed while nobody listens there yet.
+    fn proxy_replaced(&mut self, proxy: &ProxySetting, change: Change) {
         let scope = folded(&proxy.scope);
         let (gone, kept) = std::mem::take(&mut self.proxies)
             .into_iter()
@@ -153,18 +158,23 @@ impl RulesEngine {
             self.proxy_changed(known.setting.local_program.as_ref());
         }
         let new = Setting::proxy(proxy);
-        let others: Vec<Setting> = self
+        let waiting = proxy.local_program.is_none() && change == Change::Present;
+        self.proxies_removed(|known| {
+            matches!(known, Setting::Proxy(kind, _, other)
+                if *kind == proxy.kind && *other == scope)
+                && *known != new
+                && !(waiting && known.same_proxy(&new))
+        });
+    }
+
+    fn proxies_removed(&mut self, gone: impl Fn(&Setting) -> bool) {
+        let gone: Vec<Setting> = self
             .settings
             .iter()
-            .filter(|(setting, slot)| {
-                matches!(setting, Setting::Proxy(kind, _, other)
-                    if *kind == proxy.kind && *other == scope)
-                    && **setting != new
-                    && slot.change != Some(Change::Removed)
-            })
+            .filter(|(setting, slot)| slot.change != Some(Change::Removed) && gone(setting))
             .map(|(setting, _)| setting.clone())
             .collect();
-        for setting in others {
+        for setting in gone {
             self.setting_removed(&setting);
         }
     }
@@ -411,8 +421,59 @@ impl RulesEngine {
             let setting = Setting::proxy(&proxy);
             let mut entry = Entry::new(RuleId::UnsignedProxy, at, Subject::Proxy(proxy));
             entry.presumed = unexamined;
+            if !self.is_ignored(&entry) {
+                self.share_port_finding(&setting, program);
+            }
             self.raise_configured(setting, change, entry, &suspects);
         }
+    }
+
+    /// Each program that serves a proxy has its own finding, so that the next one takes nothing
+    /// from it. When too many are known only for that, the new program takes the place of the
+    /// latest: the first stay, and so does any finding that says something else.
+    fn share_port_finding(&mut self, setting: &Setting, program: &WinPath) {
+        let has_one = self.proxies.iter().any(|known| {
+            known.setting.local_program.as_ref() == Some(program)
+                && self
+                    .settings
+                    .get(&Setting::proxy(&known.setting))
+                    .is_some_and(|slot| self.is_open(slot.group))
+        });
+        if has_one {
+            return;
+        }
+        let Setting::Proxy(_, _, user) = setting else {
+            return;
+        };
+        // Neither the clues about another user nor one still in force can be given up.
+        let given_up = |entry: &Entry| {
+            matches!(&entry.clue.subject, Subject::Proxy(proxy) if folded(&proxy.scope) == *user)
+                && !self.is_set(&entry.clue)
+        };
+        let only_past = |id: &u64| {
+            let group = self.groups.get(id);
+            group.is_some_and(|group| group.entries.iter().all(given_up))
+        };
+        let shared: BTreeSet<u64> = self
+            .settings
+            .iter()
+            .filter(|(known, _)| known.same_proxy(setting))
+            .filter_map(|(_, slot)| slot.group)
+            .filter(only_past)
+            .collect();
+        let Some(&latest) = shared.last().filter(|_| shared.len() >= MAX_PORT_FINDINGS) else {
+            return;
+        };
+        self.drop_clues(Some(latest), |_| true);
+        for slot in self.settings.values_mut() {
+            if slot.group == Some(latest) {
+                slot.group = None;
+            }
+        }
+        let slot = self.settings.entry(setting.clone()).or_default();
+        slot.group = Some(latest);
+        // Not said yet in that finding.
+        slot.change = Some(Change::Removed);
     }
 
     fn raise_configured(
@@ -495,8 +556,26 @@ impl Setting {
         )
     }
 
+    /// The text is the program that serves it, then the address: each program has clues of its
+    /// own. A path has no line break, while whoever writes the address chooses all of it.
     pub(crate) fn proxy(proxy: &ProxySetting) -> Self {
-        Self::Proxy(proxy.kind, proxy.value.to_lowercase(), folded(&proxy.scope))
+        let program = proxy.local_program.as_ref().map_or("", |path| &path.text);
+        let program = program.to_lowercase().replace('/', "\\");
+        let text = format!("{program}\n{}", proxy.value.to_lowercase());
+        Self::Proxy(proxy.kind, text, folded(&proxy.scope))
+    }
+
+    /// Whether both are the same proxy of the same user, whichever program serves it.
+    fn same_proxy(&self, other: &Self) -> bool {
+        fn address(text: &str) -> Option<&str> {
+            Some(text.split_once('\n')?.1)
+        }
+        match (self, other) {
+            (Self::Proxy(kind, text, scope), Self::Proxy(other_kind, other, other_scope)) => {
+                kind == other_kind && scope == other_scope && address(text) == address(other)
+            }
+            _ => false,
+        }
     }
 
     pub(crate) fn shortcut(shortcut: &BrowserShortcut) -> Self {
