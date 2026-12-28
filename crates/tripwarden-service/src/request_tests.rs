@@ -1035,3 +1035,22 @@ fn a_hosts_finding_is_closed_once_every_site_in_it_is_ignored() {
     let mut core = open(dir.path(), at(100));
     assert!(news(&play(&mut core, at(101), &lines)).is_empty());
 }
+
+#[test]
+fn a_dismissed_hosts_finding_speaks_again_for_another_site() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    play(&mut core, at(1), &[hosts_line("paypal.com")]);
+    let request = Request::Dismiss {
+        finding: 1,
+        revision: view(&mut core, 1).revision,
+    };
+    assert_eq!(ask(&mut core, at(2), request).0, Response::Done);
+
+    let outputs = play(&mut core, at(3), &[hosts_line("poste.it")]);
+    assert_eq!(view(&mut core, 1).state, State::Open);
+    assert!(!news(&outputs).is_empty());
+    // Told at once, or once enough has passed since the last notification.
+    let later = core.tick(at(DAY));
+    assert!(!notified(&outputs).is_empty() || !notified(&later).is_empty());
+}
