@@ -69,7 +69,7 @@ pub(crate) fn resolve(path: &str) -> Result<String, ErrorCode> {
             Ok(path.to_owned())
         };
     };
-    match final_path(&file) {
+    match final_path(&file.file) {
         None => Ok(path.to_owned()),
         Some(real) if tripwarden_win::is_local(&real) => Ok(real),
         Some(_) => Err(ErrorCode::InvalidRequest),

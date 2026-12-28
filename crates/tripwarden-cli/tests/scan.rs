@@ -398,6 +398,47 @@ fn a_crowd_of_failures_takes_little_room() {
 }
 
 #[test]
+fn a_file_read_by_another_path_is_told_by_both() {
+    let real = "C:\\Program Files\\a\u{202e}.exe";
+    let read_there = |report: ScanReport| {
+        Response::Scanned(Box::new(ScanReport {
+            read_path: Some(real.into()),
+            ..report
+        }))
+    };
+    let fake = some_tree();
+    says(&fake, r"C:\d\a.exe", read_there(known()));
+    let failed = ScanReport {
+        not_examined: Some(NotExamined::GaveUp),
+        ..nothing_found()
+    };
+    says(&fake, r"C:\d\b.txt", read_there(failed));
+    let (out, _) = ran(r"scan C:\d", &fake);
+    // Escaped like every other name.
+    let shown = r"C:\Program Files\a\u{202e}.exe";
+    let line = format!(r"C:\d\a.exe: read as {shown}: known malware Test.Name");
+    assert!(out.contains(&line), "{out}");
+    let line = format!(r"C:\d\b.txt: read as {shown}: not examined: ");
+    assert!(out.contains(&line), "{out}");
+
+    let (out, _) = ran(r"scan C:\d --all --recursive --json", &fake);
+    let files: Vec<Value> = lines(&out)
+        .into_iter()
+        .map(|line| line["data"].clone())
+        .filter(|data| data["event"] == "file")
+        .collect();
+    assert_eq!(files.len(), 3, "{out}");
+    for file in files {
+        let expected = if file["path"]["text"] == r"C:\d\sub\c.dll" {
+            Value::Null
+        } else {
+            json!(real)
+        };
+        assert_eq!(file["read_path"], expected);
+    }
+}
+
+#[test]
 fn the_sources_that_were_used_are_told_and_nothing_is_called_clean() {
     let off = |hash_lists, yara_rules| {
         report(ScanReport {
@@ -447,7 +488,8 @@ fn json_is_one_line_for_each_file_that_matters_and_one_at_the_end() {
         format!(
             concat!(
                 r#"{{"format":1,"command":"scan","data":{{"event":"file","#,
-                r#""path":{{"text":"C:\\d\\a.exe","lossy":false}},"sha256":"{hash}","#,
+                r#""path":{{"text":"C:\\d\\a.exe","lossy":false}},"read_path":null,"#,
+                r#""sha256":"{hash}","#,
                 r#""signature":null,"known":{{"name":"Test.Name","source":"defender"}},"#,
                 r#""yara":[{{"rule":"Some_Rule","weight":"medium","author":"someone"}}],"#,
                 r#""not_examined":null,"finding":12}}}}"#,

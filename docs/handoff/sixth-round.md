@@ -62,7 +62,7 @@ Su Windows passa tutto (977 test, velocità e carico in regola). Non è unita pe
 
 Regola generale per ogni limite: **chi riempie una tabella non deve poter scegliere che cosa esce.** Per ognuno serve una prova con un'inondazione di voci finte e una vera, arrivata prima, durante e dopo.
 
-## F. Dopo le richieste 44, 45 e 46
+## F. Dopo le richieste 44, 45 e 46 — fatto con la richiesta 47
 
 Unite e provate su Windows. `scan` ora è collegato al programma e la lettura delle nuove posizioni è pubblicata. Restano, nei crate del secondo agente:
 
@@ -91,6 +91,26 @@ Anche dopo, in una richiesta a parte:
 7. I processi nella catena di una segnalazione non si tolgono e non sono contati nei suoi byte: contarli.
 8. Collegamenti del browser ed estensioni non richiedono un programma e non sono "senza costo": 2.000 in dieci minuti chiudono segnalazioni vere. Dare un tetto per tipo, o far uscire prima chi arriva a raffica.
 9. `shorten_findings` riconta solo la segnalazione corrente quando un processo è in più di una.
+
+## H. Terza revisione della richiesta 43 (9c49d40)
+
+I punti 1-5 della sezione G sono chiusi. Resta un difetto, nato dalla decisione scritta al punto G3, che era sbagliata per il caso normale. Da correggere prima di unire, sullo stesso ramo:
+
+1. **Alta. Dopo un risveglio nessuna segnalazione può più togliere la voce di avvio.** La voce in attesa ha solo l'estratto del comando: `is_configured` (`engine.rs:2370`) è falso, la nuova segnalazione non propone `RemoveAutostart` e sostituisce la vecchia, che il servizio chiude (`findings.rs`, `is_closed`) insieme alla sua azione. Basta un comando sopra 256 byte, come una PowerShell codificata, e 24 ore di calma: nessuna inondazione. Correzione, tutte e due le parti:
+   - la voce in attesa tiene **il comando intero** finché la tabella sta nei suoi byte; si accorcia solo quando li supera, dal livello più basso;
+   - quando la voce è stata accorciata, la nuova segnalazione **non** sostituisce la vecchia: resta aperta, con il valore intero e la sua azione, e la nuova la nomina se il protocollo lo permette già.
+   Prova nel servizio, non solo nelle regole: segnalazione su un comando lungo, 24 ore, il programma parte, poi l'azione si esegue davvero. Ripeterla dopo un'inondazione.
+2. **Documenti.** La frase "The earlier finding … still has the whole value and its action" e quella simile in `docs/rules.md` devono diventare vere, o andare via. Scrivere anche che circa 10.000 voci finte di livello alto fanno uscire una voce vera in attesa di livello più basso, anche se scritta dopo.
+
+## I. Dopo la 43, in una richiesta nuova
+
+I punti G6-G9, e questi:
+
+1. **Quarantena di un file dietro un collegamento tra cartelle.** Oggi è proposta e poi rifiutata: un malware può usarlo per restare. `FileFacts` porta il percorso reale quando è diverso da quello dell'evento; le regole applicano i controlli sul percorso (`may_be_in_windows`, separatori; `actions.rs:106-120`) a tutti e due; l'azione usa quello reale, e la segnalazione lo mostra, così la conferma lo comprende. Niente risoluzione silenziosa al momento della conferma: il collegamento può cambiare. Un percorso reale `\\?\Volume{...}` non ha quarantena.
+2. **Un motivo suo per quel rifiuto**: una variante di `Failure` in `tripwarden-actions/src/run.rs:46` e `tripwarden-protocol/src/view.rs:50`, con il testo in `tripwarden-cli`.
+3. **Molti programmi sullo stesso proxy.** Copie dello stesso programma che prendono la porta a turno fanno una segnalazione ciascuna, e oltre 1.500 da rivedere si mette da parte la più vecchia, cioè quella vera. Oltre un certo numero per indirizzo, mettere da parte le più nuove.
+4. `tripwarden-cli/src/watch.rs:385`: `left_out` conta di nuovo ogni aggiornamento della stessa segnalazione.
+5. L'uscita JSON di `not_the_service` non dice che cosa fare.
 
 ## Consegna
 

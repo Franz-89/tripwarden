@@ -406,6 +406,7 @@ impl Tree for FakeTree {
 
 pub fn nothing_found() -> ScanReport {
     ScanReport {
+        read_path: None,
         sha256: Some(Sha256([0xcd; 32])),
         signature: None,
         known: None,

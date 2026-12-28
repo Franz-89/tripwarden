@@ -49,6 +49,12 @@ const PARTIAL: &str = "part";
 /// What `prepare` reads for a file: the name of its container.
 pub(super) fn prepare(path: &WinPath, sha256: Sha256) -> Result<super::Undo, Failure> {
     let path = accepted(path)?;
+    // Said now: at the move, a link among the folders would pass for a change.
+    if let Err(error) = relative::open_unredirected(&path, false)
+        && error.kind() == io::ErrorKind::Unsupported
+    {
+        return Err(Failure::Refused);
+    }
     Ok(super::Undo::Quarantine {
         item: u64::from_le_bytes(random()?),
         path,

@@ -150,7 +150,8 @@ fn protect(
         updates,
     };
     // Requests wait in the queue until the core takes them.
-    let pipe = pipe::keep_open(pipe.to_owned(), Arc::clone(&queue), Arc::clone(&log))
+    let (name, pipe_log) = (pipe.to_owned(), Arc::clone(&log));
+    let pipe = pipe::keep_open(name, Arc::clone(&queue), pipe_log, pipe::warn_in_windows)
         .map_err(|error| format!("the pipe thread cannot start: {error}"))?;
     let result = engine::serve(config, parts, Arc::clone(&queue), log, Limits::default());
     // Also after a failure: whoever still waits for an answer is told that there is none.

@@ -137,7 +137,7 @@ struct Watcher<'a, 'b> {
     deadline: Option<Instant>,
     told: Told,
     /// High findings to be told as soon as their share has room, each as it was last heard
-    /// of: no more than are remembered.
+    /// of: no more than are remembered, and beyond them the first to come.
     waiting: BTreeMap<u64, FindingSummary>,
     /// The protection, the settings and the parts that work, as last told.
     status: Option<Status>,
@@ -381,9 +381,10 @@ impl Watcher<'_, '_> {
                 self.share.leave_out(kind);
                 return false;
             }
+            // The first stay: whoever makes many more must not push out the one that matters.
             if self.waiting.len() >= REMEMBERED && !self.waiting.contains_key(&finding.id) {
-                self.waiting.pop_first();
                 self.share.leave_out(HIGH);
+                return false;
             }
             self.waiting.insert(finding.id, finding);
             return false;

@@ -851,6 +851,8 @@ pub(crate) struct NotExamined {
 pub(crate) struct Scanned {
     event: &'static str,
     pub path: Path,
+    /// Where the service read it, when that is not `path`.
+    pub read_path: Option<String>,
     sha256: Option<String>,
     signature: Option<Signature>,
     pub known: Option<Known>,
@@ -863,6 +865,7 @@ pub(crate) struct Scanned {
 pub(crate) fn scanned(file: core::WinPath, report: protocol::ScanReport) -> Scanned {
     use protocol::NotExamined as From;
     let protocol::ScanReport {
+        read_path,
         sha256,
         signature: signed,
         known,
@@ -906,6 +909,7 @@ pub(crate) fn scanned(file: core::WinPath, report: protocol::ScanReport) -> Scan
     Scanned {
         event: "file",
         path: path(file),
+        read_path,
         sha256: sha256.map(|hash| hash.to_string()),
         signature: signed.map(signature),
         known,
@@ -920,6 +924,7 @@ pub(crate) fn not_sent(file: core::WinPath, why: &'static str, reason: String) -
     Scanned {
         event: "file",
         path: path(file),
+        read_path: None,
         sha256: None,
         signature: None,
         known: None,

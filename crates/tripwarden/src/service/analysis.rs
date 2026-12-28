@@ -18,7 +18,7 @@ use tripwarden_core::{
 use tripwarden_intel::{HashIndex, current_rules, open_latest};
 use tripwarden_protocol::{Part, Settings};
 use tripwarden_service::Reading;
-use tripwarden_win::actions::open_unredirected;
+use tripwarden_win::actions::{Reached, open_followed, open_unredirected};
 use tripwarden_win::analyzer::{self, Analyzer};
 use tripwarden_win::defender_scan::{DefenderScan, scan_file};
 use tripwarden_win::file_facts::{Identity, file_facts_unless, identity};
@@ -46,6 +46,8 @@ pub(crate) trait Tools: 'static {
     fn hash(&mut self, path: &WinPath, exact: bool) -> Result<Option<Sha256>, String>;
     /// Whether the file that `hash` read has been written, moved or replaced since.
     fn changed(&mut self) -> bool;
+    /// Whether Defender cannot be given the file that `hash` read.
+    fn unseen_by_defender(&self) -> bool;
     /// Lets go of what `hash` holds.
     fn done(&mut self);
     /// Whether the digest is in the list of known malware; `None` when no list was read.
@@ -133,6 +135,15 @@ pub(crate) fn inspect(tools: &mut impl Tools, path: &WinPath, exact: bool) -> In
             DefenderScan::Unknown { reason } => unknown = Some(reason),
         }
     }
+    // Nothing found by the rules alone is not yet nothing found. What they found stays.
+    if analysis.known.is_none()
+        && tools.unseen_by_defender()
+        && matches!(&analysis.outcome, AnalysisOutcome::Completed { yara } if yara.is_empty())
+    {
+        let why = "Microsoft Defender did not look: the disk has no drive letter. \
+                   No YARA rule matched.";
+        analysis.outcome = not_analyzed(path, why).outcome;
+    }
     done(analysis, listed.is_some(), unknown)
 }
 
@@ -151,10 +162,15 @@ fn facts_of(tools: &mut impl Tools, analysis: &FileAnalysis) -> Option<FileFacts
 
 /// [`inspect`] and the facts of what was found. Defender and Windows read the file by its name:
 /// when it is no longer what was read, what they said is dropped.
-fn examine(tools: &mut impl Tools, path: &WinPath, exact: bool) -> (Inspected, Option<FileFacts>) {
+fn examine(
+    tools: &mut impl Tools,
+    path: &WinPath,
+    exact: bool,
+) -> (Inspected, Option<FileFacts>, bool) {
     let mut found = inspect(tools, path, exact);
     let mut facts = facts_of(tools, &found.analysis);
-    if tools.changed() {
+    let changed = tools.changed();
+    if changed {
         let analysis = &mut found.analysis;
         analysis.outcome = not_analyzed(path, "The file changed while it was analyzed.").outcome;
         // What the list said is of the content that was read.
@@ -165,7 +181,7 @@ fn examine(tools: &mut impl Tools, path: &WinPath, exact: bool) -> (Inspected, O
         facts = None;
     }
     tools.done();
-    (found, facts)
+    (found, facts, changed)
 }
 
 enum Job {
@@ -328,7 +344,15 @@ fn work<T: Tools>(
             }
             let tools = tools.as_mut()?;
             match &job {
-                Job::Analyze(path, _, exact) => Some(examine(tools, path, *exact)),
+                Job::Analyze(path, _, exact) => {
+                    let (mut found, mut facts, changed) = examine(tools, path, *exact);
+                    // Nothing holds a file nobody asked for where it is: one more look at
+                    // what is there now.
+                    if changed && !*exact {
+                        (found, facts, _) = examine(tools, path, *exact);
+                    }
+                    Some((found, facts))
+                }
                 Job::Apply(settings, expected) => {
                     tell(tools.apply(*settings, *expected), queue);
                     None
@@ -398,8 +422,9 @@ pub(crate) struct WindowsTools {
     /// The file opened for its digest, kept for the analyzer: opening it twice would let
     /// whoever holds it up do so twice.
     opened: Option<(WinPath, Result<File, String>)>,
-    /// Keeps the name of an asked file leading to it until it is done with.
-    held: Option<File>,
+    /// The file being looked at, and the path it was asked by: held where it really is, and
+    /// read by that path, until it is done with.
+    held: Option<(WinPath, Reached)>,
     /// What was read, on a handle kept open, to tell whether it is still the same.
     read: Option<(WinPath, File, Identity)>,
     /// The compiled rules in use, when they are wanted and the program is there.
@@ -439,6 +464,16 @@ impl WindowsTools {
                 self.log.line(&error.to_string());
                 (by_hand(), true)
             }
+        }
+    }
+}
+
+impl WindowsTools {
+    /// Where the file asked by `path` is being read. What is told of it keeps `path`.
+    fn real(&self, path: &WinPath) -> WinPath {
+        match &self.held {
+            Some((asked, reached)) if asked == path => WinPath::new(reached.path.as_str()),
+            _ => path.clone(),
         }
     }
 }
@@ -495,13 +530,13 @@ impl Tools for WindowsTools {
 
     fn hash(&mut self, path: &WinPath, exact: bool) -> Result<Option<Sha256>, String> {
         self.done();
-        if exact {
-            self.held = Some(hold(&path.text)?);
-        }
-        let mut file = analyzer::open(path);
+        let reached = hold(&path.text, exact)?;
+        let real = WinPath::new(reached.path.as_str());
+        self.held = Some((path.clone(), reached));
+        let mut file = analyzer::open(&real);
         self.read = file.as_ref().ok().and_then(|open| {
             let kept = open.try_clone().ok()?;
-            Some((path.clone(), kept, identity(open)?))
+            Some((real, kept, identity(open)?))
         });
         let digest = file.as_ref().ok().and_then(digest);
         // The analyzer reads it from the start.
@@ -518,10 +553,25 @@ impl Tools for WindowsTools {
         let Some((path, file, before)) = &self.read else {
             return false;
         };
-        // The handle tells of writes and moves; the name, of a folder swapped for another. A
+        // The handle tells of writes and moves; the name, of another file put in its place. A
         // name that cannot be opened again, as one that Defender now refuses, says nothing.
         let by_name = || analyzer::open(path).ok().and_then(|now| identity(&now));
-        identity(file) != Some(*before) || by_name().is_some_and(|now| now != *before)
+        // What is held where it was found must be what was read: it may have been moved, and
+        // another put in its place, before it was opened.
+        let another = |(_, reached): &(WinPath, Reached)| {
+            reached.file.metadata().is_ok_and(|found| found.is_file())
+                && identity(&reached.file).is_some_and(|held| !held.same_file(before))
+        };
+        identity(file) != Some(*before)
+            || by_name().is_some_and(|now| now != *before)
+            || self.held.as_ref().is_some_and(another)
+    }
+
+    fn unseen_by_defender(&self) -> bool {
+        // Defender takes only paths that begin with a drive letter.
+        self.held
+            .as_ref()
+            .is_some_and(|(_, reached)| reached.path.starts_with(r"\\"))
     }
 
     fn done(&mut self) {
@@ -554,7 +604,7 @@ impl Tools for WindowsTools {
     }
 
     fn defender(&mut self, path: &WinPath) -> DefenderScan {
-        scan_file(path)
+        scan_file(&self.real(path))
     }
 
     fn broken(&self) -> bool {
@@ -567,12 +617,13 @@ impl Tools for WindowsTools {
 
     fn facts(&mut self, path: &WinPath) -> Option<FileFacts> {
         // Reading them follows links: nothing on the network is reached through one.
-        if !tripwarden_win::is_local(&path.text) {
+        let real = self.real(path).text;
+        if !tripwarden_win::is_local(&real) {
             return None;
         }
         let until = Instant::now() + FACTS_TIME;
         let mut too_long = || Instant::now() >= until;
-        let raw = file_facts_unless(Path::new(&path.text), &mut too_long)?;
+        let raw = file_facts_unless(Path::new(&real), &mut too_long)?;
         Some(tripwarden_win::to_file_facts(path.clone(), raw))
     }
 
@@ -585,39 +636,44 @@ impl Tools for WindowsTools {
     }
 }
 
-/// The file or folder at `path`, held so that its name cannot be made to lead elsewhere: no
-/// folder with something open in it can be renamed or made a junction. Refused when the way to
-/// it holds a link, or it is not at this very path.
-fn hold(path: &str) -> Result<File, String> {
+/// The file at `path`, held where it is so that reading it by name reaches that one file. An
+/// asked file must be at this very path, with no link on the way; another is followed to where
+/// it is, on the disks of this PC.
+fn hold(path: &str, exact: bool) -> Result<Reached, String> {
+    let open = |path: &str, read| match exact {
+        true => open_unredirected(path, read),
+        false => open_followed(path, read),
+    };
     let parent = || match path.rsplit_once('\\') {
         // The root of a drive keeps its backslash.
         Some((parent, _)) if parent.len() == 2 => &path[..3],
         Some((parent, _)) => parent,
         None => path,
     };
-    // Where reading it is refused, its attributes are enough to hold the folders; where
-    // real-time protection refuses even those, the folder it is in is held.
-    let mut at = path;
-    let held = open_unredirected(path, true)
-        .or_else(|_| open_unredirected(path, false))
+    // Only an asked file is kept from being renamed: the others are of programs at work, which
+    // update themselves. Where real-time protection refuses even the attributes, the folder is
+    // held, and Defender still names what it found.
+    let mut in_folder = false;
+    let held = open(path, exact)
+        .or_else(|_| open(path, false))
         .or_else(|error| {
             if error.raw_os_error() != Some(ERROR_VIRUS_INFECTED as i32) {
                 return Err(error);
             }
-            at = parent();
-            open_unredirected(at, false)
+            in_folder = true;
+            open(parent(), false)
         });
-    let held = held.map_err(|error| match error.kind() {
-        io::ErrorKind::Unsupported => "The path goes through a junction or a symbolic link.".into(),
+    let mut held = held.map_err(|error| match error.kind() {
+        io::ErrorKind::Unsupported => format!("The file is not read: {error}."),
         _ => format!("The file cannot be opened: {error}"),
     })?;
-    match paths::final_path(&held) {
-        None => Err("Windows does not say where this file really is.".into()),
-        Some(real) if real != at => {
-            Err("The path no longer leads to the file that was named.".into())
-        }
-        Some(_) => Ok(held),
+    if in_folder {
+        let name = &path[path.rfind('\\').unwrap_or(0)..];
+        held.path = format!("{}{name}", held.path.trim_end_matches('\\'));
+    } else if exact && paths::final_path(&held.file).is_some_and(|real| real != held.path) {
+        return Err("The path no longer leads to the file that was named.".into());
     }
+    Ok(held)
 }
 
 fn digest(file: &File) -> Option<Sha256> {

@@ -48,8 +48,8 @@ tripwarden scan C:\Users\me\Downloads --recursive --fail-on found
 - What you type is followed to where it really leads, with your rights, and short names
   (`PROGRA~1`) are written out; a link that you name itself is not followed. The service follows
   none: a path that has become a junction or a symbolic link on the way is not read, and neither
-  is one that is not on a disk of this PC. A disk for which Windows gives no real path of a file
-  is not read either, and the report says so.
+  is one that is not on a disk of this PC. A disk mounted in a folder counts as a junction: what
+  is on it is read by its drive letter, not through the folder.
 - Before a folder is opened and before each of its files is read, it and the folders that lead to
   it from the one you named are looked at again: one replaced by a link meanwhile is left out.
 - While a folder is being listed it cannot be renamed or deleted (with more than 100000 names,
@@ -129,7 +129,7 @@ not know. A field that changes meaning or disappears changes `format`.
 
 | `event` | |
 |---|---|
-| `file` | a file with something found or not examined (all of them with `--all`): `path`, `sha256`, `signature`, `known` (`name`, `source`: `defender` or `hash_list`), `yara` (`rule`, `weight`, `author`), `not_examined` (`why`, `reason`), `finding` |
+| `file` | a file with something found or not examined (all of them with `--all`): `path`, `read_path` (the path the service read it by, when it is another one; otherwise `null`), `sha256`, `signature`, `known` (`name`, `source`: `defender` or `hash_list`), `yara` (`rule`, `weight`, `author`), `not_examined` (`why`, `reason`), `finding` |
 | `folder` | a folder that was not listed: `path`, `why` |
 | `ended` | the counts: `examined` (in full), `found`, `not_examined`, `reasons`, `folders_not_listed`, `folders_not_entered` (without `--recursive`), `links_not_followed`, `limit`, `stopped_by` (`limit`, `interrupted`, `error` or `null`), `sources` (whether `hash_lists` and `yara_rules` were used for every examined file; `null` when no file was examined) |
 
@@ -155,7 +155,8 @@ someone else under way.
 
 At most 50 lines of each level are written every 10 seconds. A high finding over that number is
 not left out: it is written as soon as there is room, once, as it was last heard of, before what
-comes after; also when the command ends.
+comes after; also when the command ends. At most 20,000 wait: the first ones stay, and
+`left_out` counts the others.
 
 `watch` needs the service when it starts (else 4). Ending while the connection is lost also gives
 4: what happened meanwhile is not known. Without `--json` it writes the same lines as `findings`.

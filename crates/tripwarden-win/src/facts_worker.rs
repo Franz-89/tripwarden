@@ -30,15 +30,18 @@ use windows_sys::Win32::System::Threading::{
     THREAD_MODE_BACKGROUND_END,
 };
 
+#[cfg(windows)]
+use crate::actions::open_followed;
 use crate::check::CheckRun;
 #[cfg(windows)]
 use crate::collector::{Outbox, event_path, now_timestamp};
 #[cfg(windows)]
 use crate::file_facts::{
-    close_record, file_facts_unless, file_stamp, hidden_now, no_writer, to_file_facts,
+    close_record, file_facts_unless, file_stamp, hidden_now, is_gone, no_writer, stamp_of,
+    to_file_facts, why_refused,
 };
 #[cfg(windows)]
-use crate::winpath::{is_local, literal, patience};
+use crate::winpath::{literal, patience};
 
 /// Most files remembered as already examined; beyond it the least recently used leave.
 const CACHE_CAPACITY: usize = 4096;
@@ -477,6 +480,13 @@ impl Retries {
         }
     }
 
+    /// Whether the try of `path` now under way is the last one.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn is_last(&self, path: &str) -> bool {
+        self.position(path)
+            .is_some_and(|at| self.held[at].tries + 1 >= RETRY_AFTER.len())
+    }
+
     /// A retry found the file still held: it is forgotten after the last one.
     #[cfg_attr(not(windows), allow(dead_code))]
     fn still_held(&mut self, path: &str) {
@@ -863,20 +873,41 @@ impl<N: Fn() -> Instant> Worker<'_, N> {
             }
         };
 
-        // Opening a network path would reach the network, so its facts stay unknown.
-        if !is_local(&path) {
-            self.retries.forget(&path);
-            send(&FileFacts {
-                path: event_path(path),
-                sha256: None,
-                signature: None,
-                from_internet: None,
-                hidden: None,
-                unexamined: None,
-            });
-        } else {
+        // Junctions are followed here, never to the network, and what they lead to is held:
+        // every reading by name below reaches that same file. It is told by the path it came with.
+        let reached = open_followed(&path, false);
+        if let Err(error) = &reached {
+            // What cannot be looked at must not pass for a file that is not there: Windows may
+            // still run it.
+            let why = (!is_gone(error)).then(|| why_refused(error));
+            let held = why == Some(Unexamined::Held);
+            if retry && held {
+                self.retries.still_held(&path);
+            } else if !held {
+                self.retries.forget(&path);
+            } else if !refresh {
+                self.retries.add(&path, (self.now)());
+            }
+            // Old facts are not replaced by unknown ones, and a retry that changes nothing
+            // says nothing.
+            if refresh {
+                if why.is_none() {
+                    self.cache.forget(&path.to_ascii_lowercase());
+                }
+            } else if !(retry && held) {
+                send(&FileFacts {
+                    path: event_path(path.clone()),
+                    sha256: None,
+                    signature: None,
+                    from_internet: None,
+                    hidden: None,
+                    unexamined: why,
+                });
+            }
+        }
+        if let Ok(reached) = reached {
             let key = path.to_ascii_lowercase();
-            let file = literal(&path);
+            let file = literal(&reached.path);
             let stamp = file_stamp(&file);
             let mut known = if refresh || retry {
                 Lookup::Examine
@@ -930,9 +961,17 @@ impl<N: Fn() -> Instant> Worker<'_, N> {
                     // An unreadable (for example locked) file is retried next time, and old
                     // facts are not replaced by unknown ones.
                     let read = raw.sha256.is_some();
-                    let held = raw.unexamined == Some(Unexamined::Held);
+                    // Read by name: of another file, if this one was moved meanwhile.
+                    let moved = !still_the_file(&reached.file, &file, stamp);
+                    let held = moved || raw.unexamined == Some(Unexamined::Held);
+                    // The same file, still changing at the last try, is told: a program must not
+                    // stay untold by touching it over and over.
+                    let changing = moved
+                        && retry
+                        && self.retries.is_last(&path)
+                        && same_identity(&reached.file, &file);
                     // A retry that changes nothing says nothing.
-                    let wanted = if retry { !held } else { read || !refresh };
+                    let wanted = changing || !moved && if retry { !held } else { read || !refresh };
                     if !retry || wanted {
                         self.progress.examined.fetch_add(1, Ordering::AcqRel);
                     }
@@ -944,8 +983,17 @@ impl<N: Fn() -> Instant> Worker<'_, N> {
                         self.retries.add(&path, (self.now)());
                     }
                     if wanted {
-                        let facts = to_file_facts(event_path(path), raw);
+                        let mut facts = to_file_facts(event_path(path), raw);
+                        if changing {
+                            // What was read belongs to no one state of the file.
+                            facts.sha256 = None;
+                            facts.signature = None;
+                            facts.from_internet = None;
+                            facts.hidden = None;
+                            facts.unexamined = Some(Unexamined::Held);
+                        }
                         if send(&facts)
+                            && !changing
                             && read
                             && let Some(stamp) = stamp
                         {
@@ -988,12 +1036,12 @@ impl<N: Fn() -> Instant> Worker<'_, N> {
         run: &CheckRun,
         urgent: &mut dyn FnMut() -> Option<FactsJob>,
     ) {
-        if !is_local(&path) {
+        let Ok(reached) = open_followed(&path, false) else {
             run.file_done(false);
             return;
-        }
+        };
         let key = path.to_ascii_lowercase();
-        let file = literal(&path);
+        let file = literal(&reached.path);
         let closed = close_record(&file);
         let stamp = file_stamp(&file);
         let stopping = self.stopping;
@@ -1009,6 +1057,11 @@ impl<N: Fn() -> Instant> Worker<'_, N> {
         let Some(raw) = file_facts_unless(&file, &mut give_up) else {
             return;
         };
+        if !still_the_file(&reached.file, &file, stamp) {
+            self.retries.add(&path, (self.now)());
+            run.file_done(false);
+            return;
+        }
         let mut examined = false;
         if raw.sha256.is_some() {
             self.progress.examined.fetch_add(1, Ordering::AcqRel);
@@ -1029,6 +1082,21 @@ impl<N: Fn() -> Instant> Worker<'_, N> {
         }
         run.file_done(examined);
     }
+}
+
+/// Whether the name `path` still tells the file that is held, whatever was written to it.
+#[cfg(windows)]
+fn same_identity(held: &File, path: &Path) -> bool {
+    let id = |stamp: Option<FileStamp>| stamp.and_then(|stamp| stamp.id);
+    id(stamp_of(held)) == id(file_stamp(path))
+}
+
+/// Whether what was read by the name `path`, as `stamp` told it, is the file that is held, and
+/// the name still tells the same of it.
+#[cfg(windows)]
+fn still_the_file(held: &File, path: &Path, stamp: Option<FileStamp>) -> bool {
+    let id = stamp.and_then(|stamp| stamp.id);
+    (stamp.is_none() || id == stamp_of(held).and_then(|held| held.id)) && file_stamp(path) == stamp
 }
 
 #[cfg(test)]
@@ -2019,6 +2087,138 @@ mod tests {
                     .all(|f| f.sha256.is_some() && f.hidden == Some(false))
             );
             assert_ne!(facts[0].sha256, facts[1].sha256);
+        }
+
+        #[test]
+        fn what_cannot_be_looked_at_is_not_told_as_missing() {
+            let gone = temp("told-gone").to_string_lossy().into_owned();
+            let events = facts_events(&[r"\\server\share\a.exe".to_owned(), gone]);
+            let why: Vec<_> = events
+                .into_iter()
+                .map(|event| facts_of(event).unexamined)
+                .collect();
+            assert_eq!(why, [Some(Unexamined::Unreadable), None]);
+        }
+
+        #[test]
+        fn another_file_put_at_the_path_is_told() {
+            let path = temp("same-held");
+            let moved = temp("same-moved");
+            std::fs::write(&path, b"first").expect("write");
+            let held = File::open(&path).expect("open");
+            let stamp = file_stamp(&path);
+            assert!(still_the_file(&held, &path, stamp));
+            std::fs::rename(&path, &moved).expect("move");
+            std::fs::write(&path, b"second").expect("write");
+            let kept = still_the_file(&held, &path, stamp);
+            // Also when the other was already there as the stamp was taken.
+            let late = still_the_file(&held, &path, file_stamp(&path));
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(&moved);
+            assert!(!kept && !late);
+        }
+
+        #[test]
+        fn a_file_on_a_drive_that_is_not_there_is_a_missing_one() {
+            let free = (b'D'..=b'Z')
+                .map(|letter| format!(r"{}:\", char::from(letter)))
+                .find(|root| !std::path::Path::new(root).exists())
+                .expect("a free letter");
+            let events = facts_events(&[format!("{free}a.exe")]);
+            let why: Vec<_> = events
+                .into_iter()
+                .map(|event| facts_of(event).unexamined)
+                .collect();
+            assert_eq!(why, [None]);
+        }
+
+        #[test]
+        fn a_file_behind_a_link_that_is_refused_is_unreadable() {
+            let link = temp("refused-link");
+            let made = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(&link)
+                .arg(r"\\?\GLOBALROOT\Device\HarddiskVolume1\")
+                .output()
+                .expect("mklink");
+            assert!(made.status.success(), "{made:?}");
+            let through = link.join("a.exe").to_string_lossy().into_owned();
+            let events = facts_events(&[through]);
+            std::fs::remove_dir(&link).expect("remove the link");
+            let why: Vec<_> = events
+                .into_iter()
+                .map(|event| facts_of(event).unexamined)
+                .collect();
+            assert_eq!(why, [Some(Unexamined::Unreadable)]);
+        }
+
+        /// What a worker sends for `jobs`, while `meanwhile` acts once as each file is read.
+        fn sent_while(jobs: Vec<FactsJob>, mut meanwhile: impl FnMut()) -> Vec<FileFacts> {
+            let (writer_tx, writer_rx) = mpsc::sync_channel(8);
+            let outbox = Outbox::new(writer_tx);
+            let (stopping, progress) = (AtomicBool::new(false), Progress::default());
+            let mut worker = Worker {
+                cache: FactsCache::default(),
+                outbox: &outbox,
+                now: Instant::now,
+                stopping: &stopping,
+                progress: &progress,
+                close_by: OnceCell::new(),
+                retries: Retries::default(),
+            };
+            for job in jobs {
+                let mut acted = false;
+                worker.examine(job, &mut || {
+                    // Once only: a file that grows at every part read would have no end.
+                    if !std::mem::replace(&mut acted, true) {
+                        meanwhile();
+                    }
+                    None
+                });
+            }
+            drop(outbox);
+            writer_rx.iter().map(facts_of).collect()
+        }
+
+        #[test]
+        fn what_was_read_of_another_file_is_not_told() {
+            let path = temp("swapped-read");
+            let moved = temp("swapped-read-moved");
+            std::fs::write(&path, b"first").expect("write");
+            let mut swapped = false;
+            let job = FactsJob::Background(path.to_string_lossy().into_owned());
+            let sent = sent_while(vec![job], || {
+                if !std::mem::replace(&mut swapped, true) {
+                    std::fs::rename(&path, &moved).expect("move");
+                    std::fs::write(&path, b"second").expect("write");
+                }
+            });
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(&moved);
+            assert!(swapped);
+            assert_eq!(sent, []);
+        }
+
+        #[test]
+        fn a_file_still_changing_at_the_last_try_is_told_as_held() {
+            let path = temp("changing");
+            std::fs::write(&path, b"content").expect("write");
+            let name = path.to_string_lossy().into_owned();
+            let mut jobs = vec![FactsJob::Background(name.clone())];
+            jobs.extend(RETRY_AFTER.map(|_| FactsJob::Retry(name.clone())));
+            let sent = sent_while(jobs, || {
+                let mut file = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&path)
+                    .expect("open");
+                file.write_all(b".").expect("write");
+            });
+            let _ = std::fs::remove_file(&path);
+            let told: Vec<_> = sent
+                .iter()
+                .map(|facts| (facts.sha256, facts.unexamined))
+                .collect();
+            assert_eq!(told, [(None, Some(Unexamined::Held))]);
         }
 
         #[test]

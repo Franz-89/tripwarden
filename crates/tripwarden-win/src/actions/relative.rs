@@ -21,26 +21,31 @@ use windows_sys::Wdk::Storage::FileSystem::{
     NtCreateFile, NtSetInformationFile,
 };
 use windows_sys::Win32::Foundation::{
-    ERROR_INVALID_NAME, HANDLE, NTSTATUS, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError,
-    UNICODE_STRING,
+    ERROR_DELETE_PENDING, ERROR_INVALID_NAME, HANDLE, NTSTATUS, OBJ_CASE_INSENSITIVE,
+    RtlNtStatusToDosError, STATUS_DELETE_PENDING, UNICODE_STRING,
 };
 use windows_sys::Win32::Security::SECURITY_DESCRIPTOR;
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_READ, FILE_LIST_DIRECTORY,
     FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FILE_TRAVERSE, FileAttributeTagInfo, GetFileInformationByHandleEx, READ_CONTROL, SYNCHRONIZE,
+    FILE_TRAVERSE, FileAttributeTagInfo, GetDriveTypeW, GetFileInformationByHandleEx,
+    GetVolumePathNamesForVolumeNameW, READ_CONTROL, SYNCHRONIZE,
 };
-use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+use windows_sys::Win32::System::IO::{DeviceIoControl, IO_STATUS_BLOCK};
 
 use super::{failure, file, win32};
-use crate::winpath::is_local;
 use crate::winpath::patience::{self, bounded};
+use crate::winpath::{canonical, is_local, is_no_root, root_length};
 
 /// The bit of a reparse tag that says its point stands for another path.
 const NAME_SURROGATE: u32 = 0x2000_0000;
 
 fn status_error(status: NTSTATUS) -> io::Error {
+    // Windows calls it denied, as a file that may not be read.
+    if status == STATUS_DELETE_PENDING {
+        return io::Error::from_raw_os_error(ERROR_DELETE_PENDING as i32);
+    }
     // SAFETY: translates a status into a Win32 code.
     let code = unsafe { RtlNtStatusToDosError(status) };
     io::Error::from_raw_os_error(code as i32)
@@ -160,44 +165,247 @@ pub(crate) fn redirects(file: &File) -> Result<bool, Failure> {
         && tag.ReparseTag & NAME_SURROGATE != 0)
 }
 
-/// Opens what is at `path`, `X:\...` on a disk of this PC, one name at a time inside the folder
-/// before it. A junction or a symbolic link on the way, or at the end, is not followed: it is an
-/// error of kind `Unsupported`. With `read` it is opened to be read and cannot be renamed or
-/// deleted while it is open; without, only its attributes are asked for, which no lock refuses.
-/// Either way no folder that leads to it can be renamed while it is open.
-pub fn open_unredirected(path: &str, read: bool) -> io::Result<File> {
-    if !file::is_drive_path(path) || !is_local(&path[..3]) {
-        return Err(io::Error::other("not on a disk of this PC"));
-    }
-    let (root, rest) = path.split_at(3);
+/// Most links followed before a path is given up.
+const MAX_LINKS: usize = 32;
+/// Reparse tags of the two kinds of link whose target can be read.
+const MOUNT_POINT: u32 = 0xA000_0003;
+const SYMLINK: u32 = 0xA000_000C;
+const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00A8;
+/// Most bytes of the data of a reparse point.
+const MAX_REPARSE_BYTES: usize = 16 * 1024;
+
+/// What was opened, held where it is.
+#[derive(Debug)]
+pub struct Reached {
+    pub file: File,
+    /// The path it was reached by, with no junction, symbolic link or mounted disk in it: what
+    /// reads it by name reaches the same. A disk without a letter is named `\\?\Volume{..}`.
+    pub path: String,
+}
+
+/// Opens what is at `path` on a disk of this PC, one name at a time inside the folder before it.
+/// A junction, a symbolic link or a mounted disk on the way, or at the end, is not followed: it
+/// is an error of kind `Unsupported`. With `read` it is opened to be
+/// read and cannot be renamed or deleted while it is open; without, only its attributes are
+/// asked for, which no lock refuses. Either way no folder that leads to it can be renamed while
+/// it is open.
+pub fn open_unredirected(path: &str, read: bool) -> io::Result<Reached> {
+    reach(path, read, false)
+}
+
+/// [`open_unredirected`], following junctions and symbolic links that stay on the disks of this
+/// PC. Each is read through its own handle, so nothing swapped meanwhile is ever followed by
+/// Windows, least of all to the network.
+pub fn open_followed(path: &str, read: bool) -> io::Result<Reached> {
+    reach(path, read, true)
+}
+
+fn unknown() -> io::Error {
+    io::Error::other("what it is cannot be told")
+}
+
+fn refused(why: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, why)
+}
+
+fn reach(path: &str, read: bool, follow: bool) -> io::Result<Reached> {
     let any = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    let open_root = |root: &str| {
+        let root = match root.strip_prefix(r"\\?\") {
+            Some(_) => root.to_owned(),
+            None => format!(r"\\?\{root}"),
+        };
+        bounded(|| {
+            OpenOptions::new()
+                .access_mode(FILE_READ_ATTRIBUTES)
+                .share_mode(any)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(&root)
+        })
+    };
     patience::new_file();
-    let mut opened = bounded(|| {
-        OpenOptions::new()
-            .access_mode(FILE_READ_ATTRIBUTES)
-            .share_mode(any)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-            .open(format!(r"\\?\{root}"))
-    })?;
-    let mut names = rest.split('\\').filter(|name| !name.is_empty()).peekable();
-    while let Some(name) = names.next() {
-        let (access, share) = match names.peek() {
-            None if read => (FILE_GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE),
-            _ => (FILE_READ_ATTRIBUTES, any),
-        };
-        let how = Open {
-            access,
-            share,
-            disposition: FILE_OPEN,
-            options: 0,
-        };
-        opened = open_in(&opened, name, &how)?;
-        if redirects(&opened).map_err(|_| io::Error::other("what it is cannot be told"))? {
-            let link = "a junction or a symbolic link is in the way";
-            return Err(io::Error::new(io::ErrorKind::Unsupported, link));
+    let mut path = path.to_owned();
+    'link: for _ in 0..MAX_LINKS {
+        let root = root_length(&path);
+        // Nothing is there: the file is missing, not out of reach.
+        if root.is_some_and(|end| is_no_root(&path[..end])) {
+            return Err(io::ErrorKind::NotFound.into());
         }
+        let Some(mut at) = root.filter(|&end| is_local(&path[..end])) else {
+            return Err(refused("it is not on a disk of this PC"));
+        };
+        let mut opened = open_root(&path[..at])?;
+        while at < path.len() {
+            let end = path[at..].find('\\').map_or(path.len(), |found| at + found);
+            if end == at {
+                at += 1;
+                continue;
+            }
+            let last = path[end..].bytes().all(|byte| byte == b'\\');
+            let mut name = &path[at..end];
+            // A stream of the last file is read by its name, once the file is reached.
+            if last && let Some(colon) = name.find(':').filter(|&colon| colon > 0) {
+                name = &name[..colon];
+            }
+            let (access, share) = match last {
+                true if read => (FILE_GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE),
+                _ => (FILE_READ_ATTRIBUTES, any),
+            };
+            let how = Open {
+                access,
+                share,
+                disposition: FILE_OPEN,
+                options: 0,
+            };
+            let child = open_in(&opened, name, &how)?;
+            if !redirects(&child).map_err(|_| unknown())? {
+                opened = child;
+                at = end;
+                continue;
+            }
+            let (target, relative) = link_of(&child)?;
+            let rest = &path[at + name.len()..];
+            let onto = |target: &str| match rest {
+                "" => target.to_owned(),
+                _ => format!("{}{rest}", target.trim_end_matches('\\')),
+            };
+            let next = match leads_to(&target, relative, &path[..at]) {
+                // Also a disk mounted in a folder: any user can make a junction that reads the
+                // same, and which of the two it is cannot be told for sure.
+                _ if !follow => {
+                    let why = "a junction, a symbolic link or a mounted disk is in the way";
+                    return Err(refused(why));
+                }
+                Leads::To(target) => onto(&target),
+                // By its letter, or else by its own name: never through the link.
+                Leads::Volume(volume, inside) if local_volume(&volume) => {
+                    let letter = letter_of(&volume);
+                    onto(&format!("{}{inside}", letter.as_deref().unwrap_or(&volume)))
+                }
+                _ => return Err(refused("a link leads off the disks of this PC")),
+            };
+            path = next;
+            continue 'link;
+        }
+        return Ok(Reached { file: opened, path });
     }
-    Ok(opened)
+    Err(refused("too many links are in the way"))
+}
+
+/// Where a link leads.
+#[derive(Debug, PartialEq)]
+enum Leads {
+    /// A path with a drive letter.
+    To(String),
+    /// A volume, `\\?\Volume{..}\`, and what follows it.
+    Volume(String, String),
+    /// A share, a device or anything else.
+    Elsewhere,
+}
+
+/// Where the target of a link that is in `folder` leads, by its text alone.
+fn leads_to(target: &str, relative: bool, folder: &str) -> Leads {
+    let drive = |path: &str| file::is_drive_path(path);
+    if relative {
+        let Some(root) = root_length(folder) else {
+            return Leads::Elsewhere;
+        };
+        let joined = match target.strip_prefix('\\') {
+            Some(rooted) => format!("{}{rooted}", &folder[..root]),
+            None => format!(r"{}\{target}", folder.trim_end_matches('\\')),
+        };
+        let joined = canonical(&joined);
+        return if root_length(&joined).is_some() {
+            Leads::To(joined)
+        } else {
+            Leads::Elsewhere
+        };
+    }
+    let Some(rest) = target.strip_prefix(r"\??\") else {
+        return Leads::Elsewhere;
+    };
+    if drive(rest) {
+        return Leads::To(rest.to_owned());
+    }
+    let volume = rest
+        .get(..7)
+        .filter(|head| head.eq_ignore_ascii_case("Volume{"));
+    match (volume, rest.split_once('\\')) {
+        (Some(_), Some((volume, inside))) => {
+            Leads::Volume(format!(r"\\?\{volume}\"), inside.to_owned())
+        }
+        _ => Leads::Elsewhere,
+    }
+}
+
+/// The target in the data of a link, and whether it is relative to the folder of the link.
+fn target_in(data: &[u8]) -> Option<(String, bool)> {
+    let word = |at: usize| Some(u16::from_le_bytes(data.get(at..at + 2)?.try_into().ok()?));
+    let tag = u32::from_le_bytes(data.get(..4)?.try_into().ok()?);
+    let (start, relative) = match tag {
+        MOUNT_POINT => (16, false),
+        SYMLINK => (20, word(16)? & 1 != 0),
+        _ => return None,
+    };
+    let from = start + usize::from(word(8)?);
+    let name = data.get(from..from + usize::from(word(10)?))?;
+    let units = name.as_chunks::<2>().0.iter();
+    let units: Vec<u16> = units.map(|&unit| u16::from_le_bytes(unit)).collect();
+    Some((String::from_utf16(&units).ok()?, relative))
+}
+
+/// [`target_in`] of the open link.
+fn link_of(link: &File) -> io::Result<(String, bool)> {
+    let mut data = vec![0u8; MAX_REPARSE_BYTES];
+    let mut length = 0u32;
+    // SAFETY: the handle is open, the output has the size passed, and the call is synchronous.
+    let done = unsafe {
+        DeviceIoControl(
+            link.as_raw_handle(),
+            FSCTL_GET_REPARSE_POINT,
+            ptr::null(),
+            0,
+            data.as_mut_ptr().cast(),
+            data.len() as u32,
+            &raw mut length,
+            ptr::null_mut(),
+        )
+    };
+    if done == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    data.get(..length as usize)
+        .and_then(target_in)
+        .ok_or_else(|| refused("a link of a kind that cannot be read is in the way"))
+}
+
+/// Whether the volume `\\?\Volume{..}\` is a fixed or a removable disk of this PC.
+fn local_volume(volume: &str) -> bool {
+    // `DRIVE_REMOVABLE` and `DRIVE_FIXED`.
+    let name: Vec<u16> = volume.encode_utf16().chain([0]).collect();
+    // SAFETY: `name` is NUL-terminated.
+    matches!(unsafe { GetDriveTypeW(name.as_ptr()) }, 2 | 3)
+}
+
+/// The root of the drive letter of the volume, if it has one.
+fn letter_of(volume: &str) -> Option<String> {
+    let name: Vec<u16> = volume.encode_utf16().chain([0]).collect();
+    let mut paths = vec![0u16; 32 * 1024];
+    let mut length = 0u32;
+    // SAFETY: `name` is NUL-terminated and `paths` holds the number of units passed.
+    let done = unsafe {
+        GetVolumePathNamesForVolumeNameW(
+            name.as_ptr(),
+            paths.as_mut_ptr(),
+            paths.len() as u32,
+            &raw mut length,
+        )
+    };
+    let paths = paths.get(..length as usize).filter(|_| done != 0)?;
+    paths
+        .split(|&unit| unit == 0)
+        .filter_map(|path| String::from_utf16(path).ok())
+        .find(|path| path.len() == 3 && file::is_drive_path(path))
 }
 
 /// What to do with a folder of a path that is not there.
@@ -341,5 +549,188 @@ pub(super) fn remove_leftover(folder: &File, name: &str) -> Result<(), Failure> 
         Ok(found) => file::delete(&found).map_err(|error| failure(&error)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(win32(error.raw_os_error().unwrap_or(-1) as u32)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::windows::fs::symlink_dir;
+    use std::process::Command;
+
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+    };
+
+    use super::*;
+
+    fn data(tag: u32, target: &str, flags: Option<u32>) -> Vec<u8> {
+        let name: Vec<u8> = target.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let mut data = tag.to_le_bytes().to_vec();
+        data.extend([0; 4]);
+        for field in [0, name.len() as u16, 0, 0] {
+            data.extend(field.to_le_bytes());
+        }
+        data.extend(flags.iter().flat_map(|flags| flags.to_le_bytes()));
+        data.extend(name);
+        data
+    }
+
+    #[test]
+    fn the_target_is_read_from_the_data_of_a_junction_and_of_a_symbolic_link() {
+        let target = r"\??\C:\Users\user";
+        let junction = data(MOUNT_POINT, target, None);
+        assert_eq!(target_in(&junction), Some((target.to_owned(), false)));
+        let relative = data(SYMLINK, r"..\a", Some(1));
+        assert_eq!(target_in(&relative), Some((r"..\a".to_owned(), true)));
+        assert_eq!(target_in(&data(0xA000_001D, target, None)), None);
+        assert_eq!(target_in(&junction[..20]), None);
+    }
+
+    #[test]
+    fn only_drives_and_volumes_are_places_a_link_may_lead_to() {
+        let folder = r"C:\Users\user\";
+        let to = |path: &str| Leads::To(path.to_owned());
+        let volume = r"Volume{01234567-0123-0123-0123-0123456789ab}";
+        assert_eq!(leads_to(r"\??\D:\a", false, folder), to(r"D:\a"));
+        assert_eq!(leads_to(r"..\a", true, folder), to(r"C:\Users\a"));
+        assert_eq!(leads_to(r"\a", true, folder), to(r"C:\a"));
+        for (inside, wanted) in [("", ""), (r"a\b", r"a\b")] {
+            let target = format!(r"\??\{volume}\{inside}");
+            let found = Leads::Volume(format!(r"\\?\{volume}\"), wanted.to_owned());
+            assert_eq!(leads_to(&target, false, folder), found);
+        }
+        for elsewhere in [
+            r"\??\UNC\server\share",
+            r"\??\GLOBALROOT\Device\Mup\server\share",
+            r"\\server\share",
+            r"\Device\HarddiskVolume1\a",
+        ] {
+            assert_eq!(leads_to(elsewhere, false, folder), Leads::Elsewhere);
+        }
+    }
+
+    /// A temporary folder of this test by its real path, removed when dropped. Its links are
+    /// removed as links.
+    struct Temp(String);
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn folder(name: &str) -> (Temp, String) {
+        let name = format!("tripwarden-reach-{}-{name}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        fs::create_dir_all(&dir).unwrap();
+        let real = fs::canonicalize(dir).unwrap();
+        let real = real
+            .to_str()
+            .unwrap()
+            .trim_start_matches(r"\\?\")
+            .to_owned();
+        (Temp(real.clone()), real)
+    }
+
+    fn junction(from: &str, to: &str) {
+        let made = Command::new("cmd")
+            .args(["/c", "mklink", "/J", from, to])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
+
+    #[test]
+    fn junctions_are_followed_only_when_asked_and_what_is_reached_is_held() {
+        let (_dir, root) = folder("junctions");
+        let real = format!(r"{root}\real");
+        fs::create_dir(&real).unwrap();
+        fs::write(format!(r"{real}\a"), "x").unwrap();
+        let (first, second) = (format!(r"{root}\first"), format!(r"{root}\second"));
+        junction(&first, &real);
+        junction(&second, &first);
+        let through = format!(r"{second}\a");
+
+        let error = open_unredirected(&through, false).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        for read in [false, true] {
+            let reached = open_followed(&through, read).unwrap();
+            assert_eq!(reached.path, format!(r"{real}\a"));
+            let moved = format!(r"{root}\moved");
+            assert!(fs::rename(&real, &moved).is_err(), "it must be held");
+        }
+        let stream = open_followed(&format!("{through}:stream"), false).unwrap();
+        assert_eq!(stream.path, format!(r"{real}\a:stream"));
+        let gone = open_followed(&format!(r"{second}\no"), false).unwrap_err();
+        assert_eq!(gone.kind(), io::ErrorKind::NotFound);
+    }
+
+    /// A junction to the root of the disk of `folder`, as any user can make one.
+    fn to_its_disk(link: &str, folder: &str) {
+        let listed = Command::new("mountvol")
+            .args([&folder[..3], "/L"])
+            .output()
+            .unwrap();
+        let volume = String::from_utf8_lossy(&listed.stdout).trim().to_owned();
+        junction(link, &volume);
+    }
+
+    #[test]
+    fn a_junction_to_the_root_of_a_volume_is_a_link_like_any_other() {
+        let (_dir, root) = folder("volume");
+        fs::write(format!(r"{root}\a"), "x").unwrap();
+        let link = format!(r"{root}\z");
+        to_its_disk(&link, &root);
+        let through = format!(r"{link}\{}\a", &root[3..]);
+
+        let refused = open_unredirected(&through, false).map(|found| found.path);
+        let followed = open_followed(&through, false).map(|found| found.path);
+        // Removed as a link, whatever the test finds.
+        fs::remove_dir(&link).unwrap();
+        assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::Unsupported);
+        assert_eq!(followed.unwrap(), format!(r"{root}\a"));
+    }
+
+    #[test]
+    fn a_file_waiting_to_be_deleted_is_a_missing_one() {
+        let (_dir, root) = folder("pending");
+        let path = format!(r"{root}\a");
+        fs::write(&path, "x").unwrap();
+        let held = OpenOptions::new()
+            .access_mode(DELETE)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .open(&path)
+            .unwrap();
+        let delete = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+        // SAFETY: the handle is open and the structure has the size of this class.
+        let done = unsafe {
+            SetFileInformationByHandle(
+                held.as_raw_handle(),
+                FileDispositionInfo,
+                (&raw const delete).cast(),
+                size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )
+        };
+        assert_ne!(done, 0);
+        let error = open_followed(&path, false).unwrap_err();
+        assert_eq!(
+            error.raw_os_error(),
+            Some(ERROR_DELETE_PENDING as i32),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_link_to_a_share_is_not_followed() {
+        let (_dir, root) = folder("share");
+        let link = format!(r"{root}\link");
+        // Making it needs a privilege; it connects to nothing.
+        if symlink_dir(r"\\server\share", &link).is_err() {
+            println!("no privilege to make a symbolic link: not tested");
+            return;
+        }
+        let error = open_followed(&format!(r"{link}\a"), false).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
     }
 }

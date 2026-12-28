@@ -89,6 +89,14 @@ pub struct Reading {
 }
 
 impl Reading {
+    /// Somebody asked for this file with a [`Request::ScanFile`]. The path does not tell: the
+    /// same file may be read for a finding while a request for it waits its turn.
+    ///
+    /// [`Request::ScanFile`]: tripwarden_protocol::Request::ScanFile
+    pub fn requested(&self) -> bool {
+        self.requested
+    }
+
     /// Says that a list of known malware was there and this file was looked up in it. Without
     /// this the answer does not claim that the lists were consulted: no list may have arrived
     /// yet, or the file may not have been read for its digest.
