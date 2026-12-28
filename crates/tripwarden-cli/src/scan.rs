@@ -326,7 +326,11 @@ impl<L: Link> Scanner<'_, '_, '_, L> {
             self.out.data(&report);
             return;
         }
-        let path = named(&report.path.text);
+        let mut path = named(&report.path.text);
+        // No name of a file holds a colon followed by a space, so none can pass for this.
+        if let Some(read) = &report.read_path {
+            path = format!("{path}: read as {}", named(read));
+        }
         if found {
             let mut what = Vec::new();
             if let Some(known) = &report.known {

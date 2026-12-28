@@ -165,6 +165,7 @@ fn every_message_of_the_service_is_read_back() {
         reply(Response::SetAside(9)),
         reply(Response::Error(ErrorCode::Changed)),
         reply(Response::Scanned(Box::new(ScanReport {
+            read_path: Some(r"C:\Program Files\a.exe".into()),
             sha256: Some(Sha256([7; 32])),
             signature: Some(Signature::Unsigned),
             known: Some(KnownMalware {
@@ -182,6 +183,7 @@ fn every_message_of_the_service_is_read_back() {
             finding: Some(3),
         }))),
         reply(Response::Scanned(Box::new(ScanReport {
+            read_path: None,
             sha256: None,
             signature: None,
             known: None,
@@ -199,6 +201,35 @@ fn every_message_of_the_service_is_read_back() {
         let back = read_frame(&mut sent.as_slice(), MAX_RESPONSE_BYTES).unwrap();
         assert_eq!(back, Some(message));
     }
+}
+
+#[test]
+fn a_report_names_the_file_really_read_only_when_it_is_another() {
+    let report = |read_path: Option<&str>| {
+        Response::Scanned(Box::new(ScanReport {
+            read_path: read_path.map(str::to_owned),
+            sha256: None,
+            signature: None,
+            known: None,
+            yara: Vec::new(),
+            not_examined: None,
+            hash_lists: true,
+            yara_rules: true,
+            finding: None,
+        }))
+    };
+    let real = r"C:\Program Files\a.exe";
+    let said = |asked: &str| report(None).read_from(asked, real);
+    assert_eq!(said(r"C:\PROGRA~1\a.exe"), report(Some(real)));
+    assert_eq!(said(real), report(None));
+    // The same file however its name is written, except letters that Windows tells apart.
+    assert_eq!(said(r"c:\program files\A.EXE"), report(None));
+    let long_s = "C:\\\u{17f}etup.exe";
+    let answer = report(None).read_from(long_s, r"C:\setup.exe");
+    assert_eq!(answer, report(Some(r"C:\setup.exe")));
+    // Nothing else says which file was read.
+    let busy = Response::Error(ErrorCode::Busy);
+    assert_eq!(busy.clone().read_from(r"C:\a", r"C:\b"), busy);
 }
 
 #[test]

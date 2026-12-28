@@ -90,6 +90,22 @@ pub enum Response {
     Error(ErrorCode),
 }
 
+impl Response {
+    /// Adds to a [`Scanned`](Self::Scanned) the path the file was `read` by, when it is not the
+    /// one `asked` for. Whoever hosts the service calls it: the core is only given the path that
+    /// the disk knows the file by. Capital letters make no difference, or a folder typed in small
+    /// ones would have every file in it told twice.
+    #[must_use]
+    pub fn read_from(mut self, asked: &str, read: &str) -> Self {
+        if let Self::Scanned(report) = &mut self
+            && !asked.eq_ignore_ascii_case(read)
+        {
+            report.read_path = Some(read.to_owned());
+        }
+        self
+    }
+}
+
 /// Why a request was not carried out. A code only: text taken from events could mislead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
