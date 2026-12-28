@@ -46,6 +46,15 @@ pub(crate) fn is_open(state: State) -> bool {
     }
 }
 
+/// The options of `watch`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Watch {
+    /// The lowest level that is told, and that `until_finding` waits for.
+    pub level: Level,
+    pub for_seconds: Option<u64>,
+    pub until_finding: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Task {
     Status,
@@ -94,6 +103,7 @@ pub enum Task {
         item: u64,
     },
     Set(Setting),
+    Watch(Watch),
 }
 
 impl Task {
@@ -115,6 +125,7 @@ impl Task {
             Self::Ignored => "ignored",
             Self::Unignore { .. } => "unignore",
             Self::Set(_) => "set",
+            Self::Watch(_) => "watch",
         }
     }
 
@@ -126,7 +137,8 @@ impl Task {
             | Self::Show { .. }
             | Self::History
             | Self::Quarantine
-            | Self::Ignored => false,
+            | Self::Ignored
+            | Self::Watch(_) => false,
             Self::Dismiss { .. }
             | Self::Act { .. }
             | Self::Undo { .. }
@@ -177,7 +189,7 @@ pub struct UsageError {
 }
 
 /// The commands this crate reads the arguments of.
-const NAMES: [&str; 15] = [
+const NAMES: [&str; 16] = [
     "status",
     "findings",
     "check",
@@ -193,6 +205,7 @@ const NAMES: [&str; 15] = [
     "ignored",
     "unignore",
     "set",
+    "watch",
 ];
 
 /// Whether [`parse`] reads the arguments of this command.
@@ -235,6 +248,11 @@ fn read(name: &'static str, args: &[OsString]) -> Result<Parsed, String> {
     let mut approval = Approval::default();
     let (mut all, mut folder, mut stop) = (false, false, false);
     let mut fail_on = None;
+    let mut watch = Watch {
+        level: Level::Info,
+        for_seconds: None,
+        until_finding: false,
+    };
     let mut given = Vec::new();
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -259,6 +277,22 @@ fn read(name: &'static str, args: &[OsString]) -> Result<Parsed, String> {
                     "high" => FailOn::High,
                     other => return Err(format!("'{other}' is neither review nor high")),
                 });
+            }
+            "--until-finding" if name == "watch" => watch.until_finding = true,
+            "--for" if name == "watch" => {
+                let seconds = number(value()?)?;
+                if seconds == 0 {
+                    return Err("--for must be at least 1 second".to_owned());
+                }
+                watch.for_seconds = Some(seconds);
+            }
+            "--level" if name == "watch" => {
+                watch.level = match value()? {
+                    "info" => Level::Info,
+                    "review" => Level::Review,
+                    "high" => Level::High,
+                    other => return Err(format!("'{other}' is neither info, review nor high")),
+                };
             }
             _ if arg.starts_with('-') => return Err(format!("unknown argument '{arg}'")),
             _ => given.push(arg),
@@ -310,6 +344,7 @@ fn read(name: &'static str, args: &[OsString]) -> Result<Parsed, String> {
             approval,
         },
         ("ignored", []) => Task::Ignored,
+        ("watch", []) => Task::Watch(watch),
         ("unignore", [item]) => Task::Unignore {
             item: number(item)?,
         },

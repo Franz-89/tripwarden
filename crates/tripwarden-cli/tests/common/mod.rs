@@ -142,6 +142,11 @@ pub fn ran_as(
             };
             run(&invocation, || fake.connect(), &around, &mut out)
                 .unwrap_or_else(|| panic!("'{line}' is not run by the library"))
+                .unwrap_or_else(|failure| {
+                    // What the caller prints for a person.
+                    out.extend(format!("error: {}\n", failure.message).bytes());
+                    failure.exit
+                })
         }
         Ok(Parsed::Help(_)) => panic!("'{line}' asks for help"),
         Err(error) => write_usage_error(&error, &mut out),

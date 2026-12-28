@@ -635,7 +635,7 @@ fn a_reader_that_went_away_is_not_a_failure() {
             interrupted: &|| false,
         };
         let exit = run(&invocation, || fake.connect(), &around, &mut Closed(kind));
-        assert_eq!(exit, Some(wanted));
+        assert_eq!(exit, Some(Ok(wanted)));
     }
 }
 

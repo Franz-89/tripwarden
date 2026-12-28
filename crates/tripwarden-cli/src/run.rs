@@ -14,6 +14,7 @@ use crate::ascii;
 use crate::exit::{Exit, Failure, check_exit};
 use crate::link::{Clock, Link, LinkError};
 use crate::output;
+use crate::watch;
 
 /// The version of the JSON.
 pub const FORMAT: u32 = 1;
@@ -37,19 +38,31 @@ pub struct Around<'a> {
 }
 
 /// Carries out a command; `None` when what it writes is text that the caller writes itself.
+/// An error is for the caller to tell a person: only `watch` without `--json` gives one.
 pub fn run<L: Link>(
     invocation: &Invocation,
     mut connect: impl FnMut() -> Result<L, LinkError>,
     around: &Around,
     out: &mut dyn Write,
-) -> Option<Exit> {
-    if !invocation.json {
+) -> Option<Result<Exit, Failure>> {
+    let watched = match invocation.task {
+        Task::Watch(options) => Some(options),
+        _ => None,
+    };
+    if watched.is_none() && !invocation.json {
         return None;
     }
     let mut writer = Writer::new(out, Some(invocation.task.name()));
-    let ended = script(&invocation.task, &mut connect, around, &mut writer);
-    let exit = ended.unwrap_or_else(|failure| writer.error(&failure));
-    Some(writer.ended(exit))
+    let ended = match watched {
+        Some(options) => watch::watch(options, invocation.json, &mut connect, around, &mut writer),
+        None => script(&invocation.task, &mut connect, around, &mut writer),
+    };
+    let exit = match ended {
+        Ok(exit) => exit,
+        Err(failure) if invocation.json => writer.error(&failure),
+        Err(failure) => return Some(Err(failure)),
+    };
+    Some(Ok(writer.ended(exit)))
 }
 
 /// Tells a script that the arguments make no sense. It writes nothing when `--json` was not
@@ -158,6 +171,7 @@ fn script<L: Link>(
     let link = &mut link;
     match *task {
         Task::Status => status(link, out),
+        Task::Watch(_) => unreachable!("`run` gives it to `watch`"),
         Task::Findings { fail_on } => findings(link, fail_on, around, out),
         Task::Check { stop: true, .. } => stop_check(link, out),
         Task::Check { fail_on, .. } => check(link, fail_on, around, out),
