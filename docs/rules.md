@@ -120,7 +120,7 @@ Mai proposte:
 - azioni su un programma con `suspected: true` o su un separatore;
 - `TerminateProcess` per `System`, `smss`, `csrss`, `wininit`, `services`, `lsass`, `winlogon` e `svchost` in `Windows`.
 
-**File dietro un collegamento tra cartelle.** I fatti di un file portano il percorso reale (`real_path`) quando è diverso da quello dell'evento. La quarantena usa quello reale e la segnalazione mostra tutti e due, prima della conferma; niente si risolve dopo. I divieti qui sopra valgono per entrambi i percorsi: basta che uno sia in `Windows`, di un separatore o `lossy`. Se il percorso reale non comincia con la lettera di un disco (un volume senza lettera, un altro PC) la quarantena non si propone.
+**File dietro un collegamento tra cartelle.** I fatti di un file portano il percorso reale (`real_path`) quando è diverso da quello dell'evento. La quarantena usa quello reale e la segnalazione mostra tutti e due, prima della conferma; niente si risolve dopo. I divieti qui sopra valgono per entrambi i percorsi: basta che uno sia in `Windows`, di un separatore o `lossy`. Se il percorso reale non comincia con la lettera di un disco (un volume senza lettera, un altro PC) la quarantena non si propone. Dietro un collegamento si propone solo per ciò che il file contiene, cioè `known-malware` o `yara-match`, trovati nello stesso contenuto che si sposterebbe: chiunque può collegare una sua cartella a quella di un altro utente, e la posizione del collegamento o la firma mancante farebbero togliere un file che chi ha creato il collegamento non può toccare. Togliere l'avvio automatico e terminare il processo restano proposti.
 
 ## Elementi ignorati
 

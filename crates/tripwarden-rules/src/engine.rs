@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{BuildHasher, Hash, Hasher, RandomState};
+use std::num::NonZeroU64;
 
 mod closed;
 mod configured;
@@ -221,6 +222,9 @@ struct FileRecord {
     /// Time of the last facts: they describe every process started before it.
     read_at: i64,
     analysis: Option<FileAnalysis>,
+    /// The content that something bad was last found in, as a digest. It outlives the analysis:
+    /// a file that cannot be read any more is not a better one.
+    bad: Option<NonZeroU64>,
     used: i64,
 }
 
@@ -1023,10 +1027,14 @@ impl RulesEngine {
 
     fn file_analysis(&mut self, at: i64, analysis: &FileAnalysis) {
         let path = &analysis.path;
+        let found = analysis.sha256.and_then(|content| self.content(&content));
         let record = self.files.entry(path.clone()).or_default();
         let before = record.counted(path);
         record.used = self.stamp;
         record.analysis = Some(analysis.clone());
+        if !analysis_clues(analysis).is_empty() {
+            record.bad = found.or(record.bad);
+        }
         let after = record.counted(path);
         self.memory.files.change(before, after);
 
@@ -2488,6 +2496,17 @@ impl RulesEngine {
 
     pub(crate) fn facts_of(&self, path: &WinPath) -> Option<&FileFacts> {
         self.files.get(path)?.facts.as_ref()
+    }
+
+    /// Whether the last bad result about this path was about this content.
+    pub(crate) fn was_found_bad(&self, facts: &FileFacts) -> bool {
+        let content = facts.sha256.and_then(|content| self.content(&content));
+        let found = self.files.get(&facts.path).and_then(|record| record.bad);
+        content.is_some() && content == found
+    }
+
+    fn content(&self, sha256: &tripwarden_core::Sha256) -> Option<NonZeroU64> {
+        NonZeroU64::new(self.keys.hash_one(sha256))
     }
 
     pub(crate) fn parent_of(&self, key: ProcessKey) -> Option<ProcessKey> {
