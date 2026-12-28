@@ -3,7 +3,7 @@
 //! event would cost more than the events.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::hash::Hash;
 
 use tripwarden_core::{
@@ -12,8 +12,8 @@ use tripwarden_core::{
 };
 
 use super::{
-    Autostart, AutostartKey, CLUE_WINDOW, FACTS_DELAY, FileRecord, Process, RulesEngine, Setting,
-    Slot, Waiting, analysis_clues, command_digest, level_of,
+    Autostart, AutostartKey, CLUE_WINDOW, Entry, FACTS_DELAY, FileRecord, Process, RulesEngine,
+    Setting, Slot, Waiting, analysis_clues, command_digest, level_of,
 };
 
 const MB: usize = 1 << 20;
@@ -250,6 +250,8 @@ struct Loose<K> {
     awaited: bool,
     /// The lower, the less is lost without it.
     worth: u8,
+    /// How much those like it take, for the tables where that counts: see [`by_crowd`].
+    crowd: u128,
     seen: i64,
 }
 
@@ -273,8 +275,14 @@ fn in_order<K>(records: Vec<Loose<K>>) -> impl Iterator<Item = Loose<K>> {
         .iter()
         .enumerate()
         .map(|(index, record)| {
-            let Loose { awaited, worth, .. } = *record;
-            Reverse((awaited, worth, record.seen, Reverse(record.bytes), index))
+            let Loose {
+                awaited,
+                worth,
+                crowd,
+                ..
+            } = *record;
+            let bytes = Reverse(record.bytes);
+            Reverse((awaited, worth, Reverse(crowd), record.seen, bytes, index))
         })
         .collect();
     let mut records: Vec<Option<Loose<K>>> = records.into_iter().map(Some).collect();
@@ -297,6 +305,62 @@ fn room<K>(loose: &[Loose<K>], holds: Limit, limit: Limit) -> Limit {
     Limit {
         records: left(limit.records, holds.records, loose.len()),
         bytes: left(limit.bytes, holds.bytes, bytes),
+    }
+}
+
+/// Has the records leave from the group that takes the most, the oldest of it first, until another
+/// group takes more. So whoever floods a table with one kind of record pushes out that kind, and
+/// several kinds that grow together shrink together. `load` is what a record counts for.
+fn by_crowd<K, G: Ord>(
+    records: &mut [&mut Loose<K>],
+    group: impl Fn(&Loose<K>) -> G,
+    load: impl Fn(&Loose<K>) -> u128,
+) {
+    let mut left: BTreeMap<G, u128> = BTreeMap::new();
+    for record in records.iter() {
+        *left.entry(group(record)).or_default() += load(record);
+    }
+    // The order they have already is by age, or by what an earlier call says.
+    records.sort_by_key(|record| (Reverse(record.crowd), record.seen));
+    for record in records.iter_mut() {
+        if let Some(left) = left.get_mut(&group(record)) {
+            // What the group takes when it is its turn.
+            record.crowd = *left;
+            *left = left.saturating_sub(load(record));
+        }
+    }
+}
+
+/// What a finding is about, for telling a flood of one kind.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Kind {
+    /// Somebody had to start a program for it.
+    Program,
+    /// Written without starting any: the numbers tell apart the kinds of thing.
+    Written(u8),
+}
+
+impl Kind {
+    fn of(entries: &[Entry]) -> Self {
+        let mut kinds = entries.iter().map(|entry| match entry.clue.subject {
+            Subject::Process(_) => Self::Program,
+            Subject::File(_) => Self::Written(0),
+            Subject::Autostart(_) => Self::Written(1),
+            Subject::Exclusion { .. } => Self::Written(2),
+            Subject::Defender => Self::Written(3),
+            Subject::Extension(_) => Self::Written(4),
+            Subject::Proxy(_) => Self::Written(5),
+            Subject::Hosts(_) | Subject::HostsUnread(_) => Self::Written(6),
+            Subject::Shortcut(_) => Self::Written(7),
+            Subject::Tripwarden => Self::Written(8),
+        });
+        // One of several kinds is of none that floods: it took more to make.
+        let first = kinds.next().unwrap_or(Self::Written(0));
+        kinds.fold(first, |known, kind| match (known, kind) {
+            (Self::Program, _) | (_, Self::Program) => Self::Program,
+            (known, kind) if known == kind => known,
+            _ => Self::Written(9),
+        })
     }
 }
 
@@ -521,9 +585,12 @@ impl RulesEngine {
         }
     }
 
+    /// The recent ones leave from the kind that crowds the table: first of all between those that
+    /// took a program and those that did not, because anybody can write thousands of shortcuts,
+    /// and then among the kinds of these. Without that, the oldest left, which is the real one.
     fn loose_findings(&self) -> Vec<Loose<u64>> {
         let findings = self.groups.iter();
-        findings
+        let mut findings: Vec<Loose<u64>> = findings
             .map(|(&id, group)| {
                 // Every clue goes back to its autostart entry, and joins what comes later as it
                 // would from here. Such findings cost nothing to make, at any level. A clue that
@@ -544,10 +611,27 @@ impl RulesEngine {
                         Some(level) if !recent => 1 + level as u8,
                         _ => 1,
                     },
+                    crowd: 0,
                     seen: group.touched,
                 }
             })
-            .collect()
+            .collect();
+        let limit = self.limits.findings;
+        // The part of the limits that it takes, of number and of bytes.
+        let load = |finding: &Loose<u64>| {
+            limit.bytes as u128 + finding.bytes as u128 * limit.records as u128
+        };
+        let kind = |finding: &Loose<u64>| {
+            let group = self.groups.get(&finding.key);
+            group.map_or(Kind::Program, |group| Kind::of(&group.entries))
+        };
+        let mut recent: Vec<&mut Loose<u64>> = findings
+            .iter_mut()
+            .filter(|finding| finding.awaited && finding.worth != COSTLESS)
+            .collect();
+        by_crowd(&mut recent, kind, load);
+        by_crowd(&mut recent, |finding| kind(finding) == Kind::Program, load);
+        findings
     }
 
     /// Whether a clue about this entry would wait there once its finding is closed: not if the
@@ -662,6 +746,7 @@ impl RulesEngine {
                     } else {
                         ORDINARY
                     },
+                    crowd: 0,
                     seen: known.slot.seen,
                 }
             })
@@ -699,6 +784,7 @@ impl RulesEngine {
                 } else {
                     ORDINARY
                 },
+                crowd: 0,
                 seen: slot.seen,
             });
         let holds = Limit {
@@ -735,6 +821,7 @@ impl RulesEngine {
                     } else {
                         ORDINARY
                     },
+                    crowd: 0,
                     seen: record.used,
                 }
             })
@@ -804,6 +891,7 @@ impl RulesEngine {
                         (false, false) => ORDINARY,
                         (false, true) => CROWDING,
                     },
+                    crowd: 0,
                     seen: process.last_seen(),
                 }
             });

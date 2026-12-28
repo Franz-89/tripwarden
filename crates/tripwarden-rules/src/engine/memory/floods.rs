@@ -322,6 +322,7 @@ fn what_is_awaited_leaves_only_when_the_rest_is_not_enough() {
             bytes,
             awaited: index >= others,
             worth: 0,
+            crowd: 0,
             seen: index as i64,
         });
         let holds = Limit {
@@ -351,6 +352,7 @@ fn what_cannot_leave_does_not_take_all_the_room() {
             bytes: 10,
             awaited: false,
             worth: 0,
+            crowd: 0,
             seen: index as i64,
         });
         let holds = Limit {
@@ -1660,4 +1662,114 @@ fn a_cut_line_shows_its_beginning_and_its_end() {
         assert_eq!(line(&bench, 1), short);
         bench.counted_right();
     }
+}
+
+/// A shortcut of a browser that takes its defences away: anyone can write one, without starting
+/// a program, and nobody knows which one wrote it.
+fn decoy_shortcut(index: usize) -> EventKind {
+    let path = format!(r"C:\Users\u\Desktop\{index}.lnk");
+    EventKind::Shortcut {
+        change: Change::Added,
+        shortcut: tripwarden_core::BrowserShortcut {
+            path: WinPath::new(path),
+            target: WinPath::new(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+            arguments: "--no-sandbox".into(),
+            scope: UserScope::Machine,
+        },
+        suspects: Vec::new(),
+    }
+}
+
+fn decoy_extension(index: usize) -> EventKind {
+    EventKind::BrowserExtension {
+        change: Change::Added,
+        extension: tripwarden_core::BrowserExtension {
+            browser: tripwarden_core::Browser::Chrome,
+            id: format!("{index:032}"),
+            source: tripwarden_core::ExtensionSource::Policy,
+            update_url: Some("https://example.invalid/x".into()),
+            scope: UserScope::Machine,
+        },
+        managed: Some(false),
+        suspects: Vec::new(),
+    }
+}
+
+#[test]
+fn findings_that_need_no_program_do_not_close_one_of_a_program() {
+    for (before, between) in [(200, 0), (0, 200), (100, 100)] {
+        let mut bench = Bench::with(limits());
+        let decoys = |bench: &mut Bench, count: usize, from: usize| {
+            for index in from..from + count {
+                let decoy = match index % 3 {
+                    0 => decoy_shortcut(index),
+                    1 => decoy_extension(index),
+                    // A value that one of two programs wrote.
+                    _ => {
+                        let mut value = hidden_value(index, 10);
+                        if let EventKind::Autostart { suspects, .. } = &mut value {
+                            suspects.extend([super::tests::key(1_000), super::tests::key(1_001)]);
+                        }
+                        value
+                    }
+                };
+                assert_eq!(bench.send(decoy).len(), 1);
+                bench.at += 100;
+            }
+        };
+        decoys(&mut bench, before, 0);
+        let found = first_stage(&mut bench);
+        decoys(&mut bench, between, 1_000);
+        let finding = second_stage(&mut bench);
+        let case = format!("{before} {between}");
+        assert_eq!((finding.id, finding.level), (found, Level::High), "{case}");
+        // Some programs among them do not do it either.
+        for index in 0..10 {
+            decoy_program(&mut bench, index, "");
+            decoys(&mut bench, 6, 2_000 + index as usize * 6);
+        }
+        assert!(bench.engine.groups.contains_key(&found), "{case}");
+        bench.counted_right();
+    }
+}
+
+#[test]
+fn a_finding_leaves_after_those_of_the_kind_that_crowds_the_table() {
+    let has = |bench: &Bench, id: u64| bench.engine.groups.contains_key(&id);
+    // A value of two possible writers, in a flood of shortcuts.
+    let mut bench = Bench::with(limits());
+    bench.start(1, None, TOOL, "");
+    bench.start(2, None, TOOL, "");
+    bench.send(facts(REAL));
+    let value = bench.send(hidden_real(10, &[1, 2])).remove(0).id;
+    let extension = bench.send(decoy_extension(0)).remove(0).id;
+    let first = bench.send(decoy_shortcut(0)).remove(0).id;
+    for index in 1..200 {
+        bench.send(decoy_shortcut(index));
+    }
+    assert!(has(&bench, value) && has(&bench, extension));
+    // Of the same kind the oldest leaves.
+    assert!(!has(&bench, first));
+    // Two kinds that grow alike shrink alike.
+    for index in 1..200 {
+        bench.send(decoy_extension(index));
+        bench.send(decoy_shortcut(1_000 + index));
+    }
+    assert!(has(&bench, value));
+    let of_shortcuts = |group: &&crate::engine::Group| {
+        matches!(group.entries[0].clue.subject, Subject::Shortcut(_))
+    };
+    let shortcuts = bench.engine.groups.values().filter(of_shortcuts).count();
+    assert!((15..=20).contains(&shortcuts), "{shortcuts}");
+    bench.counted_right();
+}
+
+#[test]
+fn programs_close_older_programs_when_they_are_the_most() {
+    let mut bench = Bench::with(limits());
+    let found = first_stage(&mut bench);
+    for index in 0..60 {
+        decoy_program(&mut bench, index, "");
+    }
+    assert!(!bench.engine.groups.contains_key(&found));
 }
