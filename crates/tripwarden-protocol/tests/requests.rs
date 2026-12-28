@@ -61,6 +61,12 @@ fn all_requests() -> Vec<(Request, bool)> {
         (Request::RemoveIgnored { item: 1 }, true),
         (Request::ChangeSetting(Setting::ObserveOnly(false)), true),
         (Request::StopProtection, true),
+        (
+            Request::ScanFile {
+                path: r"C:\Demo\a.exe".into(),
+            },
+            true,
+        ),
     ]
 }
 

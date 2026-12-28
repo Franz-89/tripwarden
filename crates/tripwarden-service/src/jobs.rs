@@ -59,7 +59,8 @@ pub struct JobResult {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reply {
     Now(Response),
-    /// It comes as [`Output::Answer`] with this number, when the last job has ended.
+    /// It comes as [`Output::Answer`] with this number, when the last job has ended or the file
+    /// that was asked for has been read. Several may be waited for at a time.
     Later(u64),
 }
 

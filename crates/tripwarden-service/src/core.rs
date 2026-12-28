@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use tripwarden_actions::plan;
 use tripwarden_core::{Engine, Event, EventKind, FileAnalysis, Finding, Level, Timestamp, WinPath};
-use tripwarden_protocol::{News, Part, Response, Settings, Status};
+use tripwarden_protocol::{News, NotExamined, Part, Response, Settings, Status};
 use tripwarden_rules::{Config, RulesEngine, SystemFolders};
 use tripwarden_store::{Error, FindingEntry, Inventory, Problem, State};
 
@@ -19,6 +19,7 @@ use crate::flood::{FLOOD, Flood};
 use crate::inventory;
 use crate::jobs::{Job, Jobs};
 use crate::notify::Notifier;
+use crate::scan::Scans;
 
 /// How the service behaves until the user changes it.
 const DEFAULTS: Settings = Settings {
@@ -89,8 +90,8 @@ pub enum Output {
     Analyze { path: WinPath },
     /// Do this on the PC and give the result to [`Core::job_done`]. There is only one at a time.
     Job(Job),
-    /// The answer to a request that had to wait for its jobs: see [`Reply::Later`]. Who asked may
-    /// be gone.
+    /// The answer to a request that had to wait, for its jobs or for a file to be read: see
+    /// [`Reply::Later`]. Who asked may be gone.
     ///
     /// [`Reply::Later`]: crate::Reply::Later
     Answer { request: u64, response: Response },
@@ -128,6 +129,7 @@ pub struct Core {
     pub(crate) notifier: Notifier,
     pub(crate) flood: Flood,
     pub(crate) analyses: Analyses,
+    pub(crate) scans: Scans,
     pub(crate) jobs: Jobs,
     pub(crate) settings: Settings,
     /// The Windows folder, whose content no action touches.
@@ -175,6 +177,7 @@ impl Core {
             notifier: Notifier::default(),
             flood: Flood::default(),
             analyses: Analyses::default(),
+            scans: Scans::default(),
             jobs: Jobs::default(),
             settings: DEFAULTS,
             windows,
@@ -331,12 +334,15 @@ impl Core {
     /// Takes the result of an analysis, asked for with [`Output::Analyze`] or not.
     pub fn analyzed(&mut self, analysis: FileAnalysis, now: Timestamp) -> Vec<Output> {
         let mut out = Vec::new();
-        self.take_analysis(now, analysis, now, &mut out);
+        match self.scans.take(&analysis.path) {
+            Some(requests) => self.take_requested(requests, analysis, now, &mut out),
+            None => self.take_analysis(now, analysis, now, &mut out),
+        }
         self.ask_for_analysis(now, &mut out);
         out
     }
 
-    fn take_analysis(
+    pub(crate) fn take_analysis(
         &mut self,
         at: Timestamp,
         analysis: FileAnalysis,
@@ -424,8 +430,20 @@ impl Core {
         }
     }
 
-    fn ask_for_analysis(&mut self, now: Timestamp, out: &mut Vec<Output>) {
-        if let Some(path) = self.analyses.next(now) {
+    /// Hands out one file at a time: requested ones go first, but never two in a row while files
+    /// of findings wait.
+    pub(crate) fn ask_for_analysis(&mut self, now: Timestamp, out: &mut Vec<Output>) {
+        let free = !self.analyses.stopped && !self.analyses.is_running();
+        let path = if free && self.scans.takes_turn(self.analyses.has_waiting()) {
+            self.scans.next(now)
+        } else {
+            let path = self.analyses.next(now, self.scans.is_reading());
+            if path.is_some() {
+                self.scans.gave_way();
+            }
+            path
+        };
+        if let Some(path) = path {
             out.push(Output::Analyze { path });
         }
     }
@@ -440,6 +458,19 @@ impl Core {
             self.analyses.stopped = failed;
         }
         let mut out = Vec::new();
+        if part == Part::Analyzer && failed {
+            self.give_up_all(NotExamined::AnalyzerStopped, &mut out);
+        }
+        self.tell_status(&mut out);
+        out
+    }
+
+    /// The service is stopping: who waits for a file is answered, and nothing more is begun. To
+    /// be called before [`Core::close`], which tells nobody anything.
+    pub fn stop(&mut self) -> Vec<Output> {
+        let mut out = Vec::new();
+        self.stopping = true;
+        self.give_up_all(NotExamined::ServiceStopping, &mut out);
         self.tell_status(&mut out);
         out
     }
@@ -519,6 +550,8 @@ impl Core {
         }
         self.archive.flush();
         self.ask_again(now, &mut out);
+        let expired = self.scans.expired(now);
+        self.give_up(expired, NotExamined::GaveUp, &mut out);
         self.ask_for_analysis(now, &mut out);
         self.tell_status(&mut out);
         self.hand_out(true, &mut out);
