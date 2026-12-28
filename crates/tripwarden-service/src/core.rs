@@ -195,6 +195,7 @@ impl Core {
         };
         core.load();
         core.resume();
+        core.recover_undos(now, &mut Vec::new());
         core.told = core.status();
         let outputs = vec![Output::SettingsChanged(core.settings)];
         Ok((core, outputs))
@@ -222,6 +223,9 @@ impl Core {
                 self.findings
                     .add_earlier(&stored.finding, entry.state, entry.changed);
                 self.findings.forget_moved(entry.id, entry.revision, &moved);
+                for &old in &stored.finding.supersedes {
+                    self.findings.joined(old, entry.id);
+                }
             }
         }
         self.inventory.load(store.inventory().unwrap_or_default());
@@ -459,8 +463,13 @@ impl Core {
     }
 
     /// Follows a full check of the PC.
+    /// How the check of the latest [`Output::StartCheck`] is going. Nothing in the progress says
+    /// which check it is about: the caller must not give that of an earlier one.
     pub fn check(&mut self, progress: CheckProgress) -> Vec<Output> {
         let mut out = Vec::new();
+        if self.checks.is_late(progress) {
+            return out;
+        }
         if let CheckProgress::Running { done, total } = progress {
             if self.checks.found_running() {
                 self.note_check_start();
@@ -497,6 +506,10 @@ impl Core {
                 let before = self.settings;
                 self.load();
                 self.write_known_states(now);
+                // Not while one is under way: that one is not half done yet.
+                if self.jobs.work.is_none() {
+                    self.recover_undos(now, &mut out);
+                }
                 self.inventory.save_again();
                 if self.settings != before {
                     out.push(Output::SettingsChanged(self.settings));
@@ -505,6 +518,14 @@ impl Core {
             self.save_waiting(now, &mut out);
         }
         self.tell_of_flood(now, &mut out);
+        if self.checks.is_overdue(now)
+            && let Some(result) = self
+                .checks
+                .end(CheckProgress::Stopped, self.analyses.queued())
+        {
+            out.push(Output::News(News::CheckEnded(result)));
+            out.push(Output::StopCheck);
+        }
         if self.inventory.is_due(now) {
             self.save_inventory(now);
         }

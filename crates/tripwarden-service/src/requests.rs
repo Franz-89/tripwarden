@@ -57,7 +57,7 @@ impl Core {
                 }
             }
             Request::Dismiss { finding, .. } | Request::AddIgnored { finding, .. }
-                if work.is_some_and(|work| work.finding == finding) =>
+                if work.is_some_and(|work| self.findings.current(work.finding()) == finding) =>
             {
                 Err(ErrorCode::ActionRunning)
             }
@@ -103,12 +103,8 @@ impl Core {
                 }
                 Err(why_not) => why_not,
             },
-            Request::StopCheck => {
-                if self.checks.stop(who).map_err(|()| ErrorCode::OthersCheck)? {
-                    out.push(Output::StopCheck);
-                }
-                Response::Done
-            }
+            Request::StopCheck => self.stop_check(who, None, out)?,
+            Request::StopCheckNumber { number } => self.stop_check(who, Some(number), out)?,
             Request::AddIgnored {
                 finding,
                 revision,
@@ -133,6 +129,18 @@ impl Core {
             }
         };
         Ok(Reply::Now(response))
+    }
+
+    fn stop_check(
+        &mut self,
+        who: &Who,
+        number: Option<u64>,
+        out: &mut Vec<Output>,
+    ) -> Result<Response, ErrorCode> {
+        if self.checks.stop(who, number)? {
+            out.push(Output::StopCheck);
+        }
+        Ok(Response::Done)
     }
 
     fn list_findings(&self, cursor: Option<u64>, limit: PageLimit) -> Result<Response, ErrorCode> {

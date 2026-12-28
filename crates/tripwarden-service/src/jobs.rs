@@ -235,7 +235,7 @@ impl Core {
         });
         out.push(Output::Job(Job {
             number,
-            finding: self.jobs.work.as_ref().map_or(0, |work| work.finding),
+            finding: self.jobs.work.as_ref().map_or(0, Work::finding),
             what,
         }));
     }
