@@ -98,6 +98,7 @@
     "folder": "Folder",
     "path": "Path",
     "command": "Command",
+    "command_omitted": "Characters not shown",
     "process": "Process",
     "parent": "Started by",
     "signature": "Signature",

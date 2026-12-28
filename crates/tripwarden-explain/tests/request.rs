@@ -33,6 +33,7 @@ fn key(pid: u32) -> ProcessKey {
 
 fn program(pid: u32, image: &str, command_line: &str) -> Program {
     Program {
+        command_omitted: 0,
         process: key(pid),
         parent: None,
         image: Some(WinPath::new(image)),

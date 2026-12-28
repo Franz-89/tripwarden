@@ -276,6 +276,7 @@ fn a_flood_names_the_programs_that_come_back_most() {
             unreachable!()
         };
         let program = |image: WinPath, suspected| tripwarden_core::Program {
+            command_omitted: 0,
             process,
             parent: None,
             image: Some(image),

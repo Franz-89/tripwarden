@@ -548,6 +548,8 @@ struct Program {
     parent: Option<Process>,
     path: Option<Path>,
     command_line: Option<String>,
+    /// Characters of the whole line that are not in it; unknown when the line is.
+    command_omitted: Option<u32>,
     facts: Option<Facts>,
     suspected: bool,
 }
@@ -558,6 +560,7 @@ fn program(program: core::Program) -> Program {
         parent,
         image,
         command_line,
+        command_omitted: omitted,
         facts: known,
         suspected,
     } = program;
@@ -565,6 +568,7 @@ fn program(program: core::Program) -> Program {
         process: process(key),
         parent: parent.map(process),
         path: image.map(path),
+        command_omitted: command_line.is_some().then_some(omitted),
         command_line,
         facts: known.map(facts),
         suspected,

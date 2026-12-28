@@ -296,6 +296,7 @@ pub fn view() -> FindingView {
                 ),
             ],
             programs: vec![Program {
+                command_omitted: 0,
                 process,
                 parent: None,
                 image: Some(file.clone()),

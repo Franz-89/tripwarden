@@ -109,11 +109,20 @@ pub struct Program {
     pub image: Option<WinPath>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command_line: Option<String>,
+    /// Characters of the whole command line that `command_line` does not have, because it was too
+    /// long to keep: what is left are its beginning and its end, with spaces counted once. Absent
+    /// when it is zero. The text cannot say it: whoever starts a program writes all of it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub command_omitted: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub facts: Option<FileFacts>,
     /// `true` when the program was only running at the time of a change nobody can attribute.
     #[serde(default)]
     pub suspected: bool,
+}
+
+fn is_zero(number: &u32) -> bool {
+    *number == 0
 }
 
 /// Correlated clues and proposed remediation actions; updated findings reuse the same `id`.
@@ -221,6 +230,17 @@ mod tests {
             assert_eq!(serde_json::to_string(&rule).unwrap(), json);
             assert_eq!(serde_json::from_str::<RuleId>(json).unwrap(), rule);
         }
+    }
+
+    #[test]
+    fn a_program_says_what_its_line_lacks_only_when_it_lacks_something() {
+        let old = r#"{"process":{"pid":9,"started":1},"command_line":"a","suspected":false}"#;
+        let mut program: Program = serde_json::from_str(old).unwrap();
+        assert_eq!(program.command_omitted, 0);
+        assert_eq!(serde_json::to_string(&program).unwrap(), old);
+        program.command_omitted = 7;
+        let new = serde_json::to_string(&program).unwrap();
+        assert_eq!(serde_json::from_str::<Program>(&new).unwrap(), program);
     }
 
     #[test]

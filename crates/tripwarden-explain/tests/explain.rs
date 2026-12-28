@@ -40,6 +40,7 @@ fn key(pid: u32) -> ProcessKey {
 
 fn program(pid: u32, parent: Option<u32>, image: &str) -> Program {
     Program {
+        command_omitted: 0,
         process: key(pid),
         parent: parent.map(key),
         image: Some(WinPath::new(image)),
@@ -444,6 +445,7 @@ fn the_design_example() {
 #[test]
 fn what_is_missing_is_said_to_be_unknown() {
     let unknown = Program {
+        command_omitted: 0,
         process: key(2),
         parent: Some(key(1)),
         image: None,
@@ -1006,5 +1008,38 @@ fn the_place_of_a_file_behind_a_link_is_said() {
             assert!(value.starts_with(r"D:\Store\a"), "{value}");
             assert!(!value.contains('\u{202e}'), "{value}");
         }
+    }
+}
+
+#[test]
+fn the_characters_missing_from_a_command_are_counted() {
+    for (language, label) in [
+        (Language::English, "Characters not shown"),
+        (Language::Italian, "Caratteri non mostrati"),
+    ] {
+        let said = |line: &str, omitted: u32| {
+            let mut one = design_example();
+            one.programs.truncate(1);
+            one.programs[0].command_line = Some(line.into());
+            one.programs[0].command_omitted = omitted;
+            let explained = explain(&one, &context(language));
+            let lines = explained
+                .details
+                .into_iter()
+                .flat_map(|section| section.lines);
+            lines
+                .filter(|line| line.label == label)
+                .map(|line| line.value)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(said("tool.exe -a", 0), [""; 0]);
+        // The sign alone says nothing: the program wrote it.
+        assert_eq!(said("tool.exe … -a", 0), [""; 0]);
+        assert_eq!(said("tool.exe […] -a", 0), [""; 0]);
+        assert_eq!(said("tool.exe … -a", 3_208), ["3208"]);
+        // With what the explanation itself leaves out: it writes a thousand, five for the sign.
+        let long = "ab ".repeat(500);
+        assert_eq!(said(long.trim(), 0), ["504"]);
+        assert_eq!(said(long.trim(), 3_000), ["3504"]);
     }
 }

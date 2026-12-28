@@ -156,6 +156,11 @@ struct Process {
     only_encoded: bool,
     /// One of its script blocks downloads and runs.
     script_runs: bool,
+    /// `command_line` has the sign of what was cut, which is no part of the line.
+    line_cut: bool,
+    /// Characters of the whole line that `command_line` does not have. Windows has no line of
+    /// more than 32,767, so this is enough, and it takes no more memory in the record.
+    line_omitted: u16,
 }
 
 impl Process {
@@ -175,6 +180,8 @@ impl Process {
             watched: Vec::new(),
             only_encoded: false,
             script_runs: false,
+            line_cut: false,
+            line_omitted: 0,
         }
     }
 
@@ -697,13 +704,10 @@ impl RulesEngine {
         process.at = at;
         process.parent = parent;
         process.image = image.cloned();
-        process.command_line = command_line.map(|line| {
-            if line.len() > MAX_COMMAND {
-                memory::excerpt(line, MAX_COMMAND)
-            } else {
-                line.to_owned()
-            }
-        });
+        match command_line {
+            Some(line) if line.len() > MAX_COMMAND => process.cut_line(line, MAX_COMMAND),
+            line => process.command_line = line.map(str::to_owned),
+        }
         process.facts = cached;
         process.only_encoded = encoded;
         process.alive = newest && !process.end_seen;
@@ -2407,6 +2411,7 @@ impl RulesEngine {
     fn program(&self, key: ProcessKey, suspected: bool) -> Program {
         let process = self.processes.get(&key);
         Program {
+            command_omitted: process.map_or(0, |process| process.line_omitted.into()),
             process: key,
             parent: process.and_then(|process| process.parent),
             image: process.and_then(|process| process.image.clone()),
