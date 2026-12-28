@@ -1,1 +1,1 @@
-{"format":1,"command":"undo","data":{"all_done":true,"run":4,"steps":[{"failure":null,"number":1,"undone":true}]}}
+{"format":1,"command":"undo","data":{"run":4,"steps":[{"number":1,"undone":true,"failure":null}],"all_done":true}}

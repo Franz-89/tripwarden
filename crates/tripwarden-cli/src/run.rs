@@ -238,7 +238,10 @@ fn script<L: Link>(
         Task::Restore { item, .. } => restore(link, item, out),
         Task::Delete { item, .. } => {
             done(change(link, Request::DeleteQuarantined { item })?)?;
-            out.data(&serde_json::json!({"item": item, "deleted": true}));
+            out.data(&Deleted {
+                item,
+                deleted: true,
+            });
             Ok(Exit::Done)
         }
         Task::Ignore {
@@ -249,7 +252,10 @@ fn script<L: Link>(
         } => ignore(link, finding, clue, folder, approval, out),
         Task::Unignore { item } => {
             done(change(link, Request::RemoveIgnored { item })?)?;
-            out.data(&serde_json::json!({"item": item, "removed": true}));
+            out.data(&Removed {
+                item,
+                removed: true,
+            });
             Ok(Exit::Done)
         }
         Task::Set(setting) => {
@@ -260,7 +266,7 @@ fn script<L: Link>(
                 Setting::YaraRules(on) => ("yara-rules", on),
             };
             done(change(link, Request::ChangeSetting(setting))?)?;
-            out.data(&serde_json::json!({"setting": name, "on": on}));
+            out.data(&Changed { setting: name, on });
             Ok(Exit::Done)
         }
     }
@@ -325,6 +331,60 @@ struct List<T> {
     items: Vec<T>,
     /// There is more that could not be listed.
     truncated: bool,
+}
+
+// What the changes answer. Declared, and not built with `json!`, whose order of keys depends on
+// how the rest of the program builds `serde_json`.
+
+#[derive(Serialize)]
+struct Dismissed {
+    finding: u64,
+    dismissed: bool,
+}
+
+#[derive(Serialize)]
+struct Ignoring {
+    finding: u64,
+    clue: u32,
+    folder: bool,
+    ignored: bool,
+}
+
+#[derive(Serialize)]
+struct Undoing {
+    run: u64,
+    steps: Vec<Undone>,
+    all_done: bool,
+}
+
+#[derive(Serialize)]
+struct Restored {
+    item: u64,
+    restored: bool,
+    failure: Option<output::Why>,
+}
+
+#[derive(Serialize)]
+struct Deleted {
+    item: u64,
+    deleted: bool,
+}
+
+#[derive(Serialize)]
+struct Removed {
+    item: u64,
+    removed: bool,
+}
+
+#[derive(Serialize)]
+struct Changed {
+    setting: &'static str,
+    on: bool,
+}
+
+#[derive(Serialize)]
+struct Stopping {
+    asked_to_stop: bool,
 }
 
 /// Gives `each` the items of a list, page after page, until it says to stop. Returns whether the
@@ -429,7 +489,9 @@ fn stop_check(link: &mut impl Link, out: &mut Writer) -> Result<Exit, Failure> {
     if asked {
         done(link.ask(Request::StopCheck)?)?;
     }
-    out.data(&serde_json::json!({"asked_to_stop": asked}));
+    out.data(&Stopping {
+        asked_to_stop: asked,
+    });
     Ok(Exit::Done)
 }
 
@@ -668,7 +730,10 @@ fn dismiss(
         revision: view.revision,
     };
     done(change(link, request)?)?;
-    out.data(&serde_json::json!({"finding": finding, "dismissed": true}));
+    out.data(&Dismissed {
+        finding,
+        dismissed: true,
+    });
     Ok(Exit::Done)
 }
 
@@ -797,7 +862,11 @@ fn undo(
         })
         .collect();
     let all_done = steps.iter().all(|step| step.undone);
-    out.data(&serde_json::json!({"run": run, "steps": steps, "all_done": all_done}));
+    out.data(&Undoing {
+        run,
+        steps,
+        all_done,
+    });
     Ok(if all_done { Exit::Done } else { Exit::Failed })
 }
 
@@ -815,7 +884,11 @@ fn restore(link: &mut impl Link, item: u64, out: &mut Writer) -> Result<Exit, Fa
         .first()
         .and_then(|result| result.failed)
         .map(output::why);
-    out.data(&serde_json::json!({"item": item, "restored": restored, "failure": failure}));
+    out.data(&Restored {
+        item,
+        restored,
+        failure,
+    });
     Ok(if restored { Exit::Done } else { Exit::Failed })
 }
 
@@ -840,8 +913,11 @@ fn ignore(
         },
     };
     done(change(link, request)?)?;
-    out.data(&serde_json::json!({
-        "finding": finding, "clue": number, "folder": folder, "ignored": true
-    }));
+    out.data(&Ignoring {
+        finding,
+        clue: number,
+        folder,
+        ignored: true,
+    });
     Ok(Exit::Done)
 }
