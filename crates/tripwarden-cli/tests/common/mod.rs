@@ -20,6 +20,9 @@ use tripwarden_protocol::{
     Settings, Starter, State, Status,
 };
 
+/// Longer, on the fake clock, than any test lets a command run.
+const LONGEST_RUN: Duration = Duration::from_secs(3600);
+
 pub const SID: &str = "S-1-5-21-1111111111-2222222222-3333333333-1001";
 
 pub type Answer = Result<Response, LinkError>;
@@ -61,8 +64,11 @@ impl Clock for FakeClock {
         self.base + self.passed.get()
     }
 
+    /// Every wait goes through here, silence included: a command that does not end when it
+    /// should fails its test instead of running for ever.
     fn sleep(&self, time: Duration) {
         self.passed.set(self.passed.get() + time);
+        assert!(self.passed.get() < LONGEST_RUN, "the command does not end");
     }
 }
 
