@@ -90,11 +90,19 @@ impl Bench {
         let listed: usize = engine.given_up.values().map(BTreeSet::len).sum();
         let given_up = engine.groups.iter().flat_map(|(&id, group)| {
             let keys = group.given_up.iter();
-            keys.map(move |key| (id, key))
+            keys.map(move |(key, file)| (id, key, file))
         });
         assert_eq!(given_up.clone().count(), listed, "given up");
-        for (id, key) in given_up {
+        let files = engine.given_up_files.values().flat_map(BTreeMap::values);
+        let with_file = given_up.clone().filter(|(.., file)| file.is_some());
+        assert_eq!(
+            with_file.count(),
+            files.sum::<u32>() as usize,
+            "their files"
+        );
+        for (id, key, file) in given_up {
             assert!(engine.given_up[key].contains(&id));
+            assert!(file.is_none_or(|file| engine.given_up_files[&file].contains_key(&id)));
         }
         // What is remembered of the texts is what they say.
         for (&id, group) in &engine.groups {
@@ -107,7 +115,8 @@ impl Bench {
                 let written = engine.written(id, &finding);
                 assert_eq!(written.bytes, size::finding(&finding));
                 let chain = engine.chain_bytes(id, &finding);
-                assert_eq!(group.bytes, written.bytes + chain, "finding {id}");
+                let kept = chain + engine.given_up_bytes(id);
+                assert_eq!(group.bytes, written.bytes + kept, "finding {id}");
             }
         }
     }
