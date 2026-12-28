@@ -674,9 +674,10 @@ impl RulesEngine {
     /// some MB would otherwise close all the others. To close one, somebody has to fill the
     /// table with findings that are not larger.
     ///
-    /// Those of a like size leave from the kind that crowds the table: first of all between those that
-    /// took a program and those that did not, because anybody can write thousands of shortcuts,
-    /// and then among the kinds of these. Without that, the oldest left, which is the real one.
+    /// Those of a like size leave from the kind that crowds the table: first of all between those
+    /// that took a program and those that did not, because anybody can write thousands of
+    /// shortcuts, and then among the kinds of these. Without that, the oldest left, which is the
+    /// real one.
     fn loose_findings(&self) -> Vec<Loose<u64>> {
         let limit = self.limits.findings;
         let by_size = self.memory.findings.bytes > limit.bytes;
