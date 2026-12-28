@@ -827,3 +827,16 @@ fn every_table_gives_back() {
     ];
     assert!(largest.iter().all(|&places| places < 100), "{largest:?}");
 }
+
+#[test]
+fn files_have_a_limit_of_number() {
+    let mut bench = Bench::with(limits());
+    bench.engine.limits.files.bytes = 10 * MB;
+    many_files(&mut bench, 2_500, 10);
+    // It is looked at every thousand events.
+    assert!(bench.engine.files.len() <= 1_400);
+    assert!(knows_file(
+        &bench,
+        &format!(r"C:\2499\{}.dll", "y".repeat(10))
+    ));
+}
