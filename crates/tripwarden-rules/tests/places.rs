@@ -1346,6 +1346,25 @@ fn a_proxy_set_or_taken_away_later_updates_the_finding() {
 }
 
 #[test]
+fn a_proxy_taken_away_no_longer_warns_whichever_program_its_removal_names() {
+    // By then nothing may listen there any more, or something else does.
+    for named in [None, Some(r"C:\x\other.exe")] {
+        let mut bench = Bench::new();
+        bench.send(signed(TOOL));
+        bench.send(set(local(), Change::Present));
+        bench.send(start(7, TOOL));
+        assert_eq!(broken(&bench.send(known_malware(TOOL))), ALL_BROKEN);
+        let removed = ProxySetting {
+            local_program: named.map(WinPath::new),
+            ..local()
+        };
+        let found = bench.send(set(removed, Change::Removed));
+        assert_eq!(found.len(), 1, "{named:?}");
+        assert!(broken(&found).iter().all(|(_, breaks)| !breaks));
+    }
+}
+
+#[test]
 fn a_proxy_that_gave_a_finding_of_its_own_still_warns_in_an_older_one() {
     // Set before, with its own finding about another program first.
     let other = r"C:\Users\u\AppData\Roaming\net\other.exe";

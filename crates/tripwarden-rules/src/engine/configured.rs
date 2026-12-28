@@ -106,10 +106,16 @@ impl RulesEngine {
         };
         let setting = Setting::proxy(&proxy);
         if change == Change::Removed {
-            self.proxies
-                .retain(|known| Setting::proxy(&known.setting) != setting);
+            // The program is the one known until now: by the time of the removal nobody may be
+            // listening there, or another may.
+            let (gone, kept) = std::mem::take(&mut self.proxies)
+                .into_iter()
+                .partition::<Vec<_>, _>(|known| Setting::proxy(&known.setting) == setting);
+            self.proxies = kept;
+            for known in gone {
+                self.proxy_changed(known.setting.local_program.as_ref());
+            }
             self.setting_removed(&setting);
-            self.proxy_changed(proxy.local_program.as_ref());
             return;
         }
         self.proxy_replaced(&proxy);
