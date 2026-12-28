@@ -118,7 +118,8 @@ impl Request {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IgnoreTarget {
-    /// The file, autostart entry or exclusion itself.
+    /// The file, autostart entry, exclusion, extension, proxy, line of the `hosts` file or
+    /// shortcut itself.
     Item,
     /// The folder that holds it.
     Folder,

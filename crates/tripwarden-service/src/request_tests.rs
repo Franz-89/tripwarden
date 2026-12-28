@@ -4,9 +4,10 @@ use std::path::Path;
 
 use tripwarden_actions::System;
 use tripwarden_core::{
-    Action, AnalysisOutcome, AutostartEntry, AutostartKind, Change, EventKind, ExclusionKind,
-    FileAnalysis, FileFacts, KnownMalware, Level, MalwareSource, ProcessKey, RuleId, Sha256,
-    Signature, Timestamp, Weight, WinPath, YaraMatch,
+    Action, AnalysisOutcome, AutostartEntry, AutostartKind, Browser, BrowserExtension,
+    BrowserShortcut, Change, EventKind, ExclusionKind, ExtensionSource, FileAnalysis, FileFacts,
+    HostsEntry, KnownMalware, Level, MalwareSource, ProcessKey, ProxyKind, ProxySetting, RuleId,
+    Sha256, Signature, Timestamp, UserScope, Weight, WinPath, YaraMatch,
 };
 use tripwarden_protocol::{
     Caller, ErrorCode, FindingView, IgnoreTarget, IgnoredItem, News, PageLimit, Part, Request,
@@ -273,6 +274,21 @@ fn trusted() -> Signature {
     }
 }
 
+fn a_user() -> UserScope {
+    UserScope::User("S-1-5-21-1111-2222-3333-1001".into())
+}
+
+fn hosts_line(host: &str) -> EventKind {
+    EventKind::Hosts {
+        change: Change::Added,
+        entry: HostsEntry {
+            address: "192.0.2.1".into(),
+            host: host.into(),
+        },
+        suspects: Vec::new(),
+    }
+}
+
 /// Events that raise one rule and no other, about a file or a thing named after `place`. The
 /// facts come first, so that what is ignored is never raised.
 fn events_of(rule: RuleId, place: &str) -> Vec<EventKind> {
@@ -375,11 +391,49 @@ fn events_of(rule: RuleId, place: &str) -> Vec<EventKind> {
         RuleId::RecurringDetection
         | RuleId::FindingsFlood
         | RuleId::UnexaminedProgram
-        | RuleId::OutsideExtension
-        | RuleId::UnsignedProxy
-        | RuleId::HostsRedirect
-        | RuleId::BrowserShortcut
         | RuleId::UnreadHosts => Vec::new(),
+        RuleId::OutsideExtension => vec![EventKind::BrowserExtension {
+            change: Change::Added,
+            extension: BrowserExtension {
+                scope: a_user(),
+                browser: Browser::Chrome,
+                id: format!("abcdefgh{place}"),
+                source: ExtensionSource::Policy,
+                update_url: Some("https://ext.invalid/u".into()),
+            },
+            managed: Some(false),
+            suspects: Vec::new(),
+        }],
+        RuleId::UnsignedProxy => vec![
+            facts(&tool, Signature::Unsigned),
+            EventKind::Proxy {
+                change: Change::Added,
+                proxy: ProxySetting {
+                    scope: a_user(),
+                    kind: ProxyKind::Server,
+                    value: "127.0.0.1:8080".into(),
+                    local_program: Some(WinPath::new(&tool)),
+                },
+                suspects: Vec::new(),
+            },
+        ],
+        RuleId::HostsRedirect => {
+            vec![hosts_line(if place == "two" {
+                "poste.it"
+            } else {
+                "paypal.com"
+            })]
+        }
+        RuleId::BrowserShortcut => vec![EventKind::Shortcut {
+            change: Change::Added,
+            shortcut: BrowserShortcut {
+                scope: a_user(),
+                path: WinPath::new(format!(r"C:\Links\{place}.lnk")),
+                target: WinPath::new(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+                arguments: "--no-sandbox".into(),
+            },
+            suspects: Vec::new(),
+        }],
     }
 }
 
@@ -406,6 +460,10 @@ fn what_is_ignored_means_the_same_to_the_rules() {
         (RuleId::AutostartHiddenInterpreter, vec![Item]),
         (RuleId::DefenderNarrowExclusion, vec![Item]),
         (RuleId::DefenderWeakened, vec![Item]),
+        (RuleId::OutsideExtension, vec![Item]),
+        (RuleId::UnsignedProxy, vec![Item]),
+        (RuleId::HostsRedirect, vec![Item]),
+        (RuleId::BrowserShortcut, vec![Item]),
     ];
     for (rule, targets) in table {
         for target in [Item, Folder] {
@@ -949,4 +1007,31 @@ fn a_finding_that_is_not_saved_can_be_ignored_once_the_store_works() {
     core.tick(at(20));
     assert!(core.close(at(21)));
     assert_eq!(ids_in(dir.path(), tripwarden_store::State::Ignored), [1]);
+}
+
+#[test]
+fn a_hosts_finding_is_closed_once_every_site_in_it_is_ignored() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    let lines = [hosts_line("paypal.com"), hosts_line("poste.it")];
+    play(&mut core, at(1), &lines);
+    assert_eq!(view(&mut core, 1).finding.clues.len(), 2);
+
+    let ignore_clue = |core: &mut Core, clue| {
+        let request = Request::AddIgnored {
+            finding: 1,
+            revision: view(core, 1).revision,
+            clue,
+            target: IgnoreTarget::Item,
+        };
+        assert_eq!(ask(core, at(2), request).0, Response::Done);
+    };
+    ignore_clue(&mut core, 0);
+    assert_eq!(view(&mut core, 1).state, State::Open);
+    ignore_clue(&mut core, 1);
+    assert_eq!(view(&mut core, 1).state, State::Ignored);
+
+    drop(core);
+    let mut core = open(dir.path(), at(100));
+    assert!(news(&play(&mut core, at(101), &lines)).is_empty());
 }
