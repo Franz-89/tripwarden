@@ -115,6 +115,8 @@ pub struct RulesEngine {
     hosts_held: Option<configured::Held>,
     memory: memory::Memory,
     groups: BTreeMap<u64, Group>,
+    /// The finding that each one that joined another went to, while that is open.
+    became: HashMap<u64, u64>,
     /// For each program file, the findings with processes running it and how many.
     member_files: HashMap<WinPath, BTreeMap<u64, u32>>,
     /// Findings whose clues concern a file that no known process runs.
@@ -258,12 +260,33 @@ pub(crate) enum Setting {
 /// Links something that lasts to the finding it belongs to.
 #[derive(Default)]
 struct Slot {
+    /// Followed through `became`, because that finding may have joined another.
     group: Option<u64>,
+    /// Whether a clue of that finding is about it, which keeps it in memory. A finding gives up
+    /// clues when it has too many: the thing then only leads to it, for as long as it is
+    /// remembered.
+    named: bool,
     /// Finding that no longer accepts updates; the next one replaces it.
     expired: Option<u64>,
     /// Last change that mattered; `Removed` when the thing is no longer there.
     change: Option<Change>,
     seen: i64,
+}
+
+/// Where the slot of a clue is.
+#[derive(PartialEq, Eq, Hash)]
+enum Home {
+    Autostart(AutostartKey),
+    Setting(Setting),
+}
+
+impl Home {
+    fn of(clue: &Clue) -> Option<Self> {
+        match &clue.subject {
+            Subject::Autostart(entry) => Some(Self::Autostart(AutostartKey::new(entry))),
+            _ => Setting::of(clue).map(Self::Setting),
+        }
+    }
 }
 
 /// A clue with what is needed to join it to others.
@@ -484,6 +507,7 @@ impl RulesEngine {
             hosts_held: None,
             memory: memory::Memory::default(),
             groups: BTreeMap::new(),
+            became: HashMap::new(),
             member_files: HashMap::new(),
             file_groups: HashMap::new(),
             dirty: BTreeSet::new(),
@@ -724,8 +748,8 @@ impl RulesEngine {
                 known.slot.change = Some(change);
                 known.slot.seen = now;
                 known.dormant = Vec::new();
-                self.dirty.extend(known.slot.group);
                 self.count_autostart(&key, before);
+                self.dirty.extend(self.finding_of_entry(&key));
             }
             return;
         }
@@ -740,17 +764,20 @@ impl RulesEngine {
             }
             slot = std::mem::take(&mut known.slot);
             // The finding may propose to undo what is about to be replaced.
+            slot.group = self.joined(&slot);
             self.dirty.extend(slot.group);
             if unchanged {
                 self.drop_clues(
                     slot.group,
                     |clue| matches!(&clue.subject, Subject::Autostart(old) if old == entry),
                 );
+                let home = Home::Autostart(key.clone());
+                slot.named = slot.group.is_some_and(|id| self.names(id, &home));
             }
         }
         slot.change = Some(change);
         slot.seen = now;
-        self.forget_autostart(&key);
+        self.forget_autostarts(std::slice::from_ref(&key));
         if let Some(target) = &entry.target {
             self.by_target
                 .entry(target.clone())
@@ -825,7 +852,7 @@ impl RulesEngine {
         self.evaluate_proxies(path);
         for key in self.by_target.get(path).cloned().unwrap_or_default() {
             self.evaluate_autostart(&key);
-            if let Some(group) = self.autostarts.get(&key).and_then(|known| known.slot.group) {
+            if let Some(group) = self.finding_of_entry(&key) {
                 self.relink(group);
             }
         }
@@ -1071,8 +1098,8 @@ impl RulesEngine {
             let Some(known) = self.autostarts.get_mut(key) else {
                 return;
             };
-            let home = known.slot.group;
             let expired = known.slot.expired.take();
+            let home = self.finding_of_entry(key);
             self.raise_replacing(entry, home, expired);
         }
     }
@@ -1182,7 +1209,14 @@ impl RulesEngine {
         self.count_new_setting(&setting);
         let slot = self.settings.entry(setting.clone()).or_default();
         slot.seen = now;
-        let (home, renewed) = (slot.group, slot.is_renewed_by(change));
+        let renewed = slot.is_renewed_by(change);
+        // One that is closed is still an answer: the setting was told then.
+        let known_home = slot.group;
+        let home = self
+            .settings
+            .get(&setting)
+            .and_then(|slot| self.joined(slot))
+            .or(known_home);
         if let Some(home) = home
             && !renewed
             && !matches!(setting, Setting::Threat(_))
@@ -1205,7 +1239,11 @@ impl RulesEngine {
         if let Some(slot) = self.settings.get_mut(setting) {
             slot.change = Some(Change::Removed);
             slot.seen = now;
-            self.dirty.extend(slot.group);
+            self.dirty.extend(
+                self.settings
+                    .get(setting)
+                    .and_then(|slot| self.joined(slot)),
+            );
         }
     }
 
@@ -1239,6 +1277,7 @@ impl RulesEngine {
             Subject::Autostart(target) => {
                 if let Some(known) = self.autostarts.get_mut(&AutostartKey::new(target)) {
                     known.slot.group = Some(id);
+                    known.slot.named = true;
                 }
             }
             Subject::File(path) => {
@@ -1249,6 +1288,7 @@ impl RulesEngine {
                     Setting::of(&entry.clue).and_then(|setting| self.settings.get_mut(&setting))
                 {
                     slot.group = Some(id);
+                    slot.named = true;
                 }
             }
         }
@@ -1290,9 +1330,68 @@ impl RulesEngine {
             .into_iter()
             .partition::<Vec<_>, _>(|entry| replaced(&entry.clue));
         group.entries = kept;
+        self.let_go(id, &gone);
         for member in gone.into_iter().flat_map(|entry| entry.members) {
             self.leave(id, member);
         }
+    }
+
+    /// Takes the hold of a finding off what the clues it gave up were about, unless another of
+    /// its clues is about the same: a finding holds a hundred clues, and would otherwise keep in
+    /// memory all that ever joined it.
+    fn let_go(&mut self, id: u64, gone: &[Entry]) {
+        let mut homes: HashSet<Home> = gone
+            .iter()
+            .filter_map(|entry| Home::of(&entry.clue))
+            .collect();
+        if homes.is_empty() {
+            return;
+        }
+        for entry in self
+            .groups
+            .get(&id)
+            .into_iter()
+            .flat_map(|group| &group.entries)
+        {
+            if let Some(home) = Home::of(&entry.clue) {
+                homes.remove(&home);
+            }
+        }
+        for home in homes {
+            let slot = match &home {
+                Home::Autostart(key) => self.autostarts.get_mut(key).map(|known| &mut known.slot),
+                Home::Setting(setting) => self.settings.get_mut(setting),
+            };
+            if let Some(slot) = slot {
+                slot.named = false;
+            }
+        }
+    }
+
+    /// Whether a clue of the finding is about this.
+    fn names(&self, id: u64, home: &Home) -> bool {
+        self.groups.get(&id).is_some_and(|group| {
+            let mut clues = group.entries.iter().map(|entry| &entry.clue);
+            clues.any(|clue| Home::of(clue).as_ref() == Some(home))
+        })
+    }
+
+    /// The open finding that something leads to: the one its clue was in, or the one that this
+    /// joined since.
+    fn joined(&self, slot: &Slot) -> Option<u64> {
+        self.open_now(slot.group?)
+    }
+
+    fn open_now(&self, mut id: u64) -> Option<u64> {
+        // Always to a lower number, so this ends.
+        while let Some(&other) = self.became.get(&id) {
+            id = other;
+        }
+        self.groups.contains_key(&id).then_some(id)
+    }
+
+    fn finding_of_entry(&self, key: &AutostartKey) -> Option<u64> {
+        self.joined(&self.autostarts.get(key)?.slot)
     }
 
     // --- Limits ---------------------------------------------------------------------------------
@@ -1527,14 +1626,17 @@ impl RulesEngine {
             return;
         };
         let mut gone = gone.into_iter();
-        let mut files = Vec::new();
-        group.entries.retain(|entry| {
-            let dropped = gone.next() == Some(true);
-            if dropped && let Subject::File(path) = &entry.clue.subject {
-                files.push(path.clone());
-            }
-            !dropped
-        });
+        let (gone, kept) = std::mem::take(&mut group.entries)
+            .into_iter()
+            .partition::<Vec<_>, _>(|_| gone.next() == Some(true));
+        group.entries = kept;
+        let mut files: Vec<WinPath> = gone
+            .iter()
+            .filter_map(|entry| match &entry.clue.subject {
+                Subject::File(path) => Some(path.clone()),
+                _ => None,
+            })
+            .collect();
         files.retain(|path| {
             !group
                 .entries
@@ -1545,6 +1647,7 @@ impl RulesEngine {
         for path in files {
             self.forget_file_group(&path, id);
         }
+        self.let_go(id, &gone);
     }
 
     /// Hands clues about a file to the process that turns out to run it.
@@ -1767,7 +1870,7 @@ impl RulesEngine {
     /// Joins a group to every group its clues belong with, given what is known now.
     fn relink(&mut self, id: u64) -> u64 {
         let mut found = BTreeSet::new();
-        let mut revived = BTreeSet::new();
+        let mut started = HashSet::new();
         let count = self.groups.get(&id).map_or(0, |group| group.entries.len());
         for index in 0..count {
             let Some(entry) = self
@@ -1781,7 +1884,8 @@ impl RulesEngine {
             let mut entry = entry.clone();
             entry.chain = links.chain;
             entry.file = links.file;
-            self.find_related(&entry, &links.lasting_files, &mut found, &mut revived);
+            self.find_related(&entry, &links.lasting_files, &mut found);
+            started.extend(links.lasting_files);
             let mut members = links.members;
             members.sort_unstable();
             members.dedup();
@@ -1800,6 +1904,21 @@ impl RulesEngine {
             }
         }
 
+        // Once for each file, however many clues lead to it and however many entries start it.
+        let mut revived = BTreeSet::new();
+        for key in started
+            .iter()
+            .filter_map(|file| self.by_target.get(file))
+            .flatten()
+        {
+            if let Some(known) = self.autostarts.get(key) {
+                if !known.dormant.is_empty() {
+                    revived.insert(key.clone());
+                }
+                found.extend(self.joined(&known.slot));
+            }
+        }
+
         let mut id = id;
         for other in found {
             id = self.merge(id, other);
@@ -1811,13 +1930,7 @@ impl RulesEngine {
         id
     }
 
-    fn find_related(
-        &self,
-        entry: &Entry,
-        lasting_files: &[WinPath],
-        found: &mut BTreeSet<u64>,
-        revived: &mut BTreeSet<AutostartKey>,
-    ) {
+    fn find_related(&self, entry: &Entry, lasting_files: &[WinPath], found: &mut BTreeSet<u64>) {
         let groups_of = |key: &ProcessKey| {
             self.processes
                 .get(key)
@@ -1860,29 +1973,15 @@ impl RulesEngine {
                 })
             }));
         }
-        // Autostart entries and what they start, whenever it runs.
+        // Proxies and what serves them, whenever it runs. The caller looks for autostart entries.
         for file in lasting_files {
-            for key in self.by_target.get(file).into_iter().flatten() {
-                if let Some(known) = self.autostarts.get(key) {
-                    match known.slot.group {
-                        Some(id) => {
-                            found.insert(id);
-                        }
-                        None if !known.dormant.is_empty() => {
-                            revived.insert(key.clone());
-                        }
-                        None => {}
-                    }
-                }
-            }
             let served = self
                 .proxies
                 .iter()
                 .filter(|known| known.setting.local_program.as_ref() == Some(file));
-            found.extend(
-                served
-                    .filter_map(|known| self.settings.get(&Setting::proxy(&known.setting))?.group),
-            );
+            found.extend(served.filter_map(|known| {
+                self.joined(self.settings.get(&Setting::proxy(&known.setting))?)
+            }));
             if matches!(
                 entry.clue.subject,
                 Subject::Autostart(_) | Subject::Proxy(_)
@@ -1909,6 +2008,7 @@ impl RulesEngine {
             return first;
         };
         self.dirty.remove(&gone);
+        self.became.insert(gone, keep);
         self.memory.findings.change(old.bytes, 0);
         for path in &old.files {
             self.forget_file_group(path, gone);
@@ -2209,23 +2309,28 @@ impl RulesEngine {
         }
     }
 
-    fn forget_autostart(&mut self, key: &AutostartKey) {
-        let Some(known) = self.autostarts.remove(key) else {
-            return;
-        };
-        self.memory.autostarts.change(known.size(), 0);
-        if let Some(target) = known.entry.target
-            && let Some(keys) = self.by_target.get_mut(&target)
-        {
-            keys.retain(|other| other != key);
-            if keys.is_empty() {
-                self.by_target.remove(&target);
+    /// All at once: a flood can give thousands of entries the same target.
+    fn forget_autostarts(&mut self, keys: &[AutostartKey]) {
+        let mut targets = HashSet::new();
+        for key in keys {
+            if let Some(known) = self.autostarts.remove(key) {
+                self.memory.autostarts.change(known.size(), 0);
+                targets.extend(known.entry.target);
+            }
+        }
+        for target in targets {
+            if let Some(keys) = self.by_target.get_mut(&target) {
+                keys.retain(|key| self.autostarts.contains_key(key));
+                if keys.is_empty() {
+                    self.by_target.remove(&target);
+                }
             }
         }
     }
 
-    fn is_open(&self, group: Option<u64>) -> bool {
-        group.is_some_and(|id| self.groups.contains_key(&id))
+    /// Whether an open finding has a clue about this, which therefore stays.
+    fn is_held(&self, slot: &Slot) -> bool {
+        slot.named && slot.group.is_some_and(|id| self.groups.contains_key(&id))
     }
 
     fn over_limits(&self) -> bool {
@@ -2254,6 +2359,11 @@ impl RulesEngine {
         for id in closed {
             self.close_group(id);
         }
+        self.became = self
+            .became
+            .keys()
+            .filter_map(|&id| Some((id, self.open_now(id)?)))
+            .collect();
 
         let ended: Vec<ProcessKey> = self
             .processes
@@ -2278,13 +2388,11 @@ impl RulesEngine {
             .autostarts
             .iter()
             .filter(|(_, known)| {
-                !self.is_open(known.slot.group) && known.slot.change == Some(Change::Removed)
+                !self.is_held(&known.slot) && known.slot.change == Some(Change::Removed)
             })
             .map(|(key, _)| key.clone())
             .collect();
-        for key in &gone {
-            self.forget_autostart(key);
-        }
+        self.forget_autostarts(&gone);
         if self.autostarts.len() > self.limits.autostarts.records {
             self.shed_autostarts();
         }

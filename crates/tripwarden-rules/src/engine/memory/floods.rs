@@ -954,3 +954,100 @@ fn an_old_finding_that_changes_is_returned_before_it_closes() {
     bench.start(502, None, TOOL, "");
     assert!(bench.engine.groups.is_empty());
 }
+
+fn clues_about(bench: &Bench, name: &str) -> usize {
+    let groups = bench.engine.groups.values();
+    let clues = groups.flat_map(|group| &group.entries);
+    clues
+        .filter(|entry| matches!(&entry.clue.subject, Subject::Autostart(of) if of.name == name))
+        .count()
+}
+
+#[test]
+fn many_values_of_one_file_are_one_finding_that_does_not_keep_them_all() {
+    let mut bench = Bench::with(limits());
+    bench.engine.limits.findings.bytes = 4 * MB;
+    bench.send(facts(REAL));
+    let first = bench.send(value("v0", 3_000, REAL)).remove(0).id;
+    for index in 1..1_000 {
+        bench.send(value(&format!("v{index}"), 3_000, REAL));
+    }
+    assert_eq!(bench.engine.groups.keys().collect::<Vec<_>>(), [&first]);
+    let held = bench.engine.memory.autostarts.bytes;
+    // The hundred with a clue in the finding, and what the table may hold.
+    assert!(held <= (100 * 4 + 250) * KB, "{held}");
+    bench.counted_right();
+    // Listed again, those without a clue in it are not news.
+    let mut again = 0;
+    for index in 0..1_000 {
+        if knows(&bench, &format!("v{index}")) {
+            bench.send(value(&format!("v{index}"), 3_000, REAL));
+            again += 1;
+        }
+    }
+    assert!(again > 100);
+    assert_eq!(bench.engine.groups.keys().collect::<Vec<_>>(), [&first]);
+    // What the file does is still joined.
+    bench.start(1, None, REAL, "");
+    assert_eq!(second_stage_of(&mut bench, 1).id, first);
+    bench.counted_right();
+}
+
+#[test]
+fn many_exclusions_of_one_program_are_one_finding_that_does_not_keep_them_all() {
+    let mut bench = Bench::with(limits());
+    bench.start(1, None, TOOL, "");
+    for index in 0..1_000 {
+        let mut exclusion = super::tests::exclusion(format!(r"C:\{index}\{}", "w".repeat(3_000)));
+        if let EventKind::DefenderExclusion { suspects, .. } = &mut exclusion {
+            suspects.push(super::tests::key(1));
+        }
+        bench.send(exclusion);
+    }
+    assert_eq!(bench.engine.groups.len(), 1);
+    let held = bench.engine.memory.settings.bytes;
+    assert!(held <= (100 * 4 + 250) * KB, "{held}");
+    bench.counted_right();
+}
+
+/// A value written by the first program, as many others are, of a file of its own.
+fn written(name: &str, target: &str) -> EventKind {
+    let mut value = value(name, 10, target);
+    if let EventKind::Autostart { suspects, .. } = &mut value {
+        suspects.push(super::tests::key(1));
+    }
+    value
+}
+
+#[test]
+fn a_value_without_a_clue_any_more_still_leads_its_program_to_the_finding() {
+    for merged in [false, true] {
+        let mut bench = Bench::with(limits());
+        // Another finding before it, that later turns out to be the same.
+        let other = r"C:\Users\u\AppData\Local\Temp\o\o.exe";
+        bench.send(facts(other));
+        bench.start(50, Some(60), other, "");
+        let older = finding_with(&bench, 50).expect("the other finding");
+        bench.start(1, Some(60), TOOL, "");
+        bench.send(facts(REAL));
+        let first = bench.send(written("real", REAL)).remove(0).id;
+        assert_ne!(first, older);
+        for index in 0..300 {
+            let target = format!(r"C:\Users\u\AppData\Roaming\{index}.exe");
+            bench.send(facts(&target));
+            bench.send(written(&format!("v{index}"), &target));
+        }
+        assert_eq!(clues_about(&bench, "real"), 0);
+        assert!(knows(&bench, "real"));
+        if merged {
+            // The program above both.
+            bench.start(60, None, TOOL, "");
+            assert!(!bench.engine.groups.contains_key(&first));
+        }
+        // Not of the family of the one that wrote it.
+        bench.start(2, None, REAL, "");
+        let finding = second_stage_of(&mut bench, 2);
+        assert_eq!(finding.id, if merged { older } else { first });
+        bench.counted_right();
+    }
+}

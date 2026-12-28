@@ -533,7 +533,7 @@ impl RulesEngine {
         let mut loose: Vec<Loose<&AutostartKey>> = self
             .autostarts
             .iter()
-            .filter(|(_, known)| !self.is_open(known.slot.group))
+            .filter(|(_, known)| !self.is_held(&known.slot))
             .map(|(key, known)| {
                 let target = known.entry.target.as_ref();
                 let unread = target.is_some_and(|target| self.facts_of(target).is_none());
@@ -565,9 +565,8 @@ impl RulesEngine {
         let room = room(&loose, holds, limit);
         crowd(&mut loose, room);
         let gone = leaving(loose, room);
-        for key in gone.into_iter().cloned().collect::<Vec<_>>() {
-            self.forget_autostart(&key);
-        }
+        let gone: Vec<AutostartKey> = gone.into_iter().cloned().collect();
+        self.forget_autostarts(&gone);
         self.memory.autostarts.looked(limit.bytes);
     }
 
@@ -578,7 +577,7 @@ impl RulesEngine {
         let loose = self
             .settings
             .iter()
-            .filter(|(_, slot)| !self.is_open(slot.group))
+            .filter(|(_, slot)| !self.is_held(slot))
             .map(|(setting, slot)| Loose {
                 key: setting,
                 bytes: setting_bytes(setting),

@@ -28,10 +28,20 @@ impl Bench {
 
     pub(super) fn send(&mut self, kind: EventKind) -> Vec<Finding> {
         self.at += 1;
-        self.engine.observe(&Event {
+        let next = self.engine.next_id;
+        let found = self.engine.observe(&Event {
             at: Timestamp(self.at),
             kind,
-        })
+        });
+        // Whatever the event opened is told, unless it is part of another by now.
+        for id in next..self.engine.next_id {
+            assert!(
+                found.iter().any(|finding| finding.id == id)
+                    || self.engine.became.contains_key(&id),
+                "finding {id} was never returned"
+            );
+        }
+        found
     }
 
     pub(super) fn start(&mut self, pid: u32, parent: Option<u32>, image: &str, command: &str) {
