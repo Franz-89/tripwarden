@@ -33,6 +33,8 @@ const EXCERPT: usize = 256;
 const CUT: &str = " … ";
 /// A table with fewer places than this is left as it is: it takes some hundred KB at most.
 const SMALL_TABLE: usize = 1_024;
+/// The two counts that shared things have beside them.
+const SHARED: usize = 2 * size_of::<usize>();
 /// What a record takes beside itself and its texts: the slots of the tables that lead to it.
 const AROUND: usize = 64;
 
@@ -124,6 +126,9 @@ impl Memory {
     }
 }
 
+/// The facts of a file are shared by its record and by the processes that run it, and count
+/// whole in each: any of them may be the last that keeps them. So the tables never hold more
+/// than is counted, and less when they share.
 fn facts_bytes(facts: &FileFacts) -> usize {
     let signer = match &facts.signature {
         Some(Signature::Trusted { signer }) => signer.len(),
@@ -131,7 +136,7 @@ fn facts_bytes(facts: &FileFacts) -> usize {
     };
     let real = facts.real_path.as_deref();
     let real = real.map_or(0, |real| size_of_val(real) + real.text.len());
-    facts.path.text.len() + real + signer
+    SHARED + size_of::<FileFacts>() + facts.path.text.len() + real + signer
 }
 
 fn analysis_bytes(analysis: &FileAnalysis) -> usize {
@@ -147,7 +152,7 @@ fn analysis_bytes(analysis: &FileAnalysis) -> usize {
             .sum(),
         _ => 0,
     };
-    analysis.path.text.len() + known + yara
+    size_of::<FileAnalysis>() + analysis.path.text.len() + known + yara
 }
 
 impl Process {
@@ -177,7 +182,7 @@ impl Process {
             + AROUND
             + image
             + self.command_line.as_ref().map_or(0, String::len)
-            + self.facts.as_ref().map_or(0, facts_bytes)
+            + self.facts.as_deref().map_or(0, facts_bytes)
     }
 }
 
@@ -191,8 +196,8 @@ impl FileRecord {
         size_of::<FileRecord>()
             + AROUND
             + path.text.len()
-            + self.facts.as_ref().map_or(0, facts_bytes)
-            + self.analysis.as_ref().map_or(0, analysis_bytes)
+            + self.facts.as_deref().map_or(0, facts_bytes)
+            + self.analysis.as_deref().map_or(0, analysis_bytes)
     }
 }
 
@@ -902,7 +907,7 @@ impl RulesEngine {
             .iter()
             .filter(|(path, _)| !self.is_needed(path))
             .map(|(path, record)| {
-                let analysis = record.analysis.as_ref();
+                let analysis = record.analysis.as_deref();
                 Loose {
                     key: path,
                     bytes: record.counted(path),

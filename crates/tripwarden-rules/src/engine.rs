@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{BuildHasher, Hash, Hasher, RandomState};
 use std::num::NonZeroU64;
+use std::sync::Arc;
 
 mod chains;
 mod closed;
@@ -145,7 +146,9 @@ struct Process {
     parent: Option<ProcessKey>,
     image: Option<WinPath>,
     command_line: Option<String>,
-    facts: Option<FileFacts>,
+    /// The same as in the record of the file, until something else is read of it: a build runs
+    /// one file thousands of times.
+    facts: Option<Arc<FileFacts>>,
     at: i64,
     alive: bool,
     end_seen: bool,
@@ -196,42 +199,55 @@ impl Process {
     /// Takes facts read after the start; returns whether anything changed. With `replace` they
     /// describe the file as it was started, otherwise they only fill gaps for the same content.
     /// `recent` when they were read soon after the start.
-    fn learn(&mut self, new: &FileFacts, replace: bool, recent: bool) -> bool {
+    fn learn(&mut self, new: &Arc<FileFacts>, replace: bool, recent: bool) -> bool {
         let Some(old) = &mut self.facts else {
-            self.facts = Some(new.clone());
+            self.facts = Some(Arc::clone(new));
             return true;
         };
-        let before = old.clone();
         // A file that cannot be examined now is not the one an earlier start vouched for.
         if replace && (new.sha256.is_some() || new.unexamined.is_some()) {
-            *old = new.clone();
+            let changed = *old != *new;
+            *old = Arc::clone(new);
+            return changed;
         } else if vouches_too_late(old, new, recent) {
             return false;
         } else if old.sha256.is_none() || new.sha256.is_none() || old.sha256 == new.sha256 {
+            let mut both = FileFacts::clone(old);
             // The same content: where it is taken from is where the path leads now.
-            old.real_path = match new.sha256 {
+            both.real_path = match new.sha256 {
                 Some(_) => new.real_path.clone(),
-                None => old.real_path.take().or_else(|| new.real_path.clone()),
+                None => both.real_path.take().or_else(|| new.real_path.clone()),
             };
-            old.sha256 = old.sha256.or(new.sha256);
-            old.signature = old.signature.take().or_else(|| new.signature.clone());
-            old.from_internet = old.from_internet.or(new.from_internet);
-            old.hidden = old.hidden.or(new.hidden);
-            old.unexamined = match old.signature {
+            both.sha256 = both.sha256.or(new.sha256);
+            both.signature = both.signature.take().or_else(|| new.signature.clone());
+            both.from_internet = both.from_internet.or(new.from_internet);
+            both.hidden = both.hidden.or(new.hidden);
+            both.unexamined = match both.signature {
                 Some(_) => None,
-                None => new.unexamined.or(old.unexamined),
+                None => new.unexamined.or(both.unexamined),
             };
+            if both == **old {
+                return false;
+            }
+            // Its own only where it says something else than the record of the file.
+            *old = if both == **new {
+                Arc::clone(new)
+            } else {
+                Arc::new(both)
+            };
+            return true;
         }
-        *old != before
+        false
     }
 }
 
 #[derive(Default)]
 struct FileRecord {
-    facts: Option<FileFacts>,
+    facts: Option<Arc<FileFacts>>,
     /// Time of the last facts: they describe every process started before it.
     read_at: i64,
-    analysis: Option<FileAnalysis>,
+    /// In a box, because few files have one, and a table has places for tens of thousands.
+    analysis: Option<Box<FileAnalysis>>,
     /// The content that something bad was last found in, as a digest. It outlives the analysis:
     /// a file that cannot be read any more is not a better one.
     bad: Option<NonZeroU64>,
@@ -744,7 +760,7 @@ impl RulesEngine {
             }
             let parent = self.mention(parent);
             let waits = (is_interpreter(name) && !parent.known)
-                || (is_abused_tool(name) && signature(parent.facts.as_ref()).is_none());
+                || (is_abused_tool(name) && signature(parent.facts.as_deref()).is_none());
             if waits && parent.watched.len() < MAX_WATCHED {
                 parent.watched.push(key);
             }
@@ -979,7 +995,7 @@ impl RulesEngine {
         record.used = self.stamp;
         let previous_read = record.facts.is_some().then_some(record.read_at);
         record.read_at = record.read_at.max(at);
-        if record.facts.as_ref() == Some(facts) {
+        if record.facts.as_deref() == Some(facts) {
             return;
         }
         if let (Some(new), Some(analysis)) = (&facts.sha256, &record.analysis)
@@ -987,7 +1003,8 @@ impl RulesEngine {
         {
             record.analysis = None;
         }
-        record.facts = Some(facts.clone());
+        let facts = &Arc::new(facts.clone());
+        record.facts = Some(Arc::clone(facts));
         let after = record.counted(path);
         self.memory.files.change(before, after);
 
@@ -1042,7 +1059,7 @@ impl RulesEngine {
         let record = self.files.entry(path.clone()).or_default();
         let before = record.counted(path);
         record.used = self.stamp;
-        record.analysis = Some(analysis.clone());
+        record.analysis = Some(Box::new(analysis.clone()));
         if !analysis_clues(analysis).is_empty() {
             record.bad = found.or(record.bad);
         }
@@ -1060,7 +1077,7 @@ impl RulesEngine {
                 let facts = self
                     .processes
                     .get(key)
-                    .and_then(|process| process.facts.as_ref());
+                    .and_then(|process| process.facts.as_deref());
                 match (facts.and_then(|facts| facts.sha256), analysis.sha256) {
                     (Some(started), Some(analyzed)) => started == analyzed,
                     _ => true,
@@ -1115,7 +1132,7 @@ impl RulesEngine {
         };
         let at = process.at;
         let name = process.name();
-        let facts = process.facts.as_ref();
+        let facts = process.facts.as_deref();
         let parent = process
             .parent
             .and_then(|parent| self.processes.get(&parent))
@@ -1138,7 +1155,7 @@ impl RulesEngine {
                 rules.push(RuleId::DocumentSpawnsInterpreter);
             }
             if is_abused_tool(name)
-                && (is_unsigned(parent.facts.as_ref()) || self.started_unexamined(parent))
+                && (is_unsigned(parent.facts.as_deref()) || self.started_unexamined(parent))
             {
                 rules.push(RuleId::AbusedWindowsTool);
             }
@@ -1150,7 +1167,7 @@ impl RulesEngine {
         let analyzed: Vec<_> = self
             .files
             .get(image)
-            .and_then(|record| record.analysis.as_ref())
+            .and_then(|record| record.analysis.as_deref())
             .filter(|analysis| hash.is_some() && analysis.sha256 == hash)
             .map(analysis_clues)
             .unwrap_or_default()
@@ -1174,7 +1191,7 @@ impl RulesEngine {
         let Some(process) = self.processes.get_mut(&key) else {
             return;
         };
-        let children = if process.known && signature(process.facts.as_ref()).is_some() {
+        let children = if process.known && signature(process.facts.as_deref()).is_some() {
             std::mem::take(&mut process.watched)
         } else {
             process.watched.clone()
@@ -1196,7 +1213,7 @@ impl RulesEngine {
                 .parent
                 .and_then(|parent| self.processes.get(&parent));
             matches!(
-                signature(parent.and_then(|parent| parent.facts.as_ref())),
+                signature(parent.and_then(|parent| parent.facts.as_deref())),
                 Some(Signature::Trusted { .. })
             )
         };
@@ -1306,7 +1323,7 @@ impl RulesEngine {
         process
             .image
             .as_ref()
-            .is_some_and(|image| self.runs_unexamined(image, process.facts.as_ref()))
+            .is_some_and(|image| self.runs_unexamined(image, process.facts.as_deref()))
     }
 
     /// Whether what a clue says was disproved by facts read later. A finding cannot be taken
@@ -1355,7 +1372,7 @@ impl RulesEngine {
             && entry
                 .parent
                 .and_then(|parent| self.processes.get(&parent))
-                .is_some_and(|parent| is_unexamined(parent.facts.as_ref()));
+                .is_some_and(|parent| is_unexamined(parent.facts.as_deref()));
         self.raise_entry_for_process(entry, key);
     }
 
@@ -1973,7 +1990,7 @@ impl RulesEngine {
             return false;
         };
         let trusted = matches!(
-            signature(process.facts.as_ref()),
+            signature(process.facts.as_deref()),
             Some(Signature::Microsoft | Signature::Trusted { .. })
         ) || self.config.folders.in_protected_windows(image);
         (is_separator_name(process.name()) && trusted)
@@ -2021,7 +2038,7 @@ impl RulesEngine {
         for key in &links.chain {
             if let Some(process) = self.processes.get(key)
                 && let Some(image) = &process.image
-                && self.joins(image, process.facts.as_ref())
+                && self.joins(image, process.facts.as_deref())
             {
                 if entry.clue.subject == Subject::Process(*key) {
                     links.file = Some(image.clone());
@@ -2452,7 +2469,7 @@ impl RulesEngine {
             parent: process.and_then(|process| process.parent),
             image: process.and_then(|process| process.image.clone()),
             command_line: process.and_then(|process| process.command_line.clone()),
-            facts: process.and_then(|process| process.facts.clone()),
+            facts: process.and_then(|process| process.facts.as_deref().cloned()),
             suspected,
         }
     }
@@ -2528,7 +2545,7 @@ impl RulesEngine {
     }
 
     pub(crate) fn facts_of(&self, path: &WinPath) -> Option<&FileFacts> {
-        self.files.get(path)?.facts.as_ref()
+        self.files.get(path)?.facts.as_deref()
     }
 
     /// Whether the last bad result about this path was about this content.
@@ -2548,7 +2565,7 @@ impl RulesEngine {
 
     pub(crate) fn program_file(&self, key: ProcessKey) -> Option<(&WinPath, Option<&FileFacts>)> {
         let process = self.processes.get(&key)?;
-        Some((process.image.as_ref()?, process.facts.as_ref()))
+        Some((process.image.as_ref()?, process.facts.as_deref()))
     }
 
     pub(crate) fn is_alive(&self, key: ProcessKey) -> bool {

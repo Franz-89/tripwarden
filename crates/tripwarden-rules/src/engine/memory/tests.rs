@@ -243,7 +243,7 @@ fn the_ended_leave_before_their_running_descendants_and_the_running() {
     bench.end(4);
     // More than the limit holds even with the lines cut, and none of these is a long record:
     // among them the oldest leave first.
-    let image = format!(r"C:\Tools\{}.exe", "t".repeat(150));
+    let image = format!(r"C:\Tools\{}.exe", "t".repeat(200));
     let line = line();
     for pid in 10..19_010 {
         bench.start(pid, None, &image, &line);
@@ -394,5 +394,49 @@ fn findings_over_the_limit_close_and_let_their_settings_go() {
         bench.engine.groups.len() > 100,
         "no more closed than needed"
     );
+    bench.counted_right();
+}
+
+#[test]
+fn places_in_the_large_tables_stay_small() {
+    // A table that has held twenty thousand records has 65,536 places, used or not: eight bytes
+    // more in a place are half a megabyte.
+    assert!(size_of::<(ProcessKey, Process)>() <= 200);
+    assert!(size_of::<(WinPath, FileRecord)>() <= 72);
+}
+
+#[test]
+fn processes_share_the_facts_of_their_file() {
+    let mut bench = Bench::new();
+    let shared = |bench: &Bench, pid: u32| {
+        let of_process = bench.engine.processes[&key(pid)].facts.as_ref();
+        let of_file = bench.engine.files[&WinPath::new(TOOL)].facts.as_ref();
+        std::sync::Arc::ptr_eq(of_process.expect("read"), of_file.expect("read"))
+    };
+    // Read after the start of one, before that of the other, and again with more to say.
+    bench.start(1, None, TOOL, "");
+    bench.send(facts(TOOL));
+    bench.start(2, None, TOOL, "");
+    assert!(shared(&bench, 1) && shared(&bench, 2));
+    let mut more = facts(TOOL);
+    if let EventKind::FileFacts { facts } = &mut more {
+        facts.hidden = Some(true);
+    }
+    bench.send(more);
+    assert!(shared(&bench, 1) && shared(&bench, 2));
+    // Another content is that of the file, and not of what was started before it.
+    bench.at += 5 * 60_000;
+    let mut other = facts(TOOL);
+    if let EventKind::FileFacts { facts } = &mut other {
+        facts.sha256 = Some(Sha256([2; 32]));
+    }
+    bench.send(other);
+    assert!(!shared(&bench, 1));
+    let started = bench.engine.processes[&key(1)]
+        .facts
+        .as_ref()
+        .expect("read");
+    assert_eq!(started.sha256, Some(Sha256([1; 32])));
+    assert_eq!(started.hidden, Some(true));
     bench.counted_right();
 }
