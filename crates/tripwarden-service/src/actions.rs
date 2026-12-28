@@ -21,7 +21,6 @@ use crate::requests::{code, unfit};
 pub(crate) struct Work {
     /// The number that its answer carries.
     pub request: u64,
-    pub finding: u64,
     log: Log,
     doing: Doing,
 }
@@ -62,6 +61,8 @@ struct Chosen {
 /// Writes down what happens to the steps of one run.
 struct Log {
     run: u64,
+    /// The finding the run was asked for, which the history keeps also after it became part of
+    /// another.
     finding: u64,
     /// When the first step was recorded.
     at: Option<Timestamp>,
@@ -69,6 +70,14 @@ struct Log {
     undoable: BTreeSet<u32>,
     /// Why the first record that failed did.
     error: Option<ErrorCode>,
+}
+
+impl Work {
+    /// The number of the finding when the run was asked for. What it is called now is for
+    /// [`Findings::current`](crate::findings::Findings::current) to say.
+    pub fn finding(&self) -> u64 {
+        self.log.finding
+    }
 }
 
 impl Log {
@@ -267,7 +276,6 @@ impl Core {
         let request = self.jobs.number();
         let work = Work {
             request,
-            finding,
             log: Log::new(run, finding),
             doing,
         };
@@ -362,13 +370,8 @@ impl Core {
         now: Timestamp,
         out: &mut Vec<Output>,
     ) -> Option<actions::Job> {
-        let Work {
-            finding,
-            log,
-            doing,
-            ..
-        } = work;
-        let (finding, run) = (*finding, log.run);
+        let Work { log, doing, .. } = work;
+        let (finding, run) = (self.findings.current(log.finding), log.run);
         match doing {
             Doing::Run {
                 running,
@@ -491,7 +494,7 @@ impl Core {
         }
         steps.extend(not_run);
 
-        let id = log.finding;
+        let id = self.findings.current(log.finding);
         // As it is now, which may be more than what was asked for.
         if let Ok(Some(stored)) = self.archive.finding(id)
             && !is_closed(self.findings.state(id).unwrap_or(stored.entry.state))
@@ -503,7 +506,7 @@ impl Core {
         }
         Ok(Response::Ran(Run {
             run: log.run,
-            finding: id,
+            finding: log.finding,
             at: log.at.unwrap_or(now),
             steps,
         }))
@@ -538,7 +541,9 @@ impl Core {
         let done: Vec<Action> = store
             .steps(None, usize::MAX)
             .into_iter()
-            .filter(|entry| entry.finding == finding.id)
+            // The steps of this run count also when they were recorded for a finding that
+            // has become part of this one since.
+            .filter(|entry| entry.finding == finding.id || entry.run == run)
             .filter_map(|entry| {
                 let past = history::step(store, entry.run, entry.step).ok()??;
                 let counts = if entry.run == run {

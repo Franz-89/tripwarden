@@ -74,6 +74,8 @@ pub(crate) struct Findings {
     known: BTreeMap<u64, Known>,
     /// The findings of earlier runs, and those dismissed, by each of their pairs.
     earlier: HashMap<u64, Vec<u64>>,
+    /// The findings that became part of another, and of which.
+    became: BTreeMap<u64, u64>,
 }
 
 impl Findings {
@@ -155,6 +157,26 @@ impl Findings {
     fn flood_closed(&self, now: Timestamp) -> Option<Timestamp> {
         let flood = self.known.get(&FLOOD)?;
         (flood.state != State::Open && flood.changed <= now).then_some(flood.changed)
+    }
+
+    /// Takes note that the finding `old` is now part of `new`.
+    pub fn joined(&mut self, old: u64, new: u64) {
+        if old != new {
+            self.became.insert(old, new);
+        }
+    }
+
+    /// The finding that says now what `id` said: itself, unless it became part of another,
+    /// directly or through others.
+    pub fn current(&self, mut id: u64) -> u64 {
+        // No more steps than there are pairs, so that damaged data cannot make this go round.
+        for _ in 0..self.became.len() {
+            let Some(&next) = self.became.get(&id) else {
+                break;
+            };
+            id = next;
+        }
+        id
     }
 
     pub fn has(&self, id: u64) -> bool {
@@ -338,6 +360,7 @@ impl Core {
         let revision = self.save(&finding, state, raised, now, out);
         self.forget_moved(id);
         for &other in &finding.supersedes {
+            self.findings.joined(other, id);
             self.supersede(other, out);
         }
         out.push(Output::News(News::Finding(summary(
@@ -744,6 +767,14 @@ impl Core {
             ids.retain(|id| known.contains_key(id));
             !ids.is_empty()
         });
+        let became = self.findings.became.keys();
+        let gone: Vec<u64> = became
+            .copied()
+            .filter(|&old| !known.contains_key(&self.findings.current(old)))
+            .collect();
+        for old in gone {
+            self.findings.became.remove(&old);
+        }
     }
 }
 

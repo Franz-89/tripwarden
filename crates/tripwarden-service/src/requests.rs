@@ -55,7 +55,7 @@ impl Core {
                 }
             }
             Request::Dismiss { finding, .. } | Request::AddIgnored { finding, .. }
-                if work.is_some_and(|work| work.finding == finding) =>
+                if work.is_some_and(|work| self.findings.current(work.finding()) == finding) =>
             {
                 Err(ErrorCode::ActionRunning)
             }

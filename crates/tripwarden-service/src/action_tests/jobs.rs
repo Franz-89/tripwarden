@@ -388,7 +388,8 @@ fn a_finding_that_became_part_of_another_meanwhile_stays_so() {
     let (response, _) = finish(&mut core, &mut pc, at(12), &job);
     assert_eq!(outcomes(&ran(response)), [DONE; 4]);
     assert_eq!(state(&mut core, 1), State::Superseded);
-    assert_eq!(state(&mut core, 2), State::Open);
+    // All that the new one proposes is what the run has done.
+    assert_eq!(state(&mut core, 2), State::Resolved);
 }
 
 #[test]
@@ -757,4 +758,119 @@ fn on_two_threads_the_core_goes_on_and_an_interruption_is_recognised() {
     assert!(pc.things.files.is_empty());
     assert_eq!(pc.calls, 4);
     assert!(core.close(at(40)));
+}
+
+// --- A finding that takes the place of another while an action is under way ----------------------
+
+/// The rules join the finding `from` into a new one, `to`, which says the same and `more`.
+fn merge(core: &mut Core, from: u64, to: u64, more: &[Action]) {
+    let mut joined = finding(core, from).1;
+    joined.id = to;
+    joined.supersedes = vec![from];
+    joined.actions.extend_from_slice(more);
+    core.accept(joined, at(11), &mut Vec::new());
+    assert_eq!(state(core, from), State::Superseded);
+}
+
+fn decisions_on(core: &Core, id: u64) -> [Request; 2] {
+    let revision = finding(core, id).0;
+    [
+        Request::Dismiss {
+            finding: id,
+            revision,
+        },
+        Request::AddIgnored {
+            finding: id,
+            revision,
+            clue: 0,
+            target: IgnoreTarget::Item,
+        },
+    ]
+}
+
+#[test]
+fn a_finding_joined_to_another_while_it_is_dealt_with_is_followed() {
+    // Before the first step, between two, after the last was handed out.
+    for done in [0, 3, RUN_JOBS - 1] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut core, mut pc) = infected(dir.path());
+        let request = everything(&core);
+        let (_, job) = begin(&mut core, at(10), &request);
+        let job = advance(&mut core, &mut pc, at(10), job, done);
+        merge(&mut core, 1, 2, &[]);
+        for request in decisions_on(&core, 2) {
+            let refused = code(&mut core, at(11), &request);
+            assert_eq!(refused, Some(ErrorCode::ActionRunning), "{done}");
+        }
+        let (response, _) = finish(&mut core, &mut pc, at(12), &job);
+        // The history says what the run was asked for.
+        assert_eq!(ran(response).finding, 1);
+        assert_eq!(history(&mut core)[0].finding, 1);
+        assert_eq!(state(&mut core, 2), State::Resolved, "{done}");
+        assert_eq!(state(&mut core, 1), State::Superseded);
+    }
+}
+
+#[test]
+fn a_finding_joined_twice_while_its_actions_run_is_followed_to_the_last() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut core, mut pc) = infected(dir.path());
+    let request = everything(&core);
+    let (_, job) = begin(&mut core, at(10), &request);
+    merge(&mut core, 1, 2, &[]);
+    let job = advance(&mut core, &mut pc, at(10), job, 3);
+    merge(&mut core, 2, 3, &[]);
+    let (response, _) = finish(&mut core, &mut pc, at(12), &job);
+    assert_eq!(ran(response).finding, 1);
+    assert_eq!(state(&mut core, 3), State::Resolved);
+}
+
+#[test]
+fn what_the_new_finding_proposes_in_addition_keeps_it_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut core, mut pc) = infected(dir.path());
+    let request = everything(&core);
+    let (_, job) = begin(&mut core, at(10), &request);
+    merge(&mut core, 1, 2, &[Action::EnableDefender]);
+    let (response, _) = finish(&mut core, &mut pc, at(12), &job);
+    assert_eq!(outcomes(&ran(response)), [DONE; 4]);
+    assert_eq!(state(&mut core, 2), State::Open);
+}
+
+#[test]
+fn undoing_reopens_the_finding_that_took_the_place_of_the_one_of_the_run() {
+    // Joined while the run or the undo was under way, also after the service starts again.
+    for (during_the_run, restarted) in [(true, false), (true, true), (false, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut core, mut pc) = infected(dir.path());
+        let request = everything(&core);
+        let (_, job) = begin(&mut core, at(10), &request);
+        if during_the_run {
+            merge(&mut core, 1, 2, &[]);
+        }
+        let run = ran(finish(&mut core, &mut pc, at(12), &job).0).run;
+        if restarted {
+            assert!(core.close(at(13)));
+            core = open(dir.path(), at(14));
+        }
+        let request = Request::Undo {
+            run,
+            steps: vec![1],
+        };
+        let (_, job) = begin(&mut core, at(20), &request);
+        if !during_the_run {
+            merge(&mut core, 1, 2, &[]);
+        }
+        let joined = decisions_on(&core, 2);
+        assert_eq!(
+            code(&mut core, at(20), &joined[0]),
+            Some(ErrorCode::ActionRunning)
+        );
+        finish(&mut core, &mut pc, at(21), &job);
+        assert_eq!(
+            state(&mut core, 2),
+            State::Open,
+            "{during_the_run} {restarted}"
+        );
+    }
 }

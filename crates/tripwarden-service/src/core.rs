@@ -222,6 +222,9 @@ impl Core {
                 self.findings
                     .add_earlier(&stored.finding, entry.state, entry.changed);
                 self.findings.forget_moved(entry.id, entry.revision, &moved);
+                for &old in &stored.finding.supersedes {
+                    self.findings.joined(old, entry.id);
+                }
             }
         }
         self.inventory.load(store.inventory().unwrap_or_default());
