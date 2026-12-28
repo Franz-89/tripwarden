@@ -74,6 +74,16 @@ Prova di sei ore del 2026-12-28, a PC in uso, con compilazioni e test nell'ultim
 - La crescita rallenta ma non si ferma, con uno scatto al minuto 293: che sia limitata non è dimostrato. Dopo questa versione le tabelle dei processi terminati sono state dimezzate: la prova va ripetuta.
 - Al minuto 329 il servizio ha dichiarato di non proteggere più, per un registro di PowerShell creduto svuotato. Era pieno, e Windows ne elimina i record più vecchi a blocchi: letti in due momenti, il primo record e il numero dei record non corrispondevano. Corretto; i record persi una volta contano ora come eventi persi, non come raccolta guasta.
 
+Prova di due ore del 2026-12-28, commit 4bf1514, con i limiti in byte del motore. PC in uso, compilazioni e lavori video di altri progetti soprattutto tra i minuti 87 e 105, senza regole YARA:
+
+| Minuto | 1 | 10 | 30 | 60 | 80 | 100 | 110 | 120 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Memoria privata, MB | 14,6 | 16,3 | 18,5 | 19,9 | 20,5 | 28,6 | 29,0 | 31,5 |
+
+- CPU media 0,57% di un core, minuto peggiore 4,40%, nessun evento perso. Arresto in 2 s.
+- La memoria sale mentre altri programmi lavorano e resta ferma quando smettono (29,0 MB dal minuto 102 al 117). Che torni giù dopo una lunga calma si è visto solo nella prova del motore, non ancora nel servizio.
+- **Troppe scritture sul disco:** 3.329 salvataggi e 37 riscritture del registro in due ore, circa 300 MB stimati. Quasi tutti per una sola segnalazione informativa con 100 processi, salvata per intero (94 KB) a ogni avvio dello stesso programma. Da correggere: punto J7 del sesto giro.
+
 ## Defender su richiesta
 
 `MpCmdRun.exe -Scan -ScanType 3 -File <file> -DisableRemediation`, su un file EICAR composto al momento in una cartella **esclusa** da Defender:
