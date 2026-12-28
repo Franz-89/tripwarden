@@ -10,9 +10,9 @@ use crate::event_log::LogRecord;
 pub const CHANNEL: &str = "Microsoft-Windows-Windows Defender/Operational";
 /// Something was detected, or an action was taken on a detection.
 pub const DETECTION_IDS: [u32; 2] = [1116, 1117];
-/// Real-time protection was turned off, or the configuration changed: only a signal to read the
-/// state and the exclusions again.
-pub const CHANGE_IDS: [u32; 2] = [5001, 5007];
+/// Real-time protection was turned on or off, or the configuration changed: only a signal to read
+/// the state and the exclusions again. Without the first, off after on could be missed.
+pub const CHANGE_IDS: [u32; 3] = [5000, 5001, 5007];
 
 /// Longest detection id; Defender writes a GUID.
 const MAX_ID_BYTES: usize = 128;

@@ -12,7 +12,7 @@ const JUST_STARTED_MS: i64 = 30 * 1000;
 const MAX_SUSPECTS: usize = 5;
 /// Most processes remembered, and most memory they take.
 const MAX_PROCESSES: usize = 20_000;
-const MAX_BYTES: usize = 32 * 1024 * 1024;
+const MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Shortest text looked for in a command line: shorter ones are found by chance.
 const MIN_NEEDLE: usize = 4;
 
@@ -433,6 +433,7 @@ mod tests {
             processes.started(key(pid + 100_000, 1), None, Some(&long));
         }
         assert!(processes.bytes <= MAX_BYTES);
-        assert!((900..2000).contains(&processes.len()));
+        // As many as fit, not fewer.
+        assert!(processes.bytes > MAX_BYTES - 2 * long.len());
     }
 }
