@@ -1,10 +1,10 @@
 //! Which files are looked at more closely, one at a time and each content once.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use tripwarden_core::{
-    AnalysisOutcome, FileAnalysis, FileFacts, Finding, Level, Sha256, Signature, Subject,
+    AnalysisOutcome, FileAnalysis, FileFacts, Finding, Level, RuleId, Sha256, Signature, Subject,
     Timestamp, Weight, WinPath,
 };
 
@@ -122,6 +122,8 @@ struct LeftOut {
     order: u64,
     /// The first of its files to ask for: those before it have been.
     from: usize,
+    /// It is of an earlier run, whose results are only in its clues.
+    earlier: bool,
 }
 
 /// What came of asking for one file.
@@ -157,40 +159,47 @@ impl Analyses {
     /// path, and a copy would otherwise go unnoticed.
     pub fn want(&mut self, finding: &Finding) -> Vec<FileAnalysis> {
         self.forget(finding.id);
-        self.want_from(finding, 0)
+        self.want_from(finding, 0, false)
     }
 
     /// Asks for the files of a finding that were left out.
     pub fn want_again(&mut self, finding: &Finding) -> Vec<FileAnalysis> {
         let left = self.left_out.remove(&finding.id);
-        self.want_from(finding, left.map_or(0, |left| left.from))
+        let (from, earlier) = left.map_or((0, false), |left| (left.from, left.earlier));
+        self.want_from(finding, from, earlier)
     }
 
-    fn want_from(&mut self, finding: &Finding, from: usize) -> Vec<FileAnalysis> {
-        if !finding
-            .clues
+    /// Asks later for the files of a finding of an earlier run, whose queue was not saved. Those
+    /// that an analysis has already said something about are not looked at again.
+    pub fn want_after_restart(&mut self, finding: &Finding) {
+        let judged = judged(finding);
+        let files = files_of(finding);
+        let mut files = files
             .iter()
-            .any(|clue| clue.weight >= Weight::Medium)
-        {
-            return Vec::new();
+            .filter(|(_, facts)| !judged.contains(&facts.path));
+        // They are sorted: an autostart entry runs the first one, or none.
+        if let Some(&(autostart, _)) = files.next() {
+            self.leave_out(finding.id, autostart, 0);
+            if let Some(left) = self.left_out.get_mut(&finding.id) {
+                left.earlier = true;
+            }
         }
-        let of_programs = finding.programs.iter().filter_map(|p| p.facts.as_ref());
-        let mut files: Vec<(bool, &FileFacts)> = of_programs
-            .chain(&finding.files)
-            .filter(|facts| is_worth_analysing(facts))
-            .map(|facts| {
-                let autostart = finding.clues.iter().any(|clue| {
-                    matches!(&clue.subject, Subject::Autostart(entry)
-                        if entry.target.as_ref() == Some(&facts.path))
-                });
-                (autostart, facts)
-            })
-            .collect();
-        files.sort_by_key(|&(autostart, _)| Reverse(autostart));
+    }
+
+    fn want_from(&mut self, finding: &Finding, from: usize, earlier: bool) -> Vec<FileAnalysis> {
+        let files = files_of(finding);
+        let judged = if earlier {
+            judged(finding)
+        } else {
+            HashSet::new()
+        };
 
         let mut known = Vec::new();
         let mut room = true;
         for (at, (autostart, facts)) in files.into_iter().enumerate().skip(from) {
+            if judged.contains(&facts.path) {
+                continue;
+            }
             let importance = (finding.level, autostart);
             match self.want_file(finding.id, facts, importance, room) {
                 Asked::Taken => {}
@@ -199,6 +208,9 @@ impl Analyses {
                 Asked::NoRoom if room => {
                     room = false;
                     self.leave_out(finding.id, autostart, at);
+                    if let Some(left) = self.left_out.get_mut(&finding.id) {
+                        left.earlier |= earlier;
+                    }
                 }
                 Asked::NoRoom => {}
             }
@@ -364,6 +376,7 @@ impl Analyses {
             autostart,
             order,
             from,
+            earlier: false,
         });
         left.autostart |= autostart;
         left.from = left.from.min(from);
@@ -585,6 +598,49 @@ impl Analyses {
     }
 }
 
+/// The files of a finding that may be analysed, each with whether an autostart entry runs it:
+/// those first. None without at least a medium clue.
+fn files_of(finding: &Finding) -> Vec<(bool, &FileFacts)> {
+    if !finding
+        .clues
+        .iter()
+        .any(|clue| clue.weight >= Weight::Medium)
+    {
+        return Vec::new();
+    }
+    let of_programs = finding.programs.iter().filter_map(|p| p.facts.as_ref());
+    let mut files: Vec<(bool, &FileFacts)> = of_programs
+        .chain(&finding.files)
+        .filter(|facts| is_worth_analysing(facts))
+        .map(|facts| {
+            let autostart = finding.clues.iter().any(|clue| {
+                matches!(&clue.subject, Subject::Autostart(entry)
+                    if entry.target.as_ref() == Some(&facts.path))
+            });
+            (autostart, facts)
+        })
+        .collect();
+    files.sort_by_key(|&(autostart, _)| Reverse(autostart));
+    files
+}
+
+/// The files that a clue of an analysis is about.
+fn judged(finding: &Finding) -> HashSet<&WinPath> {
+    let analysis = |rule| matches!(rule, RuleId::KnownMalware | RuleId::YaraMatch);
+    let clues = finding.clues.iter().filter(|clue| analysis(clue.rule));
+    clues
+        .filter_map(|clue| match &clue.subject {
+            Subject::File(path) => Some(path),
+            Subject::Process(key) => {
+                let program = finding.programs.iter().find(|p| p.process == *key)?;
+                let facts = program.facts.as_ref().map(|facts| &facts.path);
+                facts.or(program.image.as_ref())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 fn at_path(analysis: &FileAnalysis, path: &WinPath) -> FileAnalysis {
     FileAnalysis {
         path: path.clone(),
@@ -637,6 +693,7 @@ mod tests {
             programs: Vec::new(),
             files,
             actions: Vec::new(),
+            proxy_programs: Vec::new(),
             supersedes: Vec::new(),
         }
     }

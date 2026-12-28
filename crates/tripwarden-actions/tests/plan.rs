@@ -23,6 +23,7 @@ fn finding(actions: Vec<Action>) -> Finding {
         programs: Vec::new(),
         files: Vec::new(),
         actions,
+        proxy_programs: Vec::new(),
         supersedes: Vec::new(),
     }
 }

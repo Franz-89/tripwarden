@@ -132,7 +132,7 @@ pub(crate) fn shortcut_reason(shortcut: &BrowserShortcut) -> Option<(Weight, Str
 /// The arguments of a command line as Windows gives them to a program, that is as
 /// `CommandLineToArgvW` splits what follows the name of the program. Only spaces and tabs
 /// separate, only double quotes quote, and backslashes count only before a quote.
-fn windows_arguments(line: &str) -> Vec<String> {
+pub(crate) fn windows_arguments(line: &str) -> Vec<String> {
     let mut arguments = Vec::new();
     let mut argument = String::new();
     let mut started = false;

@@ -1,8 +1,11 @@
 //! Stateless definitions used by the rules: program names, folders, commands and exclusions.
 //! Every comparison ignores case, and `/` counts as `\`.
 
+use std::borrow::Cow;
+
 use tripwarden_core::{ExclusionKind, WinPath};
 
+use crate::places::windows_arguments;
 use crate::tables;
 
 /// How many levels of quoted command lines (such as `cmd /c "..."`) are looked into.
@@ -317,12 +320,38 @@ pub(crate) fn tokens(command: &str) -> Vec<String> {
     tokens
 }
 
+/// One way of splitting a command line into words.
+type Split = fn(&str) -> Vec<String>;
+
+/// The ways a command line may be read: PowerShell, `cmd` and the programs they start do not
+/// split one all the same way, and an option hidden by one reading may be run by another. A rule
+/// about options fires when any of these shows them: [`tokens`]; the splitting of Windows, for
+/// which `\"` and the third of three quotes are quotes that are text; and, for what `cmd` passes
+/// on as written, the line without those.
+fn readings(command: &str) -> impl Iterator<Item = (Cow<'_, str>, Split)> {
+    let quoted = command.contains(['"', '\'']);
+    let text_quotes = [r#"\""#, r#"""""#];
+    let escaped = text_quotes.iter().any(|quote| command.contains(quote));
+    [
+        Some((Cow::Borrowed(command), tokens as Split)),
+        quoted.then_some((Cow::Borrowed(command), windows_arguments as Split)),
+        escaped.then(|| {
+            let plain = text_quotes
+                .iter()
+                .fold(command.to_owned(), |text, quote| text.replace(quote, ""));
+            (Cow::Owned(plain), tokens as Split)
+        }),
+    ]
+    .into_iter()
+    .flatten()
+}
+
 /// The tokens of a command that may start other programs, arranged so that each started program
 /// is a token of its own followed by its arguments.
-fn command_tokens(command: &str) -> Vec<String> {
+fn command_tokens(command: &str, split: Split) -> Vec<String> {
     let mut arranged = Vec::new();
     let (mut after_cmd, mut after_pcalua, mut arguments_next) = (false, false, false);
-    for token in tokens(command) {
+    for token in split(command) {
         let option: String = token
             .chars()
             .take(2)
@@ -340,7 +369,7 @@ fn command_tokens(command: &str) -> Vec<String> {
             (after_pcalua, arguments_next) = (false, true);
         } else if std::mem::take(&mut arguments_next) {
             // All of them may be quoted together.
-            arranged.extend(tokens(&token));
+            arranged.extend(split(&token));
         } else {
             after_cmd |= name_in(&token).eq_ignore_ascii_case("cmd");
             after_pcalua |= name_in(&token).eq_ignore_ascii_case("pcalua");
@@ -387,11 +416,11 @@ fn takes_value(name: &str) -> bool {
 }
 
 /// What PowerShell's options hide.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Hidden {
-    Window,
     /// The command is encoded and nothing hides the window.
     Command,
+    Window,
 }
 
 /// Reads PowerShell's own options as PowerShell does and reports whether they hide the window or
@@ -458,7 +487,12 @@ fn own_arguments(tokens: &[String]) -> &[String] {
 
 /// Calls `found` on every token and the tokens after it, looking into quoted command lines too,
 /// and stops at the first `true`.
-fn any_token(tokens: &[String], depth: usize, found: &impl Fn(&str, &[String]) -> bool) -> bool {
+fn any_token(
+    tokens: &[String],
+    depth: usize,
+    split: Split,
+    found: &impl Fn(&str, &[String]) -> bool,
+) -> bool {
     let mut rest = tokens;
     while let Some((token, after)) = rest.split_first() {
         if found(token, after) {
@@ -466,7 +500,7 @@ fn any_token(tokens: &[String], depth: usize, found: &impl Fn(&str, &[String]) -
         }
         if depth > 0
             && token.contains(char::is_whitespace)
-            && any_token(&command_tokens(token), depth - 1, found)
+            && any_token(&command_tokens(token, split), depth - 1, split, found)
         {
             return true;
         }
@@ -475,27 +509,36 @@ fn any_token(tokens: &[String], depth: usize, found: &impl Fn(&str, &[String]) -
     false
 }
 
+/// What the options of a PowerShell process hide, in the reading that shows the most.
+fn own_hidden(command: &str) -> Option<Hidden> {
+    readings(command)
+        .filter_map(|(text, split)| hidden_options(own_arguments(&split(&text))))
+        .max()
+}
+
 /// Whether a PowerShell command hides its window or is encoded. With `whole_command_is_powershell`
 /// the command line belongs to a PowerShell process; otherwise it is any text, such as the command
 /// of an autostart entry, and PowerShell is looked for anywhere in it.
 pub(crate) fn hidden_powershell(command: &str, whole_command_is_powershell: bool) -> bool {
     let command = unescaped(command);
     if whole_command_is_powershell {
-        hidden_options(own_arguments(&tokens(&command))).is_some()
+        own_hidden(&command).is_some()
     } else {
-        any_token(
-            &command_tokens(&command),
-            NESTED_COMMANDS,
-            &|token, after| is_powershell(name_in(token)) && hidden_options(after).is_some(),
-        )
+        readings(&command).any(|(text, split)| {
+            any_token(
+                &command_tokens(&text, split),
+                NESTED_COMMANDS,
+                split,
+                &|token, after| is_powershell(name_in(token)) && hidden_options(after).is_some(),
+            )
+        })
     }
 }
 
 /// Whether all there is to say about the command line of a PowerShell process is that its command
 /// is encoded: no hidden window, and nothing downloaded and run in plain sight.
 pub(crate) fn only_encoded(command: &str) -> bool {
-    let options = hidden_options(own_arguments(&tokens(&unescaped(command))));
-    options == Some(Hidden::Command) && !downloads_and_runs(command)
+    own_hidden(&unescaped(command)) == Some(Hidden::Command) && !downloads_and_runs(command)
 }
 
 fn has_word(text: &str, word: &str) -> bool {
@@ -524,23 +567,32 @@ pub(crate) fn downloads_and_runs(text: &str) -> bool {
 /// Whether an autostart entry runs an interpreter with a hidden command, a download that is then
 /// run, or a web address handed to `mshta`, `wscript` or `cscript`.
 pub(crate) fn launches_hidden_interpreter(command: &str, target: Option<&WinPath>) -> bool {
-    let tokens = command_tokens(&unescaped(command));
     let target = target.map_or("", program_name);
-    let first = tokens.first().map_or("", |token| name_in(token));
-    let names = |list: &[&str]| {
-        any_token(&tokens, NESTED_COMMANDS, &|token, _| {
-            listed(list, name_in(token))
-        })
-    };
-    let starts_another = listed(tables::LAUNCHERS, target) || listed(tables::LAUNCHERS, first);
-    if !is_interpreter(target)
-        && !is_interpreter(first)
-        && !(starts_another && names(tables::INTERPRETERS))
-    {
+    let text = unescaped(command);
+    let (mut runs_one, mut runs_powershell, mut runs_address_one) = (false, false, false);
+    for (text, split) in readings(&text) {
+        let tokens = command_tokens(&text, split);
+        let first = tokens.first().map_or("", |token| name_in(token));
+        let names = |list: &[&str]| {
+            any_token(&tokens, NESTED_COMMANDS, split, &|token, _| {
+                listed(list, name_in(token))
+            })
+        };
+        let starts_another = listed(tables::LAUNCHERS, target) || listed(tables::LAUNCHERS, first);
+        if is_interpreter(target)
+            || is_interpreter(first)
+            || (starts_another && names(tables::INTERPRETERS))
+        {
+            runs_one = true;
+            runs_powershell |= names(tables::POWERSHELLS);
+            runs_address_one |= names(tables::ADDRESS_INTERPRETERS);
+        }
+    }
+    if !runs_one {
         return false;
     }
     // The command may hold only the arguments of a PowerShell target.
-    let arguments_only = is_powershell(target) && !names(tables::POWERSHELLS);
+    let arguments_only = is_powershell(target) && !runs_powershell;
     let has_address = || {
         let lower = command.to_ascii_lowercase();
         lower.contains("http://") || lower.contains("https://")
@@ -548,9 +600,7 @@ pub(crate) fn launches_hidden_interpreter(command: &str, target: Option<&WinPath
     hidden_powershell(command, false)
         || (arguments_only && hidden_powershell(command, true))
         || downloads_and_runs(command)
-        || (has_address()
-            && (listed(tables::ADDRESS_INTERPRETERS, target)
-                || names(tables::ADDRESS_INTERPRETERS)))
+        || (has_address() && (listed(tables::ADDRESS_INTERPRETERS, target) || runs_address_one))
 }
 
 /// Whether a Defender exclusion leaves so much unchecked that it weakens the protection.
@@ -686,6 +736,41 @@ mod tests {
                 broad_exclusion(&folders, ExclusionKind::Path, value),
                 "{value}"
             );
+        }
+    }
+
+    #[test]
+    fn options_after_an_escaped_quote_are_seen() {
+        for command in [
+            r#"powershell.exe -WorkingDirectory x\" -w hidden -enc SQBFAFgA"#,
+            r#"powershell.exe -wd x""" -w hidden"#,
+            r#""C:\Program Files\PowerShell\7\pwsh.exe" -wd x\" -w hidden"#,
+            r#"powershell -ExecutionPolicy x\" -enc SQBFAFgA"#,
+            // Windows does not take an apostrophe as a quote.
+            "powershell -wd ' -w hidden",
+        ] {
+            assert!(hidden_powershell(command, true), "{command}");
+            assert!(hidden_powershell(command, false), "{command}");
+            assert!(launches_hidden_interpreter(command, None), "{command}");
+        }
+        for command in [
+            r#"cmd /c powershell -wd x\" -w hidden"#,
+            r#"cmd /c "powershell -wd x\" -w hidden""#,
+            r#"cmd /c "start powershell -wd x""" -w hidden""#,
+        ] {
+            assert!(launches_hidden_interpreter(command, None), "{command}");
+        }
+        assert!(only_encoded(r#"powershell -wd x\" -enc SQBFAFgA"#));
+        assert!(!only_encoded(
+            r#"powershell -enc SQBFAFgA -wd x\" -w hidden"#
+        ));
+        // Quotes that hide nothing.
+        for command in [
+            r#"powershell -wd "C:\My Folder\" -File run.ps1 -w hidden"#,
+            r#"powershell -Command "Write-Host \"-w hidden\"""#,
+            r#"powershell -File "C:\Tools\a.ps1" -Title \"-enc\""#,
+        ] {
+            assert!(!hidden_powershell(command, true), "{command}");
         }
     }
 

@@ -411,6 +411,7 @@ fn what_was_resolved_is_told_when_it_comes_back_with_a_new_action() {
         programs: Vec::new(),
         files: Vec::new(),
         actions: actions.to_vec(),
+        proxy_programs: Vec::new(),
         supersedes: Vec::new(),
     };
     let more = [quarantine.clone(), Action::EnableDefender];
@@ -485,6 +486,7 @@ fn a_closed_finding_whose_level_rises_is_open_again() {
         programs: Vec::new(),
         files: Vec::new(),
         actions: Vec::new(),
+        proxy_programs: Vec::new(),
         supersedes: Vec::new(),
     };
     for state in [State::Resolved, State::Ignored] {

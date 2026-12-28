@@ -6,10 +6,12 @@ use std::fmt;
 use std::path::PathBuf;
 
 use tripwarden_actions::plan;
-use tripwarden_core::{Engine, Event, EventKind, FileAnalysis, Finding, Level, Timestamp, WinPath};
+use tripwarden_core::{
+    Engine, Event, EventKind, FileAnalysis, Finding, Level, Timestamp, UserScope, WinPath,
+};
 use tripwarden_protocol::{News, Part, Response, Settings, Status};
 use tripwarden_rules::{Config, RulesEngine, SystemFolders};
-use tripwarden_store::{Error, FindingEntry, Inventory, Problem, State};
+use tripwarden_store::{Error, FindingEntry, Inventory, Place, Problem, State};
 
 use crate::analysis::Analyses;
 use crate::archive::Archive;
@@ -154,6 +156,7 @@ impl Core {
             programs: Vec::new(),
             files: Vec::new(),
             actions: Vec::new(),
+            proxy_programs: Vec::new(),
             supersedes: Vec::new(),
         };
         plan(&nothing, &[], &config.folders.windows)
@@ -223,6 +226,9 @@ impl Core {
                 self.findings
                     .add_earlier(&stored.finding, entry.state, entry.changed);
                 self.findings.forget_moved(entry.id, entry.revision, &moved);
+                if matches!(entry.state, State::Open | State::SetAside) {
+                    self.analyses.want_after_restart(&stored.finding);
+                }
                 for &old in &stored.finding.supersedes {
                     self.findings.joined(old, entry.id);
                 }
@@ -295,6 +301,18 @@ impl Core {
     /// interruption leaves no inventory: a partial one would make the rest look added later.
     pub fn inventory_read(&mut self) {
         self.inventory.is_whole();
+    }
+
+    /// Every setting of this place for this user has just been given to
+    /// [`observe`](Self::observe): what an earlier listing held and this one lacks is gone, and
+    /// from now on what appears as present was added. Not to be called when they could not all
+    /// be read, as for a user signed out. `hosts` is of the whole PC.
+    ///
+    /// ```ignore
+    /// core.places_listed(Place::Proxies, &UserScope::User(sid));
+    /// ```
+    pub fn places_listed(&mut self, place: Place, scope: &UserScope) {
+        self.inventory.places_listed(place, scope);
     }
 
     /// Takes an event of the collector.
@@ -539,7 +557,17 @@ impl Core {
 
     fn save_inventory(&mut self, now: Timestamp) {
         if let Some(content) = self.inventory.content() {
-            let result = self.archive.save_inventory(content);
+            let places = !content.places.is_empty();
+            let mut result = self.archive.save_inventory(content);
+            // They must not keep the autostart entries from being saved: without them nothing
+            // is told as added until they are listed again.
+            if places && matches!(result, Err(Error::TooLarge)) {
+                let content = self.inventory.content().map(|content| Inventory {
+                    places: Vec::new(),
+                    ..content
+                });
+                result = self.archive.save_inventory(content.unwrap_or_default());
+            }
             // Too large: it would fail in the same way until it changes.
             let again = !matches!(result, Ok(()) | Err(Error::TooLarge));
             self.inventory.saved(now, again);

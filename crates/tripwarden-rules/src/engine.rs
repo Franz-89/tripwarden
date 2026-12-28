@@ -108,6 +108,9 @@ pub struct RulesEngine {
     settings: HashMap<Setting, Slot>,
     threats: HashMap<String, Vec<i64>>,
     proxies: Vec<configured::Proxy>,
+    /// Failed readings of the `hosts` file since it was last read, and when the last one counted
+    /// was made.
+    hosts_held: Option<(u32, i64)>,
     groups: BTreeMap<u64, Group>,
     /// For each program file, the findings with processes running it and how many.
     member_files: HashMap<WinPath, BTreeMap<u64, u32>>,
@@ -461,6 +464,7 @@ impl RulesEngine {
             settings: HashMap::new(),
             threats: HashMap::new(),
             proxies: Vec::new(),
+            hosts_held: None,
             groups: BTreeMap::new(),
             member_files: HashMap::new(),
             file_groups: HashMap::new(),
@@ -1980,15 +1984,18 @@ impl RulesEngine {
         // Only now: these are named for the reader, and no action is about them.
         self.add_powershell_starters(&entries, &mut programs);
         let files = self.idle_files(&entries, &programs);
-        Some(Finding {
+        let mut finding = Finding {
             id,
             level,
             actions,
             clues,
             programs,
             files,
+            proxy_programs: Vec::new(),
             supersedes: group.supersedes.iter().copied().collect(),
-        })
+        };
+        finding.proxy_programs = self.proxies_broken_by(&finding);
+        Some(finding)
     }
 
     fn programs(&self, entries: &[&Entry]) -> Vec<Program> {
@@ -2486,6 +2493,7 @@ fn digest(finding: &Finding) -> u64 {
     finding.programs.hash(&mut hasher);
     finding.files.hash(&mut hasher);
     finding.actions.hash(&mut hasher);
+    finding.proxy_programs.hash(&mut hasher);
     finding.supersedes.hash(&mut hasher);
     hasher.finish()
 }

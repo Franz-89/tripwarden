@@ -3,11 +3,13 @@
 
 use sha2::Digest;
 use tripwarden_core::{
-    BrowserExtension, BrowserShortcut, Change, ExtensionSource, HostsEntry, ProcessKey,
-    ProxySetting, RuleId, Sha256, Subject, Unexamined, UserScope, Weight, WinPath,
+    Action, BrowserExtension, BrowserShortcut, Change, ExtensionSource, Finding, HostsEntry,
+    ProcessKey, ProxySetting, RuleId, Sha256, Subject, Unexamined, UserScope, Weight, WinPath,
 };
 
-use super::{Entry, RulesEngine, Setting, is_unexamined, is_unsigned, shorten_to, signature};
+use super::{
+    Entry, MINUTE, RulesEngine, Setting, is_unexamined, is_unsigned, shorten_to, signature,
+};
 use crate::places::{extension_weight, hosts_site, listed_sites, normal_host, shortcut_reason};
 
 /// Longest identifier of an extension. Those of the stores are 32 to about 80 characters.
@@ -20,10 +22,13 @@ const MAX_REASON_CHARS: usize = 200;
 const MAX_ADDRESS_CHARS: usize = 64;
 /// Longest address, value or argument list kept of what was configured.
 pub(super) const MAX_VALUE_CHARS: usize = 2_048;
-/// Proxy settings remembered for the facts about their program to arrive. Windows has few for
-/// each user, so the latest are those in force, and one user cannot push out those of another.
-const MAX_PROXIES_PER_USER: usize = 8;
+/// Proxy settings remembered for the facts about their program to arrive: Windows has one of each
+/// kind for each user.
 const MAX_PROXIES: usize = 64;
+/// Failed readings of the `hosts` file, each a minute or more after the one counted before, from
+/// which holding it weighs more. Whoever only has it open for a moment is gone by the next one,
+/// and a jump of the clock adds one reading, not the time it spans.
+const HELD_READINGS: u32 = 5;
 
 /// A proxy setting served from this PC.
 pub(super) struct Proxy {
@@ -87,12 +92,15 @@ impl RulesEngine {
             kind: proxy.kind,
         };
         let setting = Setting::proxy(&proxy);
-        self.proxies
-            .retain(|known| Setting::proxy(&known.setting) != setting);
         if change == Change::Removed {
+            self.proxies
+                .retain(|known| Setting::proxy(&known.setting) != setting);
             self.setting_removed(&setting);
+            self.proxy_changed(proxy.local_program.as_ref());
             return;
         }
+        self.proxy_replaced(&proxy);
+        self.proxy_changed(proxy.local_program.as_ref());
         // Elsewhere, a proxy says nothing by itself.
         let Some(program) = proxy.local_program.clone() else {
             if change == Change::Added {
@@ -100,20 +108,103 @@ impl RulesEngine {
             }
             return;
         };
-        let same_user = |known: &&Proxy| known.setting.scope == proxy.scope;
-        if self.proxies.iter().filter(same_user).count() >= MAX_PROXIES_PER_USER {
-            let oldest = self.proxies.iter().position(|known| same_user(&known));
-            self.proxies.remove(oldest.unwrap_or_default());
-        } else if self.proxies.len() >= MAX_PROXIES {
-            self.proxies.remove(0);
-        }
         self.proxies.push(Proxy {
             setting: proxy,
             at,
             change,
             suspects: suspects.to_vec(),
         });
+        if self.proxies.len() > MAX_PROXIES {
+            self.forget_one_proxy();
+        }
         self.evaluate_proxies(&program);
+    }
+
+    /// Forgets what this one takes the place of: the other values of the same user and kind are
+    /// no longer in force, as if removed, and setting one again is news.
+    fn proxy_replaced(&mut self, proxy: &ProxySetting) {
+        let scope = folded(&proxy.scope);
+        let (gone, kept) = std::mem::take(&mut self.proxies)
+            .into_iter()
+            .partition::<Vec<_>, _>(|known| {
+                known.setting.kind == proxy.kind && folded(&known.setting.scope) == scope
+            });
+        self.proxies = kept;
+        for known in gone {
+            self.proxy_changed(known.setting.local_program.as_ref());
+        }
+        let new = Setting::proxy(proxy);
+        let others: Vec<Setting> = self
+            .settings
+            .iter()
+            .filter(|(setting, slot)| {
+                matches!(setting, Setting::Proxy(kind, _, other)
+                    if *kind == proxy.kind && *other == scope)
+                    && **setting != new
+                    && slot.change != Some(Change::Removed)
+            })
+            .map(|(setting, _)| setting.clone())
+            .collect();
+        for setting in others {
+            self.setting_removed(&setting);
+        }
+    }
+
+    /// Makes room taking the oldest of the user with the most, so that no user can push out the
+    /// settings of one with fewer.
+    fn forget_one_proxy(&mut self) {
+        let users: Vec<UserScope> = self
+            .proxies
+            .iter()
+            .map(|known| folded(&known.setting.scope))
+            .collect();
+        let count = |user| users.iter().filter(|other| *other == user).count();
+        let most = users.iter().map(count).max();
+        if let Some(oldest) = users.iter().position(|user| Some(count(user)) == most) {
+            let gone = self.proxies.remove(oldest);
+            self.proxy_changed(gone.setting.local_program.as_ref());
+        }
+    }
+
+    /// The findings that can propose an action on this program may now warn of something else.
+    /// They are reported again only if they do.
+    fn proxy_changed(&mut self, program: Option<&WinPath>) {
+        let Some(program) = program else {
+            return;
+        };
+        let running = self.member_files.get(program).into_iter().flatten();
+        self.dirty.extend(running.map(|(id, _)| *id));
+        self.dirty
+            .extend(self.file_groups.get(program).into_iter().flatten());
+        let starting = self.by_target.get(program).into_iter().flatten();
+        self.dirty
+            .extend(starting.filter_map(|key| self.autostarts.get(key)?.slot.group));
+    }
+
+    /// The files served by the proxies in use that the actions of a finding would stop.
+    pub(super) fn proxies_broken_by(&self, finding: &Finding) -> Vec<WinPath> {
+        let mut files: Vec<WinPath> = Vec::new();
+        if self.proxies.is_empty() {
+            return files;
+        }
+        let serves = |file: &&WinPath| {
+            self.proxies
+                .iter()
+                .any(|known| known.setting.local_program.as_ref() == Some(*file))
+        };
+        for action in &finding.actions {
+            // Looked up by its key: a finding can have a thousand processes to end.
+            let file = match action {
+                Action::TerminateProcess(key) => self.program_file(*key).map(|(image, _)| image),
+                _ => finding.program_of(action),
+            };
+            if let Some(file) = file.filter(serves)
+                && !files.contains(file)
+            {
+                files.push(file.clone());
+            }
+        }
+        files
     }
 
     pub(super) fn hosts_line(
@@ -149,6 +240,7 @@ impl RulesEngine {
         suspects: &[ProcessKey],
     ) {
         if change == Change::Removed {
+            self.hosts_held = None;
             self.setting_removed(&Setting::HostsUnread);
             return;
         }
@@ -156,10 +248,46 @@ impl RulesEngine {
         let mut entry = Entry::new(RuleId::UnreadHosts, at, subject);
         // No real list comes near the limit, while a file held or unreadable can be the doing
         // of a tool that protects it.
-        if reason == Unexamined::TooLarge {
+        // Held or unreadable for long, it is no longer a moment of whoever was looking at it.
+        if reason == Unexamined::TooLarge || self.held_reading(at) >= HELD_READINGS {
             entry.clue.weight = Weight::Medium;
+            self.weigh_unread_hosts();
         }
         self.raise_configured(Setting::HostsUnread, change, entry, suspects);
+    }
+
+    /// Counts a failed reading, unless it comes within a minute of the one counted before, and
+    /// returns how many there were.
+    fn held_reading(&mut self, at: i64) -> u32 {
+        let (readings, last) = match self.hosts_held {
+            None => (1, at),
+            // The clock went back: the next minute starts from here.
+            Some((readings, last)) if at < last => (readings, at),
+            Some((readings, last)) if at.saturating_sub(last) < MINUTE => (readings, last),
+            Some((readings, _)) => (readings.saturating_add(1), at),
+        };
+        self.hosts_held = Some((readings, last));
+        readings
+    }
+
+    /// The clues already in a finding take the weight too: a repetition adds nothing to them.
+    fn weigh_unread_hosts(&mut self) {
+        let Some(id) = self
+            .settings
+            .get(&Setting::HostsUnread)
+            .and_then(|slot| slot.group)
+        else {
+            return;
+        };
+        let Some(group) = self.groups.get_mut(&id) else {
+            return;
+        };
+        for entry in &mut group.entries {
+            if entry.clue.rule == RuleId::UnreadHosts && entry.clue.weight != Weight::Medium {
+                entry.clue.weight = Weight::Medium;
+                self.dirty.insert(id);
+            }
+        }
     }
 
     pub(super) fn shortcut(

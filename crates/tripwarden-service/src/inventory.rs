@@ -1,13 +1,16 @@
-//! The autostart entries and exclusions known so far, and whether Defender is on, compared with
-//! those of the last run.
+//! The autostart entries, exclusions and settings of each user known so far, and whether Defender
+//! is on, compared with those of the last run.
 
 use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-use tripwarden_core::{AutostartEntry, Change, Event, EventKind, ExclusionKind, Timestamp};
+use tripwarden_core::{
+    AutostartEntry, Change, Event, EventKind, ExclusionKind, Timestamp, UserScope,
+};
 use tripwarden_store as store;
 
 use crate::clock::Timer;
+use crate::places::Places;
 
 /// How often a changed inventory is saved at most.
 const SAVE_INTERVAL: i64 = 10_000;
@@ -18,6 +21,7 @@ pub(crate) struct Inventory {
     // By a digest of what tells them apart, so that the text is kept once.
     autostarts: BTreeMap<u64, AutostartEntry>,
     exclusions: BTreeMap<u64, (ExclusionKind, String)>,
+    places: Places,
     /// `None` until this run or an earlier one has said something about it.
     defender_on: Option<bool>,
     /// There was an inventory of an earlier run: what it lacks was added since.
@@ -35,6 +39,7 @@ impl Inventory {
         self.compared = true;
         self.whole = true;
         self.defender_on = self.defender_on.or(Some(earlier.defender_on));
+        self.places.load(earlier.places);
         for entry in earlier.autostarts {
             self.autostarts
                 .entry(autostart_key(&entry))
@@ -59,6 +64,7 @@ impl Inventory {
             autostarts: self.autostarts.values().cloned().collect(),
             exclusions: self.exclusions.values().cloned().collect(),
             defender_on: self.defender_on == Some(true),
+            places: self.places.content(),
         })
     }
 
@@ -107,8 +113,20 @@ impl Inventory {
                     },
                 })
             }
-            _ => None,
+            kind => {
+                let seen = self.places.observe(kind)?;
+                self.changed |= seen.different;
+                seen.added.then(|| Event {
+                    at: event.at,
+                    kind: added(kind),
+                })
+            }
         }
+    }
+
+    /// Everything of a place of a user has been observed.
+    pub fn places_listed(&mut self, place: store::Place, scope: &UserScope) {
+        self.changed |= self.places.listed(place, scope);
     }
 
     /// Remembers what is said of Defender; `true` when it was on and no longer is.
@@ -147,6 +165,19 @@ impl Inventory {
     pub fn save_again(&mut self) {
         self.changed = true;
     }
+}
+
+/// The same event, saying that what it found was added.
+fn added(kind: &EventKind) -> EventKind {
+    let mut kind = kind.clone();
+    if let EventKind::BrowserExtension { change, .. }
+    | EventKind::Proxy { change, .. }
+    | EventKind::Hosts { change, .. }
+    | EventKind::Shortcut { change, .. } = &mut kind
+    {
+        *change = Change::Added;
+    }
+    kind
 }
 
 /// Applies a change to a list and returns whether the list is different.

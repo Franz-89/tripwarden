@@ -12,6 +12,7 @@
 //!     programs: Vec::new(),
 //!     files: Vec::new(),
 //!     actions: vec![Action::EnableDefender],
+//!     proxy_programs: Vec::new(),
 //!     supersedes: Vec::new(),
 //! };
 //! let plan = plan(&finding, &[0], r"C:\Windows").unwrap();

@@ -18,6 +18,7 @@
 //! #     programs: Vec::new(),
 //! #     files: Vec::new(),
 //! #     actions: Vec::new(),
+//! #     proxy_programs: Vec::new(),
 //! #     supersedes: Vec::new(),
 //! # };
 //! let context = Context {

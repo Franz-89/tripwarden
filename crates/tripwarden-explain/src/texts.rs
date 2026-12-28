@@ -109,6 +109,7 @@ texts! {
     }
     Actions {
         proxy_left: String,
+        proxy_left_at_start: String,
         terminate: String,
         quarantine: String,
         remove_autostart: String,

@@ -2,10 +2,11 @@
 
 use tripwarden_core::Level::{High, Info, Review};
 use tripwarden_core::{
-    AutostartEntry, AutostartKind, Browser, BrowserExtension, BrowserShortcut, Change, Engine,
-    Event, EventKind, ExtensionSource, FileFacts, Finding, HostsEntry, IgnoreEntry, IgnoreScope,
-    Level, ProcessKey, ProxyKind, ProxySetting, RuleId, Sha256, Signature, Subject, Timestamp,
-    Unexamined, Weight, WinPath,
+    Action, AnalysisOutcome, AutostartEntry, AutostartKind, Browser, BrowserExtension,
+    BrowserShortcut, Change, Engine, Event, EventKind, ExtensionSource, FileAnalysis, FileFacts,
+    Finding, HostsEntry, IgnoreEntry, IgnoreScope, KnownMalware, Level, MalwareSource, ProcessKey,
+    ProxyKind, ProxySetting, RuleId, Sha256, Signature, Subject, Timestamp, Unexamined, UserScope,
+    Weight, WinPath,
 };
 use tripwarden_rules::{Config, RulesEngine, hosts_entry_matters};
 
@@ -1039,4 +1040,327 @@ fn options_that_leak_keys_weaken_pages_or_hand_over_firefox_are_dangerous() {
     }
     // Only Firefox reads it.
     assert_eq!(medium(CHROME, "--marionette"), None);
+}
+
+// --- One proxy for each user and kind -----------------------------------------------------------
+
+#[test]
+fn a_new_value_of_a_proxy_takes_the_place_of_the_old_one() {
+    let elsewhere = proxy(ProxyKind::Server, "proxy.example.invalid:8080", None);
+    for change in [Change::Added, Change::Present] {
+        // Replaced before anything was known about its program: it is not in force any more.
+        let events = vec![
+            set(local(), Change::Present),
+            set(elsewhere.clone(), change),
+            unsigned(TOOL),
+        ];
+        assert_eq!(play(events), [], "{change:?}");
+    }
+    // The old value, set again, is news.
+    let mut bench = Bench::new();
+    bench.send(unsigned(TOOL));
+    let first = bench.send(set(local(), Change::Added));
+    bench.send(set(elsewhere, Change::Added));
+    let back = bench.send(set(local(), Change::Added));
+    assert_eq!(back.len(), 1, "{back:?}");
+    assert_eq!(back[0].id, first[0].id);
+    assert_eq!(back[0].clues.len(), 1);
+    assert_eq!(back[0].clues[0].change, Some(Change::Added));
+}
+
+#[test]
+fn a_proxy_replaces_only_its_own_user_and_kind() {
+    let user = |id: &str, mut proxy: ProxySetting| {
+        proxy.scope = UserScope::User(id.into());
+        proxy
+    };
+    let script = proxy(ProxyKind::Script, "http://127.0.0.1/a.pac", Some(TOOL));
+    let elsewhere = proxy(ProxyKind::Server, "proxy.example.invalid:8080", None);
+    for (other, left) in [
+        (user("s-1-5-21-A", elsewhere.clone()), 0),
+        (user("S-1-5-21-B", elsewhere.clone()), 1),
+        (elsewhere.clone(), 1),
+    ] {
+        let events = vec![
+            set(user("S-1-5-21-a", local()), Change::Present),
+            set(other.clone(), Change::Added),
+            unsigned(TOOL),
+        ];
+        assert_eq!(play(events).len(), left, "{other:?}");
+    }
+    let events = vec![
+        set(local(), Change::Present),
+        set(script, Change::Present),
+        unsigned(TOOL),
+    ];
+    let found = play(events);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].clues.len(), 2, "one of each kind");
+}
+
+#[test]
+fn a_full_table_of_proxies_takes_from_the_user_with_the_most() {
+    let program = |n: u32| format!(r"C:\Users\u\AppData\Roaming\net\{n}.exe");
+    let of = |user: u32, kind, n: u32| {
+        let mut proxy = proxy(kind, "127.0.0.1:8080", Some(&program(n)));
+        proxy.scope = UserScope::User(format!("S-1-5-21-{user}"));
+        set(proxy, Change::Present)
+    };
+    let mut bench = Bench::new();
+    // One setting of user 0, the oldest, then two of user 1, then one of 61 others.
+    bench.send(of(0, ProxyKind::Server, 0));
+    bench.send(of(1, ProxyKind::Server, 1));
+    bench.send(of(1, ProxyKind::Script, 2));
+    for user in 2..63 {
+        bench.send(of(user, ProxyKind::Server, user + 1));
+    }
+    bench.send(of(100, ProxyKind::Server, 100));
+    assert!(
+        bench.send(unsigned(&program(1))).is_empty(),
+        "user 1 had two"
+    );
+    for n in [0, 2, 3, 100] {
+        assert_eq!(bench.send(unsigned(&program(n))).len(), 1, "{n}");
+    }
+}
+
+// --- A hosts file held for long -----------------------------------------------------------------
+
+/// Sends a failed reading this many seconds after the start.
+fn read_at(bench: &mut Bench, seconds: i64, reason: Unexamined) -> Vec<Finding> {
+    bench.at = T0 + seconds * 1_000 - 1_000;
+    bench.send(unread(Change::Added, reason, Vec::new()))
+}
+
+#[test]
+fn a_hosts_file_held_for_long_weighs_more() {
+    for reason in [Unexamined::Held, Unexamined::Unreadable] {
+        let mut bench = Bench::new();
+        let first = read_at(&mut bench, 0, reason);
+        assert_eq!(first[0].level, Info);
+        for n in 1..4 {
+            assert!(read_at(&mut bench, 60 * n, reason).is_empty(), "{n}");
+        }
+        let fifth = read_at(&mut bench, 240, reason);
+        assert_eq!(fifth[0].id, first[0].id);
+        assert_eq!(fifth[0].level, Review);
+        assert_eq!(fifth[0].clues.len(), 1);
+        assert_eq!(fifth[0].clues[0].weight, Weight::Medium);
+        assert!(read_at(&mut bench, 300, reason).is_empty(), "said once");
+    }
+}
+
+#[test]
+fn a_moment_or_a_jump_of_the_clock_is_not_long() {
+    let held = Unexamined::Held;
+    // Many readings within a moment count as one.
+    let mut bench = Bench::new();
+    read_at(&mut bench, 0, held);
+    for n in 1..100 {
+        assert!(read_at(&mut bench, n % 59, held).is_empty());
+    }
+    // A jump ahead, or back, is one reading more and not the time it spans.
+    for seconds in [1_000_000, 5, 1_000_010] {
+        assert!(read_at(&mut bench, seconds, held).is_empty(), "{seconds}");
+    }
+    // After the clock went back, the next minute starts from there.
+    let mut bench = Bench::new();
+    for n in 0..4 {
+        read_at(&mut bench, 1_000 + 60 * n, held);
+    }
+    for seconds in [10, 40] {
+        assert!(read_at(&mut bench, seconds, held).is_empty(), "{seconds}");
+    }
+    assert_eq!(read_at(&mut bench, 70, held)[0].level, Review);
+    // Read once, what was counted starts again.
+    let mut bench = Bench::new();
+    for n in 0..4 {
+        read_at(&mut bench, 60 * n, held);
+    }
+    bench.send(unread(Change::Removed, held, Vec::new()));
+    for n in 4..8 {
+        let found = read_at(&mut bench, 60 * n, held);
+        assert!(found.iter().all(|f| f.level == Info), "{found:?}");
+    }
+}
+
+// --- Actions on a program that serves a proxy ---------------------------------------------------
+
+/// The last finding, with whether each of its actions leaves the browser without its proxy.
+fn broken(findings: &[Finding]) -> Vec<(&'static str, bool)> {
+    let finding = findings.last().expect("a finding");
+    finding
+        .actions
+        .iter()
+        .map(|action| {
+            let name = match action {
+                Action::TerminateProcess(_) => "terminate",
+                Action::Quarantine { .. } => "quarantine",
+                Action::RemoveAutostart(_) => "autostart",
+                _ => "other",
+            };
+            (name, finding.breaks_proxy(action))
+        })
+        .collect()
+}
+
+fn run_key(target: &str) -> EventKind {
+    EventKind::Autostart {
+        change: Change::Added,
+        entry: AutostartEntry {
+            kind: AutostartKind::RunKey,
+            location: r"HKCU\Run".into(),
+            name: "Net".into(),
+            command: target.into(),
+            target: Some(WinPath::new(target)),
+        },
+        suspects: Vec::new(),
+    }
+}
+
+fn known_malware(path: &str) -> EventKind {
+    EventKind::FileAnalysis {
+        analysis: FileAnalysis {
+            path: WinPath::new(path),
+            sha256: Some(Sha256([7; 32])),
+            outcome: AnalysisOutcome::Completed { yara: Vec::new() },
+            known: Some(KnownMalware {
+                name: None,
+                source: MalwareSource::HashList,
+            }),
+        },
+    }
+}
+
+fn start(pid: u32, image: &str) -> EventKind {
+    EventKind::ProcessStarted {
+        process: ProcessKey {
+            pid,
+            started: Timestamp(T0),
+        },
+        parent: None,
+        image: Some(WinPath::new(image)),
+        command_line: None,
+    }
+}
+
+/// Both actions on a running program known as malware.
+const ALL_BROKEN: [(&str, bool); 2] = [("terminate", true), ("quarantine", true)];
+
+#[test]
+fn the_finding_says_which_actions_leave_a_proxy_unserved_when_it_gave_no_clue() {
+    // The clue of the proxy was ignored.
+    let config = Config {
+        ignored: vec![IgnoreEntry {
+            rule: RuleId::UnsignedProxy,
+            scope: IgnoreScope::Proxy(local()),
+        }],
+        ..Config::default()
+    };
+    let mut bench = Bench::with(config);
+    bench.send(unsigned(TOOL));
+    bench.send(set(local(), Change::Present));
+    bench.send(start(7, TOOL));
+    let found = bench.send(run_key(TOOL));
+    assert_eq!(broken(&found), [("quarantine", true), ("autostart", true)]);
+
+    // A program with a valid signature, known as malware: the proxy is no clue.
+    let mut bench = Bench::new();
+    bench.send(signed(TOOL));
+    bench.send(set(local(), Change::Present));
+    bench.send(start(7, TOOL));
+    let found = bench.send(known_malware(TOOL));
+    assert_eq!(broken(&found), ALL_BROKEN);
+
+    // A program known as malware that serves no proxy.
+    let mut bench = Bench::new();
+    bench.send(signed(TOOL));
+    bench.send(start(7, TOOL));
+    let found = bench.send(known_malware(TOOL));
+    assert!(broken(&found).iter().all(|(_, breaks)| !breaks));
+}
+
+#[test]
+fn a_proxy_set_or_taken_away_later_updates_the_finding() {
+    let day = 24 * 60 * 60 * 1_000;
+    let mut bench = Bench::new();
+    bench.send(signed(TOOL));
+    bench.send(start(7, TOOL));
+    let found = bench.send(known_malware(TOOL));
+    assert!(broken(&found).iter().all(|(_, breaks)| !breaks));
+    // Some time later, still within the life of the finding.
+    bench.at += day / 2;
+    let set_later = bench.send(set(local(), Change::Added));
+    assert_eq!(set_later.len(), 1, "{set_later:?}");
+    assert_eq!(set_later[0].id, found[0].id);
+    assert_eq!(set_later[0].level, found[0].level);
+    assert_eq!(broken(&set_later), ALL_BROKEN);
+    assert!(bench.send(set(local(), Change::Present)).is_empty());
+
+    // Another value takes its place, served from elsewhere.
+    let elsewhere = proxy(ProxyKind::Server, "proxy.example.invalid:8080", None);
+    let gone = bench.send(set(elsewhere, Change::Added));
+    assert_eq!(gone.len(), 1, "{gone:?}");
+    assert!(broken(&gone).iter().all(|(_, breaks)| !breaks));
+    assert!(!bench.send(set(local(), Change::Added)).is_empty());
+    let removed = bench.send(set(local(), Change::Removed));
+    assert!(broken(&removed).iter().all(|(_, breaks)| !breaks));
+}
+
+#[test]
+fn a_proxy_that_gave_a_finding_of_its_own_still_warns_in_an_older_one() {
+    // Set before, with its own finding about another program first.
+    let other = r"C:\Users\u\AppData\Roaming\net\other.exe";
+    let mut bench = Bench::new();
+    bench.send(unsigned(other));
+    bench.send(set(
+        proxy(ProxyKind::Script, "http://127.0.0.1/a.pac", Some(other)),
+        Change::Present,
+    ));
+    bench.send(signed(TOOL));
+    bench.send(set(local(), Change::Present));
+    bench.send(start(7, TOOL));
+    let found = bench.send(known_malware(TOOL));
+    assert_eq!(broken(&found), [("terminate", true), ("quarantine", true)]);
+}
+
+#[test]
+fn a_proxy_set_later_updates_findings_about_a_file_that_does_not_run() {
+    let ignoring = || Config {
+        ignored: vec![IgnoreEntry {
+            rule: RuleId::UnsignedProxy,
+            scope: IgnoreScope::Proxy(local()),
+        }],
+        ..Config::default()
+    };
+    for (event, expected) in [
+        (
+            run_key(TOOL),
+            vec![("quarantine", true), ("autostart", true)],
+        ),
+        (known_malware(TOOL), vec![("quarantine", true)]),
+    ] {
+        let mut bench = Bench::with(ignoring());
+        bench.send(unsigned(TOOL));
+        assert!(!bench.send(event).is_empty());
+        let found = bench.send(set(local(), Change::Added));
+        assert_eq!(broken(&found), expected);
+    }
+}
+
+#[test]
+fn a_proxy_pushed_out_of_the_table_no_longer_warns() {
+    let mut bench = Bench::new();
+    bench.send(signed(TOOL));
+    bench.send(set(local(), Change::Present));
+    bench.send(start(7, TOOL));
+    let found = bench.send(known_malware(TOOL));
+    assert_eq!(broken(&found), ALL_BROKEN);
+    let mut last = Vec::new();
+    for user in 0..64 {
+        let mut other = proxy(ProxyKind::Server, "127.0.0.1:1", Some(r"C:\x\p.exe"));
+        other.scope = UserScope::User(format!("S-1-5-21-{user}"));
+        last.extend(bench.send(set(other, Change::Present)));
+    }
+    assert!(broken(&last).iter().all(|(_, breaks)| !breaks));
 }

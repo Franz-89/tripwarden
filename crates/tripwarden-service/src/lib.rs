@@ -74,10 +74,12 @@ mod ignore;
 mod inventory;
 mod jobs;
 mod notify;
+mod places;
 mod requests;
 
 pub use core::{CheckProgress, Core, CoreConfig, OpenError, Output};
 pub use jobs::{Job, JobResult, Reply};
+pub use tripwarden_store::Place;
 
 #[cfg(test)]
 mod action_tests;
@@ -89,6 +91,8 @@ mod dismiss_tests;
 mod flood_tests;
 #[cfg(test)]
 mod news_tests;
+#[cfg(test)]
+mod places_tests;
 #[cfg(test)]
 mod request_tests;
 #[cfg(test)]

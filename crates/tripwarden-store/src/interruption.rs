@@ -24,6 +24,7 @@ fn finding(id: u64) -> Finding {
         programs: Vec::new(),
         files: Vec::new(),
         actions: vec![Action::EnableDefender],
+        proxy_programs: Vec::new(),
         supersedes: Vec::new(),
     }
 }
@@ -53,6 +54,7 @@ fn ignore(folder: &str) -> IgnoreEntry {
 fn inventory(extension: &str) -> Inventory {
     Inventory {
         defender_on: true,
+        places: Vec::new(),
         autostarts: Vec::new(),
         exclusions: vec![(ExclusionKind::Extension, extension.to_owned())],
     }

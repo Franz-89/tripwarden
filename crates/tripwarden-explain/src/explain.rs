@@ -868,45 +868,39 @@ impl Writer<'_> {
 
     // Actions.
 
-    /// Adds to the text of an action on a program that serves a proxy what will happen: the
+    /// Adds to the text of an action that stops a program serving a proxy what will happen: the
     /// setting stays, and nothing here can remove it yet.
-    fn warn_of_proxy(&self, mut text: String, program: Option<&WinPath>) -> String {
-        let serves = program.is_some_and(|program| {
-            self.finding.clues.iter().any(|clue| {
-                matches!(&clue.subject, Subject::Proxy(proxy)
-                    if proxy.local_program.as_ref() == Some(program))
-            })
-        });
-        if serves {
+    fn warn_of_proxy(&self, mut text: String, action: &Action) -> String {
+        if self.finding.breaks_proxy(action) {
+            let t = &self.texts.actions;
             text.push(' ');
-            text.push_str(&self.texts.actions.proxy_left);
+            // Removing the entry leaves the program running until Windows starts again.
+            text.push_str(match action {
+                Action::RemoveAutostart(_) => &t.proxy_left_at_start,
+                _ => &t.proxy_left,
+            });
         }
         text
     }
 
     fn action(&self, action: &Action) -> String {
         let t = &self.texts.actions;
-        match action {
+        let text = match action {
             Action::TerminateProcess(process) => {
                 let mut template = t.terminate.clone();
                 let program = self.process_name(*process);
                 if program.is_none() {
                     template = template.replace("“{program}”", &self.texts.clues.unknown_program);
                 }
-                let text = fill(
+                fill(
                     &template,
                     &[
                         ("program", &program.unwrap_or_default()),
                         ("pid", &process.pid.to_string()),
                     ],
-                );
-                let image = self.program(*process).and_then(|p| p.image.as_ref());
-                self.warn_of_proxy(text, image)
+                )
             }
-            Action::Quarantine { path, .. } => {
-                let text = fill(&t.quarantine, &[("path", &self.path(path))]);
-                self.warn_of_proxy(text, Some(path))
-            }
+            Action::Quarantine { path, .. } => fill(&t.quarantine, &[("path", &self.path(path))]),
             Action::RemoveAutostart(entry) => {
                 let name = self.or_unknown(self.name(&entry.name));
                 fill(&t.remove_autostart, &[("name", &name)])
@@ -916,7 +910,8 @@ impl Writer<'_> {
                 fill(&t.remove_exclusion, &[("value", &value)])
             }
             Action::EnableDefender => t.enable_defender.clone(),
-        }
+        };
+        self.warn_of_proxy(text, action)
     }
 }
 

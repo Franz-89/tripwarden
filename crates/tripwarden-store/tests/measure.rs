@@ -66,6 +66,7 @@ fn finding(id: u64) -> Finding {
                 sha256: Sha256([0x5a; 32]),
             },
         ],
+        proxy_programs: Vec::new(),
         supersedes: Vec::new(),
     }
 }

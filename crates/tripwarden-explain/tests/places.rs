@@ -1,9 +1,9 @@
 //! What the other places where a program can settle do to the reader.
 
 use tripwarden_core::{
-    Action, Browser, BrowserExtension, BrowserShortcut, Change, Clue, ExtensionSource, FileFacts,
-    Finding, HostsEntry, Level, ProcessKey, Program, ProxyKind, ProxySetting, RuleId, Sha256,
-    Subject, Timestamp, UserScope, Weight, WinPath,
+    Action, AutostartEntry, AutostartKind, Browser, BrowserExtension, BrowserShortcut, Change,
+    Clue, ExtensionSource, FileFacts, Finding, HostsEntry, Level, ProcessKey, Program, ProxyKind,
+    ProxySetting, RuleId, Sha256, Subject, Timestamp, UserScope, Weight, WinPath,
 };
 use tripwarden_explain::{Context, Explanation, Language, explain, request_text};
 
@@ -32,6 +32,7 @@ fn say_with(
         programs: Vec::new(),
         files,
         actions: Vec::new(),
+        proxy_programs: Vec::new(),
         supersedes: Vec::new(),
     };
     [Language::Italian, Language::English].map(|language| {
@@ -417,6 +418,8 @@ fn closing_or_moving_away_a_proxy_program_warns_that_the_browser_stops() {
             Action::TerminateProcess(process(2)),
             moved(&other),
         ],
+        // Windows ignores case.
+        proxy_programs: vec![WinPath::new(program.text.to_uppercase())],
         supersedes: Vec::new(),
     };
     for (language, warning) in [
@@ -436,5 +439,65 @@ fn closing_or_moving_away_a_proxy_program_warns_that_the_browser_stops() {
             .map(|action| action.text.contains(warning))
             .collect();
         assert_eq!(warned, [true, true, false, false], "{language:?}");
+    }
+}
+
+#[test]
+fn the_warning_comes_from_the_finding_and_an_autostart_stops_the_browser_later() {
+    let program = WinPath::new(r"C:\Users\giulia\AppData\Roaming\net\proxy.exe");
+    let entry = AutostartEntry {
+        kind: AutostartKind::RunKey,
+        location: r"HKCU\Run".into(),
+        name: "Net".into(),
+        command: program.text.clone(),
+        target: Some(program.clone()),
+    };
+    // No clue about a proxy: it was ignored, or gave a finding of its own.
+    let finding = Finding {
+        id: 1,
+        level: Level::Review,
+        clues: vec![Clue {
+            rule: RuleId::KnownMalware,
+            weight: Weight::Strong,
+            at: Timestamp(1_700_000_000_000),
+            subject: Subject::File(program.clone()),
+            detail: None,
+            change: None,
+        }],
+        programs: Vec::new(),
+        files: Vec::new(),
+        actions: vec![
+            Action::Quarantine {
+                path: program.clone(),
+                sha256: Sha256([1; 32]),
+            },
+            Action::RemoveAutostart(entry),
+        ],
+        proxy_programs: vec![program],
+        supersedes: Vec::new(),
+    };
+    for (language, now, later) in [
+        (
+            Language::Italian,
+            "Il browser non andrà più in rete",
+            "Dal prossimo avvio di Windows",
+        ),
+        (
+            Language::English,
+            "The browser will not reach the internet",
+            "From the next start of Windows",
+        ),
+    ] {
+        let context = Context {
+            user_name: "giulia".into(),
+            computer_name: "PC-DEMO".into(),
+            now: Timestamp(1_700_000_100_000),
+            utc_offset_minutes: 0,
+            language,
+        };
+        let actions = explain(&finding, &context).actions;
+        assert!(actions[0].text.contains(now), "{}", actions[0].text);
+        assert!(!actions[0].text.contains(later), "{}", actions[0].text);
+        assert!(actions[1].text.contains(later), "{}", actions[1].text);
     }
 }
