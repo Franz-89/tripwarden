@@ -35,7 +35,7 @@ Dipende da: parte I del Mac ([terzo giro](../handoff/third-round.md)).
 - [x] Misurare il servizio completo a riposo per 30 minuti (versione ottimizzata): obiettivo 1% di CPU e 60 MB. Risultato: 0,42% e 18,6 MB ([misure](../bench.md)).
 - [x] Correggere i difetti della seconda revisione: fatti conservati di un file cambiato, file enormi, azioni che superano il limite, collegamenti trattenuti, pause dell'analizzatore.
 - [x] Un registro di Windows che elimina i record vecchi non deve sembrare svuotato, e record persi una volta non devono far dichiarare guasta la raccolta.
-- [ ] Prova di molte ore: la memoria non deve crescere di continuo. Fatta per sei ore (`docs/bench.md`): entro il limite, ma cresce ancora piano. Da ripetere con le tabelle dimezzate.
+- [ ] Prova di molte ore: la memoria non deve crescere di continuo. Fatta per sei ore (`docs/bench.md`): entro il limite, ma cresce ancora piano. Da ripetere con le tabelle dimezzate. Ripetuta per due ore con i limiti in byte: ferma quando il PC è calmo, cresce quando altri compilano; il ritorno dopo una lunga calma nel servizio non si è ancora visto.
 - [x] Un file che non si può esaminare (oltre 512 MiB, trattenuto, illeggibile) dà un indizio; quelli trattenuti si riprovano quattro volte in dieci minuti.
 - [x] Il motore non aspetta la fine di un'azione: i passi vanno uno alla volta su un filo proprio, con un limite di tempo, e l'esito torna nella coda. Dopo che le azioni sono state spente, o all'arresto, non parte nessun passo nuovo.
 - [ ] Provare nella macchina virtuale un'azione lunga: quarantena e ripristino di un file grande, arresto del servizio nel mezzo.
@@ -93,11 +93,12 @@ Limiti noti: un file con più nomi (collegamenti fisici) non va in quarantena; c
 - [ ] Provare `scan` con il servizio installato, nella macchina virtuale: file EICAR, nomi brevi, collegamenti tra cartelle, unità di rete, Ctrl+C durante un'attesa.
 - [ ] Provare con un disco vero montato in una cartella, con e senza lettera: i file degli eventi vengono letti, `scan` non entra dalla cartella (il codice c'è, manca la prova).
 - [x] I file letti senza richiesta si aprono seguendo i collegamenti uno per uno, solo verso dischi di questo PC.
-- [ ] Quarantena di un file che sta dietro un collegamento tra cartelle: oggi è proposta ma fallisce alla conferma, e un malware può usarlo per restare. Portare il percorso reale fino all'azione e mostrarlo nella conferma.
+- [x] Quarantena di un file che sta dietro un collegamento tra cartelle: la segnalazione porta il percorso reale, lo mostra con quello visto e agisce lì. Dietro un collegamento è proposta solo per ciò che il file contiene.
+- [ ] Provare a mano una cartella di avvio o di collegamenti tenuta bloccata da un altro programma, una negata e un disco davvero lento.
 - [ ] Registrare la sorgente `Tripwarden` nel registro eventi all'installazione, e toglierla alla disinstallazione: senza, Windows aggiunge una riga di avviso al messaggio.
 - [x] Chiamare `places_listed` dopo ogni lettura completa delle nuove posizioni.
 - [x] Cartelle di collegamenti e di avvio con troppe voci: lette a turni fino in fondo, prima i file notificati. Nel caso peggiore, con 100.000 voci finte, circa due ore; con migliaia di file bloccati, di più.
-- [ ] Una cartella riempita apposta diventa una segnalazione: evento nuovo dal secondo agente (sezione I del sesto giro), poi l'invio da Windows.
+- [x] Una cartella riempita apposta diventa una segnalazione. Quelle in rete, su dischi assenti o dietro un collegamento si vedono solo nello stato.
 - [ ] Provare le nuove posizioni con il servizio come sistema: cartelle e registro degli altri utenti, collegati e scollegati, chiavi negate, disconnessione durante una lettura.
 - [x] La messa in ascolto delle cartelle e la lettura di quelle di avvio non fermano più il thread che sorveglia.
 - [ ] Falsi allarmi di Defender sui nostri programmi: il 28 dicembre 2026 ha messo in quarantena un programma dei test (`Bearfoos.A!ml`, giudizio automatico su un file senza firma). Prima di pubblicare: firma del codice, prova dei programmi finali con Defender e segnalazione a Microsoft dei falsi allarmi.
