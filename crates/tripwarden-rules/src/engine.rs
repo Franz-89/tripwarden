@@ -1150,6 +1150,7 @@ impl RulesEngine {
         self.drop_clues(home, |clue| {
             clue.rule == entry.clue.rule && Setting::of(clue).as_ref() == Some(&setting)
         });
+        let home = home.or_else(|| self.hosts_home(&setting));
         self.raise_replacing(entry, home, expired);
     }
 

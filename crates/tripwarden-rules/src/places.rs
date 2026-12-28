@@ -76,6 +76,14 @@ pub(crate) fn hosts_site(entry: &HostsEntry) -> Option<(&'static str, bool)> {
         .map(|site| (*site, blocked))
 }
 
+/// Every site a line of the `hosts` file can be about.
+pub(crate) fn listed_sites() -> impl Iterator<Item = &'static str> {
+    [SECURITY_SITES, UPDATE_SITES, BANK_SITES]
+        .into_iter()
+        .flatten()
+        .copied()
+}
+
 /// A name as it is compared: without its final dot, whatever its case. Only ASCII letters are
 /// folded, so that a letter that merely looks like one of them stays different.
 pub(crate) fn normal_host(host: &str) -> String {

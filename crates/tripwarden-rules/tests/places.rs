@@ -978,3 +978,39 @@ fn an_unread_hosts_file_keeps_what_was_read_and_does_not_count_twice() {
     assert_eq!(found[0].level, Review);
     assert_eq!(found[0].clues.len(), 2);
 }
+
+#[test]
+fn the_lines_of_one_kind_make_one_finding() {
+    let written = |address: &str, host: &str| EventKind::Hosts {
+        change: Change::Present,
+        entry: HostsEntry {
+            address: address.into(),
+            host: host.into(),
+        },
+        suspects: Vec::new(),
+    };
+    let found = play(vec![
+        written("0.0.0.0", "kaspersky.com"),
+        written("192.0.2.1", "paypal.com"),
+        written("0.0.0.0", "eset.com"),
+        written("192.0.2.1", "poste.it"),
+        written("0.0.0.0", "windowsupdate.com"),
+    ]);
+    let sites: Vec<Vec<&str>> = found
+        .iter()
+        .map(|finding| {
+            let hosts = finding.clues.iter().map(|clue| match &clue.subject {
+                Subject::Hosts(line) => line.host.as_str(),
+                other => panic!("{other:?}"),
+            });
+            hosts.collect()
+        })
+        .collect();
+    assert_eq!(
+        sites,
+        [
+            vec!["kaspersky.com", "eset.com", "windowsupdate.com"],
+            vec!["paypal.com", "poste.it"],
+        ]
+    );
+}

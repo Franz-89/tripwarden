@@ -8,7 +8,7 @@ use tripwarden_core::{
 };
 
 use super::{Entry, RulesEngine, Setting, is_unexamined, is_unsigned, shorten_to, signature};
-use crate::places::{extension_weight, hosts_site, normal_host, shortcut_reason};
+use crate::places::{extension_weight, hosts_site, listed_sites, normal_host, shortcut_reason};
 
 /// Longest identifier of an extension. Those of the stores are 32 to about 80 characters.
 const MAX_ID_CHARS: usize = 128;
@@ -194,6 +194,17 @@ impl RulesEngine {
         entry.clue.weight = weight;
         entry.clue.detail = Some(shorten_to(&reason, MAX_REASON_CHARS));
         self.raise_configured(setting, change, entry, suspects);
+    }
+
+    /// The finding that already holds lines of the same kind about another site: the lines that
+    /// block and those that send elsewhere make one finding each, however many the sites.
+    pub(super) fn hosts_home(&self, setting: &Setting) -> Option<u64> {
+        let Setting::Hosts(_, blocked) = setting else {
+            return None;
+        };
+        listed_sites()
+            .filter_map(|site| self.settings.get(&Setting::Hosts(site, *blocked))?.group)
+            .find(|id| self.groups.contains_key(id))
     }
 
     /// Raises the clues about the proxies that a program serves, given what is known of it.
