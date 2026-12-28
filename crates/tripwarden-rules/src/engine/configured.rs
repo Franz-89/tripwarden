@@ -1,9 +1,10 @@
 //! Events about the other places where a program can settle. Like an exclusion, each is
 //! something configured: listed at every start, changed, removed.
 
+use sha2::Digest;
 use tripwarden_core::{
     BrowserExtension, BrowserShortcut, Change, HostsEntry, ProcessKey, ProxySetting, RuleId,
-    Subject, UserScope, WinPath,
+    Sha256, Subject, UserScope, WinPath,
 };
 
 use super::{Entry, RulesEngine, Setting, is_unexamined, is_unsigned, shorten_to};
@@ -44,11 +45,11 @@ impl RulesEngine {
         // Judged on the whole address, before it is shortened.
         let weight = extension_weight(extension, managed);
         let extension = BrowserExtension {
-            id: shorten_to(&extension.id, MAX_ID_CHARS),
+            id: kept(&extension.id, MAX_ID_CHARS),
             update_url: extension
                 .update_url
                 .as_deref()
-                .map(|url| shorten_to(url, MAX_VALUE_CHARS)),
+                .map(|url| kept(url, MAX_VALUE_CHARS)),
             scope: kept_scope(&extension.scope),
             ..*extension
         };
@@ -75,7 +76,7 @@ impl RulesEngine {
     ) {
         let proxy = ProxySetting {
             scope: kept_scope(&proxy.scope),
-            value: shorten_to(&proxy.value, MAX_VALUE_CHARS),
+            value: kept(&proxy.value, MAX_VALUE_CHARS),
             local_program: proxy.local_program.clone(),
             kind: proxy.kind,
         };
@@ -124,7 +125,7 @@ impl RulesEngine {
             return;
         }
         let line = HostsEntry {
-            address: shorten_to(line.address.trim(), MAX_ADDRESS_CHARS),
+            address: kept(line.address.trim(), MAX_ADDRESS_CHARS),
             host: normal_host(&line.host),
         };
         let entry = Entry::new(RuleId::HostsRedirect, at, Subject::Hosts(line));
@@ -152,7 +153,7 @@ impl RulesEngine {
             return;
         };
         let shortcut = BrowserShortcut {
-            arguments: shorten_to(&shortcut.arguments, MAX_VALUE_CHARS),
+            arguments: kept(&shortcut.arguments, MAX_VALUE_CHARS),
             ..shortcut
         };
         let subject = Subject::Shortcut(shortcut);
@@ -239,10 +240,23 @@ impl RulesEngine {
     }
 }
 
+/// Shortens a text that takes part in comparisons and in what is ignored: a digest of the whole
+/// keeps telling apart two texts that differ only past the cut. It ignores case, as they are
+/// compared. A text that is kept whole is never this long, so the two cannot be mistaken.
+fn kept(text: &str, chars: usize) -> String {
+    match text.char_indices().nth(chars) {
+        Some((end, _)) => {
+            let digest = Sha256(sha2::Sha256::digest(text.to_lowercase()).into());
+            format!("{}… sha256:{digest}", &text[..end])
+        }
+        None => text.to_owned(),
+    }
+}
+
 fn kept_scope(scope: &UserScope) -> UserScope {
     match scope {
         UserScope::Machine => UserScope::Machine,
-        UserScope::User(id) => UserScope::User(shorten_to(id, MAX_USER_CHARS)),
+        UserScope::User(id) => UserScope::User(kept(id, MAX_USER_CHARS)),
     }
 }
 

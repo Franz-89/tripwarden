@@ -10,6 +10,8 @@ use tripwarden_core::{
 use tripwarden_rules::{Config, RulesEngine, hosts_entry_matters};
 
 const T0: i64 = 1_700_000_000_000;
+/// What a shortened text carries besides its beginning.
+const KEPT_MORE: usize = 73;
 
 struct Bench {
     engine: RulesEngine,
@@ -215,8 +217,8 @@ fn a_long_text_of_an_extension_is_shortened_after_it_is_judged() {
     let Subject::Extension(kept) = &found[0].clues[0].subject else {
         panic!("{found:?}");
     };
-    assert!(kept.id.chars().count() <= 129);
-    assert!(kept.update_url.as_ref().unwrap().chars().count() <= 2_049);
+    assert!(kept.id.chars().count() <= 128 + KEPT_MORE);
+    assert!(kept.update_url.as_ref().unwrap().chars().count() <= 2_048 + KEPT_MORE);
 }
 
 // --- Proxy --------------------------------------------------------------------------------------
@@ -438,7 +440,7 @@ fn only_the_latest_proxies_wait_for_facts_and_long_values_are_shortened() {
     let Subject::Proxy(kept) = &found[0].clues[0].subject else {
         panic!("{found:?}");
     };
-    assert!(kept.value.chars().count() <= 2_049);
+    assert!(kept.value.chars().count() <= 2_048 + KEPT_MORE);
 }
 
 // --- The hosts file -----------------------------------------------------------------------------
@@ -743,7 +745,7 @@ fn a_shortcut_is_judged_whole_then_followed_and_ignored_as_one_item() {
     let Subject::Shortcut(kept) = &found[0].clues[0].subject else {
         panic!("{found:?}");
     };
-    assert!(kept.arguments.chars().count() <= 2_049);
+    assert!(kept.arguments.chars().count() <= 2_048 + KEPT_MORE);
     let long = format!("http://x.invalid/{}", "a".repeat(100_000));
     let found = play(vec![saved(shortcut(CHROME, &long), Change::Added)]);
     assert!(found[0].clues[0].detail.as_ref().unwrap().chars().count() <= 201);
