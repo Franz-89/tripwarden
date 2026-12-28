@@ -365,16 +365,16 @@ impl Drop for Temporary {
 }
 
 /// What the download is written to: it counts, limits, and remembers the first failure.
-struct Sink<W> {
-    out: W,
+pub(crate) struct Sink<W> {
+    pub(crate) out: W,
     limit: u64,
-    received: u64,
-    too_large: bool,
+    pub(crate) received: u64,
+    pub(crate) too_large: bool,
     error: Option<io::Error>,
 }
 
 impl<W> Sink<W> {
-    fn new(out: W, limit: u64) -> Self {
+    pub(crate) fn new(out: W, limit: u64) -> Self {
         Self {
             out,
             limit,
@@ -466,7 +466,7 @@ pub fn remove_old(folder: &Path, keep: &HashIndex) -> io::Result<usize> {
 
 /// Names of the regular files in `folder`; none if it does not exist. Names that are not Unicode
 /// cannot be ones made here.
-fn file_names(folder: &Path) -> io::Result<Vec<String>> {
+pub(crate) fn file_names(folder: &Path) -> io::Result<Vec<String>> {
     let entries = match fs::read_dir(folder) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -484,7 +484,7 @@ fn file_names(folder: &Path) -> io::Result<Vec<String>> {
     Ok(names)
 }
 
-fn is_number(text: &str) -> bool {
+pub(crate) fn is_number(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
 }
 
