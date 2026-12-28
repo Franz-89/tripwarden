@@ -196,6 +196,7 @@ where
         Arc::clone(log),
     )
     .map_err(|error| format!("the collector thread cannot start: {error}"))?;
+    queue.set_ready();
     log.line("the service started");
 
     let mut tick = Instant::now() + limits.tick;
@@ -454,7 +455,7 @@ impl<A: Actor> Engine<A> {
                     let outputs = self.core.check(CheckProgress::Stopped);
                     self.act(outputs);
                 }
-                Output::StopProtection => self.queue.stop(),
+                Output::StopProtection => self.queue.ask_stop(),
                 Output::SettingsChanged(settings) => {
                     self.log.line(&format!(
                         "settings: observe_only={}, hash_lists={}, yara_rules={}, \

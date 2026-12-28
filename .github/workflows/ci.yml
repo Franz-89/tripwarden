@@ -37,6 +37,10 @@ jobs:
       # matchers so rustc, clippy and rustfmt messages become file:line annotations.
       - id: install
         uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          # Its default, `-D warnings` in RUSTFLAGS, would replace the flags of
+          # .cargo/config.toml. Clippy below denies warnings.
+          rustflags: ""
 
       - uses: taiki-e/install-action@v2
         with:

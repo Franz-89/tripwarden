@@ -28,6 +28,9 @@ struct Summary<'a> {
 }
 
 fn main() -> ExitCode {
+    // Before anything else can load a library by name.
+    system_libraries_only();
+
     // A panic message can quote the data being handled, so only its location is printed.
     panic::set_hook(Box::new(|info| match info.location() {
         Some(location) => report(format_args!(
@@ -60,6 +63,18 @@ fn main() -> ExitCode {
         }
     };
     ExitCode::from(code)
+}
+
+/// Libraries loaded from now on are taken from System32 only, never from beside the program.
+fn system_libraries_only() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::LibraryLoader::{
+            LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
+        };
+        // SAFETY: only narrows where this process looks for libraries.
+        unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) };
+    }
 }
 
 /// Writes a message to standard error. A closed stream is not a reason to fail.

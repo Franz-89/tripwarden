@@ -8,6 +8,14 @@ fn main() -> ExitCode {
 
 #[cfg(windows)]
 fn main() -> ExitCode {
+    // Before anything else can load a library by name.
+    // SAFETY: only narrows where this process looks for libraries.
+    unsafe {
+        use windows_sys::Win32::System::LibraryLoader::{
+            LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
+        };
+        SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
     win_cli::run()
 }
 
@@ -15,6 +23,8 @@ fn main() -> ExitCode {
 mod client;
 #[cfg(windows)]
 mod evaluate;
+#[cfg(windows)]
+mod installed;
 #[cfg(windows)]
 mod service;
 
@@ -34,6 +44,7 @@ mod win_cli {
 
     use tripwarden_core::{AutostartKind, Event, EventKind, write_event, write_header};
     use tripwarden_win::autostart::{Inventory, inventory};
+    use tripwarden_win::install::{self, Remove};
     use tripwarden_win::pipe::PIPE_NAME;
     use tripwarden_win::{Collector, CollectorOptions};
 
@@ -58,7 +69,13 @@ mod win_cli {
         tripwarden evaluate <recording> [--details]\n       \
         tripwarden run --data <folder> [--pipe <name>] [--unsafe-data-folder]\n       \
         tripwarden status [--pipe <name>]\n       \
-        tripwarden findings [--pipe <name>]";
+        tripwarden findings [--pipe <name>] \
+        \n       \
+        tripwarden install [--start]\n       \
+        tripwarden uninstall [--delete-data [--delete-quarantine-too]]\n       \
+        tripwarden start\n       \
+        tripwarden stop\n       \
+        tripwarden service (run by the service control manager)";
 
     #[derive(Debug, PartialEq, Eq)]
     enum Command {
@@ -82,6 +99,13 @@ mod win_cli {
         Findings {
             pipe: String,
         },
+        Service,
+        Install {
+            start: bool,
+        },
+        Uninstall(Remove),
+        Start,
+        Stop,
     }
 
     #[derive(Debug, PartialEq, Eq)]
@@ -134,6 +158,15 @@ mod win_cli {
             }) => run_service(&data, pipe, unsafe_data_folder),
             Ok(Command::Status { pipe }) => ask_service(&pipe, crate::client::status),
             Ok(Command::Findings { pipe }) => ask_service(&pipe, crate::client::findings),
+            Ok(Command::Service) => said(crate::installed::run().map(|()| Vec::new())),
+            Ok(Command::Install { start }) => said(
+                std::env::current_exe()
+                    .map_err(|error| format!("this program cannot be found: {error}"))
+                    .and_then(|program| install::install(&program, is_elevated(), start)),
+            ),
+            Ok(Command::Uninstall(remove)) => said(install::uninstall(is_elevated(), remove)),
+            Ok(Command::Start) => said(install::start(is_elevated())),
+            Ok(Command::Stop) => said(install::stop(is_elevated())),
             Err(msg) => {
                 eprintln!("error: {msg}");
                 eprintln!("{USAGE}");
@@ -169,6 +202,13 @@ mod win_cli {
 
         if subcommand == "run" || subcommand == "status" || subcommand == "findings" {
             return parse_service(subcommand, &args[1..]);
+        }
+
+        if ["service", "install", "uninstall", "start", "stop"]
+            .iter()
+            .any(|name| subcommand == name)
+        {
+            return parse_installation(subcommand, &args[1..]);
         }
 
         if subcommand != "record" {
@@ -272,6 +312,51 @@ mod win_cli {
             pipe,
             unsafe_data_folder,
         })
+    }
+
+    fn parse_installation(subcommand: &OsStr, args: &[OsString]) -> Result<Command, String> {
+        let (mut start, mut remove) = (false, Remove::default());
+        for arg in args {
+            if arg == "-h" || arg == "--help" {
+                return Ok(Command::Help);
+            } else if arg == "--start" && subcommand == "install" {
+                start = true;
+            } else if arg == "--delete-data" && subcommand == "uninstall" {
+                remove.data = true;
+            } else if arg == "--delete-quarantine-too" && subcommand == "uninstall" {
+                remove.quarantine = true;
+            } else {
+                return Err(format!("unknown argument '{}'", arg.display()));
+            }
+        }
+        if remove.quarantine && !remove.data {
+            return Err("--delete-quarantine-too needs --delete-data".to_owned());
+        }
+        Ok(match subcommand.to_str() {
+            Some("service") => Command::Service,
+            Some("install") => Command::Install { start },
+            Some("uninstall") => Command::Uninstall(remove),
+            Some("start") => Command::Start,
+            _ => Command::Stop,
+        })
+    }
+
+    /// Prints what a command of the installation did, or why it did not.
+    fn said(result: Result<Vec<String>, String>) -> ExitCode {
+        match result {
+            Ok(lines) => {
+                for line in lines {
+                    println!("{}", one_line(&line));
+                }
+                ExitCode::SUCCESS
+            }
+            Err(message) => {
+                for line in message.lines() {
+                    eprintln!("{}", one_line(line));
+                }
+                ExitCode::from(1)
+            }
+        }
     }
 
     fn ask_service(
@@ -880,6 +965,38 @@ mod win_cli {
                 one_line("a\tb\r\nc\u{1b}[2J é \\"),
                 "a\\tb\\r\\nc\\u{1b}[2J é \\"
             );
+        }
+
+        #[test]
+        fn parses_the_installation_commands() {
+            let parsed = |args: &[&str]| parse_args(&s(args)).expect("valid");
+            assert_eq!(parsed(&["service"]), Command::Service);
+            assert_eq!(parsed(&["start"]), Command::Start);
+            assert_eq!(parsed(&["stop"]), Command::Stop);
+            assert_eq!(parsed(&["install"]), Command::Install { start: false });
+            assert_eq!(
+                parsed(&["install", "--start"]),
+                Command::Install { start: true }
+            );
+            assert_eq!(
+                parsed(&["uninstall"]),
+                Command::Uninstall(Remove::default())
+            );
+            assert_eq!(
+                parsed(&["uninstall", "--delete-data", "--delete-quarantine-too"]),
+                Command::Uninstall(Remove {
+                    data: true,
+                    quarantine: true
+                })
+            );
+            for invalid in [
+                &["uninstall", "--delete-quarantine-too"][..],
+                &["install", "--data", "x"],
+                &["service", "--data", "x"],
+                &["stop", "--start"],
+            ] {
+                assert!(parse_args(&s(invalid)).is_err(), "{invalid:?}");
+            }
         }
 
         #[test]

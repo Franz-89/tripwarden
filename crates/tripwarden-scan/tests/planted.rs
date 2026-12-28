@@ -1,0 +1,12 @@
+#![cfg(windows)]
+
+#[path = "support/planted.rs"]
+mod planted;
+
+#[test]
+fn libraries_planted_beside_the_program_are_not_loaded() {
+    let (code, said) =
+        planted::run_among_planted_libraries(env!("CARGO_BIN_EXE_tripwarden-scan"), &[]);
+    assert_eq!(code, Some(64), "{said}");
+    assert!(said.contains("usage:"), "{said}");
+}

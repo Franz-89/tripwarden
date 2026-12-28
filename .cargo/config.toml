@@ -1,2 +1,7 @@
 [alias]
 xtask = "run --release --quiet --package xtask --"
+
+# Programs for Windows carry their C runtime, so that a clean PC needs nothing else.
+# A `RUSTFLAGS` variable replaces this: the build scripts refuse a release without it.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

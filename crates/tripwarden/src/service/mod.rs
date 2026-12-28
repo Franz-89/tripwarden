@@ -44,13 +44,35 @@ pub(crate) struct Options {
     pub unsafe_data_folder: bool,
 }
 
-/// Stops a service that is running, or is about to.
+/// Stops a service that is running, or is about to, and says how far it is.
 #[derive(Clone, Default)]
 pub(crate) struct Stopper(Arc<Queue>);
 
 impl Stopper {
     pub fn stop(&self) {
-        self.0.stop();
+        self.0.ask_stop();
+    }
+
+    /// Whether the core is running.
+    pub fn ready(&self) -> bool {
+        self.0.is_ready()
+    }
+
+    /// Whether a user has asked it to stop.
+    pub fn asked(&self) -> bool {
+        self.0.stop_asked()
+    }
+
+    /// Whether it has been asked to stop, or has failed.
+    pub fn stopping(&self) -> bool {
+        self.0.stopping_since().is_some()
+    }
+}
+
+/// Adds a line to the log of a service whose data folder is `data`.
+pub(crate) fn note(data: &std::path::Path, line: &str) {
+    if let Ok(log) = Log::open(data) {
+        log.line(line);
     }
 }
 

@@ -52,7 +52,8 @@ Dipende da: parte I del Mac ([terzo giro](../handoff/third-round.md)).
 
 Dipende da: parte F del Mac.
 
-- [ ] Installazione, avvio, arresto e disinstallazione da terminale. Il file delle regole YARA deve essere leggibile dal contenitore (`sandbox::container_sid`). Provare l'analizzatore avviato dal sistema, nella macchina virtuale. Cartella dei dati accessibile solo a sistema e amministratori.
+- [x] Scrivere installazione, avvio, arresto e disinstallazione da terminale ([istruzioni](../install.md)), con prove su cartelle temporanee.
+- [ ] Provarle nella macchina virtuale. Il file delle regole YARA deve essere leggibile dal contenitore (`sandbox::container_sid`). Provare l'analizzatore avviato dal sistema, nella macchina virtuale. Cartella dei dati accessibile solo a sistema e amministratori.
 - Cartella della quarantena: la cartella che la contiene deve appartenere a SYSTEM o agli amministratori e nessun altro deve potervi eliminare o rinominare (il servizio la crea così se manca). Se esiste già ed è di qualcun altro, il servizio la rifiuta: prenderne possesso spetta all'installazione.
 - [x] Named pipe: solo locale, ruolo letto dal token di chi si collega, numero di connessioni limitato, un'altra applicazione che ha già il nome viene riconosciuta.
 - [ ] Segnalare all'utente se il nome della pipe è già occupato: il servizio non può partire. Provare la pipe con il servizio come sistema.

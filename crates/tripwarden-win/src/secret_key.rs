@@ -68,7 +68,7 @@ impl From<io::Error> for KeyFileError {
 }
 
 /// A new file with the security descriptor in `sddl`, which no other may open until it is closed.
-fn create(path: &Path, sddl: &str) -> io::Result<File> {
+pub(crate) fn create(path: &Path, sddl: &str) -> io::Result<File> {
     let descriptor = Descriptor::new(sddl)?;
     let attributes = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,

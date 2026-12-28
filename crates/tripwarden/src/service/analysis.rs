@@ -19,6 +19,7 @@ use tripwarden_intel::{HashIndex, open_latest};
 use tripwarden_protocol::{Part, Settings};
 use tripwarden_win::analyzer::{self, Analyzer};
 use tripwarden_win::defender_scan::{DefenderScan, scan_file};
+use tripwarden_win::install;
 
 use super::log::Log;
 use super::queue::{Message, Queue};
@@ -321,6 +322,13 @@ impl Tools for WindowsTools {
     fn apply(&mut self, settings: Settings) -> Vec<(Part, bool)> {
         let there = self.program.is_file() && self.rules.is_file();
         self.yara = settings.yara_rules && there;
+        // Rules written since the installation are closed to the container of the analyzer.
+        if self.yara
+            && let Err(error) = install::grant_rules(&self.rules)
+        {
+            self.log
+                .line(&format!("the analyzer cannot be given the rules: {error}"));
+        }
         if !self.yara {
             self.analyzer = None;
         }

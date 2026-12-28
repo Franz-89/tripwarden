@@ -1123,3 +1123,30 @@ fn a_pipe_name_that_is_taken_is_tried_again_and_stops_nothing() {
     let closing = thread::spawn(move || pipe.close());
     wait_for("the end", || closing.is_finished());
 }
+
+#[test]
+fn the_core_is_told_as_running_only_when_it_is_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut service = start(dir.path());
+    assert!(service.queue.is_ready());
+    service.stop();
+
+    // A core that cannot open, as with a Windows folder that is none, is never running.
+    let queue = Arc::new(Queue::default());
+    let parts = Parts {
+        source: |_, _| Ok(FakeSource(Arc::default())),
+        tools: || FakeTools(Arc::default()),
+        actor: FakeSystem::default(),
+    };
+    let config = CoreConfig {
+        dir: dir.path().to_owned(),
+        folders: SystemFolders {
+            windows: String::new(),
+            ..SystemFolders::default()
+        },
+        separators: Vec::new(),
+    };
+    let log = Arc::new(Log::open(dir.path()).unwrap());
+    serve(config, parts, Arc::clone(&queue), log, LIMITS).unwrap_err();
+    assert!(!queue.is_ready());
+}

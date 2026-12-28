@@ -42,6 +42,8 @@ mod winpath;
 #[cfg(windows)]
 pub mod file_facts;
 #[cfg(windows)]
+pub mod install;
+#[cfg(windows)]
 pub mod pipe;
 #[cfg(windows)]
 pub mod process_trace;

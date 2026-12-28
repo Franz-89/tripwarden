@@ -82,6 +82,10 @@ struct State {
     /// Time of the events minus [`EVENTS_SHARE`] times the time of the users, in nanoseconds.
     balance: i64,
     stop: Option<Instant>,
+    /// The core has started.
+    ready: bool,
+    /// A user asked for the stop.
+    asked: bool,
     stop_told: bool,
     /// The core takes nothing more.
     closed: bool,
@@ -233,6 +237,25 @@ impl Queue {
     pub fn stop(&self) {
         self.lock().stop.get_or_insert_with(Instant::now);
         self.arrived.notify_one();
+    }
+
+    /// The core has started, with its threads.
+    pub fn set_ready(&self) {
+        self.lock().ready = true;
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.lock().ready
+    }
+
+    /// As [`Queue::stop`], when a user asked for it: not because something failed.
+    pub fn ask_stop(&self) {
+        self.lock().asked = true;
+        self.stop();
+    }
+
+    pub fn stop_asked(&self) -> bool {
+        self.lock().asked
     }
 
     /// Since when the service has been asked to stop.
