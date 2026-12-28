@@ -1,0 +1,7 @@
+{
+  "max_level": "review",
+  "rules": [
+    "unread-hosts"
+  ],
+  "note": "A hosts file grown beyond any real list cannot be checked, and that is said."
+}

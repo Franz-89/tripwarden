@@ -1,0 +1,7 @@
+{
+  "max_level": "review",
+  "rules": [
+    "unsigned-proxy"
+  ],
+  "note": "Two users have the same proxy address, served by different programs."
+}

@@ -36,10 +36,15 @@ I confronti ignorano maiuscole e minuscole. `Windows`, `Program Files`, `Users` 
 | `recurring-detection` | Terzo `DefenderDetection` con la stessa `threat` in 30 giorni |
 | `outside-extension` | Estensione di Chrome, Edge o Firefox installata da un criterio di gruppo su un PC che nessuna organizzazione gestisce: **media**. Installata da registro o file con un indirizzo di aggiornamento che non è il negozio di quel browser (Edge accetta anche quello di Chrome): **debole**. Se non si sa se il PC è gestito, il criterio non conta |
 | `unsigned-proxy` | Il proxy di Windows, o il suo script di configurazione, è servito da un programma su questo PC non firmato o non esaminato. Che il proxy sia locale lo dice chi raccoglie gli eventi. Un proxy altrove, o di un programma firmato, da solo non è nulla. L'indizio si unisce, senza limite di tempo, agli altri sullo stesso file |
-| `hosts-redirect` | Riga del file `hosts` che riguarda un sito di sicurezza, di aggiornamento o di una banca (il nome o un nome sotto di esso, a etichette intere). Le righe che bloccano (indirizzo di questo PC o nullo) contano solo per sicurezza e aggiornamenti: gli elenchi che bloccano la pubblicità sono comuni. Un indizio solo per ogni sito dell'elenco e per tipo (bloccato o deviato), anche con migliaia di righe. Gli elenchi stanno in `tables.rs` e non sono completi |
-| `browser-shortcut` | Collegamento di un browser (`chrome`, `msedge`, `firefox`, `brave`, `opera`, `vivaldi`, `chromium`, `iexplore` e i loro `_proxy`) con un'opzione pericolosa (estensione caricata da una cartella, difese spente, proxy o nomi deviati, comando a distanza, programmi eseguiti dentro il browser; l'elenco è in `tables.rs`): **media**. Con un indirizzo aggiunto: **debole**. Profilo e modalità applicazione mai. Si giudica tutta la riga, anche se molto lunga |
+| `hosts-redirect` | Riga del file `hosts` che riguarda un sito di sicurezza, di aggiornamento o di una banca (il nome o un nome sotto di esso, a etichette intere). Le righe che bloccano (indirizzo di questo PC o nullo) contano solo per sicurezza e aggiornamenti: gli elenchi che bloccano la pubblicità sono comuni. Un indizio solo per ogni sito dell'elenco e per tipo (bloccato o deviato), anche con migliaia di righe, e una sola segnalazione per tipo, qualunque sia il numero dei siti. Gli elenchi stanno in `tables.rs` e non sono completi |
+| `browser-shortcut` | Collegamento di un browser (`chrome`, `msedge`, `firefox`, `brave`, `opera`, `vivaldi`, `chromium`, `iexplore` e i loro `_proxy`) con un'opzione pericolosa (estensione caricata da una cartella, difese spente, proxy o nomi deviati, comando a distanza, programmi eseguiti dentro il browser; l'elenco è in `tables.rs`): **media**. Con un indirizzo aggiunto: **debole**. Profilo e modalità applicazione mai. Gli argomenti si dividono come fa Windows (`CommandLineToArgvW`) e si tolgono gli spazi ai lati di ciascuno; `marionette` conta solo per Firefox. Si giudica tutta la riga, anche se molto lunga |
+| `unread-hosts` | Il file `hosts` c'è ma non è stato letto (evento `hosts_unread`; `removed` quando si torna a leggerlo). Troppo grande: **media**, perché nessun elenco vero si avvicina al limite, che chi raccoglie gli eventi tiene ad almeno 64 MiB. Trattenuto o illeggibile: **debole**. Ciò che si sapeva dalle righe resta. Nel livello conta come la stessa regola di `hosts-redirect` |
 | `findings-flood` | La alza il servizio, non il motore: troppe segnalazioni tolgono il posto ad altre. Scatta quando se ne mette da parte una cambiata da meno di 7 giorni, quando se ne mettono da parte 100 in un giorno, o quando una nuova non trova posto. È una sola, sempre `High`, con numero 0 e un posto riservato; si aggiorna al massimo una volta al minuto e cita i programmi che ricorrono di più |
 | `unexamined-program` | Un file che c'è ma non si è potuto esaminare (troppo grande, trattenuto, illeggibile: firma sconosciuta): si avvia da una cartella scrivibile dall'utente, oppure lo esegue un avvio automatico. **Debole** |
+
+**Utente.** Proxy, estensioni e collegamenti sono per utente: il tipo dice se valgono per tutto il PC (anche il desktop pubblico) o per un utente, con il suo identificativo, che fa parte di ogni confronto e di ciò che si ignora. L'identificativo è un dato personale: le spiegazioni e la richiesta a un'IA non lo riportano.
+
+**Tornare innocuo.** Un'estensione, un proxy o un collegamento che arriva `added` con un contenuto che le regole non guardano più (negozio del browser, nessun programma locale o programma firmato, nessuna opzione né indirizzo) conta come rimosso. Un criterio su un PC che non si sa se è gestito non conta come tale.
 
 **Programmi non esaminati.** Sono comuni i giochi e i programmi di installazione grandi e legittimi: l'indizio da solo, o ripetuto, resta `Info`. Nel livello conta come la stessa regola di `unsigned-unusual-folder` (un grande installatore estrae spesso aiutanti non firmati: insieme restano `Info`); con un indizio di un'altra regola si somma, e un programma non esaminato vale come non firmato per `abused-windows-tool` (se sta in una cartella scrivibile o ha un avvio automatico) e per unire gli indizi sullo stesso file. Un file che non c'è più non ha un motivo e non fa scattare nulla. Se la firma viene letta dopo, ciò che si era presunto non conta più: se resta solo quello, la segnalazione rimane, `Info` e senza azioni. Una firma `Microsoft` o `Trusted` letta dopo non vale per ciò che era partito se il file era troppo grande (è un altro file) o se arriva oltre 2 minuti dopo l'avvio.
 
@@ -69,7 +74,7 @@ Per `document-spawns-interpreter` e `abused-windows-tool` il soggetto dell'indiz
 ## Memoria
 
 - Processi terminati e indizi: dimenticati dopo 10 minuti, se il gruppo non ha prodotto segnalazioni.
-- Impostazioni del proxy in attesa dei fatti sul programma: le ultime 16. Testi letti dalle altre posizioni: identificativo di un'estensione 128 caratteri; indirizzi, valori e opzioni 2.048; indirizzo di una riga di `hosts` 64. Ciò che conta si giudica prima di accorciare.
+- Impostazioni del proxy in attesa dei fatti sul programma: le ultime 8 di ogni utente, 64 in tutto. Testi letti dalle altre posizioni: identificativo di un'estensione 128 caratteri; identificativo di un utente 200; indirizzi, valori e opzioni 2.048; indirizzo di una riga di `hosts` 64. Ciò che conta si giudica prima di accorciare. Ciò che si accorcia porta in coda l'impronta SHA-256 del testo intero, così due testi che differiscono solo oltre il taglio restano diversi, anche per gli elementi ignorati.
 - Fatti sui file: gli ultimi 20.000 percorsi. Il servizio li reinvia almeno ogni ora per i programmi che si avviano, e sempre per i file degli avvii automatici.
 - Avvii automatici: 10.000. Rilevamenti di Defender: 30 giorni; all'avvio il servizio reinvia lo storico.
 - Segnalazioni: aggiornabili per 24 ore dall'ultimo indizio. Se più tardi un indizio si collega allo stesso avvio automatico, nasce una segnalazione nuova con entrambi gli indizi e la vecchia va in `supersedes`.
@@ -88,8 +93,8 @@ Solo per `Review` e `High`.
 | Programma non firmato citato da un indizio | `Quarantine` e, se ancora attivo, `TerminateProcess` |
 | `known-malware` | Come sopra, anche se la firma è `Trusted` |
 | Interprete o strumento abusato nel gruppo, ancora attivo | `TerminateProcess` |
-| `recurring-detection`, `findings-flood` | Nessuna |
-| Estensione di un browser, proxy, riga di `hosts`, collegamento | Nessuna: non si sa ancora annullare |
+| `recurring-detection`, `findings-flood`, `unread-hosts` | Nessuna |
+| Estensione di un browser, proxy, riga di `hosts`, collegamento | Nessuna: non si sa ancora annullare. Se l'azione chiude o mette in quarantena il programma che serve un proxy, il suo testo avverte che il browser non andrà più in rete finché il proxy non si toglie a mano |
 
 Mai proposte:
 - `Quarantine` con firma `Microsoft` o sconosciuta, impronta sconosciuta, percorso in `Windows` o `lossy`;
@@ -106,10 +111,10 @@ Mai proposte:
 | `document-spawns-interpreter` | Il file del programma per documenti |
 | `autostart-unsigned`, `autostart-hidden-interpreter` | Quell'avvio automatico, con lo stesso comando |
 | `defender-narrow-exclusion`, `defender-weakened` per un'esclusione | Quell'esclusione |
-| `defender-weakened` per Defender spento, `recurring-detection`, `findings-flood` | Niente |
-| `outside-extension` | Quell'estensione, dalla stessa origine e con lo stesso indirizzo |
-| `unsigned-proxy` | Quell'impostazione del proxy, servita dallo stesso programma |
-| `hosts-redirect` | Quella riga: lo stesso nome allo stesso indirizzo |
-| `browser-shortcut` | Quel collegamento, con lo stesso programma e le stesse opzioni |
+| `defender-weakened` per Defender spento, `recurring-detection`, `findings-flood`, `unread-hosts` | Niente |
+| `outside-extension` | Quell'estensione di quell'utente, dalla stessa origine e con lo stesso indirizzo |
+| `unsigned-proxy` | Quell'impostazione del proxy di quell'utente, servita dallo stesso programma |
+| `hosts-redirect` | Quella riga: lo stesso nome allo stesso indirizzo. La segnalazione si chiude quando sono ignorate tutte le sue |
+| `browser-shortcut` | Quel collegamento di quell'utente, con lo stesso programma e le stesse opzioni |
 
 Una cartella ignorata vale solo per gli indizi deboli e medi.
