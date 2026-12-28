@@ -22,7 +22,7 @@ const RETRY_AFTER: u64 = 1 << 20;
 impl Store {
     /// Rewrites the file if it is long, or of an older version. The operation that made it so is
     /// already saved, so a failure is a problem to report and not an error of that operation. A
-    /// file that cannot be converted goes on as it is: better than a service without a store.
+    /// file that cannot be converted is left as it is and only read.
     pub(crate) fn rewrite_if_due(&mut self) {
         let long = self.journal.len.saturating_sub(self.index.snapshot_end) > JOURNAL_LIMIT;
         if !(long || self.old_format) || self.journal.len < self.retry_at {

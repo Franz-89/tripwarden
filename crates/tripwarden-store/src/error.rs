@@ -18,6 +18,9 @@ pub enum Error {
     TooLarge,
     /// No unused number is left.
     Exhausted,
+    /// The file is still of an older version, because it could not be converted: it is only
+    /// read until [`Store::convert`](crate::Store::convert) succeeds.
+    NotConverted,
     /// An earlier sync failed, or a failed write could not be undone: reopen the store before
     /// writing again.
     Broken,
@@ -35,6 +38,9 @@ impl fmt::Display for Error {
             Self::Damaged => f.write_str("the content cannot be read from the store any more"),
             Self::TooLarge => f.write_str("too large for the store"),
             Self::Exhausted => f.write_str("the store has no unused number left"),
+            Self::NotConverted => {
+                f.write_str("the store is of an older version and could not be converted yet")
+            }
             Self::Broken => f.write_str("the store must be reopened before writing again"),
         }
     }

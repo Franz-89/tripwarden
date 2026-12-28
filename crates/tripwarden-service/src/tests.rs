@@ -3,9 +3,9 @@
 use std::path::Path;
 
 use tripwarden_core::{
-    AnalysisOutcome, AutostartEntry, AutostartKind, Change, Clue, Event, EventKind, ExclusionKind,
-    FileAnalysis, FileFacts, Finding, KnownMalware, Level, MalwareSource, ProcessKey, RuleId,
-    Sha256, Signature, Subject, Timestamp, Weight, WinPath,
+    Action, AnalysisOutcome, AutostartEntry, AutostartKind, Change, Clue, Event, EventKind,
+    ExclusionKind, FileAnalysis, FileFacts, Finding, KnownMalware, Level, MalwareSource,
+    ProcessKey, RuleId, Sha256, Signature, Subject, Timestamp, Weight, WinPath,
 };
 use tripwarden_protocol::{FindingSummary, News, Part, Status};
 use tripwarden_rules::SystemFolders;
@@ -372,6 +372,50 @@ fn what_was_resolved_stays_so_until_it_comes_back() {
     let mut core = open(dir.path(), at(200));
     let outputs = see(&mut core, at(201), exclusion(Change::Present, r"C:\"));
     assert_eq!(notified(&outputs), [(2, Level::High)]);
+}
+
+#[test]
+fn what_was_resolved_is_told_when_it_comes_back_with_a_new_action() {
+    let path = WinPath::new(r"C:\Users\user\a.exe");
+    let quarantine = Action::Quarantine {
+        path: path.clone(),
+        sha256: Sha256([1; 32]),
+    };
+    let finding = |id, actions: &[Action]| Finding {
+        id,
+        level: Level::Review,
+        clues: vec![Clue {
+            rule: RuleId::YaraMatch,
+            weight: Weight::Medium,
+            at: at(0),
+            subject: Subject::File(path.clone()),
+            detail: None,
+            change: None,
+        }],
+        programs: Vec::new(),
+        files: Vec::new(),
+        actions: actions.to_vec(),
+        supersedes: Vec::new(),
+    };
+    let more = [quarantine.clone(), Action::EnableDefender];
+    // In the same run it keeps its number; after a restart it has a new one.
+    for restarted in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = open(dir.path(), at(0));
+        let mut out = Vec::new();
+        let first = finding(1, std::slice::from_ref(&quarantine));
+        core.accept(first, at(0), &mut out);
+        core.set_state(1, State::Resolved, at(1), &mut out).unwrap();
+        if restarted {
+            assert!(core.close(at(2)));
+            core = open(dir.path(), at(100));
+        }
+        let id = if restarted { 2 } else { 1 };
+        let mut out = Vec::new();
+        core.accept(finding(id, &more), at(100), &mut out);
+        assert_eq!(notified(&out), [(id, Level::Review)], "{restarted}");
+        assert_eq!(core.status().open_review, 1);
+    }
 }
 
 #[test]
@@ -819,4 +863,40 @@ fn hostile_values_never_panic() {
         }
     }
     core.close(at(0));
+}
+
+#[test]
+fn a_store_of_an_older_version_is_only_read_until_it_can_be_converted() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    see(&mut core, at(1), exclusion(Change::Added, r"C:\"));
+    core.inventory_read();
+    assert!(core.close(at(2)));
+
+    let log = dir.path().join("store-1.log");
+    let bytes = std::fs::read(&log).unwrap();
+    let rest = bytes.iter().position(|&byte| byte == b'\n').unwrap() + 1;
+    // The first line as the older version wrote it.
+    let header = r#"{"revision":0,"id":0,"record":{"header":{"version":1}}}"#;
+    let mut old = format!("{} e80af02f5d7dbd4a {header}\n", header.len()).into_bytes();
+    old.extend_from_slice(&bytes[rest..]);
+    std::fs::write(&log, &old).unwrap();
+    // Something in the way of the new file.
+    let in_the_way = dir.path().join("store-2.log");
+    std::fs::create_dir(&in_the_way).unwrap();
+
+    let mut core = open(dir.path(), at(10));
+    assert_eq!(core.status().failed_parts, [Part::Store]);
+    let outputs = see(&mut core, at(11), autostart(Change::Added, "Demo"));
+    assert_eq!(notified(&outputs).len(), 1);
+    core.tick(at(30));
+    assert_eq!(core.status().failed_parts, [Part::Store]);
+    assert_eq!(std::fs::read(&log).unwrap(), old);
+
+    std::fs::remove_dir(&in_the_way).unwrap();
+    core.tick(at(50));
+    assert_eq!(core.status().failed_parts, []);
+    assert!(core.close(at(51)));
+    assert_eq!(ids_in(dir.path(), State::Open), [1, 2]);
+    assert!(!log.exists());
 }

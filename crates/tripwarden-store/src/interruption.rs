@@ -472,9 +472,12 @@ fn a_store_of_version_1_becomes_one_of_version_2_whatever_interrupts_it() {
 }
 
 #[test]
-fn a_store_of_version_1_still_works_when_there_is_no_room_to_convert_it() {
+fn a_store_of_version_1_that_could_not_be_converted_is_only_read() {
     let dir = tempfile::tempdir().unwrap();
     let (seen, old) = leave_version_1(dir.path());
+    // The last operation is a rewrite, which is the conversion itself.
+    let mut writes = operations();
+    writes.pop();
     for syncs in [None, Some(0), Some(1)] {
         refill(dir.path(), &[("store-1.log", &old)]);
         match syncs {
@@ -488,12 +491,28 @@ fn a_store_of_version_1_still_works_when_there_is_no_room_to_convert_it() {
             matches!(problems[..], [Problem::NotRewritten { .. }]),
             "{syncs:?} {problems:?}"
         );
+        // Nothing is written that version 1 does not know, so the older service that wrote the
+        // file still reads all of it.
+        for (name, write) in &writes {
+            let refused = write(&mut store);
+            assert!(
+                matches!(refused, Err(Error::NotConverted)),
+                "{name} {refused:?}"
+            );
+            let now = files(dir.path());
+            assert_eq!((now.len(), &now["store-1.log"]), (1, &old), "{name}");
+        }
+        assert_eq!(view(&store), seen);
+        assert!(store.needs_conversion(), "{syncs:?}");
+
+        SPACE.set(300);
+        assert!(store.convert().is_err());
+        SPACE.set(usize::MAX);
+        assert_eq!(files(dir.path())["store-1.log"], old);
+        store.convert().unwrap();
+        assert!(!store.needs_conversion());
         assert_eq!(view(&store), seen);
         store.start_run().unwrap();
-        drop(store);
-        let (store, problems) = Store::open(dir.path(), NOW).unwrap();
-        assert_eq!((view(&store), problems), (seen.clone(), vec![]));
-        drop(store);
         assert!(files(dir.path()).values().all(|bytes| is_version_2(bytes)));
     }
 }

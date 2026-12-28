@@ -6,6 +6,7 @@ use tripwarden_core::{Level, Timestamp};
 
 use crate::clock::Timer;
 use crate::core::Output;
+use crate::flood::FLOOD;
 
 /// The least time between two notifications of the same level.
 const INTERVAL: i64 = 60_000;
@@ -20,17 +21,24 @@ struct Channel {
 }
 
 impl Channel {
-    /// Tells of `finding`, and of how many others were waiting, if enough time has passed.
+    /// Tells of `finding`, and of how many others were waiting, if enough time has passed. The
+    /// one about a flood is named instead when it waits: it says why there are so many.
     fn release(&mut self, finding: u64, level: Level, now: Timestamp) -> Option<Output> {
         if !self.last.passed(now, INTERVAL) {
             return None;
         }
         self.last = Timer::started(now);
-        self.held.remove(&finding);
+        let named = if self.held.contains(&FLOOD) {
+            FLOOD
+        } else {
+            finding
+        };
+        self.held.insert(finding);
+        self.held.remove(&named);
         let more = u32::try_from(self.held.len()).unwrap_or(u32::MAX);
         self.held.clear();
         Some(Output::Notify {
-            finding,
+            finding: named,
             level,
             more,
         })
@@ -69,7 +77,7 @@ impl Notifier {
             Level::Review => &mut self.review,
             Level::High => &mut self.high,
         };
-        if channel.held.len() < MAX_HELD {
+        if channel.held.len() < MAX_HELD || finding == FLOOD {
             channel.held.insert(finding);
         }
     }
@@ -132,6 +140,20 @@ mod tests {
         assert_eq!(notifier.tick(at(59)), []);
         assert_eq!(notifier.add(6, review, at(60)), Some(told(6, review, 2)));
         assert_eq!(notifier.tick(at(500)), []);
+    }
+
+    #[test]
+    fn the_flood_is_named_also_when_no_more_findings_can_wait() {
+        let mut notifier = Notifier::default();
+        let high = Level::High;
+        notifier.add(1, high, at(0));
+        let waiting = u64::try_from(MAX_HELD).unwrap();
+        for finding in 2..2 + waiting {
+            notifier.wait(finding, high);
+        }
+        assert_eq!(notifier.add(FLOOD, high, at(1)), None);
+        let more = u32::try_from(MAX_HELD).unwrap();
+        assert_eq!(notifier.tick(at(60)), [told(FLOOD, high, more)]);
     }
 
     #[test]
