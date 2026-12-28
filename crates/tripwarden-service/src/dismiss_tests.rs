@@ -458,6 +458,147 @@ fn a_file_quarantined_before_dismissing_is_news_when_it_is_back() {
     }
 }
 
+/// Findings about one file of the user, by two rules: whatever one of them says, the other does
+/// not know it.
+fn by_rule(id: u64, rule: RuleId, seconds: i64) -> Finding {
+    const DEMO: &str = r"C:\Users\user\Downloads\demo.exe";
+    let mut finding = with_action(id, seconds);
+    finding.clues[0].rule = rule;
+    finding.clues[0].subject = Subject::File(WinPath::new(DEMO));
+    finding.files[0].path = WinPath::new(DEMO);
+    finding.files[0].signature = Some(Signature::Unsigned);
+    finding.actions = vec![Action::Quarantine {
+        path: WinPath::new(DEMO),
+        sha256: finding.files[0].sha256.unwrap(),
+    }];
+    finding
+}
+
+/// Moves the file of a finding to quarantine.
+fn quarantine(core: &mut Core, seconds: i64, id: u64) {
+    let file = finding(core, id).1.files[0].clone();
+    let mut pc = Pc::holding(&file.path.text, file.sha256.unwrap());
+    let (response, _) = run_some(core, &mut pc, at(seconds), id, vec![0]);
+    let Response::Ran(run) = response else {
+        panic!("{response:?}");
+    };
+    assert_eq!(run.steps[0].outcome, Some(Outcome::Done));
+}
+
+#[test]
+fn a_file_quarantined_by_another_finding_is_news_when_it_is_back() {
+    use RuleId::{KnownMalware, YaraMatch};
+    for restarted in [false, true] {
+        for updated in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut core = open(dir.path(), at(0));
+            allow(&mut core);
+            accept(&mut core, by_rule(1, KnownMalware, 1), 1);
+            dismissed(&mut core, 2, 1);
+            accept(&mut core, by_rule(2, YaraMatch, 3), 3);
+            quarantine(&mut core, 4, 2);
+            if updated {
+                // The same old clue, with less to do about it.
+                let mut update = by_rule(1, KnownMalware, 1);
+                update.actions.clear();
+                let seen = accept(&mut core, update, 5);
+                assert_eq!(seen, (State::Dismissed, false));
+            }
+            core.tick(at(70));
+            if restarted {
+                assert!(core.close(at(71)));
+                core = open(dir.path(), at(80));
+            }
+            let seen = accept(&mut core, by_rule(3, KnownMalware, 150), 150);
+            let case = format!("restarted {restarted}, updated {updated}");
+            assert_eq!(seen, (State::Open, true), "{case}");
+            // Left there once more, it is known once more.
+            dismissed(&mut core, 151, 3);
+            assert!(core.close(at(152)));
+            let mut core = open(dir.path(), at(300));
+            let seen = accept(&mut core, by_rule(4, KnownMalware, 301), 301);
+            assert_eq!(seen, (State::Dismissed, false), "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_quarantine_interrupted_after_a_dismissal_may_have_moved_the_file() {
+    use tripwarden_store::{ActionEntry, Outcome::Done, StepEvent};
+    // Interrupted, failed, or undone: only what may have been moved is no longer known.
+    let undo = Some(vec![1]);
+    let failed = tripwarden_store::Outcome::Failed(tripwarden_store::Failure::Changed);
+    let cases = [
+        (vec![], true),
+        (vec![StepEvent::Finished(failed)], false),
+        (vec![StepEvent::Finished(Done)], true),
+        (
+            vec![StepEvent::Finished(Done), StepEvent::UndoStarted],
+            true,
+        ),
+        (
+            vec![
+                StepEvent::Finished(Done),
+                StepEvent::UndoStarted,
+                StepEvent::UndoFinished(Ok(())),
+            ],
+            false,
+        ),
+    ];
+    for (events, moved) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = open(dir.path(), at(0));
+        accept(&mut core, by_rule(1, RuleId::KnownMalware, 1), 1);
+        dismissed(&mut core, 2, 1);
+        let other = by_rule(2, RuleId::YaraMatch, 3);
+        accept(&mut core, other.clone(), 3);
+        let run = core.archive.start_run().unwrap();
+        let first = StepEvent::Started { undo: undo.clone() };
+        let case = format!("{events:?}");
+        for event in std::iter::once(first).chain(events) {
+            let entry = ActionEntry {
+                run,
+                step: 0,
+                finding: 2,
+                action: other.actions[0].clone(),
+                at: at(4),
+                event,
+            };
+            core.archive.record_action(entry).unwrap();
+        }
+        core.tick(at(70));
+        assert!(core.close(at(71)));
+        let mut core = open(dir.path(), at(200));
+        let seen = accept(&mut core, by_rule(3, RuleId::KnownMalware, 201), 201);
+        let expected = if moved {
+            (State::Open, true)
+        } else {
+            (State::Dismissed, false)
+        };
+        assert_eq!(seen, expected, "{case}");
+    }
+}
+
+#[test]
+fn a_file_that_came_back_before_the_dismissal_stays_known() {
+    for restarted in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = open(dir.path(), at(0));
+        allow(&mut core);
+        accept(&mut core, by_rule(1, RuleId::YaraMatch, 1), 1);
+        quarantine(&mut core, 2, 1);
+        // Back, found by the other rule, and left there by the user.
+        accept(&mut core, by_rule(2, RuleId::KnownMalware, 10), 10);
+        dismissed(&mut core, 11, 2);
+        if restarted {
+            assert!(core.close(at(12)));
+            core = open(dir.path(), at(200));
+        }
+        let seen = accept(&mut core, by_rule(3, RuleId::KnownMalware, 201), 201);
+        assert_eq!(seen, (State::Dismissed, false), "restarted {restarted}");
+    }
+}
+
 #[test]
 fn a_later_resolution_counts_more_than_an_earlier_dismissal() {
     let dir = tempfile::tempdir().unwrap();

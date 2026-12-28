@@ -3,9 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-use tripwarden_core::{Action, Clue, FileAnalysis, Finding, Level, RuleId, Timestamp, WinPath};
+use tripwarden_core::{Action, Clue, FileAnalysis, Finding, Level, RuleId, Timestamp};
 use tripwarden_protocol::{FindingSummary, News};
-use tripwarden_store::{Error, Limit, MAX_FINDINGS, State, StoredFinding};
+use tripwarden_store::{Error, Limit, MAX_FINDINGS, MovedFile, State, StoredFinding};
 
 use crate::core::{Core, Output};
 use crate::facts::{self, Fact};
@@ -129,11 +129,15 @@ impl Findings {
         }
     }
 
-    /// The files that a dismissed finding had already moved away are not among what was left
-    /// there.
-    pub fn forget_files(&mut self, finding: &Finding, files: &[WinPath]) {
-        if let Some(known) = self.known.get_mut(&finding.id) {
-            known.forget(&facts::about_files(finding, files));
+    /// Files moved to quarantine are not among what was left where it was by dismissing a
+    /// finding, whichever finding they were moved for. See [`facts::mark_moved`].
+    pub fn forget_moved(&mut self, id: u64, revision: u64, moved: &[MovedFile]) {
+        if let Some(known) = self.known.get_mut(&id)
+            && known.state == State::Dismissed
+        {
+            for facts in [&mut known.facts, &mut known.before] {
+                facts::mark_moved(facts, id, revision, moved);
+            }
         }
     }
 
@@ -325,6 +329,7 @@ impl Core {
             },
         );
         let revision = self.save(&finding, state, raised, now, out);
+        self.forget_moved(id);
         for &other in &finding.supersedes {
             self.supersede(other, out);
         }
@@ -459,6 +464,15 @@ impl Core {
             self.notify(told, out);
         }
         self.let_go(now, out);
+    }
+
+    /// Forgets what a finding just dismissed, or still dismissed, says of files moved since.
+    pub(crate) fn forget_moved(&mut self, id: u64) {
+        if self.findings.state(id) == Some(State::Dismissed) {
+            // No run is later than its last change: only the times tell.
+            let moved = self.archive.moved_files();
+            self.findings.forget_moved(id, u64::MAX, &moved);
+        }
     }
 
     /// Saves a finding, or keeps it in memory. Returns its revision.

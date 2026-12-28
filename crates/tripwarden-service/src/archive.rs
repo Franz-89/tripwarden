@@ -7,8 +7,8 @@ use std::path::PathBuf;
 
 use tripwarden_core::{Finding, IgnoreEntry, Level, Timestamp};
 use tripwarden_store::{
-    ActionEntry, Error, FindingEntry, Ignored, Inventory, Problem, Settings, State, Store,
-    StoredFinding,
+    ActionEntry, Error, FindingEntry, Ignored, Inventory, MovedFile, Problem, Settings, State,
+    Store, StoredFinding,
 };
 
 use crate::clock::Timer;
@@ -360,6 +360,16 @@ impl Archive {
     pub fn has(&self, id: u64) -> bool {
         let store = self.store.as_ref();
         self.is_unsaved(id) || store.is_some_and(|store| store.size_of(id).is_some())
+    }
+
+    /// The files that actions put in quarantine, or may have, sorted by file.
+    pub fn moved_files(&self) -> Vec<MovedFile> {
+        let mut moved = self
+            .store
+            .as_ref()
+            .map_or_else(Vec::new, Store::moved_files);
+        moved.sort_unstable_by_key(|moved| moved.file);
+        moved
     }
 
     /// How long a finding is on the disk: what reading it costs.

@@ -212,9 +212,7 @@ impl Core {
             return Err(ErrorCode::StorageFull);
         }
         self.close_finding(id, State::Dismissed, now, out)?;
-        if let Some(files) = self.moved_away().get(&id) {
-            self.findings.forget_files(&stored.finding, files);
-        }
+        self.forget_moved(id);
         Ok(())
     }
 

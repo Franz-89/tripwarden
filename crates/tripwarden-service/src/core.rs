@@ -9,7 +9,7 @@ use tripwarden_actions::plan;
 use tripwarden_core::{Engine, Event, EventKind, FileAnalysis, Finding, Level, Timestamp, WinPath};
 use tripwarden_protocol::{News, Part, Settings, Status};
 use tripwarden_rules::{Config, RulesEngine, SystemFolders};
-use tripwarden_store::{Error, Inventory, Problem, State};
+use tripwarden_store::{Error, FindingEntry, Inventory, Problem, State};
 
 use crate::analysis::Analyses;
 use crate::archive::Archive;
@@ -193,8 +193,14 @@ impl Core {
         let Some(store) = self.archive.store() else {
             return;
         };
-        let moved = self.moved_away();
-        for entry in self.archive.findings() {
+        let entries = self.archive.findings();
+        let dismissed = |entry: &FindingEntry| entry.state == State::Dismissed;
+        let moved = if entries.iter().any(dismissed) {
+            self.archive.moved_files()
+        } else {
+            Vec::new()
+        };
+        for entry in entries {
             let earlier = entry.id < self.archive.first_id();
             if !earlier || entry.state == State::Superseded || self.findings.has(entry.id) {
                 continue;
@@ -203,11 +209,7 @@ impl Core {
             if let Ok(Some(stored)) = self.archive.finding(entry.id) {
                 self.findings
                     .add_earlier(&stored.finding, entry.state, entry.changed);
-                if entry.state == State::Dismissed
-                    && let Some(files) = moved.get(&entry.id)
-                {
-                    self.findings.forget_files(&stored.finding, files);
-                }
+                self.findings.forget_moved(entry.id, entry.revision, &moved);
             }
         }
         self.inventory.load(store.inventory().unwrap_or_default());

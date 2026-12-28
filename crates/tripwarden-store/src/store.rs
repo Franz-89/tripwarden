@@ -11,8 +11,8 @@ use crate::index::{Index, Place};
 use crate::open;
 use crate::record::{Entry, Record};
 use crate::types::{
-    ActionEntry, FindingEntry, Ignored, Inventory, Settings, State, StepEntry, StepEvent,
-    StoredFinding,
+    ActionEntry, FindingEntry, Ignored, Inventory, MovedFile, Settings, State, StepEntry,
+    StepEvent, StoredFinding,
 };
 use tripwarden_core::{Finding, IgnoreEntry, Level};
 
@@ -330,6 +330,22 @@ impl Store {
                 undoable: index.undoable,
             })
             .collect()
+    }
+
+    /// The files in quarantine because of an action, or that may be. Nothing is read from the
+    /// disk.
+    pub fn moved_files(&self) -> Vec<MovedFile> {
+        let steps = self.index.steps.iter();
+        let moved = steps.filter_map(|(&(run, _), step)| {
+            let (file, at) = step.moved?;
+            Some(MovedFile {
+                file,
+                at,
+                run,
+                finding: step.finding,
+            })
+        });
+        moved.collect()
     }
 
     /// Everything recorded about a step, in order, undo data included.

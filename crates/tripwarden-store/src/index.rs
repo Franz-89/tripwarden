@@ -2,11 +2,12 @@
 //! line change it through the same function, so a reopened store is the one that was closed.
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU64;
 
-use tripwarden_core::{Level, Timestamp};
+use tripwarden_core::{Action, Level, Timestamp};
 
 use crate::record::{Entry, Record};
-use crate::types::{Ignored, Outcome, Settings, State, StepEvent};
+use crate::types::{Ignored, Outcome, Settings, State, StepEvent, path_digest};
 
 /// How long closed findings and finished actions are kept.
 const KEEP_MS: i64 = 90 * 86_400_000;
@@ -32,6 +33,8 @@ pub(crate) struct StepIndex {
     pub finding: u64,
     pub at: Timestamp,
     pub undoable: bool,
+    /// The file it moved to quarantine, or may have, and when.
+    pub moved: Option<(NonZeroU64, Timestamp)>,
     pub places: Vec<Place>,
 }
 
@@ -116,9 +119,23 @@ impl Index {
                         finding: action.finding,
                         at: action.at,
                         undoable: false,
+                        moved: None,
                         places: Vec::new(),
                     });
                 step.at = action.at;
+                match (&action.action, &action.event) {
+                    // From the start, as below.
+                    (Action::Quarantine { path, .. }, StepEvent::Started { .. }) => {
+                        step.moved = Some((path_digest(path), action.at));
+                    }
+                    (
+                        _,
+                        StepEvent::Finished(Outcome::Failed(_)) | StepEvent::UndoFinished(Ok(())),
+                    ) => {
+                        step.moved = None;
+                    }
+                    _ => {}
+                }
                 match action.event {
                     // From the start: an interrupted action may have changed something.
                     StepEvent::Started { undo: Some(_) } => step.undoable = true,

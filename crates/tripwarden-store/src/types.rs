@@ -1,7 +1,12 @@
 //! What callers put in and get back.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::num::NonZeroU64;
+
 use serde::{Deserialize, Serialize};
-use tripwarden_core::{Action, AutostartEntry, ExclusionKind, Finding, IgnoreEntry, Timestamp};
+use tripwarden_core::{
+    Action, AutostartEntry, ExclusionKind, Finding, IgnoreEntry, Timestamp, WinPath,
+};
 
 /// Where a finding stands. Only open findings are never removed to make room; those set aside go
 /// after the others.
@@ -119,6 +124,23 @@ pub struct StepEntry {
     /// It holds undo data that may still be needed: the change was made, or may have been made
     /// in part, and has not been undone.
     pub undoable: bool,
+}
+
+/// A file that an action put in quarantine, or may have, and that was not put back since.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MovedFile {
+    /// The [`path_digest`] of where it was.
+    pub file: NonZeroU64,
+    pub at: Timestamp,
+    pub run: u64,
+    pub finding: u64,
+}
+
+/// Stands for a path in memory. It changes with the version of the program: never save it.
+pub fn path_digest(path: &WinPath) -> NonZeroU64 {
+    let mut hasher = DefaultHasher::new();
+    path.hash(&mut hasher);
+    NonZeroU64::new(hasher.finish()).unwrap_or(NonZeroU64::MIN)
 }
 
 /// Bytes as hexadecimal text: a list of numbers would be twice as long.
