@@ -73,7 +73,7 @@ Unite e provate su Windows. `scan` ora è collegato al programma e la lettura de
 5. Esportare `MAX_ASKED`, `READING_PATIENCE` e `QUEUE_PATIENCE`: il programma ne tiene una copia.
 6. `tripwarden-cli/src/scan.rs:495` dice che una fonte "non era attiva", ma il campo ora dice se è stata usata. `watch.rs:385`: oltre 20.000 segnalazioni alte in attesa si perde la più vecchia; tenere le prime.
 
-## G. Seconda revisione della richiesta 43 (3d73fee)
+## G. Seconda revisione della richiesta 43 (3d73fee) — fatto, la 43 è unita
 
 L'ordine nuovo è quello giusto e lo spazio torna indietro: la sezione E è quasi chiusa. **Non è ancora unita** per questi punti, trovati leggendo il codice. Continua sullo stesso ramo; prima un test che fallisce per ciascuno. I percorsi sono in `crates/tripwarden-rules/src`.
 
@@ -92,7 +92,7 @@ Anche dopo, in una richiesta a parte:
 8. Collegamenti del browser ed estensioni non richiedono un programma e non sono "senza costo": 2.000 in dieci minuti chiudono segnalazioni vere. Dare un tetto per tipo, o far uscire prima chi arriva a raffica.
 9. `shorten_findings` riconta solo la segnalazione corrente quando un processo è in più di una.
 
-## H. Terza revisione della richiesta 43 (9c49d40)
+## H. Terza revisione della richiesta 43 (9c49d40) — fatto, la 43 è unita
 
 I punti 1-5 della sezione G sono chiusi. Resta un difetto, nato dalla decisione scritta al punto G3, che era sbagliata per il caso normale. Da correggere prima di unire, sullo stesso ramo:
 
@@ -112,6 +112,9 @@ I punti G6-G9, e questi:
 4. `tripwarden-cli/src/watch.rs:385`: `left_out` conta di nuovo ogni aggiornamento della stessa segnalazione.
 5. L'uscita JSON di `not_the_service` non dice che cosa fare.
 6. **Una cartella riempita apposta è essa stessa una segnalazione.** La cartella di avvio e quelle dei collegamenti ora si leggono a turni, ma chi le riempie più in fretta dei turni può ancora ritardare una voce vera, e oggi lo dice solo lo stato. Serve un evento come `HostsUnread` (`tripwarden-core/src/event.rs`), per esempio `FolderUnread { change, location, reason, suspects }`: aggiunto quando la cartella supera il massimo o un giro non finisce, tolto dopo un giro intero. La regola ne fa una segnalazione da rivedere che nomina la cartella e chi può averla riempita. Cambia il protocollo. Il primo agente lo invia da Windows.
+7. **Una segnalazione vecchia già risolta non cambia stato.** Con due segnalazioni sulla stessa voce, l'utente la toglie dalla vecchia; al giro dopo la nuova può sostituirla, e `supersede` (`tripwarden-service/src/findings.rs:720`) trasforma "risolta" in "sostituita". Lasciare com'è ogni stato già chiuso. Prova nel servizio.
+8. **Una segnalazione che resta aperta per sempre.** Se si chiude anche la più nuova su una voce prima che la voce sia tolta, `withdraw()` non raggiunge quella ancora più vecchia attraverso `closed[..].follows`.
+9. **Costo di molte voci lunghe verso lo stesso file.** 5.000 valori da 7.000 caratteri costano circa 13 secondi di calcolo, 2,6 ms ciascuno (misurato su Windows; era così anche prima della 43): chiunque può scriverli e tenere occupato il motore. Trovare che cosa si ricalcola o si copia a ogni evento e farlo solo per ciò che cambia.
 
 ## Consegna
 

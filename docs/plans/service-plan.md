@@ -96,9 +96,10 @@ Limiti noti: un file con più nomi (collegamenti fisici) non va in quarantena; c
 - [ ] Quarantena di un file che sta dietro un collegamento tra cartelle: oggi è proposta ma fallisce alla conferma, e un malware può usarlo per restare. Portare il percorso reale fino all'azione e mostrarlo nella conferma.
 - [ ] Registrare la sorgente `Tripwarden` nel registro eventi all'installazione, e toglierla alla disinstallazione: senza, Windows aggiunge una riga di avviso al messaggio.
 - [x] Chiamare `places_listed` dopo ogni lettura completa delle nuove posizioni.
-- [ ] Una cartella di collegamenti con più di 4.000 voci non è letta oltre il limite: voci vuote messe prima nascondono quella vera, e lo dice solo lo stato. Leggere a turno, oppure farne una segnalazione.
+- [x] Cartelle di collegamenti e di avvio con troppe voci: lette a turni fino in fondo, prima i file notificati. Nel caso peggiore, con 100.000 voci finte, circa due ore; con migliaia di file bloccati, di più.
+- [ ] Una cartella riempita apposta diventa una segnalazione: evento nuovo dal secondo agente (sezione I del sesto giro), poi l'invio da Windows.
 - [ ] Provare le nuove posizioni con il servizio come sistema: cartelle e registro degli altri utenti, collegati e scollegati, chiavi negate, disconnessione durante una lettura.
-- [ ] La messa in ascolto delle cartelle avviene ancora sul thread che sorveglia: fino a circa 10 secondi se un utente trattiene le sue cartelle.
+- [x] La messa in ascolto delle cartelle e la lettura di quelle di avvio non fermano più il thread che sorveglia.
 - [ ] Falsi allarmi di Defender sui nostri programmi: il 28 dicembre 2026 ha messo in quarantena un programma dei test (`Bearfoos.A!ml`, giudizio automatico su un file senza firma). Prima di pubblicare: firma del codice, prova dei programmi finali con Defender e segnalazione a Microsoft dei falsi allarmi.
 - [ ] Riconoscere il programma delle attività pianificate che avviano un oggetto COM (124 su questo PC).
 
