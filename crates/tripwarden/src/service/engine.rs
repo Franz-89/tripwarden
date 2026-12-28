@@ -298,7 +298,7 @@ impl Engine {
             Message::Source(from) => self.heard(from),
             Message::Request(asked) => return self.answer(asked),
             Message::Subscribe(subscriber) => return self.subscribe(subscriber),
-            Message::Analyzed(analysis) => self.core.analyzed(analysis, now()),
+            Message::Analyzed(analysis, reading) => self.core.analyzed(analysis, reading, now()),
             Message::Job { number, result } => {
                 self.actions.came_back(number);
                 match result {
@@ -553,9 +553,9 @@ impl Engine {
                     "notify: finding {finding}, level {level:?}, {more} more held back"
                 )),
                 // Once stopping, no new program is started.
-                Output::Analyze { path } => {
+                Output::Analyze { path, reading } => {
                     if !self.stopping() {
-                        self.worker.analyze(path);
+                        self.worker.analyze(path, reading);
                     }
                 }
                 Output::StartCheck => self.want_check(true),

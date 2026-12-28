@@ -893,7 +893,10 @@ fn no_file_is_refused_for_want_of_room() {
     )
     .unwrap();
     for number in 0..40 {
-        worker.analyze(WinPath::new(format!(r"C:\Demo\{number}.exe")));
+        worker.analyze(
+            WinPath::new(format!(r"C:\Demo\{number}.exe")),
+            Default::default(),
+        );
     }
     assert!(
         queue.pop(Instant::now()).is_none(),
@@ -903,7 +906,7 @@ fn no_file_is_refused_for_want_of_room() {
     for _ in 0..40 {
         assert!(matches!(
             queue.pop(Instant::now() + SOON),
-            Some(Message::Analyzed(_))
+            Some(Message::Analyzed(..))
         ));
     }
 }

@@ -17,6 +17,7 @@ use tripwarden_core::{
 };
 use tripwarden_intel::{HashIndex, current_rules, open_latest};
 use tripwarden_protocol::{Part, Settings};
+use tripwarden_service::Reading;
 use tripwarden_win::analyzer::{self, Analyzer};
 use tripwarden_win::defender_scan::{DefenderScan, scan_file};
 use tripwarden_win::install;
@@ -99,7 +100,7 @@ pub(crate) fn inspect(tools: &mut impl Tools, path: &WinPath) -> (FileAnalysis, 
 }
 
 enum Job {
-    Analyze(WinPath),
+    Analyze(WinPath, Reading),
     /// The settings, and whether rules are still expected.
     Apply(Settings, bool),
 }
@@ -156,8 +157,8 @@ impl Worker {
     }
 
     /// The result comes back through the queue: one for every file that was looked at.
-    pub fn analyze(&self, path: WinPath) {
-        self.give(Job::Analyze(path));
+    pub fn analyze(&self, path: WinPath, reading: Reading) {
+        self.give(Job::Analyze(path, reading));
     }
 
     /// Also after new rules: taken between two files, it never interrupts one.
@@ -187,7 +188,7 @@ fn work<T: Tools>(
     // What was last said of the analyzer program.
     let mut broken = false;
     // Files that were not compared with the rules because the program was left alone.
-    let mut missed: VecDeque<WinPath> = VecDeque::new();
+    let mut missed: VecDeque<(WinPath, Reading)> = VecDeque::new();
     loop {
         // The job before this one is done.
         *since.lock() = None;
@@ -208,7 +209,7 @@ fn work<T: Tools>(
                 Ok(job) => Ok(job),
                 Err(TryRecvError::Disconnected) => return,
                 Err(TryRecvError::Empty) => match missed.pop_front() {
-                    Some(path) => Ok(Job::Analyze(path)),
+                    Some((path, reading)) => Ok(Job::Analyze(path, reading)),
                     None => continue,
                 },
             }
@@ -230,8 +231,13 @@ fn work<T: Tools>(
             }
         };
         *since.lock() = Some(Instant::now());
+        // Goes back with the result; a job about no file has none.
+        let mut reading = Reading::default();
         let path = match &job {
-            Job::Analyze(path) => Some(path.clone()),
+            Job::Analyze(path, asked) => {
+                reading = *asked;
+                Some(path.clone())
+            }
             Job::Apply(new, expected) => {
                 settings = Some((*new, *expected));
                 None
@@ -241,13 +247,13 @@ fn work<T: Tools>(
             if tools.is_none() {
                 let tools = tools.insert(make());
                 // Made anew: told what it was told before.
-                if let (Job::Analyze(_), Some((settings, expected))) = (&job, settings) {
+                if let (Job::Analyze(..), Some((settings, expected))) = (&job, settings) {
                     tell(tools.apply(settings, expected), queue);
                 }
             }
             let tools = tools.as_mut()?;
             match &job {
-                Job::Analyze(path) => Some(inspect(tools, path)),
+                Job::Analyze(path, _) => Some(inspect(tools, path)),
                 Job::Apply(settings, expected) => {
                     tell(tools.apply(*settings, *expected), queue);
                     None
@@ -273,14 +279,14 @@ fn work<T: Tools>(
         if matches!(analysis.outcome, AnalysisOutcome::NotAnalyzed { .. })
             && analysis.known.is_none()
             && tools.as_ref().is_some_and(T::paused)
-            && !missed.contains(&analysis.path)
+            && !missed.iter().any(|(path, _)| *path == analysis.path)
         {
             if missed.len() >= MAX_MISSED {
                 missed.pop_front();
             }
-            missed.push_back(analysis.path.clone());
+            missed.push_back((analysis.path.clone(), reading));
         }
-        queue.push_result(Message::Analyzed(analysis));
+        queue.push_result(Message::Analyzed(analysis, reading));
     }
 }
 
