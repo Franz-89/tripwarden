@@ -449,6 +449,7 @@ fn a_half_done_step_survives_pruning_and_rewrite() {
     // Enough operations for the file to be rewritten.
     let large = Inventory {
         defender_on: false,
+        places: Vec::new(),
         autostarts: Vec::new(),
         exclusions: vec![(ExclusionKind::Extension, "x".repeat(3 << 20))],
     };
@@ -496,6 +497,7 @@ fn the_last_inventory_is_kept() {
     store.save_inventory(Inventory::default()).unwrap();
     let inventory = Inventory {
         defender_on: true,
+        places: Vec::new(),
         autostarts: vec![AutostartEntry {
             kind: AutostartKind::RunKey,
             location: r"HKCU\Run".into(),

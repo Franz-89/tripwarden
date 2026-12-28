@@ -40,6 +40,6 @@ mod interruption;
 pub use error::{Error, Limit, Problem};
 pub use store::{MAX_FINDINGS, MAX_IGNORED, MAX_STEPS, MAX_UNDO_BYTES, RESERVED_FINDING, Store};
 pub use types::{
-    ActionEntry, Failure, FindingEntry, Ignored, Inventory, MovedFile, Outcome, Settings, State,
-    StepEntry, StepEvent, StoredFinding, path_digest,
+    ActionEntry, Failure, FindingEntry, Ignored, Inventory, MovedFile, Outcome, Place, PlaceItems,
+    Settings, State, StepEntry, StepEvent, StoredFinding, path_digest,
 };

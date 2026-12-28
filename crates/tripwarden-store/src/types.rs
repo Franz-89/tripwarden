@@ -56,6 +56,30 @@ pub struct Inventory {
     /// Defender was on when last heard of: finding it off again means it was turned off since.
     #[serde(default)]
     pub defender_on: bool,
+    /// What was listed of the places of each user. A store of an earlier version has none, and
+    /// an earlier version drops it, so nothing is then told as added.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub places: Vec<PlaceItems>,
+}
+
+/// The settings of one of these places are listed one user at a time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Place {
+    Extensions,
+    Proxies,
+    Hosts,
+    Shortcuts,
+}
+
+/// What one listing of a place held. Only digests: enough to tell what is new.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaceItems {
+    pub place: Place,
+    /// A digest of the identifier of the user; `None` for the whole PC.
+    pub user: Option<u64>,
+    /// A digest of what names each setting, and one of what it says.
+    pub items: Vec<(u64, u64)>,
 }
 
 /// How the user wants the service to behave.
