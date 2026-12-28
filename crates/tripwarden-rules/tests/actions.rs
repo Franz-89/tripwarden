@@ -1267,7 +1267,7 @@ fn a_group_keeps_the_only_clue_of_each_rule() {
 }
 
 #[test]
-fn a_group_holds_at_most_a_thousand_processes() {
+fn a_family_of_two_thousand_processes_keeps_all_its_clues() {
     let mut b = Bench::new();
     let root = b.run(None, ROOT, trusted());
     let mut latest = None;
@@ -1280,8 +1280,8 @@ fn a_group_holds_at_most_a_thousand_processes() {
         latest = Some(b.start(Some(parent), PS, HIDDEN));
     }
     let finding = b.only();
-    // 49 lines of twenty and their root fit; the others left with their clues.
-    assert_eq!(finding.clues.len(), 49);
+    // A group holds a thousand processes: it gives up those that no clue is about.
+    assert_eq!(finding.clues.len(), 100);
     assert!(finding.programs.iter().any(|p| Some(p.process) == latest));
 }
 

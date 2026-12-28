@@ -1598,11 +1598,7 @@ fn the_lines_of_the_programs_above_are_cut_before_a_clue_leaves() {
         );
     }
     let id = finding_with(&bench, last).expect("a finding");
-    assert_eq!(
-        bench.engine.groups[&id].entries.len(),
-        16,
-        "no more than a thousand programs"
-    );
+    assert_eq!(bench.engine.groups[&id].entries.len(), 20);
     assert!(kept_by_findings(&bench) < 4 * MB);
     // Those that the finding shows are whole.
     assert_eq!(bench.command(last - 1), Some(2_000));
@@ -1778,7 +1774,7 @@ fn programs_close_older_programs_when_they_are_the_most() {
 }
 
 #[test]
-fn a_finding_gives_up_clues_with_too_much_above_them() {
+fn a_finding_gives_up_the_programs_above_and_no_clue() {
     // Long paths, which are not cut: one family is more than half of what a finding may take.
     let mut bench = Bench::new();
     bench.start(1, None, TOOL, "");
@@ -1796,7 +1792,7 @@ fn a_finding_gives_up_clues_with_too_much_above_them() {
     }
     let id = finding_with(&bench, last).expect("a finding");
     let clues = bench.engine.groups[&id].entries.len();
-    assert!((2..6).contains(&clues), "{clues}");
+    assert_eq!(clues, 6);
     let kept = kept_by_findings(&bench);
     assert!(kept < 4 * MB + MB / 2, "{kept}");
     bench.counted_right();
@@ -1891,4 +1887,136 @@ fn a_finding_with_a_program_and_something_else_took_a_program() {
         .entries
         .reverse();
     assert_eq!(kind(&bench), Kind::Program);
+}
+
+/// Programs one inside the other, with paths this long, of files that are read; returns the
+/// last.
+fn long_chain(bench: &mut Bench, first: u32, depth: u32, chars: usize) -> u32 {
+    for level in 0..depth {
+        let image = format!(r"C:\Tools\{}\{first}\{level}.exe", "d".repeat(chars));
+        let mut read = facts(&image);
+        if let EventKind::FileFacts { facts } = &mut read {
+            facts.signature = Some(Signature::Microsoft);
+        }
+        bench.send(read);
+        let parent = level.checked_sub(1).map(|above| first + above);
+        bench.start(first + level, parent, &image, "");
+    }
+    first + depth - 1
+}
+
+/// Runs a hidden PowerShell, a clue of its own.
+fn hidden_shell(bench: &mut Bench, pid: u32, parent: u32) {
+    let line = format!("powershell -w hidden -c {pid}");
+    bench.start(pid, Some(parent), POWERSHELL, &line);
+}
+
+fn clues_of(bench: &Bench, id: u64) -> usize {
+    bench
+        .engine
+        .groups
+        .get(&id)
+        .map_or(0, |group| group.entries.len())
+}
+
+#[test]
+fn a_chain_that_nobody_sees_costs_no_clue() {
+    // One chain is more than a finding may take, for every clue below it.
+    let mut bench = Bench::new();
+    let last = long_chain(&mut bench, 1_000, 62, 24_000);
+    for pid in 1..=5 {
+        hidden_shell(&mut bench, pid, last);
+    }
+    let id = finding_with(&bench, 1).expect("a finding");
+    assert_eq!(clues_of(&bench, id), 5);
+    let finding = bench.engine.finding(id).expect("open");
+    let ends = |pid| {
+        finding
+            .actions
+            .contains(&tripwarden_core::Action::TerminateProcess(
+                super::tests::key(pid),
+            ))
+    };
+    assert!((1..=5).all(ends));
+    assert!(kept_by_findings(&bench) <= 4 * MB);
+    bench.counted_right();
+    // The nearest to the clues are the ones kept.
+    let group = |pid: u32| {
+        bench.engine.processes[&super::tests::key(pid)]
+            .groups
+            .contains(&id)
+    };
+    assert!(group(last) && group(last - 5) && !group(1_000));
+}
+
+#[test]
+fn a_family_joins_after_its_top_is_given_up() {
+    let mut bench = Bench::new();
+    let last = long_chain(&mut bench, 1_000, 62, 24_000);
+    hidden_shell(&mut bench, 1, last);
+    let id = finding_with(&bench, 1).expect("a finding");
+    // From the top of the family, while it is remembered.
+    hidden_shell(&mut bench, 2, 1_001);
+    assert_eq!(finding_with(&bench, 2), Some(id));
+    // The same each time: what was given up does not come back to be given up again.
+    let members = |bench: &Bench| {
+        let group = &bench.engine.groups[&id];
+        group.members.keys().copied().collect::<Vec<_>>()
+    };
+    let before = members(&bench);
+    bench.end(1);
+    bench.start(1_500, Some(last), TOOL, "");
+    bench.send(facts(TOOL));
+    assert_eq!(members(&bench), before);
+    // And once the top is forgotten.
+    let top: Vec<ProcessKey> = bench
+        .engine
+        .processes
+        .iter()
+        .filter(|(_, process)| process.groups.is_empty())
+        .map(|(&key, _)| key)
+        .collect();
+    assert!(top.len() > 10);
+    bench.engine.forget_processes(&top);
+    hidden_shell(&mut bench, 3, last - 1);
+    assert_eq!(finding_with(&bench, 3), Some(id));
+    bench.counted_right();
+}
+
+#[test]
+fn a_program_given_up_by_one_finding_stays_in_another() {
+    let mut bench = Bench::new();
+    let last = long_chain(&mut bench, 1_000, 62, 24_000);
+    // A finding of long ago about the program at the top.
+    bench.send(facts(SUSPECT));
+    bench.start(5, Some(1_000), SUSPECT, "");
+    let older = finding_with(&bench, 5).expect("a finding");
+    bench.at += 11 * MINUTE;
+    bench.start(900, None, TOOL, "");
+    bench.start(901, None, TOOL, "");
+    hidden_shell(&mut bench, 1, last);
+    let id = finding_with(&bench, 1).expect("a finding");
+    assert_ne!(id, older);
+    let top = &bench.engine.processes[&super::tests::key(1_000)];
+    assert_eq!(top.groups.iter().copied().collect::<Vec<_>>(), [older]);
+    assert!(top.image.is_some() && top.facts.is_some());
+    bench.counted_right();
+}
+
+#[test]
+fn many_programs_above_cost_no_clue_either() {
+    let mut bench = Bench::new();
+    bench.start(1, None, TOOL, "");
+    for family in 0..30 {
+        let first = 1_000 + family * 100;
+        for level in 0..60 {
+            let parent = if level == 0 { 1 } else { first + level - 1 };
+            bench.start(first + level, Some(parent), TOOL, "");
+        }
+        hidden_shell(&mut bench, first + 60, first + 59);
+    }
+    let id = finding_with(&bench, 1_060).expect("a finding");
+    assert_eq!(clues_of(&bench, id), 30);
+    assert!(bench.engine.groups[&id].members.len() <= 1_000);
+    bench.counted_right();
 }

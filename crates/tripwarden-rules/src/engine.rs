@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{BuildHasher, Hash, Hasher, RandomState};
 
+mod chains;
 mod closed;
 mod configured;
 mod memory;
@@ -128,6 +129,8 @@ pub struct RulesEngine {
     closed_bytes: usize,
     /// Those that offer less since the last sweep, because something was undone.
     withdrawn: BTreeSet<u64>,
+    /// For each process that findings gave up, which ones.
+    given_up: HashMap<ProcessKey, BTreeSet<u64>>,
     /// For each program file, the findings with processes running it and how many.
     member_files: HashMap<WinPath, BTreeMap<u64, u32>>,
     /// Findings whose clues concern a file that no known process runs.
@@ -461,6 +464,8 @@ struct Group {
     follows: BTreeSet<u64>,
     /// Processes of the clues, with the number of clues that name each.
     members: BTreeMap<ProcessKey, u32>,
+    /// Processes above those of the clues that it does not keep any more.
+    given_up: BTreeSet<ProcessKey>,
     files: Vec<WinPath>,
     /// Engine time of the last clue.
     touched: i64,
@@ -622,6 +627,7 @@ impl RulesEngine {
             closed: HashMap::new(),
             closed_bytes: 0,
             withdrawn: BTreeSet::new(),
+            given_up: HashMap::new(),
             member_files: HashMap::new(),
             file_groups: HashMap::new(),
             dirty: BTreeSet::new(),
@@ -989,9 +995,7 @@ impl RulesEngine {
                 self.evaluate_process(key);
                 self.evaluate_watched(key);
                 self.weigh_children(key);
-                if let Some(process) = self.processes.get(&key) {
-                    changed.extend(&process.groups);
-                }
+                changed.extend(self.findings_of(key));
             }
         }
         // Once each, however many processes of the file a finding has.
@@ -1678,6 +1682,16 @@ impl RulesEngine {
         if within(left, group.members.len()) {
             return;
         }
+        if group.members.len() > MAX_GROUP_PROCESSES {
+            // An eighth less, so that this is not done again for the next one.
+            self.give_up_chain(id, MAX_GROUP_PROCESSES - MAX_GROUP_PROCESSES / 8, 0);
+        }
+        let Some(group) = self.groups.get(&id) else {
+            return;
+        };
+        if within(left, group.members.len()) {
+            return;
+        }
         let order = self.expendable(&group.entries);
         let mut gone = vec![false; group.entries.len()];
         for index in order {
@@ -1722,7 +1736,6 @@ impl RulesEngine {
                 gone[index] = false;
                 room = room.saturating_sub(length);
                 programs.extend(self.named_programs(entry));
-                programs.extend(&entry.members);
                 files.extend(named_file(&entry.clue));
             }
         }
@@ -1741,21 +1754,14 @@ impl RulesEngine {
         }
     }
 
-    /// What a clue adds at most to a finding that has some programs and files already, with the
-    /// programs above its own, which are remembered and not shown.
+    /// What a clue adds at most to a finding that has some programs and files already.
     fn length(
         &self,
         entry: &Entry,
         programs: &HashSet<ProcessKey>,
         files: &HashSet<&WinPath>,
     ) -> usize {
-        let named = self.named_programs(entry);
-        let above = entry
-            .members
-            .iter()
-            .filter(|key| !named.contains(key) && !programs.contains(key));
-        let above: usize = above.map(|key| self.process_bytes(*key)).sum();
-        let named = named.iter().copied();
+        let named = self.named_programs(entry).into_iter();
         let programs = named.filter(|key| !programs.contains(key)).map(|key| {
             let program = self.program(key, false);
             // Its file may be put in quarantine, and the process ended.
@@ -1765,7 +1771,7 @@ impl RulesEngine {
         let file = named_file(&entry.clue).filter(|path| !files.contains(path));
         let file = file.map_or(0, |path| 2 * size::file(&self.facts_or_unknown(path)));
         // What an action undoes is written as in the clue.
-        2 * size::clue(&entry.clue) + programs.sum::<usize>() + above + file
+        2 * size::clue(&entry.clue) + programs.sum::<usize>() + file
     }
 
     /// The programs that a finding lists because of a clue.
@@ -2046,6 +2052,20 @@ impl RulesEngine {
             let mut members = links.members;
             members.sort_unstable();
             members.dedup();
+            // What was given up does not come back, unless a clue names it.
+            if self
+                .groups
+                .get(&id)
+                .is_some_and(|group| !group.given_up.is_empty())
+            {
+                let named = self.named_programs(entry);
+                for &key in &named {
+                    self.no_more_given_up(id, key);
+                }
+                if let Some(group) = self.groups.get(&id) {
+                    members.retain(|key| !group.given_up.contains(key));
+                }
+            }
             let Some(entry) = self
                 .groups
                 .get_mut(&id)
@@ -2102,13 +2122,6 @@ impl RulesEngine {
     }
 
     fn find_related(&self, entry: &Entry, lasting_files: &[WinPath], found: &mut BTreeSet<u64>) {
-        let groups_of = |key: &ProcessKey| {
-            self.processes
-                .get(key)
-                .into_iter()
-                .flat_map(|process| &process.groups)
-                .copied()
-        };
         let has = |id: u64, matches: &dyn Fn(&Entry) -> bool| {
             self.groups
                 .get(&id)
@@ -2124,9 +2137,14 @@ impl RulesEngine {
 
         // Same family of processes, within the time window.
         if let Some(root) = entry.chain.last() {
-            found.extend(groups_of(root).filter(|&id| {
+            found.extend(self.findings_of(*root).filter(|&id| {
+                // A family whose top was given up, and then forgotten, begins lower by now.
+                let group = self.groups.get(&id);
+                let lower = group.is_some_and(|group| !group.given_up.is_empty());
                 has(id, &|other| {
-                    other.chain.last() == Some(root) && other.near(entry)
+                    let same =
+                        other.chain.last() == Some(root) || (lower && other.chain.contains(root));
+                    same && other.near(entry)
                 })
             }));
         }
@@ -2187,11 +2205,16 @@ impl RulesEngine {
         for &member in old.members.keys() {
             self.release(gone, member);
         }
+        for &key in &old.given_up {
+            self.unlist_given_up(gone, key);
+            self.given_up.entry(key).or_default().insert(keep);
+        }
         if let Some(group) = self.groups.get_mut(&keep) {
             group.touched = group.touched.max(old.touched);
             group.level = group.level.max(old.level);
             group.supersedes.extend(old.supersedes);
             group.follows.extend(old.follows);
+            group.given_up.extend(old.given_up);
             if old.reported.is_some() {
                 group.supersedes.insert(gone);
             }
@@ -2219,11 +2242,7 @@ impl RulesEngine {
     }
 
     fn relink_groups_of(&mut self, key: ProcessKey) {
-        let groups = self
-            .processes
-            .get(&key)
-            .map(|process| process.groups.clone())
-            .unwrap_or_default();
+        let groups: Vec<u64> = self.findings_of(key).collect();
         for id in groups {
             // An earlier round may have joined this group to another.
             if self.groups.contains_key(&id) {
@@ -2247,6 +2266,12 @@ impl RulesEngine {
             if written.bytes + chain > MAX_FINDING_BYTES && chain > 0 {
                 // Nobody sees these lines: they go before any clue does.
                 self.shorten_chain(id, &finding);
+                chain = self.chain_bytes(id, &finding);
+            }
+            if written.bytes + chain > MAX_FINDING_BYTES && chain > 0 {
+                // Then these programs, and only at last a clue.
+                let excess = written.bytes + chain - CUT_FINDING_BYTES;
+                self.give_up_chain(id, usize::MAX, excess);
                 chain = self.chain_bytes(id, &finding);
             }
             if written.bytes + chain > MAX_FINDING_BYTES {
@@ -2529,11 +2554,8 @@ impl RulesEngine {
     }
 
     fn last_clue_of(&self, key: ProcessKey) -> Option<i64> {
-        self.processes
-            .get(&key)?
-            .groups
-            .iter()
-            .filter_map(|id| self.groups.get(id))
+        self.findings_of(key)
+            .filter_map(|id| self.groups.get(&id))
             .flat_map(|group| &group.entries)
             .filter(|entry| entry.chain.contains(&key))
             .map(|entry| entry.to)
@@ -2721,6 +2743,9 @@ impl RulesEngine {
         }
         for &member in group.members.keys() {
             self.release(id, member);
+        }
+        for &key in &group.given_up {
+            self.unlist_given_up(id, key);
         }
         for entry in group.entries {
             if let Subject::Autostart(target) = &entry.clue.subject {

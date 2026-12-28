@@ -472,6 +472,7 @@ impl RulesEngine {
         give_back(&mut self.by_target);
         give_back(&mut self.settings);
         give_back(&mut self.threats);
+        give_back(&mut self.given_up);
         give_back(&mut self.member_files);
         give_back(&mut self.file_groups);
         give_back(&mut self.closed);
