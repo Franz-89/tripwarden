@@ -2197,10 +2197,17 @@ mod tests {
             writer_rx.iter().map(facts_of).collect()
         }
 
+        /// A new folder of the test, by its long name: the temporary folder may have a short one,
+        /// and Windows only tells the long name of what exists.
+        fn long_root(name: &str) -> String {
+            let root = temp(name).to_string_lossy().into_owned();
+            std::fs::create_dir_all(&root).expect("folder");
+            crate::file_facts::long_path(root)
+        }
+
         #[test]
         fn where_a_file_is_behind_a_link_is_told_again_when_that_changes() {
-            let root = temp("behind-a-link").to_string_lossy().into_owned();
-            let root = crate::file_facts::long_path(root);
+            let root = long_root("behind-a-link");
             let folder = |name: &str| {
                 let folder = format!(r"{root}\{name}");
                 std::fs::create_dir_all(&folder).expect("folder");
@@ -2267,8 +2274,7 @@ mod tests {
 
         /// A folder of the test with a junction `link` to its folder `folder`.
         fn linked(name: &str) -> (String, String, String) {
-            let root = temp(name).to_string_lossy().into_owned();
-            let root = crate::file_facts::long_path(root);
+            let root = long_root(name);
             let (folder, link) = (format!(r"{root}\folder"), format!(r"{root}\link"));
             std::fs::create_dir_all(&folder).expect("folder");
             let made = std::process::Command::new("cmd")
