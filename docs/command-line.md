@@ -148,7 +148,7 @@ someone else under way.
 | `event` | |
 |---|---|
 | `status` | at the start, and when protection, settings or working parts change |
-| `finding` | an open finding, then the changes of one already told: at once what is new about it, and at most once a minute more of the same, as another process of the same program. A command line never seen is new, up to 16 for each finding, then one more for each minute without any; `show` always gives the finding as it is now |
+| `finding` | an open finding, then the changes of one already told: at once what is new about it, and at most once a minute more of the same, as another process of the same program. A command line never seen is new, up to 16 for each finding, then one more for each minute without any; whoever starts programs can use those 16 up on purpose with harmless lines: then the one that matters waits like the rest, up to a minute, and if the service is cut off in that minute it is lost. `show` always gives the finding as it is now, with what waits |
 | `listed` | the end of a list: the first, or the one after a reconnection |
 | `check_ended` | a check ended |
 | `connection_lost`, `reconnected` | the service went away; the wait grows from 1 to 30 seconds |
