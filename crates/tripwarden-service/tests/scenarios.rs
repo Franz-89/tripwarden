@@ -565,6 +565,18 @@ fn malware_that_hides_its_content_is_really_put_in_quarantine() {
             finding.facts().any(|facts| facts.on_disk().text == taken),
             "{case}"
         );
+        // Nor is it told as if it had been read now.
+        assert_eq!(
+            finding.unreadable_now(&finding.actions[position.expect("offered")]),
+            Some(Unexamined::Held),
+            "{case}"
+        );
+        assert!(
+            finding
+                .facts()
+                .all(|facts| facts.unreadable_now().is_some()),
+            "{case}"
+        );
         assert!(
             finding.proxy_programs.contains(&WinPath::new(taken)),
             "{case}"

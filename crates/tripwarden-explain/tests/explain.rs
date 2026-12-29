@@ -1012,6 +1012,48 @@ fn the_place_of_a_file_behind_a_link_is_said() {
 }
 
 #[test]
+fn what_was_read_before_is_not_told_as_if_it_were_now() {
+    use tripwarden_core::Unexamined;
+    for (language, label, action) in [
+        (Language::English, "Not readable now", "cannot be read now"),
+        (
+            Language::Italian,
+            "Ora non leggibile",
+            "ora non si riesce a leggere",
+        ),
+    ] {
+        let said = |unexamined, signature: Option<Signature>| {
+            let mut one = design_example();
+            let facts = one.programs[0].facts.as_mut().expect("known");
+            let sha256 = facts.sha256.expect("read");
+            facts.unexamined = unexamined;
+            facts.signature = signature;
+            let path = facts.on_disk().clone();
+            one.actions = vec![Action::Quarantine { path, sha256 }];
+            let explained = explain(&one, &context(language));
+            let lines = explained.details.iter().flat_map(|section| &section.lines);
+            let told = lines.filter(|line| line.label == label).count();
+            let action = explained
+                .actions
+                .iter()
+                .any(|told| told.text.contains(action));
+            (told, action)
+        };
+        let unsigned = || Some(Signature::Unsigned);
+        assert_eq!(said(None, unsigned()), (0, false));
+        for why in [
+            Unexamined::TooLarge,
+            Unexamined::Held,
+            Unexamined::Unreadable,
+        ] {
+            assert_eq!(said(Some(why), unsigned()), (1, true), "{why:?}");
+        }
+        // Read now, but for the signature: nothing of it is from before.
+        assert_eq!(said(Some(Unexamined::Unreadable), None), (0, false));
+    }
+}
+
+#[test]
 fn the_characters_missing_from_a_command_are_counted() {
     for (language, label) in [
         (Language::English, "Characters not shown"),
