@@ -64,7 +64,6 @@ Dipende da: parte F del Mac.
 - [ ] Provare la pipe con il servizio come sistema, e la scrittura vera nel registro eventi.
 - [x] Comandi `tripwarden status` e `check`.
 - [x] Comandi per decidere su una segnalazione: `show`, `act`, `dismiss`, `undo`, `history`, `quarantine`, `restore`, `delete`, `ignore`, `ignored`, `unignore`, `set`. Quelli che cambiano qualcosa chiedono un terminale di amministratore.
-- [ ] Per l'interfaccia: piccolo processo con conferma di amministratore.
 
 ## Compito 4: azioni e quarantena
 
@@ -104,7 +103,20 @@ Limiti noti: un file con più nomi (collegamenti fisici) non va in quarantena; c
 - [ ] Falsi allarmi di Defender sui nostri programmi: il 28 dicembre 2026 ha messo in quarantena un programma dei test (`Bearfoos.A!ml`, giudizio automatico su un file senza firma). Prima di pubblicare: firma del codice, prova dei programmi finali con Defender e segnalazione a Microsoft dei falsi allarmi.
 - [ ] Riconoscere il programma delle attività pianificate che avviano un oggetto COM (124 su questo PC).
 
-## Compito 6: verifica
+## Compito 6: interfaccia
+
+[Progetto](../superpowers/specs/2026-12-29-tripwarden-ui-design.md). Il modello portabile lo scrive il Mac ([settimo giro](../handoff/seventh-round.md)).
+
+- [ ] Crate `tripwarden-ui` con le basi grafiche di RustTaskManager e una schermata disegnata in memoria con dati inventati. Mostrare le immagini all'utente.
+- [ ] Finestra vera: barra in alto, schede, segnalazioni con altezza variabile, scorrimento, tastiera, tema, DPI.
+- [ ] Unire `tripwarden-view` e collegare la finestra al servizio, con riconnessione.
+- [ ] Icona vicino all'orologio, notifiche, una sola finestra per sessione.
+- [ ] `--decide`: rilettura, conferma con percorsi interi, esito; rifiuto se la cartella del programma è modificabile da altri.
+- [ ] Accessibilità (UI Automation) e contrasto elevato.
+- [ ] Misure: icona sotto 10 MB e CPU nulla a riposo, finestra sotto 40 MB.
+- [ ] Nella macchina virtuale: decisioni con la conferma di Windows, più utenti, avvio con Windows.
+
+## Compito 7: verifica
 
 - [ ] Macchina virtuale: l'utente autorizza e attiva Hyper-V; simulazioni innocue per ogni regola media e forte.
 - [ ] Misure del servizio completo. Revisione di un agente che non ha scritto il codice.
