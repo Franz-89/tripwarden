@@ -177,6 +177,7 @@ mod tests {
             r"C:\a\jquery.min.js",
             r"C:\a\archive.tar.gz",
             r"C:\a\report.exe.pdf",
+            r"C:\a\notes.txt.pdf",
             r"C:\a\❤️ foto.jpg",
             r"C:\a\日本語.exe",
             r"C:\",
@@ -226,6 +227,8 @@ mod tests {
         assert!(shortcut.ends_with("It ends with “.lnk”."), "{shortcut}");
         let text = said("C:\\a\\my  notes.txt");
         assert!(text.contains("2 spaces") && text.ends_with("It ends with “.txt”."));
+        let unclear = said("C:\\a\\fattura.exe ");
+        assert!(!unclear.contains("It ends with"), "{unclear}");
         // A folder that ends with a separator has a name too.
         assert!(said("C:\\a  b\\").contains("2 spaces"));
     }
