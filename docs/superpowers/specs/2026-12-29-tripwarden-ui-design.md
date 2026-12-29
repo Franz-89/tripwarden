@@ -4,7 +4,7 @@ Completa la sezione 10 del [progetto approvato](2026-12-27-tripwarden-design.md)
 
 ## 1. Che cosa vede l'utente
 
-- **Icona vicino all'orologio**, sempre attiva. Il colore dice lo stato: tutto bene, da rivedere, rischio alto, servizio fermo.
+- **Icona vicino all'orologio**, sempre attiva. Il colore dice lo stato: tutto bene, da controllare, rischio alto, servizio fermo.
 - **Notifica** solo per il rischio alto. Un clic apre la finestra su quella segnalazione.
 - **Finestra** che si apre solo quando serve. Chiusa, libera la memoria. **[Utente]**
 - **Aspetto di RustTaskManager**: stessi colori, vetro, schede, misure, movimenti, tema chiaro e scuro. **[Utente]**
@@ -21,7 +21,7 @@ Completa la sezione 10 del [progetto approvato](2026-12-27-tripwarden-design.md)
 │   poi ha creato un avvio automatico.                             │
 │   [Annulla e metti in quarantena]  [Dettagli]  [Ignora]          │
 └──────────────────────────────────────────────────────────────────┘
-      ( 1 da rivedere · 13 informative · nessun evento perso )
+      ( 1 da controllare · 13 informative · nessun evento perso )
 ```
 
 - La scheda si apre sul posto con cronologia, indizi e dettagli tecnici.
@@ -92,7 +92,7 @@ Da RustTaskManager si copiano `metrics`, `theme`, `gfx`, `gfx/glass`, il variant
 
 Valgono le tabelle di `docs/ui-design.md` di RustTaskManager. In più:
 
-- Livelli: alto = `warning` (`#C42B1C` / `#FF99A4`), da rivedere = ambra, informativo = `text secondary`. Il livello è sempre scritto, mai solo un colore.
+- Livelli: alto = `warning` (`#C42B1C` / `#FF99A4`), da controllare = ambra (`#9D5D00` / `#FFC45C`), informativo = `text secondary`. Il livello è sempre scritto, mai solo un colore.
 - Il pulsante `Controlla ora` diventa l'avanzamento durante un controllo e dice quanto aspettare se è troppo presto.
 - Le schede hanno altezza variabile, con scorrimento e barra.
 - Uso completo da tastiera: `Tab` passa per ogni pulsante, `Invio` apre la scheda, `Esc` la chiude, `Ctrl+1..3` cambia scheda. Contrasto elevato e lettori di schermo come in RustTaskManager.
