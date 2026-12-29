@@ -4,8 +4,8 @@ use std::io::ErrorKind;
 
 use tripwarden_core::{Finding, Timestamp};
 use tripwarden_protocol::{
-    ErrorCode, FindingView, FrameError, IgnoreTarget, IgnoredItem, NotExamined, Page, PageLimit,
-    Request, Response, Setting, Who, authorize,
+    Caller, ErrorCode, FindingView, FrameError, IgnoreTarget, IgnoredItem, NotExamined, Page,
+    PageLimit, Request, Response, Setting, Who, authorize,
 };
 use tripwarden_store::{Error, State};
 
@@ -82,7 +82,7 @@ impl Core {
                 // Whoever looks at it may act on it: of a program that keeps starting, the last
                 // version saved may offer to end a process that is gone.
                 self.accept_held(id, now, out);
-                self.show_finding(id)?
+                self.show_finding(id, who.caller)?
             }
             Request::IgnoredItems { cursor, limit } => self.list_ignored(cursor, limit)?,
             Request::History { cursor, limit } => self.list_history(cursor, limit)?,
@@ -177,15 +177,16 @@ impl Core {
         Ok(Response::Findings(page))
     }
 
-    fn show_finding(&mut self, id: u64) -> Result<Response, ErrorCode> {
+    fn show_finding(&mut self, id: u64, caller: Caller) -> Result<Response, ErrorCode> {
         let stored = self
             .archive
             .finding(id)
             .map_err(|error| code(&error))?
             .ok_or(ErrorCode::NotFound)?;
         let state = self.findings.state(id).unwrap_or(stored.entry.state);
-        // Nothing can be decided about one that is closed.
-        if !is_closed(state) {
+        // Nothing can be decided about one that is closed, nor by who is not an administrator:
+        // any program can ask, and would take the place of what those who decide have read.
+        if !is_closed(state) && caller == Caller::Administrator {
             self.note_shown(&stored);
         }
         Ok(Response::Finding(Box::new(FindingView {

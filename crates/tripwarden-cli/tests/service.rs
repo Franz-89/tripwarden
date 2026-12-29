@@ -100,8 +100,12 @@ impl World {
     }
 
     fn ask(&mut self, request: &Request) -> Response {
+        self.ask_as(Caller::Administrator, request)
+    }
+
+    fn ask_as(&mut self, caller: Caller, request: &Request) -> Response {
         let now = self.time();
-        let (reply, outputs) = self.core.handle(request, Caller::Administrator, now);
+        let (reply, outputs) = self.core.handle(request, caller, now);
         let mut outputs = VecDeque::from(outputs);
         let mut answer = None;
         while let Some(output) = outputs.pop_front() {
@@ -673,4 +677,46 @@ fn what_was_shown_of_a_finding_closed_since_is_forgotten() {
     service.rest(61_000);
     assert_eq!(service.show()["state"], "open");
     assert!(service.refuses(&line));
+}
+
+#[test]
+fn what_others_read_makes_no_number_of_an_administrator_old() {
+    let service = Service::infected();
+    let shown = service.show();
+    // Any program can ask for a finding, at every version of it.
+    let read = |id| {
+        let request = Request::Finding { id };
+        let mut world = service.0.borrow_mut();
+        world.ask_as(Caller::User, &request)
+    };
+    let mut revisions = std::collections::HashSet::new();
+    for _ in 0..200 {
+        service.restart(LINE);
+        for id in 0..20 {
+            if let Response::Finding(view) = read(id) {
+                revisions.insert(view.revision);
+            }
+        }
+    }
+    assert!(revisions.len() >= 200, "{}", revisions.len());
+    let alive = service.restart(LINE);
+    assert!(!service.refuses(&command("act", &shown)));
+    assert_eq!(service.ended(), [alive]);
+}
+
+#[test]
+fn the_number_of_who_cannot_decide_is_only_good_while_it_is_the_last() {
+    let service = Service::infected();
+    let read = || {
+        let mut world = service.0.borrow_mut();
+        match world.ask_as(Caller::User, &Request::Finding { id: 1 }) {
+            Response::Finding(view) => view.revision,
+            other => panic!("{other:?}"),
+        }
+    };
+    let line = |revision| format!("dismiss 1 --yes --revision {revision}");
+    let old = read();
+    service.restart(LINE);
+    assert!(service.refuses(&line(old)));
+    assert!(!service.refuses(&line(read())));
 }

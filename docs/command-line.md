@@ -184,9 +184,11 @@ answers `changed` when it is not sure.
 - For `ignore` the number must mean the same clue.
 - Anything else is a change: a new clue, command line, content, file, entry or action, a proxy
   that nobody was warned about, a finding that was closed or opened since.
-- Only revisions that somebody asked for with `show` count, not those that `findings` or `watch`
-  only name. The last 32 of a finding are remembered at most, fewer when very many are shown, and
-  none after it is closed or opened, or after the service starts again.
+- Only revisions that were asked for with `show` count, not those that `findings` or `watch` only
+  name. The last 32 of a finding are remembered at most, fewer when very many are shown, and none
+  after it is closed or opened, or after the service starts again.
+- Run `show` as administrator too: any program can ask for a finding, so what a normal user reads
+  is not remembered, and its number is good only until the finding changes again.
 
 ### Files behind a link
 
