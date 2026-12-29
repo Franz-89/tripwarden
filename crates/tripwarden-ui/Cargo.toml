@@ -6,6 +6,12 @@ rust-version.workspace = true
 license.workspace = true
 version.workspace = true
 
+[[bin]]
+name = "tripwarden-ui"
+path = "src/main.rs"
+# It has no tests, and an empty one does not use DirectWrite: the linker would warn.
+test = false
+
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [
     "Win32_Foundation",
