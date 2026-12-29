@@ -117,9 +117,9 @@ fn a_setting_has_one_name() {
     use tripwarden_protocol::{Setting, Settings};
     for language in [Language::Italian, Language::English] {
         let words = &crate::words::words(language).settings;
-        let groups = Model::new(Kind::Window, context(language))
-            .settings()
-            .groups;
+        let mut window = Bench::window(Service::new());
+        window.input(Input::Reader(context(language)));
+        let groups = window.model.settings().groups;
         let rows = groups[1].rows.iter();
         let names: Vec<String> = rows.map(|row| row.title.clone()).collect();
         assert_eq!(names[0], words.observe_only);

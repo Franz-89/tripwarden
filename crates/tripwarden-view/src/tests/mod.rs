@@ -5,6 +5,7 @@ mod cards;
 mod check;
 mod connection;
 mod findings;
+mod icon;
 mod lists;
 mod random;
 mod service;
@@ -46,12 +47,14 @@ pub const PAGES: [Page; 5] = [
 #[derive(Debug, PartialEq, serde::Serialize)]
 pub struct Screen {
     pub pages: Vec<ScreenView>,
+    pub tray: TrayView,
     pub labels: Labels,
 }
 
 pub fn screen(model: &Model) -> Screen {
     Screen {
         pages: PAGES.map(|page| model.screen(page)).into(),
+        tray: model.tray(),
         labels: model.labels(),
     }
 }
@@ -59,6 +62,7 @@ pub fn screen(model: &Model) -> Screen {
 /// The program around the model: it does what the effects say, and fails the test when the model
 /// breaks a rule.
 pub struct Bench {
+    kind: Kind,
     pub model: Model,
     pub service: Service,
     pub now: i64,
@@ -92,6 +96,7 @@ impl Bench {
 
     pub fn with(kind: Kind, service: Service) -> Self {
         Self {
+            kind,
             model: Model::new(kind, context(Language::English)),
             service,
             now: START,
@@ -136,13 +141,13 @@ impl Bench {
 
     fn one(&mut self, input: Input) {
         let told = format!("{input:.300?}");
-        let before = self.compares.then(|| screen(&self.model));
+        let before = self.compares.then(|| self.drawn());
         let effects = self.model.apply(Timestamp(self.now), input);
         let redraws = effects.iter().filter(|one| **one == Effect::Redraw).count();
         assert!(redraws <= 1, "{told}");
         assert!(redraws == 0 || effects.last() == Some(&Effect::Redraw));
         if let Some(before) = before {
-            let after = screen(&self.model);
+            let after = self.drawn();
             let late = std::mem::take(&mut self.late) && before == after;
             assert_eq!(redraws == 1 && !late, before != after, "{told}\n{after:#?}");
         }
@@ -152,6 +157,17 @@ impl Bench {
         for effect in effects {
             self.act(effect);
         }
+    }
+
+    /// What the program draws: the icon has only its own view.
+    fn drawn(&self) -> Screen {
+        let mut screen = screen(&self.model);
+        if self.kind == Kind::Tray {
+            screen.pages.clear();
+        }
+        // The menu is made when it is opened.
+        screen.labels = Model::new(self.kind, context(Language::English)).labels();
+        screen
     }
 
     fn act(&mut self, effect: Effect) {

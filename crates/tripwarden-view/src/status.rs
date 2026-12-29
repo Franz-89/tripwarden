@@ -4,9 +4,11 @@ use tripwarden_core::Level;
 use tripwarden_explain::{Context, Language};
 use tripwarden_protocol::{Part, Status};
 
+use crate::alerts::fit;
 use crate::check::Check;
+use crate::detail::decapitalised;
 use crate::input::Lost;
-use crate::views::{BadgeView, Labels, Page, StatusView, TabView, Tone};
+use crate::views::{BadgeView, CheckState, Labels, Page, StatusView, TabView, Tone, TrayView};
 use crate::window_texts::{Texts, texts};
 use crate::words::fill;
 
@@ -194,16 +196,60 @@ pub(crate) fn footer(
     first.unwrap_or_default() + chars.as_str()
 }
 
-pub(crate) fn labels(language: Language) -> Labels {
+/// What the text of an icon has room for, in the units that Windows counts.
+const TOOLTIP_UNITS: usize = 127;
+
+/// `status` is the view of the window, and gives the icon its colour and its first words.
+pub(crate) fn tray(status: StatusView, lost: Option<Lost>, language: Language) -> TrayView {
+    let t = &texts(language).icon;
+    let mut tooltip = if lost == Some(Lost::Stopped) {
+        t.stopped.clone()
+    } else if status.headline.contains(&*texts(language).labels.app) {
+        status.headline
+    } else {
+        let headline = decapitalised(&status.headline);
+        fill(&t.tooltip, &[("headline", &headline)])
+    };
+    // The menu gives no other sign of what came of its choice. Without a number, which would
+    // change all the time.
+    let more = match status.check.state {
+        CheckState::Running { .. } => Some(&t.checking),
+        CheckState::Wait => Some(&t.wait),
+        CheckState::Ready | CheckState::Unavailable { .. } => None,
+    };
+    if let Some(more) = more {
+        tooltip = format!("{tooltip}. {more}");
+    }
+    TrayView {
+        state: status.tone,
+        tooltip: fit(&tooltip, TOOLTIP_UNITS),
+    }
+}
+
+/// `status` and `lost` as in [`view`].
+pub(crate) fn labels(status: Option<&Status>, lost: Option<Lost>, language: Language) -> Labels {
     let t = &texts(language).labels;
+    let protection = match (status, lost) {
+        (Some(status), _) if status.protecting => &t.protection_goes_on,
+        // Here the service is there: the window says what does not work.
+        (Some(_), _) => &t.protection_not_working,
+        (None, Some(Lost::Stopped)) => &t.protection_is_off,
+        // A service that does not answer may be there all the same, and be protecting.
+        (None, _) => &t.protection_unknown,
+    };
     Labels {
-        app: t.app.clone(),
-        open: t.open.clone(),
-        settings: t.settings.clone(),
-        quit: t.quit.clone(),
-        close: t.close.clone(),
-        minimize: t.minimize.clone(),
-        maximize: t.maximize.clone(),
+        app: &t.app,
+        menu_open: &t.menu_open,
+        menu_check: &t.menu_check,
+        menu_settings: &t.menu_settings,
+        menu_close: &t.menu_close,
+        menu_protection: protection,
+        no_window_title: &t.no_window_title,
+        no_window_text: &t.no_window_text,
+        settings: &t.settings,
+        close: &t.close,
+        minimize: &t.minimize,
+        maximize: &t.maximize,
     }
 }
 

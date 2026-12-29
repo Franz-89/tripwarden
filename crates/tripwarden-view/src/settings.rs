@@ -72,7 +72,7 @@ pub(crate) fn view(settings: Option<Settings>, theme: Theme, rights: Rights) -> 
             off: why.map(str::to_owned),
         }
     };
-    SettingsView {
+    let mut view = SettingsView {
         header: header(&t.title, language),
         groups: vec![
             SettingsGroup {
@@ -150,5 +150,15 @@ pub(crate) fn view(settings: Option<Settings>, theme: Theme, rights: Rights) -> 
                 )],
             },
         ],
+    };
+    if settings.is_none() {
+        // No switch can say how something stands that nobody has told.
+        view.groups.pop();
+        let later = NoteView {
+            title: t.protection.clone(),
+            paragraphs: vec![t.protection_later.clone()],
+        };
+        view.notes.insert(0, later);
     }
+    view
 }

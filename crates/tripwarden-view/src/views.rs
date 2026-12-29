@@ -346,17 +346,36 @@ pub enum Theme {
     Dark,
 }
 
-/// The words that no [`ScreenView`] carries: the menu of the icon and the buttons of the frame.
+/// What the icon shows.
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(test, derive(serde::Serialize))]
+pub struct TrayView {
+    pub state: Tone,
+    /// At most 127 units, as many as Windows shows.
+    pub tooltip: String,
+}
+
+/// The words that no [`ScreenView`] carries: the menu of the icon, the buttons of the frame, and
+/// what is said when the window does not open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(serde::Serialize))]
 pub struct Labels {
-    pub app: String,
-    /// The menu of the icon.
-    pub open: String,
-    pub settings: String,
-    pub quit: String,
-    /// The buttons of the frame, for who does not see them.
-    pub close: String,
-    pub minimize: String,
-    pub maximize: String,
+    pub app: &'static str,
+    /// The choices of the menu: `&` stands before the letter that chooses each, in no two the
+    /// same.
+    pub menu_open: &'static str,
+    pub menu_check: &'static str,
+    pub menu_settings: &'static str,
+    pub menu_close: &'static str,
+    /// Under the last choice, so that nobody takes it for the end of the protection. It depends on
+    /// how the service is: ask for it when the menu opens.
+    pub menu_protection: &'static str,
+    /// The notification for a window that Windows did not start.
+    pub no_window_title: &'static str,
+    pub no_window_text: &'static str,
+    /// The buttons that show only a sign, for who does not see them.
+    pub settings: &'static str,
+    pub close: &'static str,
+    pub minimize: &'static str,
+    pub maximize: &'static str,
 }

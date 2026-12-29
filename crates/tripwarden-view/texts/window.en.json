@@ -358,6 +358,7 @@
     "italian": "Italiano",
     "english": "English",
     "protection": "Protection",
+    "protection_later": "The settings of the protection are shown when the service is there again.",
     "observe_only_more": "Tripwarden tells you and touches nothing: the buttons that act are off.",
     "yara_rules_more": "Looks inside files for the signs of known families of malware.",
     "hash_lists_more": "Compares the fingerprint of files with the lists kept here; no file leaves the PC.",
@@ -377,11 +378,25 @@
     "history": "History",
     "quarantine": "Quarantine"
   },
+  "icon": {
+    "tooltip": "Tripwarden: {headline}",
+    "stopped": "Tripwarden: the service is stopped, nothing is being watched now",
+    "checking": "Checking the PC.",
+    "wait": "The next check has to wait a few minutes."
+  },
   "labels": {
     "app": "Tripwarden",
-    "open": "Open Tripwarden",
+    "menu_open": "&Open Tripwarden",
+    "menu_check": "&Check now",
+    "menu_settings": "&Settings",
+    "menu_close": "C&lose the icon",
+    "protection_goes_on": "The protection goes on without the icon",
+    "protection_is_off": "The service is stopped: the protection is already off",
+    "protection_not_working": "The protection is already off: the window says why",
+    "protection_unknown": "The service does not answer: closing the icon changes nothing",
+    "no_window_title": "The window did not open",
+    "no_window_text": "Windows did not start tripwarden-ui.exe. Try again in a moment.",
     "settings": "Settings",
-    "quit": "Close this icon",
     "close": "Close",
     "minimize": "Minimise",
     "maximize": "Maximise"

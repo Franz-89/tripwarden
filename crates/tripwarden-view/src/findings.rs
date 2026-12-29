@@ -298,6 +298,10 @@ impl Findings {
         let Some(old) = self.rows.get(&id) else {
             self.insert(row);
             self.place(id, None);
+            // Its card was opened before it was heard of: now it has a place, and must be seen.
+            if self.card(id).is_some() {
+                self.show_open_card(id);
+            }
             return true;
         };
         // What was sent before is older than what is known. After the connection was lost the
@@ -408,6 +412,12 @@ impl Findings {
         }
     }
 
+    /// Opens a card and the group it is in, also when only the group was closed.
+    pub fn find(&mut self, id: u64) {
+        self.open(id);
+        self.show_open_card(id);
+    }
+
     /// Opens a card, also of a finding that is not in the list.
     pub fn open(&mut self, id: u64) {
         if self.card(id).is_some() {
@@ -423,7 +433,7 @@ impl Findings {
     }
 
     /// Opens the group that an open card is in.
-    pub fn show_open_card(&mut self, id: u64) {
+    fn show_open_card(&mut self, id: u64) {
         if let Some(group) = self.rows.get(&id).map(|row| row.group) {
             self.show_group(group, true);
         }

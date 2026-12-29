@@ -69,8 +69,10 @@ pub enum Input {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UserAct {
     Show(Page),
-    /// Opens or closes a card. A click on a notification is this too, also before there is a
-    /// connection: the finding is read and shown wherever it is.
+    /// The window was opened on this finding: its card opens, and the group it is in. Also before
+    /// there is a connection: it is read and shown wherever it is.
+    Find(u64),
+    /// Opens or closes a card.
     Card {
         page: Page,
         card: u64,
@@ -128,14 +130,17 @@ pub enum Effect {
     Decide(Decision),
     /// Keep this for the next time. It is in use already.
     Prefer(Preference),
-    /// Something shown has changed.
+    /// Something shown has changed: for [`Kind::Window`] a page, for [`Kind::Tray`] what
+    /// [`Model::tray`](crate::Model::tray) gives.
     Redraw,
 }
 
 /// A notification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Alert {
+    /// At most 63 units, as many as Windows shows.
     pub title: String,
+    /// At most 255 units.
     pub text: String,
     /// What a click opens the window on.
     pub finding: Option<u64>,

@@ -456,7 +456,7 @@ pub(crate) fn telling(action: &Action) -> u8 {
 }
 
 /// For the middle of a sentence.
-fn decapitalised(text: &str) -> String {
+pub(crate) fn decapitalised(text: &str) -> String {
     let mut chars = text.chars();
     let first = chars.next().map(|c| c.to_lowercase().to_string());
     first.unwrap_or_default() + chars.as_str()

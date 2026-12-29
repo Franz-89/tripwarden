@@ -24,6 +24,7 @@ declare_texts! {
         ignored: Ignored,
         settings: Settings,
         tabs: Tabs,
+        icon: Icon,
         labels: Labels,
     }
     Status {
@@ -260,6 +261,7 @@ declare_texts! {
         italian: String,
         english: String,
         protection: String,
+        protection_later: String,
         observe_only_more: String,
         yara_rules_more: String,
         hash_lists_more: String,
@@ -279,11 +281,25 @@ declare_texts! {
         history: String,
         quarantine: String,
     }
+    Icon {
+        tooltip: String,
+        stopped: String,
+        checking: String,
+        wait: String,
+    }
     Labels {
         app: String,
-        open: String,
+        menu_open: String,
+        menu_check: String,
+        menu_settings: String,
+        menu_close: String,
+        protection_goes_on: String,
+        protection_is_off: String,
+        protection_not_working: String,
+        protection_unknown: String,
+        no_window_title: String,
+        no_window_text: String,
         settings: String,
-        quit: String,
         close: String,
         minimize: String,
         maximize: String,

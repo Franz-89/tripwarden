@@ -358,6 +358,7 @@
     "italian": "Italiano",
     "english": "English",
     "protection": "Protezione",
+    "protection_later": "Le impostazioni della protezione si vedono quando il servizio riparte.",
     "observe_only_more": "Tripwarden segnala e non tocca niente: i pulsanti che agiscono sono spenti.",
     "yara_rules_more": "Cerca dentro i file i segni di famiglie di malware conosciute.",
     "hash_lists_more": "Confronta l'impronta dei file con gli elenchi tenuti qui; nessun file lascia il PC.",
@@ -377,11 +378,25 @@
     "history": "Cronologia",
     "quarantine": "Quarantena"
   },
+  "icon": {
+    "tooltip": "Tripwarden: {headline}",
+    "stopped": "Tripwarden: il servizio è fermo, adesso non controlla niente",
+    "checking": "Controllo del PC in corso.",
+    "wait": "Per il prossimo controllo aspetta qualche minuto."
+  },
   "labels": {
     "app": "Tripwarden",
-    "open": "Apri Tripwarden",
+    "menu_open": "&Apri Tripwarden",
+    "menu_check": "&Controlla ora",
+    "menu_settings": "&Impostazioni",
+    "menu_close": "C&hiudi l'icona",
+    "protection_goes_on": "La protezione continua anche senza icona",
+    "protection_is_off": "Il servizio è fermo: la protezione è già spenta",
+    "protection_not_working": "La protezione è già spenta: la finestra dice perché",
+    "protection_unknown": "Il servizio non risponde: chiudere l'icona non cambia niente",
+    "no_window_title": "La finestra non si è aperta",
+    "no_window_text": "Windows non ha avviato tripwarden-ui.exe. Riprova tra un momento.",
     "settings": "Impostazioni",
-    "quit": "Chiudi questa icona",
     "close": "Chiudi",
     "minimize": "Riduci a icona",
     "maximize": "Ingrandisci"

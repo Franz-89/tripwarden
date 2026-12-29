@@ -516,14 +516,16 @@ fn switches(bench: &Bench) -> Vec<(Setting, bool, Option<String>)> {
 fn a_switch_asks_and_shows_what_the_service_says() {
     use tripwarden_protocol::Setting as Change;
     let switch = |setting, on| UserAct::Switch { setting, on };
-    let mut bench = Bench::new(Kind::Window);
-    let before = switches(&bench);
-    assert_eq!(before.len(), 4);
-    assert!(before.iter().all(|(_, on, off)| !on && off.is_some()));
+    let mut bench = Bench::window(Service::new());
+    bench.drop(Lost::Stopped);
+    // They stay as they were, and nothing can be asked.
+    let away = switches(&bench);
+    assert_eq!(away.iter().filter(|(_, on, _)| *on).count(), 2);
+    assert!(away.iter().all(|(_, _, off)| off.is_some()) && away.len() == 4);
     bench.user(switch(Setting::ObserveOnly, true));
     assert_eq!(bench.decided, []);
 
-    bench.input(Input::Woken);
+    bench.wait(5 * SECOND);
     let wanted = [
         (Setting::ObserveOnly, false, None),
         (Setting::HashLists, true, None),

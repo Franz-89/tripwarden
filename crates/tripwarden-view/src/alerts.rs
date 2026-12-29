@@ -25,8 +25,8 @@ const MAX_KNOWN: usize = 3_000;
 /// Pages read in search of the high risks.
 const MAX_PAGES: u32 = 100;
 /// What a notification of Windows has room for, in the units that Windows counts.
-const TITLE_UNITS: usize = 60;
-const TEXT_UNITS: usize = 240;
+const TITLE_UNITS: usize = 63;
+const TEXT_UNITS: usize = 255;
 
 #[derive(Debug)]
 struct Waiting {
@@ -376,7 +376,7 @@ impl Alerts {
 }
 
 /// The start of a text, when all of it has no room.
-fn fit(text: &str, units: usize) -> String {
+pub(crate) fn fit(text: &str, units: usize) -> String {
     if text.encode_utf16().count() <= units {
         return text.to_owned();
     }

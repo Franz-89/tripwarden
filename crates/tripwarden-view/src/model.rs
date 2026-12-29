@@ -19,7 +19,7 @@ use crate::settings::{change, header, language_at, theme_at};
 use crate::status::{self, Informative};
 use crate::views::{
     FindingsView, Labels, List, ListView, Page, PageView, ScreenView, Setting, SettingsView,
-    StatusView, Theme,
+    StatusView, Theme, TrayView,
 };
 use crate::window_texts::texts;
 
@@ -29,9 +29,7 @@ use crate::window_texts::texts;
 /// input.
 ///
 /// ```
-/// use tripwarden_core::Timestamp;
-/// use tripwarden_explain::{Context, Language};
-/// use tripwarden_view::{Effect, Input, Kind, Lost, Model, Tone};
+/// use tripwarden_view::{Context, Effect, Input, Kind, Language, Lost, Model, Timestamp, Tone};
 ///
 /// let context = Context {
 ///     user_name: "giulia".into(),
@@ -82,7 +80,13 @@ pub struct Model {
 
 /// What is shown, to tell whether an input changed it.
 #[derive(PartialEq)]
-struct Shown {
+enum Shown {
+    Icon(TrayView),
+    Window(Box<Pages>),
+}
+
+#[derive(PartialEq)]
+struct Pages {
     findings: FindingsView,
     settings: SettingsView,
     footer: String,
@@ -225,9 +229,17 @@ impl Model {
         crate::settings::view(settings, self.theme, self.rights())
     }
 
-    /// The words that no page has: the menu of the icon, the frame of the window.
+    /// The words that no page has: the menu of the icon, the frame of the window. A change of
+    /// theirs alone gives no [`Effect::Redraw`]: ask for them when they are needed.
     pub fn labels(&self) -> Labels {
-        status::labels(self.context.language)
+        let lost = self.link.why_lost();
+        status::labels(self.known_status(), lost, self.context.language)
+    }
+
+    /// What the icon shows. The window has it too.
+    pub fn tray(&self) -> TrayView {
+        let lost = self.link.why_lost();
+        status::tray(self.status(), lost, self.context.language)
     }
 
     pub fn theme(&self) -> Theme {
@@ -264,13 +276,16 @@ impl Model {
     }
 
     fn shown(&self, reach: Which) -> Shown {
-        Shown {
+        if self.kind == Kind::Tray {
+            return Shown::Icon(self.tray());
+        }
+        Shown::Window(Box::new(Pages {
             findings: self.findings_with(reach),
             settings: self.settings(),
             footer: self.footer(),
             lists: matches!(reach, Which::All)
                 .then(|| [self.history(), self.quarantine(), self.ignored()]),
-        }
+        }))
     }
 
     /// The state of the service, if it was told on this connection.
@@ -435,7 +450,6 @@ impl Model {
             self.reading_details.busy(now);
             return;
         }
-        let was_there = self.findings.row(id).is_some();
         if self.findings.card(id).is_none() {
             return;
         }
@@ -453,10 +467,6 @@ impl Model {
             Ok(Response::Error(ErrorCode::NotFound)) => card.failed(known, Trouble::Gone),
             Ok(Response::Error(ErrorCode::TooLarge)) => card.failed(known, Trouble::TooLarge),
             _ => card.failed(known, Trouble::Failed),
-        }
-        if !was_there {
-            // It was not in the list: now it has a place, and must be seen.
-            self.findings.show_open_card(id);
         }
     }
 
@@ -511,6 +521,10 @@ impl Model {
             // The icon has no pages.
             _ if self.kind == Kind::Tray => {}
             UserAct::Show(page) => self.show(page),
+            UserAct::Find(card) => {
+                self.show(Page::Findings);
+                self.findings.find(card);
+            }
             UserAct::Card { page, card, open } => self.open_card(page, card, open),
             UserAct::Group { open } => self.findings.show_group(Group::Information, open),
             UserAct::Closed { open } => self.findings.show_group(Group::Closed, open),
