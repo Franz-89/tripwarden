@@ -1,0 +1,304 @@
+//! What the icon tells of by itself: the high risks, and a service that stays away.
+
+use std::collections::{HashMap, HashSet};
+
+use tripwarden_core::{Level, RuleId, Timestamp};
+use tripwarden_explain::{Context, explain};
+use tripwarden_protocol::{FindingSummary, FindingView, State};
+
+use crate::cards::level_word;
+use crate::clock::{Pause, Soonest, Timer};
+use crate::detail::summary;
+use crate::findings::{Open, PAGE};
+use crate::input::{Alert, Lost};
+use crate::link::Pages;
+use crate::rows::from_rules;
+use crate::status::lost_words;
+use crate::window_texts::{fill, texts};
+
+const MINUTE: i64 = 60_000;
+/// High risks remembered, told or not. The service keeps 2,000 findings: beyond this many the
+/// user is not told of one more, because forgetting one would tell of it twice.
+const MAX_KNOWN: usize = 3_000;
+/// Pages read in search of the high risks.
+const MAX_PAGES: u32 = 100;
+/// What a notification of Windows has room for, in the units that Windows counts.
+const TITLE_UNITS: usize = 60;
+const TEXT_UNITS: usize = 240;
+
+#[derive(Debug)]
+struct Waiting {
+    at: Timestamp,
+    rules: Vec<RuleId>,
+}
+
+/// The words for the one that waits alone.
+#[derive(Debug)]
+enum Words {
+    /// They are asked for, or are to be.
+    Wanted(u64),
+    Read(u64, String),
+    /// They could not be read: the rules are enough.
+    None(u64),
+}
+
+#[derive(Debug)]
+pub(crate) struct Alerts {
+    /// Open findings that the user was told of. One that closes is forgotten: if it opens again
+    /// it is told again.
+    told: HashSet<u64>,
+    waiting: HashMap<u64, Waiting>,
+    words: Option<Words>,
+    /// The open high risks heard of on this connection.
+    open: HashSet<u64>,
+    /// The reading under way, in search of those that the service counts.
+    pages: Option<Pages>,
+    pub pause: Pause,
+    /// Since the last alert.
+    gate: Option<Timer>,
+    /// Since the service is away.
+    away: Option<Timer>,
+    told_away: bool,
+}
+
+impl Alerts {
+    pub fn new() -> Self {
+        Self {
+            told: HashSet::new(),
+            waiting: HashMap::new(),
+            words: None,
+            open: HashSet::new(),
+            pages: None,
+            pause: Pause::default(),
+            gate: None,
+            away: None,
+            told_away: false,
+        }
+    }
+
+    /// The service is looked for the first time.
+    pub fn begins(&mut self, now: Timestamp) {
+        self.away.get_or_insert(Timer::new(now, MINUTE));
+    }
+
+    pub fn connected(&mut self) {
+        self.open.clear();
+        self.pages = Some(Pages::from(None));
+        self.pause = Pause::default();
+        self.words = None;
+    }
+
+    /// `steady`: the connection had held, so the service is away since now. One that comes and
+    /// goes was not back.
+    pub fn lost(&mut self, now: Timestamp, steady: bool) {
+        if steady {
+            self.away = None;
+            self.told_away = false;
+        }
+        self.away.get_or_insert(Timer::new(now, MINUTE));
+        self.pages = None;
+        if let Some(Words::Wanted(id)) = self.words {
+            self.words = Some(Words::None(id));
+        }
+    }
+
+    pub fn take(&mut self, summary: &FindingSummary) {
+        let id = summary.id;
+        if summary.state != State::Open {
+            self.told.remove(&id);
+            self.waiting.remove(&id);
+            self.open.remove(&id);
+            return;
+        }
+        if summary.level < Level::High {
+            self.waiting.remove(&id);
+            return;
+        }
+        if self.open.len() < MAX_KNOWN {
+            self.open.insert(id);
+        }
+        let known = self.told.contains(&id);
+        let room = self.told.len() + self.waiting.len() < MAX_KNOWN;
+        if !known && (room || self.waiting.contains_key(&id)) {
+            let mut rules = summary.rules.clone();
+            rules.sort_unstable();
+            rules.dedup();
+            let at = summary.last_at;
+            self.waiting.insert(id, Waiting { at, rules });
+        }
+    }
+
+    // Reading.
+
+    pub fn next_page(&self, open: Option<Open>) -> Option<Option<u64>> {
+        let pages = self.pages?;
+        open.is_some().then_some(pages.cursor)
+    }
+
+    pub fn page(&mut self, items: &[FindingSummary], next: Option<u64>) {
+        for summary in items.iter().take(PAGE) {
+            self.take(summary);
+        }
+        if let Some(pages) = &mut self.pages
+            && !pages.turn(items.is_empty(), next)
+        {
+            self.end_reading(true);
+        }
+    }
+
+    pub fn stop_reading_if_enough(&mut self, open: Option<Open>) {
+        let (Some(pages), Some(open)) = (self.pages, open) else {
+            return;
+        };
+        let found = self.open.len() >= open.high;
+        if found || pages.read() >= MAX_PAGES {
+            self.end_reading(found);
+        }
+    }
+
+    /// `whole`: every open high risk was found.
+    fn end_reading(&mut self, whole: bool) {
+        self.pages = None;
+        if whole && self.open.len() < MAX_KNOWN {
+            // The others were closed while nobody listened.
+            self.told.retain(|id| self.open.contains(id));
+            self.waiting.retain(|id, _| self.open.contains(id));
+        }
+    }
+
+    // Words.
+
+    /// The finding whose details are wanted, for the alert that is due.
+    pub fn wanted(&self) -> Option<u64> {
+        match self.words {
+            Some(Words::Wanted(id)) if self.waiting.contains_key(&id) => Some(id),
+            _ => None,
+        }
+    }
+
+    pub fn answered(&mut self, id: u64, view: Option<&FindingView>, context: &Context) {
+        if self.wanted() != Some(id) {
+            return;
+        }
+        let Some(view) = view else {
+            self.words = Some(Words::None(id));
+            return;
+        };
+        // It may have been closed, and the news of it be on the way.
+        self.take(&summary(id, view));
+        self.words = Some(Words::Read(id, explain(&view.finding, context).summary));
+    }
+
+    /// The alert to give now, if there is one. `up`: there is a connection.
+    pub fn due(
+        &mut self,
+        now: Timestamp,
+        up: bool,
+        lost: Option<Lost>,
+        failing: bool,
+        context: &Context,
+        soonest: &mut Soonest,
+    ) -> Option<Alert> {
+        let is_away = match &mut self.away {
+            Some(away) if !up && !self.told_away => {
+                let over = away.is_over(now);
+                if !over {
+                    soonest.add(away.end());
+                }
+                over
+            }
+            _ => false,
+        };
+        // The high risks found by one reading are told together. When it does not go on, what
+        // is known is told.
+        let reading = up && self.pages.is_some() && !failing && !self.pause.is_failing();
+        let has_news = !self.waiting.is_empty() && !reading;
+        if !has_news && !is_away {
+            return None;
+        }
+        if let Some(gate) = &mut self.gate
+            && !gate.is_over(now)
+        {
+            soonest.add(gate.end());
+            return None;
+        }
+        let alert = if has_news {
+            self.news(up, context)
+        } else {
+            None
+        };
+        let alert = match alert {
+            None if is_away => {
+                self.told_away = true;
+                let (title, text) =
+                    lost_words(lost.unwrap_or(Lost::Stopped), texts(context.language));
+                (title.to_owned(), text.to_owned(), None)
+            }
+            alert => alert?,
+        };
+        self.gate = Some(Timer::new(now, MINUTE));
+        Some(Alert {
+            title: fit(&alert.0, TITLE_UNITS),
+            text: fit(&alert.1, TEXT_UNITS),
+            finding: alert.2,
+        })
+    }
+
+    /// Tells of what waits; `None` while the words for it are being read.
+    fn news(&mut self, up: bool, context: &Context) -> Option<(String, String, Option<u64>)> {
+        let t = texts(context.language);
+        let newest = self.waiting.iter().max_by_key(|&(&id, one)| (one.at, id));
+        let (&id, newest) = newest?;
+        let (title, summary) = from_rules(&newest.rules, t);
+        let count = self.waiting.len();
+        let told = if count > 1 {
+            let text = fill(&t.alerts.newest, &[("title", &title)]);
+            let count = u64::try_from(count).unwrap_or(u64::MAX);
+            (t.alerts.many.of(count), text)
+        } else {
+            let text = match self.words.take() {
+                Some(Words::Read(read, text)) if read == id && !text.is_empty() => text,
+                Some(Words::Read(read, _) | Words::None(read)) if read == id => summary,
+                _ if !up => summary,
+                _ => {
+                    self.words = Some(Words::Wanted(id));
+                    return None;
+                }
+            };
+            (level_word(Level::High, t).to_owned(), text)
+        };
+        self.words = None;
+        self.told.extend(self.waiting.drain().map(|(id, _)| id));
+        Some((told.0, told.1, Some(id)))
+    }
+}
+
+/// The start of a text, when all of it has no room.
+fn fit(text: &str, units: usize) -> String {
+    if text.encode_utf16().count() <= units {
+        return text.to_owned();
+    }
+    let mut left = units.saturating_sub(1);
+    let start = text.chars().take_while(|c| {
+        let room = left >= c.len_utf16();
+        left = left.saturating_sub(c.len_utf16());
+        room
+    });
+    let mut out: String = start.collect();
+    out.push('…');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_text_is_cut_in_the_units_of_windows() {
+        assert_eq!(fit("abc", 3), "abc");
+        assert_eq!(fit("abcd", 3), "ab…");
+        // Two units each: half of one is never left.
+        assert_eq!(fit("😀😀😀", 4), "😀…");
+        assert_eq!(fit("😀😀", 4), "😀😀");
+    }
+}

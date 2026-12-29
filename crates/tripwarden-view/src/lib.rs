@@ -7,8 +7,32 @@
 
 #![forbid(unsafe_code)]
 
+mod alerts;
+mod cards;
+mod check;
+mod clock;
 mod decision;
+mod detail;
+mod findings;
+mod ignorable;
 mod input;
+mod link;
+mod lists;
+mod model;
+mod rights;
+mod rows;
+mod status;
+mod views;
+mod window_texts;
+
+#[cfg(test)]
+mod tests;
 
 pub use decision::Decision;
 pub use input::{Alert, Effect, Failed, Input, Kind, List, Lost, Tab, UserAct};
+pub use model::Model;
+pub use views::{
+    ActionView, Button, CardView, CheckState, CheckView, ClueView, DetailsView, FindingsView,
+    GroupView, IgnoredView, ItemView, Labels, ListView, MoreView, PageLabel, RunView, SettingView,
+    SettingsView, StatusView, StepView, Tone,
+};
