@@ -16,6 +16,8 @@ use windows_sys::Win32::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Act {
     Show(Page),
+    /// The window was opened on this finding: its card opens, and the group it is in.
+    Find(u64),
     /// Opens or closes a card.
     Card {
         page: Page,
@@ -132,6 +134,10 @@ impl<T> Mailbox<T> {
             .unwrap_or_else(PoisonError::into_inner)
             .push(letter);
         self.waker.wake();
+    }
+
+    pub(crate) fn waker(&self) -> &Waker {
+        &self.waker
     }
 
     /// Everything that arrived, oldest first.

@@ -2,7 +2,9 @@
 //! The Win32 window: it turns messages into calls to [`App`].
 use crate::{
     app::{App, Geometry, Placement},
+    args::Goal,
     driver::{Driver, WAKE, Waker},
+    instance::{self, COME_FORWARD},
     metrics::{self as m, Dpi, Point},
     ui::Key,
 };
@@ -23,7 +25,7 @@ use windows_sys::{
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             Controls::WM_MOUSELEAVE,
-            HiDpi::GetDpiForWindow,
+            HiDpi::{GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi},
             Input::KeyboardAndMouse::{
                 GetCapture, GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT,
                 TrackMouseEvent, VK_1, VK_9, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME,
@@ -33,10 +35,10 @@ use windows_sys::{
         },
     },
     core::PCWSTR,
-    w,
 };
 
-const CLASS: PCWSTR = w!("Tripwarden.Window");
+/// The number of the program's icon in `resources.rc`.
+const ICON: usize = 1;
 const MOTION_TIMER: usize = 1;
 const MOTION_INTERVAL_MS: u32 = 15;
 /// Work that arrived while the app was busy with another message, to do again from the queue.
@@ -54,12 +56,16 @@ pub struct Window {
     pub placement: Option<Placement>,
     /// Wakes the driver from other threads while the window is open.
     pub waker: Waker,
+    /// What to show first.
+    pub goal: Goal,
 }
 
 /// The registered class and the window, both gone when this is dropped.
-struct Handle {
-    window: HWND,
+pub(crate) struct Handle {
+    pub(crate) window: HWND,
     instance: HINSTANCE,
+    /// Terminated.
+    class: Vec<u16>,
 }
 
 impl Drop for Handle {
@@ -69,7 +75,7 @@ impl Drop for Handle {
             if IsWindow(self.window) != 0 {
                 DestroyWindow(self.window);
             }
-            UnregisterClassW(CLASS, self.instance);
+            UnregisterClassW(self.class.as_ptr(), self.instance);
         }
     }
 }
@@ -82,11 +88,16 @@ thread_local! {
 impl Window {
     /// Shows the window until the user closes it, and tells where it was then.
     pub fn run(self, driver: Box<dyn Driver>) -> Result<Option<Placement>> {
-        let handle = create(&self.title)?;
+        let class = instance::window_class();
+        let handle = Handle::new(class, &self.title, WS_OVERLAPPEDWINDOW, Some(window_proc))?;
         let window = handle.window;
+        // A second start with fewer privileges than this one can still call it.
+        instance::let_in(window, &[COME_FORWARD]);
         LAST_PLACEMENT.set(None);
         let maximized = place(window, self.placement);
-        let app = RefCell::new(App::new(window, driver, self.waker.clone())?);
+        let mut app = App::new(window, driver, self.waker.clone())?;
+        app.open(self.goal);
+        let app = RefCell::new(app);
         // SAFETY: The cell outlives the pointer: WM_NCDESTROY clears it when the window closes,
         // and the lines after the loop do when the loop fails.
         unsafe { SetWindowLongPtrW(window, GWLP_USERDATA, (&raw const app) as isize) };
@@ -113,46 +124,66 @@ impl Window {
     }
 }
 
-/// Creates the window, hidden.
-fn create(title: &str) -> Result<Handle> {
-    let title: Vec<u16> = title.encode_utf16().chain([0]).collect();
-    // SAFETY: RegisterClassExW copies an initialized class with a static name.
-    // CreateWindowExW gets the registered name and a terminated title.
+impl Handle {
+    /// Registers the class and creates its window, hidden.
+    pub(crate) fn new(
+        class: Vec<u16>,
+        title: &str,
+        style: WINDOW_STYLE,
+        procedure: WNDPROC,
+    ) -> Result<Self> {
+        let title: Vec<u16> = title.encode_utf16().chain([0]).collect();
+        // SAFETY: RegisterClassExW copies an initialized class with a terminated name.
+        // CreateWindowExW gets the registered name and a terminated title.
+        unsafe {
+            let instance = GetModuleHandleW(null());
+            let registered = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: procedure,
+                hInstance: instance,
+                hIcon: icon(instance, SM_CXICON),
+                hIconSm: icon(instance, SM_CXSMICON),
+                hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+                lpszClassName: class.as_ptr(),
+                ..Default::default()
+            };
+            if RegisterClassExW(&registered) == 0 {
+                return Err(Error::from_thread());
+            }
+            let mut handle = Self {
+                window: null_mut(),
+                instance,
+                class,
+            };
+            handle.window = CreateWindowExW(
+                0,
+                handle.class.as_ptr(),
+                title.as_ptr(),
+                style,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                m::DEFAULT_WIDTH as i32,
+                m::DEFAULT_HEIGHT as i32,
+                null_mut(),
+                null_mut(),
+                instance,
+                null(),
+            );
+            if handle.window.is_null() {
+                return Err(Error::from_thread());
+            }
+            Ok(handle)
+        }
+    }
+}
+
+/// The icon of the program, which lives as long as the process; null in a program without one.
+fn icon(instance: HINSTANCE, side: SYSTEM_METRICS_INDEX) -> HICON {
+    // SAFETY: A small number stands for the name of the resource.
     unsafe {
-        let instance = GetModuleHandleW(null());
-        let class = WNDCLASSEXW {
-            cbSize: size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(window_proc),
-            hInstance: instance,
-            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-            lpszClassName: CLASS,
-            ..Default::default()
-        };
-        if RegisterClassExW(&class) == 0 {
-            return Err(Error::from_thread());
-        }
-        let mut handle = Handle {
-            window: null_mut(),
-            instance,
-        };
-        handle.window = CreateWindowExW(
-            0,
-            CLASS,
-            title.as_ptr(),
-            WS_OVERLAPPEDWINDOW,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            m::DEFAULT_WIDTH as i32,
-            m::DEFAULT_HEIGHT as i32,
-            null_mut(),
-            null_mut(),
-            instance,
-            null(),
-        );
-        if handle.window.is_null() {
-            return Err(Error::from_thread());
-        }
-        Ok(handle)
+        let size = GetSystemMetricsForDpi(side, GetDpiForSystem());
+        let name = ICON as PCWSTR;
+        LoadImageW(instance, name, IMAGE_ICON, size, size, LR_DEFAULTCOLOR)
     }
 }
 
@@ -173,10 +204,10 @@ fn place(window: HWND, placement: Option<Placement>) -> bool {
             rcNormalPosition: rect,
             ..Default::default()
         };
-        // SAFETY: The structures are initialized and the window is live. A place on no monitor
-        // is left out: the window could not be reached there.
+        // SAFETY: The structures are initialized and the window is live. A place whose title bar
+        // is on no monitor is left out: the window could not be moved from there.
         unsafe {
-            if !MonitorFromRect(&rect, MONITOR_DEFAULTTONULL).is_null() {
+            if !MonitorFromRect(&title_bar(&rect), MONITOR_DEFAULTTONULL).is_null() {
                 let before = GetDpiForWindow(window);
                 SetWindowPlacement(window, &position);
                 if GetDpiForWindow(window) != before {
@@ -193,6 +224,20 @@ fn place(window: HWND, placement: Option<Placement>) -> bool {
     // SAFETY: The window is live.
     unsafe { SetWindowPos(window, null_mut(), 0, 0, width, height, flags) };
     known.is_some_and(|place| place.maximized)
+}
+
+/// Enough of the top of a window to take it with the mouse.
+fn title_bar(window: &RECT) -> RECT {
+    const TALL: i32 = 24;
+    const SIDES: i32 = 48;
+    let wide = window.right.saturating_sub(window.left) > 3 * SIDES;
+    let side = if wide { SIDES } else { 0 };
+    RECT {
+        left: window.left + side,
+        top: window.top,
+        right: window.right - side,
+        bottom: window.bottom.min(window.top.saturating_add(TALL)),
+    }
 }
 
 fn placement(window: HWND) -> Option<Placement> {
@@ -218,7 +263,7 @@ fn placement(window: HWND) -> Option<Placement> {
     })
 }
 
-fn message_loop() -> Result<()> {
+pub(crate) fn message_loop() -> Result<()> {
     let mut message = MSG::default();
     loop {
         // SAFETY: The message buffer is writable, and null reads the whole queue of the thread.
@@ -300,6 +345,10 @@ extern "system" fn window_proc(
             or_later(window, WAKE, App::on_wake);
             return 0;
         }
+        COME_FORWARD => {
+            let goal = instance::read_message(wparam, lparam);
+            return goal.is_some_and(|goal| come_forward(window, goal)).into();
+        }
         AGAIN_PAINT => {
             invalidate(window);
             return 0;
@@ -363,6 +412,26 @@ extern "system" fn window_proc(
     }
     // SAFETY: All arguments are the ones Windows gave to this callback.
     unsafe { DefWindowProcW(window, message, wparam, lparam) }
+}
+
+/// Another start of the program asks for this window. Returns false when the app is busy: then it
+/// asks again.
+fn come_forward(window: HWND, goal: Goal) -> bool {
+    // SAFETY: The window is live and belongs to this thread.
+    unsafe {
+        // It may also be hidden, when whoever started it asked for that.
+        let command = if IsIconic(window) != 0 {
+            SW_RESTORE
+        } else {
+            SW_SHOW
+        };
+        ShowWindow(window, command);
+        let done = with_app(window, |app| app.open(goal)).is_some();
+        if done {
+            SetForegroundWindow(window);
+        }
+        done
+    }
 }
 
 /// What a key means; a key held down only repeats what moves.
@@ -485,6 +554,54 @@ pub(crate) fn animation_timer(window: HWND, active: bool) {
             SetTimer(window, MOTION_TIMER, MOTION_INTERVAL_MS, None);
         } else {
             KillTimer(window, MOTION_TIMER);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_window_far_from_every_screen_comes_back() {
+        let class = format!("Tripwarden.Test.{}", std::process::id());
+        let class = class.encode_utf16().chain([0]).collect();
+        let handle = Handle::new(class, "", WS_OVERLAPPEDWINDOW, Some(DefWindowProcW)).unwrap();
+        let reachable = |place: Placement| {
+            let rect = RECT {
+                left: place.x,
+                top: place.y,
+                right: place.x + place.width,
+                bottom: place.y + place.height,
+            };
+            // SAFETY: The rectangle is readable.
+            unsafe { !MonitorFromRect(&title_bar(&rect), MONITOR_DEFAULTTONULL).is_null() }
+        };
+        let near = Placement {
+            x: 40,
+            y: 50,
+            width: 900,
+            height: 600,
+            maximized: false,
+        };
+        assert!(!place(handle.window, Some(near)));
+        assert!(placement(handle.window).is_some_and(reachable));
+        for (x, y) in [
+            (60_000, 60_000),
+            (-60_000, 50),
+            (i32::MIN, i32::MIN),
+            (i32::MAX, i32::MAX),
+            // Only the bottom is on the screen.
+            (40, -590),
+        ] {
+            let far = Placement {
+                x,
+                y,
+                maximized: true,
+                ..near
+            };
+            assert!(place(handle.window, Some(far)));
+            assert!(placement(handle.window).is_some_and(reachable), "{x} {y}");
         }
     }
 }

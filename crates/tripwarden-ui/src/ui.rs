@@ -1,6 +1,7 @@
 //! What the mouse and the keyboard do. It knows no window and is told the time, so everything
 //! here can be tested.
 use crate::{
+    args::Goal,
     driver::{Act, Driver},
     metrics::{self as m, Point, Rect},
     screen::{Layout, Measure, Opening, State, Target},
@@ -72,6 +73,8 @@ pub(crate) struct Ui {
     /// Where the keyboard is; `state.focus` shows it only after a key press.
     focus: Option<Target>,
     scrolls: Vec<(Page, f32)>,
+    /// A finding to go to as soon as it is there.
+    wanted: Option<u64>,
     /// When something else last came under the mouse, or under the focus, by itself.
     moved: Option<Instant>,
     lens: Option<(Rect, Instant)>,
@@ -100,6 +103,7 @@ impl Ui {
             grab: 0.0,
             focus: None,
             scrolls: Vec::new(),
+            wanted: None,
             moved: None,
             lens: None,
             opening: None,
@@ -142,6 +146,7 @@ impl Ui {
     pub(crate) fn refresh(&mut self, around: &mut Around<'_>) -> Result<()> {
         let view = around.driver.view(self.page);
         if view == self.view {
+            self.reach(around.now);
             return Ok(());
         }
         let opened = self.opened(&view);
@@ -158,8 +163,44 @@ impl Ui {
                 self.knob = Some((setting, on, around.now));
             }
         }
+        self.reach(around.now);
         self.animate(around.now, around.motion);
         Ok(())
+    }
+
+    /// Shows what the window was opened for. The findings may still have to be read.
+    pub(crate) fn open(&mut self, goal: Goal, around: &mut Around<'_>) -> Result<()> {
+        match goal {
+            Goal::Front => Ok(()),
+            Goal::Settings => self.show(Page::Settings, around),
+            Goal::Finding(number) => {
+                self.show(Page::Findings, around)?;
+                self.wanted = Some(number.get());
+                self.act(Act::Find(number.get()), around)
+            }
+        }
+    }
+
+    /// Puts the wanted finding at the top, if it is there.
+    fn reach(&mut self, now: Instant) {
+        let Some(card) = self.wanted.filter(|_| self.page == Page::Findings) else {
+            return;
+        };
+        let mut blocks = self.layout.blocks.iter();
+        let Some(block) = blocks.find(|block| block.card == Some(card)) else {
+            return;
+        };
+        let above = self.layout.viewport.top + m::GAP / 2.0;
+        self.state.scroll = self.layout.clamp_scroll(block.top - above);
+        self.wanted = None;
+        let details = Target::Details(card);
+        if self.position(details).is_some() {
+            self.focus = Some(details);
+            self.state.focus = self.state.focus.and(self.focus);
+        }
+        self.hover();
+        // It did not come from the mouse or from a key.
+        self.moved = Some(now);
     }
 
     fn under(&self) -> Option<Target> {
@@ -201,6 +242,7 @@ impl Ui {
     /// The mouse button goes down. Returns whether to follow the mouse outside the window.
     pub(crate) fn press(&mut self, point: Point, now: Instant) -> bool {
         self.pointer = Some(point);
+        self.wanted = None;
         self.state.focus = None;
         self.pressed = self.under();
         if self.pressed == Some(Target::Scrollbar) {
@@ -253,12 +295,14 @@ impl Ui {
     }
 
     fn scroll_by(&mut self, amount: f32) {
+        self.wanted = None;
         self.state.scroll = self.layout.clamp_scroll(self.state.scroll + amount);
         self.hover();
     }
 
     /// Returns whether the key means something here.
     pub(crate) fn key(&mut self, key: Key, around: &mut Around<'_>) -> Result<bool> {
+        self.wanted = None;
         match key {
             Key::Next => self.step(true),
             Key::Previous => self.step(false),
