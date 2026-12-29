@@ -112,11 +112,15 @@ Limiti noti: un file con più nomi (collegamenti fisici) non va in quarantena; c
 
 - [x] Crate `tripwarden-ui` con le basi grafiche di RustTaskManager e una schermata disegnata in memoria con dati inventati. Mostrare le immagini all'utente.
 - [x] Finestra vera: barra in alto, schede, segnalazioni con altezza variabile, scorrimento, tastiera, tema, DPI.
-- [ ] Unire `tripwarden-view` e collegare la finestra al servizio, con riconnessione.
+- [x] Unire `tripwarden-view` e collegare la finestra e l'icona, con riconnessione. Provato con un servizio finto sulla pipe.
+- [ ] Finestra e icona con il servizio vero in sola osservazione.
 - [x] Icona vicino all'orologio, notifiche, una sola finestra per sessione, con dati inventati. Misurata: 1,4 MB, CPU nulla.
 - [ ] Icona: clic veri del mouse, notifica vista sullo schermo, barra delle applicazioni chiara.
-- [ ] Testi inglesi della finestra e dell'icona, quando arrivano quelli di `tripwarden-view`.
-- [ ] `--decide`: rilettura, conferma con percorsi interi, esito; rifiuto se la cartella del programma è modificabile da altri.
+- [x] Testi inglesi della finestra e dell'icona, da `tripwarden-view`.
+- [ ] Unire l'[ottavo giro](../handoff/eighth-round.md) del Mac: meno pulsanti, testi mancanti (tre sono scritti in `decide.rs`), punti minori della revisione.
+- [x] `--decide`: rilettura, conferma con percorsi interi, esito; rifiuto se la cartella del programma è modificabile da altri. Disegna solo con i caratteri della cartella di Windows. Provato con il servizio finto, senza la conferma di Windows.
+- [ ] `--decide`: se il disegno fallisce sempre, la finestra si ridisegna di continuo (non conferma mai). Fermarsi con un messaggio dopo qualche tentativo.
+- [ ] `analyzer.rs`, `run`: un programma di analisi che sta finendo può far segnare come fallito il file successivo finché non cambia. Riprovare una volta con un programma nuovo.
 - [ ] Accessibilità (UI Automation); contrasto elevato e cambio di DPI provati in una finestra vera.
 - [ ] Misure: icona sotto 10 MB e CPU nulla a riposo, finestra sotto 40 MB.
 - [ ] Nella macchina virtuale: decisioni con la conferma di Windows, più utenti, avvio con Windows.
