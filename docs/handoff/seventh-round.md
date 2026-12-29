@@ -83,6 +83,14 @@ impl Decision { pub fn to_args(&self) -> Vec<String>; pub fn from_args(args: &[S
 
 Italiano e inglese come in `tripwarden-explain`, con lo stesso formato dei testi. Frasi brevi, parole comuni: chi legge non è un tecnico.
 
+## Tre punti dalla revisione della richiesta 51
+
+Poco gravi, in un commit a parte della stessa richiesta o di una sua.
+
+1. **Avviso su un programma proxy saltato** (`tripwarden-service/src/actions.rs:234-247`): `still_holds` guarda la versione salvata, poi si accetta quella che aspettava; `Runs::read` non confronta `proxy_programs`. Se la versione nuova aggiunge l'avviso sul programma scelto senza un indizio nuovo, l'azione parte senza che sia stato letto. Ricontrollare dopo `accept_held`, o confrontare anche quelli.
+2. **Chiunque può far uscire le 32 versioni ricordate:** `Request::Finding` è di tutti. Ricordare solo quelle lette da un amministratore, che è chi decide.
+3. **La quarantena sparisce con una sola lettura "non c'è"** (`tripwarden-rules/src/engine.rs`, `may_be_there`): un malware che rinomina il suo file per un attimo e lo rimette non ha più l'offerta finché qualcosa non rilegge quel percorso. Finché il suo programma gira, chiedere una seconda lettura dopo un po' prima di toglierla, o rimetterla appena il file ricompare.
+
 ## Consegna
 
 Prove con risposte e novità inventate, compresi: servizio che manca, che torna, raffica di novità, segnalazione che cambia mentre è aperta, risposta a una domanda ormai superata. Le prove devono passare su macOS e Windows. Unisce l'agente su Windows.

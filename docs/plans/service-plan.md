@@ -101,6 +101,8 @@ Limiti noti: un file con più nomi (collegamenti fisici) non va in quarantena; c
 - [ ] Provare le nuove posizioni con il servizio come sistema: cartelle e registro degli altri utenti, collegati e scollegati, chiavi negate, disconnessione durante una lettura.
 - [x] La messa in ascolto delle cartelle e la lettura di quelle di avvio non fermano più il thread che sorveglia.
 - [ ] Falsi allarmi di Defender sui nostri programmi: il 28 dicembre 2026 ha messo in quarantena un programma dei test (`Bearfoos.A!ml`, giudizio automatico su un file senza firma). Prima di pubblicare: firma del codice, prova dei programmi finali con Defender e segnalazione a Microsoft dei falsi allarmi.
+- [ ] `tripwarden-win`: dare una chiave segreta alle impronte tenute in memoria (`monitor.rs` `digest_of`, `places/hosts.rs` `said`, `places/reader.rs` `digest`), come ha fatto il Mac nel servizio.
+- [ ] Provare a mano `--yes --revision N` su un programma che riparte ogni secondo, e un file tenuto bloccato e poi cancellato mentre il suo programma gira.
 - [ ] Riconoscere il programma delle attività pianificate che avviano un oggetto COM (124 su questo PC).
 
 ## Compito 6: interfaccia

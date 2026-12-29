@@ -154,6 +154,8 @@ Nessuno è urgente: una sola richiesta, insieme a K5.
 3. **Un file illeggibile e poi cancellato, con il programma ancora attivo** (sospetto): l'unione dei fatti in `engine.rs:210-229` tiene il vecchio `unexamined`, e la quarantena resta proposta per un file che non c'è più. Prima il test.
 4. **`docs/command-line.md`** dice il limite di 16 righe nuove per segnalazione, ma non che si può consumare apposta con righe innocue: allora quella vera aspetta fino a un minuto. Scriverlo.
 
+**K5 e M: fatti e uniti con la richiesta 51.**
+
 ## Consegna
 
 Come i giri precedenti: contesto, prove eseguite sul Mac, che cosa verificare su Windows, che cosa resta aperto.
