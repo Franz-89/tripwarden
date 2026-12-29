@@ -20,6 +20,8 @@
     "seen_as": "Seen as",
     "folder": "Folder",
     "sha256": "SHA-256 fingerprint",
+    "unreadable": "When it is moved",
+    "unreadable_moved": "Only if its content is still the one with this fingerprint: it cannot be read now.",
     "command": "Command",
     "command_missing": "Missing from this command",
     "characters": { "one": "1 character", "many": "{count} characters" },
@@ -55,8 +57,19 @@
     "unknown_time": "at an unknown time"
   },
   "marks": {
-    "spaces": "[{count} spaces]",
+    "spaces": { "one": "[1 space]", "many": "[{count} spaces]" },
     "left_out": " [... {count} characters left out ...] "
+  },
+  "odd_names": {
+    "careful": "Look well at “{name}”.",
+    "in_a_row": "It has {count} spaces in a row.",
+    "at_an_end": "It begins or ends with a space.",
+    "like_a_space": "It has characters that look like a space but are not.",
+    "hidden": "It has characters that cannot be seen.",
+    "looks_like": "It looks like a “.{ending}” file.",
+    "ends": "It ends with “.{ending}”.",
+    "ends_program": "It ends with “.{ending}”: that is how programs end.",
+    "folder": "A folder on its path has spaces or hidden characters where you would not expect them."
   },
   "asked": {
     "changed": "This has changed since you looked at it. What is written here is how it is now.",

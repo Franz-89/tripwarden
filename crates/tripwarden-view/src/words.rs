@@ -23,6 +23,7 @@ declare_texts! {
     Words {
         lines: Lines,
         marks: Marks,
+        odd_names: OddNames,
         asked: Asked,
         buttons: Buttons,
         details: Details,
@@ -56,6 +57,8 @@ declare_texts! {
         seen_as: String,
         folder: String,
         sha256: String,
+        unreadable: String,
+        unreadable_moved: String,
         command: String,
         command_missing: String,
         characters: Counted,
@@ -90,7 +93,18 @@ declare_texts! {
         unknown: String,
         unknown_time: String,
     }
-    Marks { spaces: String, left_out: String }
+    Marks { spaces: Counted, left_out: String }
+    OddNames {
+        careful: String,
+        in_a_row: String,
+        at_an_end: String,
+        like_a_space: String,
+        hidden: String,
+        looks_like: String,
+        ends: String,
+        ends_program: String,
+        folder: String,
+    }
     Asked {
         changed: String,
         act: Counted,

@@ -668,3 +668,302 @@ fn only_what_was_found_bad_and_is_still_there_is_put_in_quarantine_unread() {
     hidden.reads(None, None);
     assert!(hidden.quarantines().is_empty());
 }
+
+/// What the finding shows of the file, for each program that runs it and by itself.
+fn shown(hidden: &Hidden) -> Vec<FileFacts> {
+    let engine = &hidden.bench.engine;
+    let id = *engine.groups.keys().next().expect("a finding");
+    let finding = engine.finding(id).expect("open");
+    finding
+        .facts()
+        .filter(|facts| facts.path == WinPath::new(SUSPECT))
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn what_was_read_before_is_told_from_what_is_read_now() {
+    use tripwarden_core::Unexamined;
+    let read_before = |facts: &FileFacts| {
+        (facts.sha256, facts.unexamined, facts.unreadable_now())
+            == (
+                Some(Sha256([1; 32])),
+                Some(Unexamined::Held),
+                Some(Unexamined::Held),
+            )
+    };
+    for link in [false, true] {
+        for (before, after) in [(false, false), (true, false), (false, true), (true, true)] {
+            let case = format!("{link} {before} {after}");
+            let mut hidden = Hidden::new(link);
+            if before {
+                hidden.bench.start(1, None, SUSPECT, "");
+            }
+            hidden.found_bad(false);
+            assert!(
+                shown(&hidden)
+                    .iter()
+                    .all(|facts| facts.unexamined.is_none())
+            );
+            hidden.bench.at += 5 * 60_000;
+            let told = hidden.reads(None, None);
+            assert!(told.is_some(), "{case}");
+            if after {
+                hidden.bench.start(2, None, SUSPECT, "");
+            }
+            let facts = shown(&hidden);
+            assert!(
+                !facts.is_empty() && facts.iter().all(read_before),
+                "{case}: {facts:?}"
+            );
+            // The same again is nothing new.
+            assert!(hidden.reads(None, None).is_none(), "{case}");
+            // It can be read again.
+            hidden.reads(Some(1), Some(Signature::Unsigned));
+            let facts = shown(&hidden);
+            let first = &facts[0];
+            assert_eq!(
+                (first.sha256, first.unexamined),
+                (Some(Sha256([1; 32])), None),
+                "{case}"
+            );
+            hidden.bench.counted_right();
+        }
+    }
+}
+
+impl Hidden {
+    fn gone(&mut self) -> Option<Finding> {
+        let mut gone = facts(SUSPECT);
+        if let EventKind::FileFacts { facts } = &mut gone {
+            facts.sha256 = None;
+            facts.signature = None;
+        }
+        self.bench.send(gone).pop()
+    }
+
+    fn ends(&self) -> Vec<u32> {
+        let engine = &self.bench.engine;
+        let id = *engine.groups.keys().next().expect("a finding");
+        let actions = engine.finding(id).expect("open").actions;
+        actions
+            .iter()
+            .filter_map(|action| match action {
+                tripwarden_core::Action::TerminateProcess(key) => Some(key.pid),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn level(&self) -> tripwarden_core::Level {
+        let engine = &self.bench.engine;
+        let id = *engine.groups.keys().next().expect("a finding");
+        engine.finding(id).expect("open").level
+    }
+}
+
+#[test]
+fn a_file_that_was_hidden_and_then_deleted_is_not_put_in_quarantine() {
+    for link in [false, true] {
+        for (before, after, hides) in [
+            (true, false, true),
+            (false, true, true),
+            (true, true, true),
+            (true, false, false),
+            (false, false, true),
+        ] {
+            let case = format!("{link} {before} {after} {hides}");
+            let mut hidden = Hidden::new(link);
+            let mut running = Vec::new();
+            if before {
+                hidden.bench.start(1, None, SUSPECT, "");
+                running.push(1);
+            }
+            hidden.found_bad(false);
+            hidden.bench.at += 60_000;
+            if hides {
+                hidden.reads(None, None);
+            }
+            if after {
+                hidden.bench.start(2, None, SUSPECT, "");
+                running.push(2);
+            }
+            assert_eq!(hidden.quarantines().len(), 1, "{case}");
+            hidden.gone();
+            let content = Sha256([1; 32]);
+            let real = if link {
+                r"C:\Users\u\Other\s.exe"
+            } else {
+                SUSPECT
+            };
+            if link && !running.is_empty() {
+                // Whoever made the link can take it away: the file stays where it is.
+                assert_eq!(hidden.quarantines(), [(real.to_owned(), content)], "{case}");
+            } else {
+                assert!(hidden.quarantines().is_empty(), "{case}");
+            }
+            assert_eq!(hidden.ends(), running, "{case}");
+            assert_eq!(hidden.level(), tripwarden_core::Level::High, "{case}");
+            assert!(
+                shown(&hidden)
+                    .iter()
+                    .all(|facts| facts.unreadable_now().is_none()),
+                "{case}"
+            );
+            if hides && !link {
+                // Nobody read what ran, and nothing is left to be compared with it.
+                assert!(
+                    shown(&hidden).iter().all(|facts| facts.sha256.is_none()),
+                    "{case}"
+                );
+            }
+            assert_eq!(hidden.bench.engine.groups.len(), 1, "{case}");
+            hidden.bench.counted_right();
+            // There again, with the same content.
+            hidden.reads(Some(1), Some(Signature::Unsigned));
+            assert_eq!(hidden.quarantines(), [(real.to_owned(), content)], "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_finding_about_a_program_is_told_what_becomes_of_its_file() {
+    use tripwarden_core::Unexamined;
+    const FALSE: &str = r"C:\Users\u\AppData\Local\Temp\a\svchost.exe";
+    let read = |content: Option<u8>, unexamined| {
+        let mut read = facts(FALSE);
+        if let EventKind::FileFacts { facts } = &mut read {
+            facts.sha256 = content.map(|content| Sha256([content; 32]));
+            facts.signature = content.map(|_| Signature::Unsigned);
+            facts.unexamined = unexamined;
+        }
+        read
+    };
+    let offered = |finding: &Finding| {
+        let actions = finding.actions.iter();
+        actions
+            .map(|action| matches!(action, tripwarden_core::Action::Quarantine { .. }))
+            .collect::<Vec<_>>()
+    };
+    let mut bench = Bench::new();
+    bench.send(read(Some(1), None));
+    bench.start(1, None, FALSE, "");
+    let id = *bench.engine.groups.keys().next().expect("a finding");
+    let finding = bench.engine.finding(id).expect("open");
+    assert!(
+        finding
+            .clues
+            .iter()
+            .all(|clue| matches!(clue.subject, Subject::Process(_)))
+    );
+    assert_eq!(offered(&finding), [false, true]);
+
+    bench.at += 5 * 60_000;
+    let hidden = bench.send(read(None, Some(Unexamined::Held))).pop();
+    let hidden = hidden.expect("told that it cannot be read");
+    assert!(
+        hidden
+            .facts()
+            .all(|facts| facts.unreadable_now() == Some(Unexamined::Held))
+    );
+    assert_eq!(offered(&hidden), [false, true]);
+
+    // It is read again, all but its signature: what is shown is not only from before.
+    let mut half = read(Some(1), Some(Unexamined::Unreadable));
+    if let EventKind::FileFacts { facts } = &mut half {
+        facts.signature = None;
+    }
+    let half = bench.send(half).pop().expect("told that it is read");
+    assert!(half.facts().all(|facts| facts.unreadable_now().is_none()));
+    bench.send(read(None, Some(Unexamined::Held)));
+
+    let gone = bench
+        .send(read(None, None))
+        .pop()
+        .expect("told that it is gone");
+    assert_eq!((gone.id, gone.level), (hidden.id, hidden.level));
+    assert_eq!(offered(&gone), [false]);
+    assert!(bench.send(read(None, None)).is_empty());
+
+    // Another content in its place is not what ran, and the same one is.
+    bench.send(read(Some(2), None));
+    let finding = bench.engine.finding(id).expect("open");
+    assert_eq!(offered(&finding), [false]);
+    let back = bench
+        .send(read(Some(1), None))
+        .pop()
+        .expect("told that it is back");
+    assert_eq!(offered(&back), [false, true]);
+    bench.counted_right();
+}
+
+/// Malware with a program running that could not be read any more, and then was deleted. With
+/// when it could not be read, and what was put in quarantine until then.
+fn deleted(link: bool) -> (Hidden, i64, (String, Sha256)) {
+    let mut hidden = Hidden::new(link);
+    hidden.bench.start(1, None, SUSPECT, "");
+    hidden.found_bad(false);
+    hidden.bench.at += 60_000;
+    hidden.reads(None, None);
+    let before = hidden.bench.at;
+    let bad = hidden.quarantines().pop().expect("offered");
+    hidden.bench.at += 60_000;
+    hidden.gone();
+    hidden.bench.at += 60_000;
+    (hidden, before, bad)
+}
+
+fn still_open_and_running(hidden: &Hidden) {
+    assert_eq!(hidden.ends(), [1]);
+    assert_eq!(hidden.level(), tripwarden_core::Level::High);
+    assert_eq!(hidden.bench.engine.groups.len(), 1);
+    hidden.bench.counted_right();
+}
+
+#[test]
+fn another_file_in_the_place_of_deleted_malware_is_not_taken_for_it() {
+    for link in [false, true] {
+        let (mut hidden, _, bad) = deleted(link);
+        hidden.reads(Some(2), Some(Signature::Unsigned));
+        let offered = hidden.quarantines();
+        assert!(!offered.contains(&bad), "{link}: {offered:?}");
+        still_open_and_running(&hidden);
+    }
+}
+
+#[test]
+fn facts_of_before_a_deletion_that_come_after_it_close_nothing() {
+    for link in [false, true] {
+        for content in [None, Some(1)] {
+            let (mut hidden, before, bad) = deleted(link);
+            let now = std::mem::replace(&mut hidden.bench.at, before);
+            hidden.reads(content, content.map(|_| Signature::Unsigned));
+            // Nobody can tell that they are late: the action would find no file, and the next
+            // reading says so.
+            assert_eq!(hidden.quarantines(), [bad], "{link} {content:?}");
+            still_open_and_running(&hidden);
+            hidden.bench.at = now;
+            hidden.gone();
+            assert_eq!(hidden.quarantines().is_empty(), !link, "{link} {content:?}");
+            still_open_and_running(&hidden);
+        }
+    }
+}
+
+#[test]
+fn a_program_nobody_could_read_is_not_ended_for_what_was_found_in_another_file() {
+    let mut hidden = Hidden::new(false);
+    hidden.bench.start(1, None, SUSPECT, "");
+    hidden.found_bad(false);
+    let other = r"C:\Users\u\AppData\Local\Temp\b\big.exe";
+    let mut large = facts(other);
+    if let EventKind::FileFacts { facts } = &mut large {
+        facts.sha256 = None;
+        facts.signature = None;
+        facts.unexamined = Some(tripwarden_core::Unexamined::TooLarge);
+    }
+    hidden.bench.send(large);
+    hidden.bench.start(2, Some(1), other, "");
+    assert_eq!(hidden.bench.engine.groups.len(), 1);
+    assert_eq!(hidden.ends(), [1]);
+}

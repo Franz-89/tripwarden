@@ -10,7 +10,7 @@ use crate::confirm::{error_words, undo_line};
 use crate::decision::{Decision, in_order};
 use crate::input::Failed;
 use crate::lines::{Style, line};
-use crate::show::{COMMAND_CHARS, showable};
+use crate::show;
 use crate::views::Tone;
 use crate::words::{Words, fill, words};
 
@@ -160,9 +160,9 @@ fn not_known(why: &str, words: &Words) -> Outcome {
 }
 
 fn ran(actions: &[u32], run: &Run, words: &'static Words) -> Outcome {
-    let name = |text: &str| showable(text, usize::MAX, &words.marks);
-    let command = |text: &str| showable(text, COMMAND_CHARS, &words.marks);
-    let style = Style::new(&words.lines, &name, &command);
+    let name = |text: &str| show::name(text, usize::MAX, &words.marks);
+    let command = |text: &str| show::command(text, &words.marks);
+    let style = Style::new(&words.lines, &name, &command, &name);
     let steps = run.steps.iter().map(|step| {
         let told = style.action(&step.action, None);
         let mut lines = told.lines;

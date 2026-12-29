@@ -119,6 +119,11 @@ pub struct FileFacts {
     pub hidden: Option<bool>,
     /// Set only for a file that exists and was not read. A file that is gone has every other
     /// field unknown and nothing here.
+    ///
+    /// With both a content and a signature, which only the facts shown by a finding have, those
+    /// were read before and the file cannot be read now: see
+    /// [`unreadable_now`](Self::unreadable_now). With a content alone the signature could not be
+    /// told.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unexamined: Option<Unexamined>,
 }
@@ -128,6 +133,13 @@ impl FileFacts {
     /// may lead elsewhere by then.
     pub fn on_disk(&self) -> &WinPath {
         self.real_path.as_deref().unwrap_or(&self.path)
+    }
+
+    /// Why the file cannot be read now, when its content and signature are what was read of it
+    /// before: a finding goes by that, and has to say so.
+    pub fn unreadable_now(&self) -> Option<Unexamined> {
+        self.unexamined
+            .filter(|_| self.sha256.is_some() && self.signature.is_some())
     }
 }
 

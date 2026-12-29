@@ -20,6 +20,8 @@
     "seen_as": "Visto come",
     "folder": "Cartella",
     "sha256": "Impronta SHA-256",
+    "unreadable": "Quando viene spostato",
+    "unreadable_moved": "Solo se il contenuto ha ancora questa impronta: ora non si può leggere.",
     "command": "Comando",
     "command_missing": "Parte del comando che manca",
     "characters": { "one": "1 carattere", "many": "{count} caratteri" },
@@ -55,8 +57,19 @@
     "unknown_time": "in un momento sconosciuto"
   },
   "marks": {
-    "spaces": "[{count} spazi]",
+    "spaces": { "one": "[1 spazio]", "many": "[{count} spazi]" },
     "left_out": " [... {count} caratteri non mostrati ...] "
+  },
+  "odd_names": {
+    "careful": "Guarda bene “{name}”.",
+    "in_a_row": "Contiene {count} spazi di seguito.",
+    "at_an_end": "Comincia o finisce con uno spazio.",
+    "like_a_space": "Contiene caratteri che sembrano uno spazio ma non lo sono.",
+    "hidden": "Contiene caratteri che non si vedono.",
+    "looks_like": "Sembra un file “.{ending}”.",
+    "ends": "Finisce con “.{ending}”.",
+    "ends_program": "Finisce con “.{ending}”: così finiscono i programmi.",
+    "folder": "Una cartella del suo percorso ha spazi o caratteri nascosti dove non te li aspetti."
   },
   "asked": {
     "changed": "È cambiato qualcosa da quando hai guardato. Quello che leggi qui è com'è ora.",
@@ -94,15 +107,15 @@
     "size": "Dimensione",
     "bytes": { "one": "1 byte", "many": "{count} byte" },
     "held_since": "In quarantena da",
-    "can_undo": "Si può annullare",
+    "can_undo": "Si può riportare com'era",
     "delete": "Elimina questo file dalla quarantena",
     "undo_terminate": "No. Il programma si può riaprire, ma il lavoro non salvato va perso.",
     "undo_quarantine": "Sì, finché il file non viene eliminato dalla quarantena.",
     "undo_autostart": "Sì, dalla cronologia.",
     "undo_exclusion": "Sì, dalla cronologia.",
     "undo_defender": "No, non da qui.",
-    "undone_already": "È già stato annullato.",
-    "undo_never": "No. Resta com'è."
+    "undone_already": "È già com'era prima.",
+    "undo_never": "No. Resta così."
   },
   "putting_back": {
     "terminate": "Il programma è stato chiuso",
@@ -117,7 +130,7 @@
     "ignore": "Se è pericoloso, Tripwarden non ti avviserà più.",
     "ignore_closes": "Quando tutto ciò che c'è in una segnalazione è ignorato, la segnalazione si chiude.",
     "undo": "Ciò che era stato tolto torna al suo posto e può avviarsi di nuovo.",
-    "undo_partly": { "one": "1 di queste modifiche non si può annullare: resta com'è.", "many": "{count} di queste modifiche non si possono annullare: restano come sono." },
+    "undo_partly": { "one": "1 di queste cose non si può riportare com'era: resta così.", "many": "{count} di queste cose non si possono riportare com'erano: restano così." },
     "restore": "Questo file è stato tolto perché sembrava pericoloso. Una volta rimesso può avviarsi di nuovo.",
     "delete": "È per sempre: dopo, il file non si può più rimettere.",
     "observe_only_off": "Quando un amministratore lo conferma, Tripwarden potrà chiudere programmi, spostare file in quarantena, togliere avvii automatici ed esclusioni di Defender, e attivare Defender."
@@ -141,7 +154,7 @@
     "closed": "Questa segnalazione è già chiusa.",
     "observe_only": "Tripwarden è in sola osservazione. Per farlo agire, disattiva “Solo osservazione” nelle impostazioni.",
     "no_such_choice": "Quello che hai scelto non c'è più. Riaprilo nella finestra e scegli di nuovo.",
-    "nothing_to_undo": "Niente di tutto questo si può più annullare.",
+    "nothing_to_undo": "Niente di tutto questo si può più riportare com'era.",
     "cannot_ignore": "Qui non c'è niente che si possa ignorare.",
     "cannot_ignore_folder": "Per questo non si può ignorare tutta la cartella.",
     "already_on": "Questa impostazione è già attiva.",
@@ -184,8 +197,8 @@
     "step_already_gone": "Non c'era già più: non c'era niente da fare.",
     "step_failed": "Non fatto: {why}",
     "step_not_known": "Non si sa com'è finita.",
-    "step_undone": "Annullato.",
-    "step_not_undone": "Non annullato: {why}",
+    "step_undone": "Riportato com'era.",
+    "step_not_undone": "Non riportato com'era: {why}",
     "step": "Modifica numero {number}",
     "missing": { "one": "1 cosa che hai chiesto non è nella risposta: era uguale a un'altra, oppure non è stata fatta.", "many": "{count} cose che hai chiesto non sono nella risposta: erano uguali ad altre, oppure non sono state fatte." },
     "dismissed": "La segnalazione è chiusa. Sul PC non è cambiato niente.",

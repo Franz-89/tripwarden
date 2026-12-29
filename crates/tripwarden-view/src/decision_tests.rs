@@ -687,6 +687,7 @@ fn a_file_that_cannot_be_read_now_is_said_to_be_known_from_before() {
         let careful = values(&shown, "Careful");
         assert_eq!(careful.len(), 3);
         assert!(careful.iter().all(|said| said.contains(words)), "{why:?}");
+        assert_eq!(values(&shown, "When it is moved").len(), 1);
 
         // Never read, so nothing is known from before.
         let known = finding.programs[0].facts.as_mut().unwrap();
@@ -876,6 +877,84 @@ fn what_is_for_good_and_what_is_opened_up_is_warned_of() {
     let shown = asked(&Decision::Set(Setting::ObserveOnly(false)), &watching);
     assert_eq!(shown.title, "Turn off “Only watch”?");
     assert!(shown.warnings[0].contains("close programs"));
+}
+
+#[test]
+fn a_disguised_name_is_seen_and_said_first() {
+    let trick = r"C:\Mail\fattura.pdf      .exe";
+    let seen = r"C:\Mail\fattura.pdf[6 spaces].exe";
+    let said = "It has 6 spaces in a row. It looks like a “.pdf” file. It ends with “.exe”";
+    let mut finding = finding();
+    finding.clues = finding.clues[..1].to_vec();
+    finding.programs[0].image = Some(WinPath::new(trick));
+    finding.programs[0].command_line = Some(format!("{trick} -x"));
+    finding.actions = vec![
+        Action::TerminateProcess(key(12)),
+        Action::Quarantine {
+            path: WinPath::new(trick),
+            sha256: Sha256([7; 32]),
+        },
+        Action::RemoveExclusion {
+            kind: ExclusionKind::Process,
+            value: trick.into(),
+        },
+        Action::RemoveAutostart(AutostartEntry {
+            target: Some(WinPath::new(trick)),
+            ..entry()
+        }),
+    ];
+    let fresh = fresh_finding(finding);
+    let quarantined = Fresh::Quarantined(QuarantinedItem {
+        path: WinPath::new(trick),
+        ..held()
+    });
+    for (decision, fresh) in [
+        (act(&[0]), &fresh),
+        (act(&[1]), &fresh),
+        (act(&[2]), &fresh),
+        (act(&[3]), &fresh),
+        (act(&[0, 1, 2, 3]), &fresh),
+        (DISMISS, &fresh),
+        (ignore(0, IgnoreTarget::Item), &fresh),
+        (Decision::Restore { item: 5 }, &quarantined),
+        (Decision::Delete { item: 5 }, &quarantined),
+    ] {
+        let shown = asked(&decision, fresh);
+        assert!(shown.warnings[0].contains(said), "{decision:?}");
+        let times = shown.warnings.iter().filter(|text| text.contains(said));
+        assert_eq!(times.count(), 1, "{decision:?}");
+        assert!(texts(&shown).iter().any(|text| text == seen));
+    }
+    // A command may well have some spaces in a row.
+    let shown = asked(&act(&[0]), &fresh);
+    assert_eq!(values(&shown, "Command"), [format!("{trick} -x")]);
+    // An ordinary path says nothing.
+    let shown = asked(&Decision::Delete { item: 5 }, &Fresh::Quarantined(held()));
+    assert_eq!(shown.warnings.len(), 1);
+}
+
+#[test]
+fn undoing_is_never_called_as_the_button_that_does_nothing() {
+    let shown = confirmation(&undo(&[1]), &Fresh::Run(run()), Language::Italian);
+    assert_eq!(shown.confirm.as_deref(), Some("Riporta com'era"));
+    assert_eq!(shown.cancel, "Annulla");
+    let mut all = Vec::new();
+    for steps in [&[0][..], &[1], &[0, 1, 2, 3, 4]] {
+        let asked = confirmation(&undo(steps), &Fresh::Run(run()), Language::Italian);
+        all.extend(texts(&asked).into_iter().filter(|text| text != "Annulla"));
+        for answer in answers() {
+            all.extend(texts(&outcome(&undo(steps), &answer, Language::Italian)));
+        }
+    }
+    all.extend(texts(&confirmation(
+        &act(&[0, 1, 2, 3, 4]),
+        &fresh_finding(finding()),
+        Language::Italian,
+    )));
+    let calls = all
+        .iter()
+        .filter(|text| text.to_lowercase().contains("annulla"));
+    assert_eq!(calls.filter(|text| *text != "Annulla").count(), 0);
 }
 
 // Reading again.

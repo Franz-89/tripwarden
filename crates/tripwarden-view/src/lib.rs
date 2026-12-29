@@ -21,6 +21,7 @@ pub mod lines;
 mod link;
 mod lists;
 mod model;
+mod names;
 mod outcome;
 mod rights;
 mod rows;
@@ -40,8 +41,9 @@ pub use decision::Decision;
 pub use fresh::{Fresh, read_fresh};
 pub use input::{Alert, Effect, Failed, Input, Kind, List, Lost, Tab, UserAct};
 pub use model::Model;
+pub use names::{PathText, path_text};
 pub use outcome::{Ended, Outcome, not_shown, outcome};
-pub use tripwarden_explain::Line;
+pub use tripwarden_explain::{Language, Line};
 pub use views::{
     ActionView, Button, CardView, CheckState, CheckView, ClueView, DetailsView, FindingsView,
     GroupView, IgnoredView, ItemView, Labels, ListView, MoreView, PageLabel, RunView, SettingView,

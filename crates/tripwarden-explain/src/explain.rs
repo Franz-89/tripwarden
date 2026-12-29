@@ -620,6 +620,17 @@ impl<'a> Writer<'a> {
         Some(Self::line(&self.texts.details.real_path, self.path(real)))
     }
 
+    /// That the facts are from the last time the file was read, before those facts.
+    fn unreadable_now_line(&self, facts: Option<&FileFacts>) -> Option<Line> {
+        let d = &self.texts.details;
+        let why = match facts?.unreadable_now()? {
+            Unexamined::TooLarge => &d.unreadable_now_too_large,
+            Unexamined::Held => &d.unreadable_now_held,
+            Unexamined::Unreadable => &d.unreadable_now_failed,
+        };
+        Some(Self::line(&d.unreadable_now, why))
+    }
+
     fn fact_lines(&self, facts: Option<&FileFacts>) -> [Line; 4] {
         let d = &self.texts.details;
         let yes_no = |known: Option<bool>| match known {
@@ -699,6 +710,7 @@ impl<'a> Writer<'a> {
         if let Some(omitted) = self.omitted_line(program) {
             lines.insert(2, omitted);
         }
+        lines.extend(self.unreadable_now_line(program.facts.as_ref()));
         lines.extend(self.real_path_line(program.facts.as_ref()));
         lines.extend(self.fact_lines(program.facts.as_ref()));
         let title = if program.suspected {
@@ -715,6 +727,7 @@ impl<'a> Writer<'a> {
     fn file_section(&self, path: &WinPath, facts: Option<&FileFacts>) -> Section {
         let d = &self.texts.details;
         let mut lines = vec![Self::line(&d.path, self.path(path))];
+        lines.extend(self.unreadable_now_line(facts));
         lines.extend(self.real_path_line(facts));
         lines.extend(self.fact_lines(facts));
         Section {
@@ -963,7 +976,14 @@ impl<'a> Writer<'a> {
                     ],
                 )
             }
-            Action::Quarantine { path, .. } => fill(&t.quarantine, &[("path", &self.path(path))]),
+            Action::Quarantine { path, .. } => {
+                let mut text = fill(&t.quarantine, &[("path", &self.path(path))]);
+                if self.finding.unreadable_now(action).is_some() {
+                    text.push(' ');
+                    text.push_str(&t.quarantine_unread);
+                }
+                text
+            }
             Action::RemoveAutostart(entry) => {
                 let name = self.or_unknown(self.name(&entry.name));
                 fill(&t.remove_autostart, &[("name", &name)])

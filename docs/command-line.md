@@ -120,6 +120,11 @@ then 5 minutes while it is read.
 - An action of `show` or a step of `act` with `"breaks_proxy":true` ends, moves away or stops
   from starting the program that serves a proxy: the browser will not reach the internet (for
   `remove_autostart`, from the next start of Windows) until that proxy setting is removed by hand (Settings > Network & internet > Proxy).
+- `not_examined` in the facts of a file says why it cannot be read: `too_large`, `held` or
+  `unreadable`. Next to both a `sha256` and a `signature` it means that the file was read before
+  and cannot be read now: every other fact, `real_path` too, is from the last reading. A
+  `quarantine` that goes by such facts has the same `not_examined` next to its `sha256`; the file
+  is moved only if its content is still that one.
 - `act` and `undo` can run only in part: `all_done` is `false` and the exit code 1. When the
   answer to a change is lost, `error.code` is `outcome_unknown`: look with `history` and `show`.
 
@@ -148,7 +153,7 @@ someone else under way.
 | `event` | |
 |---|---|
 | `status` | at the start, and when protection, settings or working parts change |
-| `finding` | an open finding, then the changes of one already told: at once what is new about it, and at most once a minute more of the same, as another process of the same program. A command line never seen is new, up to 16 for each finding, then one more for each minute without any; `show` always gives the finding as it is now |
+| `finding` | an open finding, then the changes of one already told: at once what is new about it, and at most once a minute more of the same, as another process of the same program. A command line never seen is new, up to 16 for each finding, then one more for each minute without any; whoever starts programs can use those 16 up on purpose with harmless lines: then the one that matters waits like the rest, up to a minute, and if the service is cut off in that minute it is lost. `show` always gives the finding as it is now, with what waits |
 | `listed` | the end of a list: the first, or the one after a reconnection |
 | `check_ended` | a check ended |
 | `connection_lost`, `reconnected` | the service went away; the wait grows from 1 to 30 seconds |
@@ -163,6 +168,25 @@ comes after; also when the command ends. At most 20,000 wait: the first ones sta
 4: what happened meanwhile is not known. Without `--json` it writes the same lines as `findings`.
 When standard output is closed, or cannot be written, it ends at the next line it tries to
 write. It ends with 7 when some list it asked for was cut and nothing else tells how it ended.
+
+### Which revision still holds
+
+`dismiss`, `act` and `ignore` with `--yes --revision <n>` are about what was shown at that
+revision. The number can be an older one when what there was to read is the same: a program that
+starts again and again gives its finding a new revision all the time. The service decides, and
+answers `changed` when it is not sure.
+
+- The same: other times, and another run of the same program, when its file, the content, the
+  command line, and what started it are known and equal. More runs of it, or fewer, make no
+  difference to `dismiss`.
+- For `act` the actions must be the same, one by one and in the same order, because they are
+  chosen by number. What is ended is the process that runs now, not the one that was shown.
+- For `ignore` the number must mean the same clue.
+- Anything else is a change: a new clue, command line, content, file, entry or action, a proxy
+  that nobody was warned about, a finding that was closed or opened since.
+- Only revisions that somebody asked for with `show` count, not those that `findings` or `watch`
+  only name. The last 32 of a finding are remembered at most, fewer when very many are shown, and
+  none after it is closed or opened, or after the service starts again.
 
 ### Files behind a link
 

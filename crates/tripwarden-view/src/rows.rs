@@ -9,7 +9,7 @@ use tripwarden_protocol::{Failure, IgnoredItem, Outcome, QuarantinedItem, Run, S
 use crate::decision::Decision;
 use crate::detail::left_out;
 use crate::rights::Rights;
-use crate::show::showable;
+use crate::show;
 use crate::views::{IgnoredView, ItemView, RunView, StepView};
 use crate::window_texts::{Rule, Texts, texts};
 use crate::words::{Marks, fill, words};
@@ -77,7 +77,7 @@ impl Say {
     }
 
     fn text(self, text: &str, max: usize) -> String {
-        showable(text, max, self.marks)
+        show::name(text, max, self.marks)
     }
 }
 

@@ -348,10 +348,29 @@ fn another_revision_or_a_closed_finding_changes_nothing() {
         "act 7 --all --yes --revision 2",
         "ignore 7 1 --yes --revision 2",
     ] {
-        let fake = Fake::answering([shown()]);
+        // The service knows whether that revision said the same, and is asked with it.
+        let fake = Fake::answering([shown(), Response::Error(ErrorCode::Changed)]);
         let (out, exit) = ran(&format!("{line} --json"), &fake);
         assert_eq!(document(&out)["error"]["code"], "changed", "{line}");
         assert_eq!(exit, Exit::Refused);
+        let asked = fake.asked();
+        assert_eq!(asked[0], Request::Finding { id: 7 });
+        let named = match asked[1] {
+            Request::Dismiss { revision, .. }
+            | Request::RunActions { revision, .. }
+            | Request::AddIgnored { revision, .. } => revision,
+            ref other => panic!("{other:?}"),
+        };
+        assert_eq!((named, asked.len()), (2, 2), "{line}");
+    }
+    // What is not there any more was there then.
+    for line in [
+        "act 7 9 --yes --revision 2",
+        "ignore 7 9 --yes --revision 2",
+    ] {
+        let fake = Fake::answering([shown()]);
+        let (out, _) = ran(&format!("{line} --json"), &fake);
+        assert_eq!(document(&out)["error"]["code"], "changed", "{line}");
         assert_eq!(fake.asked(), [Request::Finding { id: 7 }]);
     }
     let mut closed = view();
@@ -802,6 +821,40 @@ fn an_action_on_a_proxy_program_says_that_the_browser_stops() {
     let shown = Response::Finding(Box::new(view.clone()));
     let said = document(&ran("show 7 --json", &Fake::answering([shown])).0);
     assert_eq!(said["data"]["actions"][0].get("breaks_proxy"), None);
+}
+
+#[test]
+fn what_was_read_before_says_that_the_file_cannot_be_read_now() {
+    use tripwarden_core::{Sha256, Signature, Unexamined};
+    let said = |unexamined| {
+        let mut view = view();
+        let facts = view.finding.programs[0].facts.as_mut().expect("known");
+        facts.sha256 = Some(Sha256([7; 32]));
+        facts.signature = Some(Signature::Unsigned);
+        facts.unexamined = unexamined;
+        let path = facts.on_disk().clone();
+        view.finding.actions = vec![Action::Quarantine {
+            path,
+            sha256: Sha256([7; 32]),
+        }];
+        let shown = Response::Finding(Box::new(view));
+        document(&ran("show 7 --json", &Fake::answering([shown])).0)["data"].clone()
+    };
+    let data = said(Some(Unexamined::Held));
+    assert_eq!(data["actions"][0]["not_examined"], "held");
+    let text = data.to_string();
+    // Of the file and of the action, each next to the content.
+    assert_eq!(
+        text.matches(r#""not_examined":"held""#).count(),
+        2,
+        "{text}"
+    );
+    assert_eq!(
+        text.matches(&Sha256([7; 32]).to_string()).count(),
+        2,
+        "{text}"
+    );
+    assert_eq!(said(None)["actions"][0].get("not_examined"), None);
 }
 
 #[test]

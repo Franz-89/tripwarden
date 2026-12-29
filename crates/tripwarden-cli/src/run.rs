@@ -733,17 +733,22 @@ fn fetch(link: &mut impl Link, finding: u64) -> Result<FindingView, Failure> {
     }
 }
 
-/// [`fetch`], refusing another revision than the one the user says they saw.
-fn fetch_seen(
-    link: &mut impl Link,
-    finding: u64,
+/// Checks what the user asks for against the finding as it is, and returns the revision to name
+/// to the service: the one they saw, which says whether it still holds. Without one, nothing does.
+///
+/// When something is wrong with a finding at another revision, that is because it has changed.
+fn seen<T>(
     approval: Approval,
-) -> Result<FindingView, Failure> {
-    let view = fetch(link, finding)?;
-    if approval.revision != Some(view.revision) {
-        return Err(ErrorCode::Changed.into());
+    view: &FindingView,
+    asked: Result<T, Failure>,
+) -> Result<(u64, T), Failure> {
+    let changed = || Failure::from(ErrorCode::Changed);
+    let revision = approval.revision.ok_or_else(changed)?;
+    match asked {
+        Ok(asked) => Ok((revision, asked)),
+        Err(_) if revision != view.revision => Err(changed()),
+        Err(failure) => Err(failure),
     }
-    Ok(view)
 }
 
 fn pending(view: &FindingView) -> Result<(), Failure> {
@@ -791,12 +796,9 @@ fn dismiss(
     approval: Approval,
     out: &mut Writer,
 ) -> Result<Exit, Failure> {
-    let view = fetch_seen(link, finding, approval)?;
-    pending(&view)?;
-    let request = Request::Dismiss {
-        finding,
-        revision: view.revision,
-    };
+    let view = fetch(link, finding)?;
+    let (revision, ()) = seen(approval, &view, pending(&view))?;
+    let request = Request::Dismiss { finding, revision };
     done(change(link, request)?)?;
     out.data(&Dismissed {
         finding,
@@ -820,23 +822,21 @@ fn act(
     approval: Approval,
     out: &mut Writer,
 ) -> Result<Exit, Failure> {
-    let view = fetch_seen(link, finding, approval)?;
-    pending(&view)?;
+    let view = fetch(link, finding)?;
     let count = view.finding.actions.len();
-    if count == 0 {
-        return Err(Failure::new(
+    let asked = pending(&view).and_then(|()| match which {
+        _ if count == 0 => Err(Failure::new(
             "no_action",
             Exit::Refused,
             format!("finding {finding} proposes no action"),
-        ));
-    }
-    let numbers = match which {
-        Choice::Numbers(numbers) => chosen(numbers, count, "action")?,
-        Choice::All => (1..).take(count).collect(),
-    };
+        )),
+        Choice::Numbers(numbers) => chosen(numbers, count, "action"),
+        Choice::All => Ok((1..).take(count).collect()),
+    });
+    let (revision, numbers) = seen(approval, &view, asked)?;
     let request = Request::RunActions {
         finding,
-        revision: view.revision,
+        revision,
         actions: numbers.iter().map(|number| number - 1).collect(),
     };
     let run: Run = match change(link, request)? {
@@ -981,11 +981,12 @@ fn ignore(
     approval: Approval,
     out: &mut Writer,
 ) -> Result<Exit, Failure> {
-    let view = fetch_seen(link, finding, approval)?;
-    chosen(&[number], view.finding.clues.len(), "clue")?;
+    let view = fetch(link, finding)?;
+    let asked = chosen(&[number], view.finding.clues.len(), "clue");
+    let (revision, _) = seen(approval, &view, asked)?;
     let request = Request::AddIgnored {
         finding,
-        revision: view.revision,
+        revision,
         clue: number - 1,
         target: if folder {
             IgnoreTarget::Folder
