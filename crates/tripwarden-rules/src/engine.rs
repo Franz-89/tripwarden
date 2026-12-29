@@ -40,6 +40,11 @@ const DETECTION_WINDOW: i64 = 30 * DAY;
 const FACTS_DELAY: i64 = 2 * MINUTE;
 /// Blocks of the same threat that make it a recurring one.
 const DETECTIONS: usize = 3;
+/// A file whose program runs is taken for gone when it is still not there this long after it was
+/// first missed: whoever runs it can put it away for a moment. Longer than the first tries of who
+/// reads the files, which come within two minutes and find it back, and shorter than the last,
+/// after ten.
+const GONE_DELAY: i64 = 5 * MINUTE;
 /// Subject of a script whose process is unknown.
 const UNKNOWN_POWERSHELL: &str = "powershell.exe";
 /// How far ahead of the engine's time an event may be and still move it at once.
@@ -250,10 +255,39 @@ struct FileRecord {
     read_at: i64,
     /// In a box, because few files have one, and a table has places for tens of thousands.
     analysis: Option<Box<FileAnalysis>>,
-    /// The last bad thing found in it. It outlives the analysis: a file that cannot be read any
-    /// more is not a better one. In a box, as the analysis.
-    bad: Option<Box<Bad>>,
+    /// In a box, as the analysis, and only while it says something.
+    past: Option<Box<Past>>,
     used: i64,
+}
+
+/// What few files have.
+#[derive(Default)]
+struct Past {
+    /// The last bad thing found in it. It outlives the analysis: a file that cannot be read any
+    /// more is not a better one.
+    bad: Option<Bad>,
+    /// Since when it is not there, while its program runs and the facts are those of before.
+    missing_since: Option<i64>,
+}
+
+impl FileRecord {
+    fn bad(&self) -> Option<&Bad> {
+        self.past.as_ref()?.bad.as_ref()
+    }
+
+    fn missing_since(&self) -> Option<i64> {
+        self.past.as_ref()?.missing_since
+    }
+
+    /// The file was seen, or is taken for gone. Returns whether it was missed.
+    fn no_longer_missing(&mut self) -> bool {
+        let missed = self
+            .past
+            .as_mut()
+            .and_then(|past| past.missing_since.take());
+        self.past.take_if(|past| past.bad.is_none());
+        missed.is_some()
+    }
 }
 
 /// A content that something bad was found in.
@@ -807,6 +841,12 @@ impl RulesEngine {
         if self.running.get(&key.pid) == Some(&key) {
             self.running.remove(&key.pid);
         }
+        // Nothing runs any more that could put its file back.
+        let image = self.program_file(key).map(|(image, _)| image);
+        let gone = image.filter(|image| self.is_missing(image) && !self.is_running(image));
+        if let Some(gone) = gone.cloned() {
+            self.file_facts(now, &unknown_file(gone));
+        }
     }
 
     fn script_block(&mut self, at: i64, process: Option<ProcessKey>, text: &str) {
@@ -1001,12 +1041,21 @@ impl RulesEngine {
 
     fn file_facts(&mut self, at: i64, facts: &FileFacts) {
         let path = &facts.path;
+        if is_gone(facts) && self.may_come_back(at, path) {
+            return;
+        }
         let record = self.files.entry(path.clone()).or_default();
         let before = record.counted(path);
         record.used = self.stamp;
         let previous_read = record.facts.is_some().then_some(record.read_at);
         record.read_at = record.read_at.max(at);
+        let was_missing = record.no_longer_missing();
         if record.facts.as_deref() == Some(facts) {
+            if was_missing {
+                let after = record.counted(path);
+                self.memory.files.change(before, after);
+                self.tell_again_of(path);
+            }
             return;
         }
         if let (Some(new), Some(analysis)) = (&facts.sha256, &record.analysis)
@@ -1018,7 +1067,7 @@ impl RulesEngine {
         let same_content = record.facts.as_deref().map(content) == Some(content(facts));
         let facts = &Arc::new(facts.clone());
         record.facts = Some(Arc::clone(facts));
-        if let Some(bad) = &mut record.bad
+        if let Some(bad) = record.past.as_mut().and_then(|past| past.bad.as_mut())
             && facts.sha256.is_some()
         {
             bad.read = Some(Arc::clone(facts));
@@ -1045,12 +1094,9 @@ impl RulesEngine {
             }
         }
         // What ran stays what it was, but whether the file can still be read or taken away is
-        // told too. They are reported again only if that makes a difference.
-        if !same_content {
-            for key in self.by_image.get(path).into_iter().flatten() {
-                let findings: Vec<u64> = self.findings_of(*key).collect();
-                self.dirty.extend(findings);
-            }
+        // told too.
+        if !same_content || was_missing {
+            self.tell_again_of(path);
         }
         // Once each, however many processes of the file a finding has.
         for id in changed {
@@ -1079,6 +1125,45 @@ impl RulesEngine {
         }
     }
 
+    /// Whether a file that is not there keeps the facts of before for now: its program runs, and
+    /// may have put it away for a moment. Without a second reading they stay, which is harmless:
+    /// whatever is done to the file finds nothing there.
+    fn may_come_back(&mut self, at: i64, path: &WinPath) -> bool {
+        if !self.is_running(path) {
+            return false;
+        }
+        let Some(record) = self.files.get_mut(path) else {
+            return false;
+        };
+        if record.facts.as_deref().is_none_or(is_gone) {
+            return false;
+        }
+        record.used = self.stamp;
+        let before = record.counted(path);
+        let past = record.past.get_or_insert_default();
+        let first = past.missing_since.is_none();
+        // A clock that went back must not make it wait for longer.
+        let since = past.missing_since.map_or(at, |since| since.min(at));
+        past.missing_since = Some(since);
+        let after = record.counted(path);
+        self.memory.files.change(before, after);
+        if first {
+            self.tell_again_of(path);
+        }
+        at.saturating_sub(since) < GONE_DELAY
+    }
+
+    /// The findings that name a file are reported again, if what they say of it is another thing.
+    fn tell_again_of(&mut self, path: &WinPath) {
+        let run = self.by_image.get(path).into_iter().flatten();
+        let run = run.flat_map(|key| self.findings_of(*key));
+        let about = self.file_groups.get(path).into_iter().flatten().copied();
+        let started = self.by_target.get(path).into_iter().flatten();
+        let started = started.filter_map(|key| self.finding_of_entry(key));
+        let findings: Vec<u64> = run.chain(about).chain(started).collect();
+        self.dirty.extend(findings);
+    }
+
     fn file_analysis(&mut self, at: i64, analysis: &FileAnalysis) {
         let path = &analysis.path;
         let record = self.files.entry(path.clone()).or_default();
@@ -1087,10 +1172,10 @@ impl RulesEngine {
         record.analysis = Some(Box::new(analysis.clone()));
         if let Some(content) = analysis.sha256
             && !analysis_clues(analysis).is_empty()
-            && record.bad.as_ref().is_none_or(|bad| bad.content != content)
+            && record.bad().is_none_or(|bad| bad.content != content)
         {
             let read = record.facts.clone();
-            record.bad = Some(Box::new(Bad { content, read }));
+            record.past.get_or_insert_default().bad = Some(Bad { content, read });
         }
         let after = record.counted(path);
         self.memory.files.change(before, after);
@@ -2559,15 +2644,8 @@ impl RulesEngine {
     }
 
     fn facts_or_unknown(&self, path: &WinPath) -> FileFacts {
-        self.facts_of(path).cloned().unwrap_or_else(|| FileFacts {
-            real_path: None,
-            path: path.clone(),
-            sha256: None,
-            signature: None,
-            from_internet: None,
-            hidden: None,
-            unexamined: None,
-        })
+        let known = self.facts_of(path).cloned();
+        known.unwrap_or_else(|| unknown_file(path.clone()))
     }
 
     // --- Memory ---------------------------------------------------------------------------------
@@ -2595,12 +2673,21 @@ impl RulesEngine {
         self.files.get(path)?.facts.as_deref()
     }
 
+    /// Whether the file was not there when last looked for, and may come back.
+    pub(crate) fn is_missing(&self, path: &WinPath) -> bool {
+        let record = self.files.get(path);
+        record.is_some_and(|record| record.missing_since().is_some())
+    }
+
+    /// Whether a program started from this file runs.
+    fn is_running(&self, path: &WinPath) -> bool {
+        let started = self.by_image.get(path).into_iter().flatten();
+        started.into_iter().any(|key| self.is_alive(*key))
+    }
+
     /// Whether the last bad result about this path was about this content.
     pub(crate) fn was_found_bad(&self, facts: &FileFacts) -> bool {
-        let bad = self
-            .files
-            .get(&facts.path)
-            .and_then(|record| record.bad.as_ref());
+        let bad = self.files.get(&facts.path).and_then(FileRecord::bad);
         bad.is_some_and(|bad| facts.sha256 == Some(bad.content))
     }
 
@@ -2621,7 +2708,7 @@ impl RulesEngine {
         if facts.sha256.is_some() || facts.unexamined.is_none() {
             return None;
         }
-        self.files.get(&facts.path)?.bad.as_ref()?.read.as_deref()
+        self.files.get(&facts.path)?.bad()?.read.as_deref()
     }
 
     pub(crate) fn parent_of(&self, key: ProcessKey) -> Option<ProcessKey> {
@@ -2939,6 +3026,19 @@ fn named_file(clue: &Clue) -> Option<&WinPath> {
 
 pub(crate) fn signature(facts: Option<&FileFacts>) -> Option<&Signature> {
     facts?.signature.as_ref()
+}
+
+/// What is known of a file nobody read, or that is not there.
+fn unknown_file(path: WinPath) -> FileFacts {
+    FileFacts {
+        path,
+        real_path: None,
+        sha256: None,
+        signature: None,
+        from_internet: None,
+        hidden: None,
+        unexamined: None,
+    }
 }
 
 /// A file that was looked for and is not there: nothing at all is known of it.

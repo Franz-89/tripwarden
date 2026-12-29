@@ -122,7 +122,8 @@ then 5 minutes while it is read.
   `remove_autostart`, from the next start of Windows) until that proxy setting is removed by hand (Settings > Network & internet > Proxy).
 - `not_examined` in the facts of a file says why it cannot be read: `too_large`, `held` or
   `unreadable`. Next to both a `sha256` and a `signature` it means that the file was read before
-  and cannot be read now: every other fact, `real_path` too, is from the last reading. A
+  and cannot be read now (`unreadable` also when it was not found, while its program runs): every
+  other fact, `real_path` too, is from the last reading. A
   `quarantine` that goes by such facts has the same `not_examined` next to its `sha256`; the file
   is moved only if its content is still that one.
 - `act` and `undo` can run only in part: `all_done` is `false` and the exit code 1. When the
