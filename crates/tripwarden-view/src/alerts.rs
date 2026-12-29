@@ -1,6 +1,6 @@
 //! What the icon tells of by itself: the high risks, and a service that stays away.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use tripwarden_core::{Level, RuleId, Timestamp};
 use tripwarden_explain::{Context, explain};
@@ -9,7 +9,7 @@ use tripwarden_protocol::{FindingSummary, FindingView, State};
 use crate::cards::level_word;
 use crate::clock::{Pause, Soonest, Timer};
 use crate::detail::summary;
-use crate::findings::{Open, PAGE};
+use crate::findings::{Open, PAGE, is_undecided};
 use crate::input::{Alert, Lost};
 use crate::link::Pages;
 use crate::rows::from_rules;
@@ -19,7 +19,8 @@ use crate::words::fill;
 
 const MINUTE: i64 = 60_000;
 /// High risks remembered, told or not. The service keeps 2,000 findings: beyond this many the
-/// user is not told of one more, because forgetting one would tell of it twice.
+/// user is not told of one more that is open, because forgetting another would tell of it twice.
+/// Those set aside give their place first.
 const MAX_KNOWN: usize = 3_000;
 /// Pages read in search of the high risks.
 const MAX_PAGES: u32 = 100;
@@ -31,6 +32,53 @@ const TEXT_UNITS: usize = 240;
 struct Waiting {
     at: Timestamp,
     rules: Vec<RuleId>,
+    /// Set aside by the service: nobody has decided about it, and it is told all the same.
+    aside: bool,
+    /// Heard of on this connection.
+    seen: bool,
+}
+
+/// How a finding that the user was told of stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    Open,
+    SetAside,
+    /// Not among the open ones any more after a reconnection: decided about, or set aside.
+    Unknown,
+}
+
+/// The findings that the user was told of. One that is decided about is forgotten: if it opens
+/// again it is told again.
+#[derive(Debug, Default)]
+struct Told {
+    all: HashMap<u64, Standing>,
+    /// Those that are not open: the first to be forgotten, from the oldest.
+    others: BTreeSet<u64>,
+}
+
+impl Told {
+    fn insert(&mut self, id: u64, standing: Standing) {
+        self.all.insert(id, standing);
+        if standing == Standing::Open {
+            self.others.remove(&id);
+        } else {
+            self.others.insert(id);
+        }
+    }
+
+    fn remove(&mut self, id: u64) {
+        self.all.remove(&id);
+        self.others.remove(&id);
+    }
+
+    /// Makes room by forgetting one that is not open. `false` when there is none.
+    fn forget_one(&mut self) -> bool {
+        let Some(oldest) = self.others.pop_first() else {
+            return false;
+        };
+        self.all.remove(&oldest);
+        true
+    }
 }
 
 /// The words for the one that waits alone.
@@ -45,9 +93,7 @@ enum Words {
 
 #[derive(Debug)]
 pub(crate) struct Alerts {
-    /// Open findings that the user was told of. One that closes is forgotten: if it opens again
-    /// it is told again.
-    told: HashSet<u64>,
+    told: Told,
     waiting: HashMap<u64, Waiting>,
     words: Option<Words>,
     /// The open high risks heard of on this connection.
@@ -65,7 +111,7 @@ pub(crate) struct Alerts {
 impl Alerts {
     pub fn new() -> Self {
         Self {
-            told: HashSet::new(),
+            told: Told::default(),
             waiting: HashMap::new(),
             words: None,
             open: HashSet::new(),
@@ -84,6 +130,9 @@ impl Alerts {
 
     pub fn connected(&mut self) {
         self.open.clear();
+        for waiting in self.waiting.values_mut() {
+            waiting.seen = false;
+        }
         self.pages = Some(Pages::from(None));
         self.pause = Pause::default();
         self.words = None;
@@ -105,8 +154,8 @@ impl Alerts {
 
     pub fn take(&mut self, summary: &FindingSummary) {
         let id = summary.id;
-        if summary.state != State::Open {
-            self.told.remove(&id);
+        if !is_undecided(summary.state) {
+            self.told.remove(id);
             self.waiting.remove(&id);
             self.open.remove(&id);
             return;
@@ -115,18 +164,56 @@ impl Alerts {
             self.waiting.remove(&id);
             return;
         }
-        if self.open.len() < MAX_KNOWN {
+        let aside = summary.state == State::SetAside;
+        if aside {
+            self.open.remove(&id);
+        } else if self.open.len() < MAX_KNOWN {
             self.open.insert(id);
         }
-        let known = self.told.contains(&id);
-        let room = self.told.len() + self.waiting.len() < MAX_KNOWN;
-        if !known && (room || self.waiting.contains_key(&id)) {
-            let mut rules = summary.rules.clone();
-            rules.sort_unstable();
-            rules.dedup();
-            let at = summary.last_at;
-            self.waiting.insert(id, Waiting { at, rules });
+        match self.told.all.get(&id) {
+            // Open again after nobody knows what.
+            Some(Standing::Unknown) if !aside => self.told.remove(id),
+            Some(_) => {
+                let standing = if aside {
+                    Standing::SetAside
+                } else {
+                    Standing::Open
+                };
+                self.told.insert(id, standing);
+                return;
+            }
+            None => {}
         }
+        if !self.waiting.contains_key(&id) && !self.has_room(aside) {
+            return;
+        }
+        let mut rules = summary.rules.clone();
+        rules.sort_unstable();
+        rules.dedup();
+        let waiting = Waiting {
+            at: summary.last_at,
+            rules,
+            aside,
+            seen: true,
+        };
+        self.waiting.insert(id, waiting);
+    }
+
+    /// Whether one more can wait to be told, after another has given its place if it must.
+    fn has_room(&mut self, aside: bool) -> bool {
+        if self.told.all.len() + self.waiting.len() < MAX_KNOWN || self.told.forget_one() {
+            return true;
+        }
+        if aside {
+            return false;
+        }
+        // All the others wait, or are open: one that is open takes the place of one that is not.
+        // They are so many that the alert says no name but the newest.
+        let mut waiting = self.waiting.iter();
+        let other = waiting
+            .find(|(_, waiting)| waiting.aside)
+            .map(|(&id, _)| id);
+        other.is_some_and(|id| self.waiting.remove(&id).is_some())
     }
 
     // Reading.
@@ -151,19 +238,26 @@ impl Alerts {
         let (Some(pages), Some(open)) = (self.pages, open) else {
             return;
         };
-        let found = self.open.len() >= open.high;
+        // One that waits and was not heard of may have been set aside further down.
+        let heard = self.waiting.values().all(|waiting| waiting.seen);
+        let found = heard && self.open.len() >= open.high;
         if found || pages.read() >= MAX_PAGES {
             self.end_reading(found);
         }
     }
 
-    /// `whole`: every open high risk was found.
+    /// `whole`: every open high risk was found, and what waits was heard of if it is there.
     fn end_reading(&mut self, whole: bool) {
         self.pages = None;
         if whole && self.open.len() < MAX_KNOWN {
-            // The others were closed while nobody listened.
-            self.told.retain(|id| self.open.contains(id));
-            self.waiting.retain(|id, _| self.open.contains(id));
+            self.waiting.retain(|_, waiting| waiting.seen);
+            // Something happened to the others while nobody listened.
+            let all = self.told.all.iter();
+            let gone = all
+                .filter(|(id, standing)| **standing == Standing::Open && !self.open.contains(id));
+            for id in gone.map(|(&id, _)| id).collect::<Vec<u64>>() {
+                self.told.insert(id, Standing::Unknown);
+            }
         }
     }
 
@@ -269,7 +363,14 @@ impl Alerts {
             (level_word(Level::High, t).to_owned(), text)
         };
         self.words = None;
-        self.told.extend(self.waiting.drain().map(|(id, _)| id));
+        for (id, waiting) in self.waiting.drain() {
+            let standing = if waiting.aside {
+                Standing::SetAside
+            } else {
+                Standing::Open
+            };
+            self.told.insert(id, standing);
+        }
         Some((told.0, told.1, Some(id)))
     }
 }

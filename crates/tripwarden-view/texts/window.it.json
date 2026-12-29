@@ -111,7 +111,7 @@
     "resolved": "Chiusa: sono state eseguite delle azioni",
     "ignored": "Chiusa: hai scelto di ignorarla",
     "superseded": "Chiusa: ora fa parte di un'altra segnalazione",
-    "set_aside": "Messa da parte per mancanza di spazio: nessuno ha deciso niente",
+    "set_aside": "Messa da parte per mancanza di spazio: nessuno ha deciso niente.",
     "dismissed": "Chiusa senza fare niente",
     "unknown_rule": "Qualcosa da sapere",
     "more_reasons": {

@@ -310,3 +310,135 @@ fn the_icon_rests_while_nothing_happens() {
     }
     assert_eq!(icon.sent.len(), sent);
 }
+
+/// Whoever wants a high risk unseen floods the service until it is set aside, before the minute
+/// between two alerts is over.
+#[test]
+fn a_high_risk_set_aside_while_it_waits_is_told_all_the_same() {
+    let mut icon = Bench::ready(Kind::Tray, Service::new());
+    let decoy = new_high(&mut icon);
+    let real = new_high(&mut icon);
+    for number in 0..1_500 {
+        let id = icon.service.add(Level::Review, START + number);
+        icon.input(Input::News(icon.service.news(id)));
+    }
+    let news = icon.service.close(real, State::SetAside);
+    icon.news(news);
+    assert_eq!(told(&icon), [("High risk", Some(decoy))]);
+    icon.wait(MINUTE);
+    assert_eq!(told(&icon)[1..], [("High risk", Some(real))]);
+
+    // The same when the service is away in the meantime, also if it is far down in the list.
+    let real = new_high(&mut icon);
+    icon.drop(Lost::Dropped);
+    icon.service.close(real, State::SetAside);
+    for number in 0..150 {
+        icon.service.add(Level::Info, START + number);
+    }
+    icon.service.change(decoy, |_| ());
+    icon.wait(2 * MINUTE);
+    assert_eq!(told(&icon)[2..], [("High risk", Some(real))]);
+}
+
+#[test]
+fn one_set_aside_is_told_once() {
+    let mut icon = Bench::ready(Kind::Tray, Service::new());
+    let told_open = new_high(&mut icon);
+    let news = icon.service.close(told_open, State::SetAside);
+    icon.news(news);
+    // Never seen open.
+    icon.wait(2 * MINUTE);
+    let aside = icon.service.add(Level::High, START);
+    let news = icon.service.close(aside, State::SetAside);
+    icon.news(news);
+    assert_eq!(
+        told(&icon),
+        [("High risk", Some(told_open)), ("High risk", Some(aside))]
+    );
+
+    for round in 0..4 {
+        icon.reconnect();
+        for id in [told_open, aside] {
+            let news = icon.service.change(id, |_| ());
+            icon.news(news);
+        }
+        if round == 2 {
+            // Something new about it opens it: it was told already.
+            let news = icon.service.close(aside, State::Open);
+            icon.news(news);
+        }
+        icon.wait(2 * MINUTE);
+        assert_eq!(icon.alerts.len(), 2, "round {round}");
+    }
+    // One told open, and set aside while nobody listened.
+    icon.drop(Lost::Dropped);
+    icon.service.close(aside, State::SetAside);
+    icon.wait(2 * MINUTE);
+    let news = icon.service.change(aside, |_| ());
+    icon.news(news);
+    icon.wait(2 * MINUTE);
+    assert_eq!(icon.alerts.len(), 2);
+
+    // Decided and open again, it is told again.
+    for state in [State::Dismissed, State::Open] {
+        let news = icon.service.close(aside, state);
+        icon.news(news);
+    }
+    assert_eq!(told(&icon)[2..], [("High risk", Some(aside))]);
+}
+
+#[test]
+fn one_set_aside_and_then_decided_is_not_told() {
+    for state in [
+        State::Resolved,
+        State::Ignored,
+        State::Dismissed,
+        State::Superseded,
+    ] {
+        let mut icon = Bench::ready(Kind::Tray, Service::new());
+        new_high(&mut icon);
+        let id = new_high(&mut icon);
+        for state in [State::SetAside, state] {
+            let news = icon.service.close(id, state);
+            icon.news(news);
+        }
+        icon.wait(5 * MINUTE);
+        assert_eq!(icon.alerts.len(), 1, "{state:?}");
+    }
+}
+
+#[test]
+fn those_set_aside_do_not_take_the_place_of_an_open_one() {
+    let mut icon = Bench::ready(Kind::Tray, Service::new());
+    icon.compares = false;
+    let first = new_high(&mut icon);
+    let base = icon.service.summary(first);
+    let flood = |icon: &mut Bench, ids: std::ops::Range<u64>, state| {
+        for id in ids {
+            icon.input(Input::News(News::Finding(FindingSummary {
+                id,
+                state,
+                ..base.clone()
+            })));
+        }
+    };
+    // More than are remembered, told and not told yet.
+    flood(&mut icon, 10..5_000, State::SetAside);
+    icon.wait(2 * MINUTE);
+    flood(&mut icon, 5_000..10_000, State::SetAside);
+    let open = 20_000;
+    flood(&mut icon, open..open + 1, State::Open);
+    assert!(icon.alerts.last().unwrap().1.finding.is_some());
+    icon.wait(2 * MINUTE);
+    let before = icon.alerts.len();
+    // It was among those told, and is remembered: the open one and the first of all.
+    flood(&mut icon, open..open + 1, State::Open);
+    flood(&mut icon, first..first + 1, State::Open);
+    icon.wait(2 * MINUTE);
+    assert_eq!(icon.alerts.len(), before);
+    // One more is told.
+    flood(&mut icon, 30_000..30_001, State::Open);
+    assert_eq!(icon.alerts.last().unwrap().1.finding, Some(30_000));
+    let debug = format!("{:?}", icon.model);
+    assert!(debug.len() < 400_000, "{} characters", debug.len());
+}

@@ -69,13 +69,14 @@ fn step(bench: &mut Bench, dice: &mut Dice, ids: &mut Vec<u64>) {
             let Some(id) = dice.pick(ids) else {
                 return;
             };
-            let what = dice.roll(5);
+            let what = dice.roll(6);
             let level = LEVELS[dice.roll(3)];
             let news = bench.service.change(id, |view| match what {
                 0 => view.state = State::Resolved,
                 1 => view.state = State::Open,
                 2 => view.finding.level = level,
-                3 => view.finding.clues.push(exclusion(".scr", START)),
+                3 => view.state = State::SetAside,
+                4 => view.finding.clues.push(exclusion(".scr", START)),
                 _ => view.finding.actions.push(remove_exclusion(".scr")),
             });
             if bench.up {
@@ -153,8 +154,8 @@ fn whatever_happens_the_window_ends_up_showing_what_the_service_has() {
 
         let mut main = bench.main();
         main.sort_unstable();
-        let mut open = bench.service.open(Level::High);
-        open.extend(bench.service.open(Level::Review));
+        let mut open = bench.service.undecided(Level::High);
+        open.extend(bench.service.undecided(Level::Review));
         open.sort_unstable();
         assert_eq!(main, open, "seed {seed}");
         for card in bench.model.findings().list.cards {

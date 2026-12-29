@@ -535,3 +535,134 @@ fn a_hundred_thousand_news_leave_little_behind() {
     let debug = format!("{:?}", bench.model);
     assert!(debug.len() < 500_000, "{} characters", debug.len());
 }
+
+/// A flood makes the service set aside a real high risk: nobody has decided anything about it.
+#[test]
+fn a_high_risk_set_aside_by_a_flood_stays_to_be_looked_at() {
+    let mut service = Service::new();
+    let real = service.add(Level::High, START);
+    let mut bench = Bench::window(service);
+    bench.compares = false;
+    let flood = |bench: &mut Bench, count: i64, level| {
+        for number in 0..count {
+            let one = bench.service.add(level, START + number);
+            bench.input(Input::News(bench.service.news(one)));
+        }
+    };
+    flood(&mut bench, 300, Level::Info);
+    let news = bench.service.close(real, State::SetAside);
+    bench.news(news);
+    flood(&mut bench, 700, Level::Review);
+    assert_eq!(bench.main().len(), 500);
+    assert_eq!(bench.main()[0], real);
+    assert_eq!(bench.counts()[1], "none");
+    let card = bench.card(real);
+    assert_eq!(
+        (&*card.title, card.mark),
+        ("High risk", Some(Mark::Level(Level::High)))
+    );
+    let words = "Set aside for lack of room: nothing was decided about it.";
+    assert!(card.summary.starts_with(words), "{}", card.summary);
+    let act = bench.press(Page::Findings, real, "Have Defender check it again");
+    assert!(matches!(act, Some(Decision::Act { finding, .. }) if finding == real));
+    let dismiss = bench.press(Page::Findings, real, "Dismiss");
+    assert!(matches!(dismiss, Some(Decision::Dismiss { .. })));
+
+    // It is still there when the page is shown afresh and when the service comes back.
+    bench.show(Page::Settings);
+    bench.show(Page::Findings);
+    assert_eq!(bench.main()[0], real);
+    let news = bench.service.change(real, |_| ());
+    bench.news(news);
+    bench.close(real);
+    bench.reconnect();
+    assert_eq!(bench.main()[0], real);
+    assert!(bench.card(real).summary.starts_with(words));
+    // Decided, it is over like any other.
+    let news = bench.service.close(real, State::Dismissed);
+    bench.news(news);
+    bench.show(Page::Settings);
+    bench.show(Page::Findings);
+    assert!(!bench.main().contains(&real));
+}
+
+#[test]
+fn what_is_set_aside_goes_where_the_open_ones_are_and_before_them_when_there_is_no_room() {
+    let mut bench = Bench::window(Service::new());
+    bench.compares = false;
+    let mut take = |level, state, count: usize| {
+        let mut ids = Vec::new();
+        for _ in 0..count {
+            let id = bench.service.add(level, START);
+            bench.service.change(id, |view| view.state = state);
+            bench.input(Input::News(bench.service.news(id)));
+            ids.push(id);
+        }
+        ids
+    };
+    let open = State::Open;
+    let aside = State::SetAside;
+    let information = take(Level::Info, aside, 1)[0];
+    let reviews = take(Level::Review, open, 2);
+    let high = take(Level::High, open, 1)[0];
+    let high_aside = take(Level::High, aside, 1)[0];
+    let review_aside = take(Level::Review, aside, 1)[0];
+    let closed = take(Level::High, State::Resolved, 1)[0];
+    take(Level::High, open, 493);
+    bench.user(UserAct::Group { open: true });
+    bench.user(UserAct::Closed { open: true });
+    assert_eq!(
+        (bench.informative(), bench.closed()),
+        (vec![information], vec![closed])
+    );
+
+    // Each new one takes the place of the least worth.
+    let gone = [
+        closed,
+        information,
+        review_aside,
+        reviews[0],
+        reviews[1],
+        high_aside,
+        high,
+    ];
+    for (round, one) in gone.iter().enumerate() {
+        let there = |bench: &Bench| [bench.main(), bench.informative(), bench.closed()].concat();
+        for later in &gone[round..] {
+            assert!(
+                there(&bench).contains(later),
+                "round {round}: {later} went too soon"
+            );
+        }
+        let id = bench.service.add(Level::High, START);
+        bench.input(Input::News(bench.service.news(id)));
+        assert!(
+            !there(&bench).contains(one),
+            "round {round}: {one} is still there"
+        );
+    }
+}
+
+#[test]
+fn the_search_for_the_open_ones_does_not_stop_at_those_set_aside() {
+    let mut service = Service::new();
+    let open = service.add(Level::High, START);
+    for number in 0..250 {
+        service.add(Level::Info, START + number);
+    }
+    let aside = service.add(Level::High, START);
+    service.close(aside, State::SetAside);
+    let mut bench = Bench::window(service);
+    assert_eq!(bench.count(is_page), 3);
+    assert_eq!(bench.main(), [aside, open]);
+
+    // More of them may be further down: the user can go on.
+    for number in 0..150 {
+        bench.service.add(Level::Info, START + number);
+    }
+    bench.service.change(open, |_| ());
+    bench.service.change(aside, |_| ());
+    let service = std::mem::replace(&mut bench.service, Service::new());
+    let bench = Bench::window(service);
+    assert!(bench.model.findings().list.more.is_some());
+}

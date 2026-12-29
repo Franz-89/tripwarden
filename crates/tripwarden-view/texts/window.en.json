@@ -111,7 +111,7 @@
     "resolved": "Closed: actions were taken",
     "ignored": "Closed: you chose to ignore it",
     "superseded": "Closed: it is now part of another finding",
-    "set_aside": "Set aside for lack of room: nothing was decided about it",
+    "set_aside": "Set aside for lack of room: nothing was decided about it.",
     "dismissed": "Closed without doing anything",
     "unknown_rule": "Something worth knowing",
     "more_reasons": {

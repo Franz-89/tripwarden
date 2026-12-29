@@ -2,16 +2,14 @@
 
 use tripwarden_core::Timestamp;
 use tripwarden_explain::Context;
-use tripwarden_protocol::{
-    ErrorCode, News, Page as Part, PageLimit, Request, Response, State, Status,
-};
+use tripwarden_protocol::{ErrorCode, News, Page as Part, PageLimit, Request, Response, Status};
 
 use crate::alerts::Alerts;
 use crate::cards::{Drawing, Which};
 use crate::check::{Check, Wish};
 use crate::clock::{Pause, Soonest, day, midnight};
 use crate::detail::{Trouble, summary};
-use crate::findings::{Findings, Group, Open};
+use crate::findings::{Findings, Group, Open, is_undecided};
 use crate::input::{Effect, Failed, Input, Kind, Preference, UserAct};
 use crate::link::{Ask, Link};
 use crate::lists::{Listing, Off};
@@ -468,10 +466,10 @@ impl Model {
             News::Finding(summary) if self.kind == Kind::Tray => self.alerts.take(&summary),
             News::Finding(summary) => {
                 let row = self.findings.row(summary.id);
-                let was_open = row.is_none_or(|row| row.state == State::Open);
+                let was_undecided = row.is_none_or(|row| is_undecided(row.state));
                 self.findings.take(&summary);
                 self.findings.trim();
-                if was_open && summary.state != State::Open {
+                if was_undecided && !is_undecided(summary.state) {
                     // What closed it may have left something in the other lists.
                     self.read_lists_again();
                 }

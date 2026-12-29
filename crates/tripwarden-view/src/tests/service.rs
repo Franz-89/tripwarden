@@ -209,6 +209,14 @@ impl Service {
         open.map(|view| view.finding.id).collect()
     }
 
+    /// The open ones and those set aside.
+    pub fn undecided(&self, level: Level) -> Vec<u64> {
+        let all = self.findings.values();
+        let all = all.filter(|view| matches!(view.state, State::Open | State::SetAside));
+        let all = all.filter(|view| view.finding.level == level);
+        all.map(|view| view.finding.id).collect()
+    }
+
     pub fn status(&self) -> Status {
         let count = |level| u32::try_from(self.open(level).len()).unwrap();
         Status {

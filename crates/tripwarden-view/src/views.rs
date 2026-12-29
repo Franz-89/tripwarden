@@ -130,7 +130,8 @@ pub struct HeaderView {
 #[cfg_attr(test, derive(serde::Serialize))]
 pub struct FindingsView {
     pub status: StatusView,
-    /// The high risks and those worth checking.
+    /// The high risks and those worth checking, open or set aside by the service for lack of
+    /// room: nobody has decided about either.
     ///
     /// The first reading puts the high risks first, then the newest; until it is over the cards
     /// can change place. After it nothing moves by itself: a change shows in the card where it

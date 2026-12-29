@@ -43,12 +43,22 @@ pub(crate) enum Group {
     Closed,
 }
 
+/// Whether the user has still to decide. The service sets a finding aside for lack of room, which
+/// whoever fills it with others can bring about: nobody has decided anything, and it takes the
+/// same decisions as an open one.
+pub(crate) fn is_undecided(state: State) -> bool {
+    match state {
+        State::Open | State::SetAside => true,
+        State::Resolved | State::Ignored | State::Superseded | State::Dismissed => false,
+    }
+}
+
 impl Group {
     fn of(state: State, level: Level) -> Self {
         match (state, level) {
-            (State::Open, Level::Info) => Self::Information,
-            (State::Open, _) => Self::Main,
-            _ => Self::Closed,
+            _ if !is_undecided(state) => Self::Closed,
+            (_, Level::Info) => Self::Information,
+            _ => Self::Main,
         }
     }
 }
@@ -71,23 +81,37 @@ impl Row {
         }
     }
 
-    pub fn is_open_high(&self) -> bool {
-        self.state == State::Open && self.level == Level::High
+    /// A high risk about which nobody has decided.
+    pub fn is_high(&self) -> bool {
+        self.waits() && self.level == Level::High
     }
 
-    /// Open, and more than information.
+    fn is_undecided(&self) -> bool {
+        is_undecided(self.state)
+    }
+
+    /// Undecided, and more than information.
     fn waits(&self) -> bool {
         Group::of(self.state, self.level) == Group::Main
     }
 
-    /// In the order in which rows are given up: closed, information, to check, high; in each
-    /// those not heard of lately, then the one that has not changed for longest.
+    /// Among the open ones to look at that the service counts.
+    fn is_counted(&self) -> bool {
+        self.waits() && self.state == State::Open
+    }
+
+    /// In the order in which rows are given up: closed, information, to check, high, of each level
+    /// those set aside first; then those not heard of lately and the one that has not changed for
+    /// longest.
     fn worth(&self) -> Worth {
         let class = match (self.state, self.level) {
-            (State::Open, Level::Info) => 1,
-            (State::Open, Level::Review) => 2,
-            (State::Open, Level::High) => 3,
-            _ => 0,
+            _ if !is_undecided(self.state) => 0,
+            (State::SetAside, Level::Info) => 1,
+            (_, Level::Info) => 2,
+            (State::SetAside, Level::Review) => 3,
+            (_, Level::Review) => 4,
+            (State::SetAside, Level::High) => 5,
+            (_, Level::High) => 6,
         };
         (class, self.seen, self.revision, self.id)
     }
@@ -173,6 +197,17 @@ impl Findings {
         self.cards.iter().find(|card| card.id == id)
     }
 
+    /// Some of those to look at were set aside: there may be more of them further down, and the
+    /// service does not count them.
+    pub fn has_set_aside(&self) -> bool {
+        [3, 5].into_iter().any(|class| {
+            let mut rows = self
+                .by_worth
+                .range((class, false, 0, 0)..(class + 1, false, 0, 0));
+            rows.next().is_some()
+        })
+    }
+
     /// Before the first reading is over.
     pub fn is_loading(&self) -> bool {
         !self.settled
@@ -187,7 +222,7 @@ impl Findings {
         !self.unread
     }
 
-    /// How many of those kept are open and to be looked at. Counted as they come and go: it is
+    /// How many of those kept are open, not set aside, and to be looked at. Counted as they come and go: it is
     /// asked for with every news.
     pub fn to_look_at(&self) -> usize {
         self.to_look_at
@@ -211,7 +246,7 @@ impl Findings {
 
     fn insert(&mut self, row: Row) {
         self.by_worth.insert(row.worth());
-        self.to_look_at += usize::from(row.waits());
+        self.to_look_at += usize::from(row.is_counted());
         if let Some(old) = self.rows.insert(row.id, row) {
             self.forget(&old);
         }
@@ -227,7 +262,7 @@ impl Findings {
         {
             self.by_worth.remove(&old.worth());
         }
-        self.to_look_at -= usize::from(old.waits());
+        self.to_look_at -= usize::from(old.is_counted());
     }
 
     fn remove(&mut self, id: u64) {
@@ -243,7 +278,7 @@ impl Findings {
             return;
         };
         row.group = Group::of(row.state, row.level);
-        let (group, on_top) = (row.group, row.is_open_high());
+        let (group, on_top) = (row.group, row.is_high());
         if let Some(from) = from {
             self.group_mut(from).retain(|&other| other != id);
         }
@@ -271,7 +306,7 @@ impl Findings {
             return false;
         }
         let group = old.group;
-        let rises = row.is_open_high() && !old.is_open_high();
+        let rises = row.is_high() && !old.is_high();
         let to = row.group;
         let moves = if !self.shows(group) {
             to != group
@@ -279,7 +314,7 @@ impl Findings {
             false
         } else {
             // Of less importance than before, or closed: it stays where it is.
-            rises || to != group && row.state == State::Open && group != Group::Main
+            rises || to != group && row.is_undecided() && group != Group::Main
         };
         row.group = group;
         self.insert(row);
@@ -323,7 +358,7 @@ impl Findings {
             self.group_mut(group).clear();
         }
         let mut rows: Vec<&mut Row> = self.rows.values_mut().collect();
-        rows.sort_by_key(|row| (!row.is_open_high(), Reverse((row.at, row.revision, row.id))));
+        rows.sort_by_key(|row| (!row.is_high(), Reverse((row.at, row.revision, row.id))));
         let mut placed = Vec::with_capacity(rows.len());
         for row in rows {
             row.group = Group::of(row.state, row.level);
@@ -482,12 +517,14 @@ impl Findings {
             return;
         }
         let seen = || self.rows.values().filter(|row| row.seen);
-        let count = |group, level| {
-            let found = seen().filter(|row| Group::of(row.state, row.level) == group);
-            found.filter(|row| row.level == level).count()
+        // The service counts only the open ones: those set aside do not make up for them.
+        let count = |level| {
+            seen()
+                .filter(|row| row.is_counted() && row.level == level)
+                .count()
         };
-        let high = count(Group::Main, Level::High);
-        let review = count(Group::Main, Level::Review);
+        let high = count(Level::High);
+        let review = count(Level::Review);
         // One that is not there yet has not changed for longer: it would be given up at once.
         let full = high + review >= self.wanted.max(KEPT);
         let found = high >= open.high && (review >= open.review || full);
@@ -521,7 +558,7 @@ impl Findings {
             self.settled = true;
             self.sort();
             let top = self.main.first().and_then(|id| self.rows.get(id));
-            if let Some(top) = top.filter(|row| row.is_open_high())
+            if let Some(top) = top.filter(|row| row.is_high())
                 && self.cards.is_empty()
             {
                 self.open(top.id);

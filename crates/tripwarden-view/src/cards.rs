@@ -6,7 +6,7 @@ use tripwarden_protocol::{IgnoreTarget, State};
 
 use crate::decision::Decision;
 use crate::detail::{Card, Read, Trouble, row as line};
-use crate::findings::{Findings, Group, Open, Row};
+use crate::findings::{Findings, Group, Open, Row, is_undecided};
 use crate::lists::{Off, has_no_room, more};
 use crate::offers::{Choice, Offer, Rights, buttons, number};
 use crate::rows::from_rules;
@@ -44,11 +44,13 @@ impl Drawing<'_> {
     pub fn view(&self) -> Lists {
         let t = texts(self.rights.language);
         let findings = self.findings;
-        // What the service counts and is not here is further down.
+        // What the service counts and is not here is further down, and so may be what was set
+        // aside.
         let here = findings.to_look_at();
         let missing = self
             .open
-            .is_some_and(|open| here < open.high.saturating_add(open.review));
+            .is_some_and(|open| here < open.high.saturating_add(open.review))
+            || findings.has_set_aside();
         let mut list = self.list(Group::Main, missing);
         list.note = self.note(t).or(list.note);
         Lists {
@@ -137,13 +139,16 @@ impl Drawing<'_> {
         let c = &t.card;
         let (_, summary) = from_rules(&row.rules, t);
         let closed = match row.state {
-            State::Open => None,
+            State::Open | State::SetAside => None,
             State::Resolved => Some(&c.resolved),
             State::Ignored => Some(&c.ignored),
             State::Superseded => Some(&c.superseded),
-            State::SetAside => Some(&c.set_aside),
             State::Dismissed => Some(&c.dismissed),
         };
+        let mut summary = read.map_or(summary, |read| read.summary.clone());
+        if row.state == State::SetAside {
+            summary = format!("{} {summary}", c.set_aside);
+        }
         Some(CardView {
             id,
             // The colour of a level is for what still waits for the user.
@@ -154,7 +159,7 @@ impl Drawing<'_> {
             title: closed.map_or_else(|| level_word(row.level, t).to_owned(), String::clone),
             when: when(row.at, self.context),
             path: None,
-            summary: read.map_or(summary, |read| read.summary.clone()),
+            summary,
             buttons: buttons(self.offers(row, card)),
             details: card.map(|card| self.details(row, card)),
         })
@@ -180,7 +185,7 @@ impl Drawing<'_> {
         };
         let t = texts(self.rights.language);
         let mut offers = Vec::new();
-        let read = card.read.as_ref().filter(|_| row.state == State::Open);
+        let read = card.read.as_ref().filter(|_| is_undecided(row.state));
         if let Some(together) = read.and_then(|read| read.together.as_ref().map(|all| (read, all)))
         {
             let (read, all) = together;
@@ -251,7 +256,7 @@ impl Drawing<'_> {
         let mut timeline = Vec::new();
         if let Some(read) = &card.read {
             timeline.clone_from(&read.timeline);
-            let possible = read.possible.as_ref().filter(|_| row.state == State::Open);
+            let possible = read.possible.as_ref().filter(|_| is_undecided(row.state));
             sections.extend(read.careful.clone());
             sections.extend(possible.cloned());
             sections.extend(read.sections.iter().cloned());
