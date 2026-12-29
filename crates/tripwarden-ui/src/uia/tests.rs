@@ -8,7 +8,7 @@ use crate::{
     driver::{Driver, Waker},
     link::Service,
     live::Live,
-    pretend,
+    metrics, pretend,
     pretended::{Pretended, lists::HIGH},
     screen::{
         Layout, State,
@@ -518,7 +518,8 @@ fn on_another_screen_the_window_takes_the_proposed_place_and_everything_its_size
         };
         assert_eq!(rect.right - rect.left, 34 * dpi / 96, "{dpi}");
         let edges = [around.left, around.top, around.right, around.bottom];
-        // Windows makes no window much larger than the screen, which can be a small one.
+        // Windows makes no window much larger than the screen, which can be a small one, unless
+        // our smallest size is.
         // SAFETY: The calls only read two numbers of the system.
         let (across, down) = unsafe {
             (
@@ -526,6 +527,9 @@ fn on_another_screen_the_window_takes_the_proposed_place_and_everything_its_size
                 GetSystemMetrics(SM_CYMAXTRACK),
             )
         };
+        let least = |size: u32| size.cast_signed() * dpi / 96;
+        let across = across.max(least(metrics::MIN_WIDTH));
+        let down = down.max(least(metrics::MIN_HEIGHT));
         let expected = [
             proposed.left,
             proposed.top,
