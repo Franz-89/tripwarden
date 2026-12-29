@@ -7,7 +7,8 @@ use tripwarden_protocol::{CheckOutcome, CheckResult, ErrorCode, Response};
 use crate::clock::{Soonest, Timer};
 use crate::input::{Kind, UserAct};
 use crate::views::{Button, CheckState, CheckView};
-use crate::window_texts::{fill, texts};
+use crate::window_texts::texts;
+use crate::words::fill;
 
 const SECOND: i64 = 1_000;
 /// The longest wait believed, in seconds: the service asks for five minutes at most.

@@ -532,7 +532,7 @@ impl Model {
                 Some(List::Findings) | None => {}
             }
             if tab == Tab::Findings {
-                self.findings.sort();
+                self.findings.show();
             }
             self.tab = tab;
         }

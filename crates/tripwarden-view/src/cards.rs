@@ -12,7 +12,8 @@ use crate::lists::more;
 use crate::rights::Rights;
 use crate::rows::from_rules;
 use crate::views::{ActionView, Button, CardView, ClueView, DetailsView, FindingsView, GroupView};
-use crate::window_texts::{Texts, fill, texts};
+use crate::window_texts::{Texts, texts};
+use crate::words::fill;
 
 pub(crate) struct Drawing<'a> {
     pub findings: &'a Findings,

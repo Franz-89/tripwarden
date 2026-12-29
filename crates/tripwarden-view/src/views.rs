@@ -26,13 +26,14 @@ shown! {
         pub press: Result<UserAct, String>,
     }
 
-    /// How things are, from the best to the worst; the colour of the icon.
+    /// How good some news is; for the state of the service, the colour of the icon.
     #[derive(Copy, Eq)]
     enum Tone {
         Good,
+        /// Something is left to look at, or is not known.
         Attention,
         Bad,
-        /// Nothing is being watched, or it is not known.
+        /// Nothing is being watched, or there is no connection. Never of an outcome.
         Off,
     }
 

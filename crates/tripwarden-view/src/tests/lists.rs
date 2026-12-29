@@ -234,7 +234,7 @@ fn a_run_says_how_each_step_ended_and_what_can_be_undone() {
         sha256: Sha256([1; 32]),
     };
     let mut service = Service::new();
-    service.runs = vec![whole, run(2, 80)];
+    service.runs = vec![whole, run(2, 180)];
     let mut bench = Bench::window(service);
     bench.show(Tab::History);
     let rows = bench.model.history().rows;
@@ -246,7 +246,7 @@ fn a_run_says_how_each_step_ended_and_what_can_be_undone() {
     assert_eq!(steps[2].text, "Remove the automatic start: Demo");
     assert_eq!(steps[2].outcome, "not done: Windows error -5");
     let enormous = &steps[3].text;
-    assert!(enormous.contains(" […] ") && enormous.contains("demo.exe"));
+    assert!(enormous.contains("characters left out") && enormous.contains("demo.exe"));
     assert!(enormous.contains("cannot be read") && enormous.chars().count() < 500);
     let undo = |run, steps| Ok(UserAct::Decide(Decision::Undo { run, steps }));
     assert_eq!(steps[3].undo.as_ref().unwrap().press, undo(1, vec![3]));
@@ -259,7 +259,7 @@ fn a_run_says_how_each_step_ended_and_what_can_be_undone() {
     let second = &rows[0];
     assert_eq!(
         (&*second.title, second.steps.len()),
-        ("80 actions for finding 7", 50)
+        ("180 actions for finding 7", 150)
     );
     assert_eq!(
         second.left_out.as_deref(),

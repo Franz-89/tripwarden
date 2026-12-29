@@ -11,26 +11,37 @@ mod alerts;
 mod cards;
 mod check;
 mod clock;
+mod confirm;
 mod decision;
 mod detail;
 mod findings;
-mod ignorable;
+mod fresh;
 mod input;
+pub mod lines;
 mod link;
 mod lists;
 mod model;
+mod outcome;
 mod rights;
 mod rows;
+mod show;
 mod status;
 mod views;
 mod window_texts;
+mod words;
 
+#[cfg(test)]
+mod decision_tests;
 #[cfg(test)]
 mod tests;
 
+pub use confirm::{Confirmation, Item, confirmation, request};
 pub use decision::Decision;
+pub use fresh::{Fresh, read_fresh};
 pub use input::{Alert, Effect, Failed, Input, Kind, List, Lost, Tab, UserAct};
 pub use model::Model;
+pub use outcome::{Ended, Outcome, not_shown, outcome};
+pub use tripwarden_explain::Line;
 pub use views::{
     ActionView, Button, CardView, CheckState, CheckView, ClueView, DetailsView, FindingsView,
     GroupView, IgnoredView, ItemView, Labels, ListView, MoreView, PageLabel, RunView, SettingView,

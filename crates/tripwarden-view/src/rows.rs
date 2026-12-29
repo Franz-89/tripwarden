@@ -3,20 +3,22 @@
 //! The names of files are the real ones here: the user looks for one of them.
 
 use tripwarden_core::{Action, ExclusionKind, IgnoreScope, RuleId, Timestamp, WinPath};
-use tripwarden_explain::{Context, Language, clean, when};
+use tripwarden_explain::{Context, Language, when};
 use tripwarden_protocol::{Failure, IgnoredItem, Outcome, QuarantinedItem, Run, Step};
 
 use crate::decision::Decision;
 use crate::detail::left_out;
 use crate::rights::Rights;
+use crate::show::showable;
 use crate::views::{IgnoredView, ItemView, RunView, StepView};
-use crate::window_texts::{Rule, Texts, fill, texts};
+use crate::window_texts::{Rule, Texts, texts};
+use crate::words::{Marks, fill, words};
 
 const NAME_CHARS: usize = 100;
 /// The longest path of Windows is far longer; the middle of one that is enormous is cut.
 const PATH_CHARS: usize = 400;
-/// Steps shown, and undone, in one go.
-const MAX_STEPS: usize = 50;
+/// Steps shown of one run, the first ones.
+const MAX_STEPS: usize = Decision::MAX_POSITIONS;
 
 #[derive(Debug, Clone)]
 pub(crate) struct RunRow {
@@ -26,6 +28,10 @@ pub(crate) struct RunRow {
     /// Of all the steps, also those left out.
     count: usize,
     steps: Vec<StepRow>,
+    /// The positions of the first that can be undone, as many as fit in one decision, and how
+    /// many can be in all. They may be steps left out above.
+    undoable: Vec<u32>,
+    can_undo: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -55,8 +61,29 @@ pub(crate) struct IgnoredRow {
     at: Timestamp,
 }
 
-fn path(path: &WinPath, t: &Texts) -> String {
-    let shown = clean(&path.text, PATH_CHARS);
+/// The words that a row is made of.
+#[derive(Clone, Copy)]
+struct Say {
+    t: &'static Texts,
+    marks: &'static Marks,
+}
+
+impl Say {
+    fn new(language: Language) -> Self {
+        Self {
+            t: texts(language),
+            marks: &words(language).marks,
+        }
+    }
+
+    fn text(self, text: &str, max: usize) -> String {
+        showable(text, max, self.marks)
+    }
+}
+
+fn path(path: &WinPath, say: Say) -> String {
+    let t = say.t;
+    let shown = say.text(&path.text, PATH_CHARS);
     if path.lossy {
         fill(&t.quarantine.altered, &[("path", &shown)])
     } else {
@@ -65,8 +92,8 @@ fn path(path: &WinPath, t: &Texts) -> String {
 }
 
 /// The name of the file, or the whole path when it has none.
-fn name(path: &WinPath) -> String {
-    clean(path.file_name().unwrap_or(&path.text), NAME_CHARS)
+fn name(path: &WinPath, say: Say) -> String {
+    say.text(path.file_name().unwrap_or(&path.text), NAME_CHARS)
 }
 
 fn count(number: usize) -> u64 {
@@ -75,9 +102,15 @@ fn count(number: usize) -> u64 {
 
 impl RunRow {
     pub fn new(run: &Run, language: Language) -> Self {
-        let t = texts(language);
+        let say = Say::new(language);
+        let t = say.t;
+        let can_undo = |step: &Step| step.can_undo && !step.undone;
         let steps = run.steps.iter().zip(0..).take(MAX_STEPS);
+        let undoable = run.steps.iter().zip(0..).filter(|(step, _)| can_undo(step));
+        let undoable = undoable.map(|(_, position)| position);
         Self {
+            can_undo: run.steps.iter().filter(|step| can_undo(step)).count(),
+            undoable: undoable.take(Decision::MAX_POSITIONS).collect(),
             run: run.run,
             finding: run.finding,
             at: run.at,
@@ -85,9 +118,9 @@ impl RunRow {
             steps: steps
                 .map(|(step, position)| StepRow {
                     position,
-                    text: action(&step.action, t),
+                    text: action(&step.action, say),
                     outcome: outcome(step, t),
-                    can_undo: step.can_undo && !step.undone,
+                    can_undo: can_undo(step),
                 })
                 .collect(),
         }
@@ -99,13 +132,14 @@ impl RunRow {
             run: self.run,
             steps,
         };
-        let all: Vec<u32> = self
-            .steps
-            .iter()
-            .filter(|step| step.can_undo)
-            .map(|step| step.position)
-            .collect();
-        let number = all.len().to_string();
+        let number = self.undoable.len().to_string();
+        let all = if self.can_undo > self.undoable.len() {
+            &t.undo_first
+        } else {
+            &t.undo_all
+        };
+        // A single one has its button beside it, unless it is among those left out.
+        let shown = self.steps.iter().filter(|step| step.can_undo).count();
         let title = t.title.of(count(self.count));
         RunView {
             run: self.run,
@@ -124,26 +158,29 @@ impl RunRow {
                 })
                 .collect(),
             left_out: left_out(self.count - self.steps.len(), &t.left_out),
-            undo: (all.len() > 1)
-                .then(|| rights.button(fill(&t.undo_all, &[("count", &number)]), undo(all))),
+            undo: (self.can_undo > 1 || self.can_undo > shown).then(|| {
+                let text = fill(all, &[("count", &number)]);
+                rights.button(text, undo(self.undoable.clone()))
+            }),
         }
     }
 }
 
-fn action(action: &Action, t: &Texts) -> String {
-    let h = &t.history;
+fn action(action: &Action, say: Say) -> String {
+    let h = &say.t.history;
     match action {
         Action::TerminateProcess(process) => {
             fill(&h.terminate, &[("pid", &process.pid.to_string())])
         }
-        Action::Quarantine { path: file, .. } => fill(&h.quarantine, &[("path", &path(file, t))]),
+        Action::Quarantine { path: file, .. } => fill(&h.quarantine, &[("path", &path(file, say))]),
         Action::RemoveAutostart(entry) => fill(
             &h.remove_autostart,
-            &[("name", &clean(&entry.name, NAME_CHARS))],
+            &[("name", &say.text(&entry.name, NAME_CHARS))],
         ),
-        Action::RemoveExclusion { value, .. } => {
-            fill(&h.remove_exclusion, &[("value", &clean(value, PATH_CHARS))])
-        }
+        Action::RemoveExclusion { value, .. } => fill(
+            &h.remove_exclusion,
+            &[("value", &say.text(value, PATH_CHARS))],
+        ),
         Action::EnableDefender => h.enable_defender.clone(),
     }
 }
@@ -172,11 +209,12 @@ fn outcome(step: &Step, t: &Texts) -> String {
 
 impl ItemRow {
     pub fn new(item: &QuarantinedItem, language: Language) -> Self {
-        let t = texts(language);
+        let say = Say::new(language);
+        let t = say.t;
         Self {
             item: item.item,
-            name: name(&item.path),
-            path: path(&item.path, t),
+            name: name(&item.path, say),
+            path: path(&item.path, say),
             at: item.at,
             size: size(item.size, t),
             finding: item.finding,
@@ -218,27 +256,30 @@ fn size(bytes: u64, t: &Texts) -> String {
 
 impl IgnoredRow {
     pub fn new(item: &IgnoredItem, language: Language) -> Self {
-        let t = texts(language);
+        let say = Say::new(language);
+        let t = say.t;
         let i = &t.ignored;
         let (what, which) = match &item.entry.scope {
-            IgnoreScope::File { path: file, .. } => (&i.file, path(file, t)),
-            IgnoreScope::Folder(folder) => (&i.folder, path(folder, t)),
-            IgnoreScope::Autostart(entry) => (&i.autostart, clean(&entry.name, PATH_CHARS)),
+            IgnoreScope::File { path: file, .. } => (&i.file, path(file, say)),
+            IgnoreScope::Folder(folder) => (&i.folder, path(folder, say)),
+            IgnoreScope::Autostart(entry) => (&i.autostart, say.text(&entry.name, PATH_CHARS)),
             IgnoreScope::Exclusion { kind, value } => {
                 let what = match kind {
                     ExclusionKind::Path => &i.exclusion_path,
                     ExclusionKind::Extension => &i.exclusion_extension,
                     ExclusionKind::Process => &i.exclusion_process,
                 };
-                (what, clean(value, PATH_CHARS))
+                (what, say.text(value, PATH_CHARS))
             }
-            IgnoreScope::Extension(extension) => (&i.extension, clean(&extension.id, PATH_CHARS)),
-            IgnoreScope::Proxy(proxy) => (&i.proxy, clean(&proxy.value, PATH_CHARS)),
+            IgnoreScope::Extension(extension) => {
+                (&i.extension, say.text(&extension.id, PATH_CHARS))
+            }
+            IgnoreScope::Proxy(proxy) => (&i.proxy, say.text(&proxy.value, PATH_CHARS)),
             IgnoreScope::Hosts(line) => {
                 let line = format!("{} {}", line.address, line.host);
-                (&i.hosts, clean(&line, PATH_CHARS))
+                (&i.hosts, say.text(&line, PATH_CHARS))
             }
-            IgnoreScope::Shortcut(shortcut) => (&i.shortcut, path(&shortcut.path, t)),
+            IgnoreScope::Shortcut(shortcut) => (&i.shortcut, path(&shortcut.path, say)),
         };
         Self {
             item: item.item,

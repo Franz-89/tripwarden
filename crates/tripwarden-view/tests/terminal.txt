@@ -1,0 +1,1217 @@
+# action 0 alone
+end the running process 1, started 2023-11-14 22:13:21 UTC
+# action 0 of a finding
+end the running process 1, started 2023-11-14 22:13:21 UTC
+path: C:\Users\user\a.exe
+command: a.exe -x
+# action 1 alone
+end the running process 2, started 2023-11-14 22:13:22 UTC
+# action 1 of a finding
+end the running process 2, started 2023-11-14 22:13:22 UTC
+path: C:\Users\user\a\u{202e}fdp.exe\nfile: b\u{1b}[2J
+command: C:\Users\user\a\u{202e}fdp.exe\nfile: b\u{1b}[2J
+missing from this command: 1 character
+# action 2 alone
+end the running process 3, started 2023-11-14 22:13:23 UTC
+# action 2 of a finding
+end the running process 3, started 2023-11-14 22:13:23 UTC
+path: C:\b�.exe (the name could not be read exactly)
+command: a.exe xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx [... 1006 characters left out ...] xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+missing from this command: 3208 characters
+# action 3 alone
+end the running process 4, started 2023-11-14 22:13:24 UTC
+# action 3 of a finding
+end the running process 4, started 2023-11-14 22:13:24 UTC
+path: C:\Users\user\net\proxy.exe
+the browser will not reach the internet until you remove the proxy setting by hand: Settings > Network & internet > Proxy
+# action 4 alone
+end the running process 5, started 2023-11-14 22:13:25 UTC
+# action 4 of a finding
+end the running process 5, started 2023-11-14 22:13:25 UTC
+command: only a command
+# action 5 alone
+end the running process 6, started 2023-11-14 22:13:26 UTC
+# action 5 of a finding
+end the running process 6, started 2023-11-14 22:13:26 UTC
+# action 6 alone
+end the running process 7, started 2023-11-14 22:13:27 UTC
+# action 6 of a finding
+end the running process 7, started 2023-11-14 22:13:27 UTC
+# action 7 alone
+end the running process 8, started unknown time
+# action 7 of a finding
+end the running process 8, started unknown time
+# action 8 alone
+move the file to quarantine
+file: D:\real\c.exe
+sha256: abababababababababababababababababababababababababababababababab
+# action 8 of a finding
+move the file to quarantine
+file: D:\real\c.exe
+seen as C:\link\c.exe
+seen as C:\other\c.exe
+sha256: abababababababababababababababababababababababababababababababab
+# action 9 alone
+move the file to quarantine
+file: C:\Users\user\net\proxy.exe
+sha256: abababababababababababababababababababababababababababababababab
+# action 9 of a finding
+move the file to quarantine
+file: C:\Users\user\net\proxy.exe
+sha256: abababababababababababababababababababababababababababababababab
+the browser will not reach the internet until you remove the proxy setting by hand: Settings > Network & internet > Proxy
+# action 10 alone
+move the file to quarantine
+file: C:\Users\user\a\u{202e}fdp.exe\nfile: b\u{1b}[2J (the name could not be read exactly)
+sha256: abababababababababababababababababababababababababababababababab
+# action 10 of a finding
+move the file to quarantine
+file: C:\Users\user\a\u{202e}fdp.exe\nfile: b\u{1b}[2J (the name could not be read exactly)
+sha256: abababababababababababababababababababababababababababababababab
+# action 11 alone
+move the file to quarantine
+file: C:\aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa [... 309 characters left out ...] aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\[90 spaces].exe
+sha256: abababababababababababababababababababababababababababababababab
+# action 11 of a finding
+move the file to quarantine
+file: C:\aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa [... 309 characters left out ...] aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\[90 spaces].exe
+sha256: abababababababababababababababababababababababababababababababab
+# action 12 alone
+remove the autostart entry
+entry: Demo
+place: Run key, HKCU\Software\Microsoft\Windows\CurrentVersion\Run
+command: "C:\Users\user\net\proxy.exe" -x
+starts: unknown
+# action 12 of a finding
+remove the autostart entry
+entry: Demo
+place: Run key, HKCU\Software\Microsoft\Windows\CurrentVersion\Run
+command: "C:\Users\user\net\proxy.exe" -x
+starts: unknown
+# action 13 alone
+remove the autostart entry
+entry: Demo
+place: Startup folder, HKCU\Software\Microsoft\Windows\CurrentVersion\Run
+command: "C:\Users\user\net\proxy.exe" -x
+starts: unknown
+# action 13 of a finding
+remove the autostart entry
+entry: Demo
+place: Startup folder, HKCU\Software\Microsoft\Windows\CurrentVersion\Run
+command: "C:\Users\user\net\proxy.exe" -x
+starts: unknown
+# action 14 alone
+remove the autostart entry
+entry: Demo
+place: scheduled task, HKCU\Software\Microsoft\Windows\CurrentVersion\Run
+command: "C:\Users\user\net\proxy.exe" -x
+starts: unknown
+# action 14 of a finding
+remove the autostart entry
+entry: Demo
+place: scheduled task, HKCU\Software\Microsoft\Windows\CurrentVersion\Run
+command: "C:\Users\user\net\proxy.exe" -x
+starts: unknown
+# action 15 alone
+remove the autostart entry
+entry: Demo
+place: service, HKCU\Software\Microsoft\Windows\CurrentVersion\Run
+command: "C:\Users\user\net\proxy.exe" -x
+starts: unknown
+# action 15 of a finding
+remove the autostart entry
+entry: Demo
+place: service, HKCU\Software\Microsoft\Windows\CurrentVersion\Run
+command: "C:\Users\user\net\proxy.exe" -x
+starts: unknown
+# action 16 alone
+remove the autostart entry
+entry: Demo
+place: WMI subscription, HKCU\Software\Microsoft\Windows\CurrentVersion\Run
+command: "C:\Users\user\net\proxy.exe" -x
+starts: unknown
+# action 16 of a finding
+remove the autostart entry
+entry: Demo
+place: WMI subscription, HKCU\Software\Microsoft\Windows\CurrentVersion\Run
+command: "C:\Users\user\net\proxy.exe" -x
+starts: unknown
+# action 17 alone
+remove the autostart entry
+entry: Demo
+place: Winlogon, HKCU\Software\Microsoft\Windows\CurrentVersion\Run
+command: "C:\Users\user\net\proxy.exe" -x
+starts: unknown
+# action 17 of a finding
+remove the autostart entry
+entry: Demo
+place: Winlogon, HKCU\Software\Microsoft\Windows\CurrentVersion\Run
+command: "C:\Users\user\net\proxy.exe" -x
+starts: unknown
+# action 18 alone
+remove the autostart entry
+entry: Demo
+place: Run key, HKCU\Software\Microsoft\Windows\CurrentVersion\Run
+command: "C:\Users\user\net\proxy.exe" -x
+starts: C:\Users\user\net\proxy.exe
+# action 18 of a finding
+remove the autostart entry
+entry: Demo
+place: Run key, HKCU\Software\Microsoft\Windows\CurrentVersion\Run
+command: "C:\Users\user\net\proxy.exe" -x
+starts: C:\Users\user\net\proxy.exe
+from the next start of Windows the browser will not reach the internet, until you remove the proxy setting by hand: Settings > Network & internet > Proxy
+# action 19 alone
+remove the autostart entry
+entry: C:\Users\user\a\u{202e}fdp.exe\nfile: b\u{1b}[2J
+place: service, C:\Users\user\a\u{202e}fdp.exe\nfile: b\u{1b}[2J
+command: y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y  [... 2000 characters left out ...] y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y 
+starts: C:\Users\user\a\u{202e}fdp.exe\nfile: b\u{1b}[2J (the name could not be read exactly)
+# action 19 of a finding
+remove the autostart entry
+entry: C:\Users\user\a\u{202e}fdp.exe\nfile: b\u{1b}[2J
+place: service, C:\Users\user\a\u{202e}fdp.exe\nfile: b\u{1b}[2J
+command: y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y  [... 2000 characters left out ...] y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y y 
+starts: C:\Users\user\a\u{202e}fdp.exe\nfile: b\u{1b}[2J (the name could not be read exactly)
+# action 20 alone
+remove the Defender exclusion
+excluded path: C:\Users\user\a\u{202e}fdp.exe\nfile: b\u{1b}[2J
+# action 20 of a finding
+remove the Defender exclusion
+excluded path: C:\Users\user\a\u{202e}fdp.exe\nfile: b\u{1b}[2J
+# action 21 alone
+remove the Defender exclusion
+excluded extension: C:\Users\user\a\u{202e}fdp.exe\nfile: b\u{1b}[2J
+# action 21 of a finding
+remove the Defender exclusion
+excluded extension: C:\Users\user\a\u{202e}fdp.exe\nfile: b\u{1b}[2J
+# action 22 alone
+remove the Defender exclusion
+excluded process: C:\Users\user\a\u{202e}fdp.exe\nfile: b\u{1b}[2J
+# action 22 of a finding
+remove the Defender exclusion
+excluded process: C:\Users\user\a\u{202e}fdp.exe\nfile: b\u{1b}[2J
+# action 23 alone
+turn the protection of Microsoft Defender on
+# action 23 of a finding
+turn the protection of Microsoft Defender on
+# scope 0
+the file, while its content stays the same
+file: C:\Users\user\a.exe
+sha256: cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd
+# scope 1
+everything in the folder and below it, unless the clue is strong
+folder: C:\Users\user (the name could not be read exactly)
+# scope 2
+this Defender exclusion
+excluded path: C:\Users\user
+# scope 3
+this autostart entry, as it is
+entry: Demo
+place: service, HKCU\Software\Microsoft\Windows\CurrentVersion\Run
+command: "C:\Users\user\net\proxy.exe" -x
+starts: unknown
+# scope 4
+this browser extension
+browser extension (Chrome, installed by Policy): C:\Users\user\a\u{202e}fdp.exe\nfile: b\u{1b}[2J
+for: one user, S-1-5-21-1-2-3-1001
+# scope 5
+this browser extension
+browser extension (Edge, installed by Registry): C:\Users\user\a\u{202e}fdp.exe\nfile: b\u{1b}[2J
+for: one user, S-1-5-21-1-2-3-1001
+# scope 6
+this browser extension
+browser extension (Firefox, installed by File): C:\Users\user\a\u{202e}fdp.exe\nfile: b\u{1b}[2J
+for: one user, S-1-5-21-1-2-3-1001
+# scope 7
+this proxy setting
+proxy (Server): 127.0.0.1:8080
+served by: C:\Users\user\net\proxy.exe
+for: the whole PC
+# scope 8
+this proxy setting
+proxy (Script): 127.0.0.1:8080
+served by: no program on this PC
+for: one user, S-1-5-21-1-2-3-1001
+# scope 9
+this line of the hosts file
+hosts file: update.invalid is sent to 192.0.2.7
+# scope 10
+this shortcut, as it is
+shortcut: C:\Users\Public\Desktop\Chrome.lnk
+program started: C:\Program Files\Google\Chrome\Application\chrome.exe
+arguments: --no-sandbox
+for: the whole PC
+# subject 0, KnownMalware
+Weak: file "C:\\Users\\user\\a.exe" 0707070707070707070707070707070707070707070707070707070707070707
+Weak: folder "C:\\Users\\user"
+Medium: file "C:\\Users\\user\\a.exe" 0707070707070707070707070707070707070707070707070707070707070707
+Medium: folder "C:\\Users\\user"
+Strong: file "C:\\Users\\user\\a.exe" 0707070707070707070707070707070707070707070707070707070707070707
+# subject 0, SystemNameImitation
+Weak: file "C:\\Users\\user\\a.exe" 0707070707070707070707070707070707070707070707070707070707070707
+Weak: folder "C:\\Users\\user"
+Medium: file "C:\\Users\\user\\a.exe" 0707070707070707070707070707070707070707070707070707070707070707
+Medium: folder "C:\\Users\\user"
+Strong: file "C:\\Users\\user\\a.exe" 0707070707070707070707070707070707070707070707070707070707070707
+# subject 0, DocumentSpawnsInterpreter
+Weak: file "C:\\Users\\user\\a\u{202e}fdp.exe\nfile: b\u{1b}[2J" 0707070707070707070707070707070707070707070707070707070707070707
+Weak: folder "C:\\Users\\user"
+Medium: file "C:\\Users\\user\\a\u{202e}fdp.exe\nfile: b\u{1b}[2J" 0707070707070707070707070707070707070707070707070707070707070707
+Medium: folder "C:\\Users\\user"
+Strong: file "C:\\Users\\user\\a\u{202e}fdp.exe\nfile: b\u{1b}[2J" 0707070707070707070707070707070707070707070707070707070707070707
+# subject 0, AbusedWindowsTool
+Weak: file "C:\\Users\\user\\a\u{202e}fdp.exe\nfile: b\u{1b}[2J" 0707070707070707070707070707070707070707070707070707070707070707
+Weak: folder "C:\\Users\\user"
+Medium: file "C:\\Users\\user\\a\u{202e}fdp.exe\nfile: b\u{1b}[2J" 0707070707070707070707070707070707070707070707070707070707070707
+Medium: folder "C:\\Users\\user"
+Strong: file "C:\\Users\\user\\a\u{202e}fdp.exe\nfile: b\u{1b}[2J" 0707070707070707070707070707070707070707070707070707070707070707
+# subject 0, SuspiciousPowershell
+Weak: file "C:\\Users\\user\\a\u{202e}fdp.exe\nfile: b\u{1b}[2J" 0707070707070707070707070707070707070707070707070707070707070707
+Weak: folder "C:\\Users\\user"
+Medium: file "C:\\Users\\user\\a\u{202e}fdp.exe\nfile: b\u{1b}[2J" 0707070707070707070707070707070707070707070707070707070707070707
+Medium: folder "C:\\Users\\user"
+Strong: file "C:\\Users\\user\\a\u{202e}fdp.exe\nfile: b\u{1b}[2J" 0707070707070707070707070707070707070707070707070707070707070707
+# subject 0, YaraMatch
+Weak: file "C:\\Users\\user\\a.exe" 0707070707070707070707070707070707070707070707070707070707070707
+Weak: folder "C:\\Users\\user"
+Medium: file "C:\\Users\\user\\a.exe" 0707070707070707070707070707070707070707070707070707070707070707
+Medium: folder "C:\\Users\\user"
+Strong: file "C:\\Users\\user\\a.exe" 0707070707070707070707070707070707070707070707070707070707070707
+# subject 0, UnsignedUnusualFolder
+Weak: file "C:\\Users\\user\\a.exe" 0707070707070707070707070707070707070707070707070707070707070707
+Weak: folder "C:\\Users\\user"
+Medium: file "C:\\Users\\user\\a.exe" 0707070707070707070707070707070707070707070707070707070707070707
+Medium: folder "C:\\Users\\user"
+Strong: file "C:\\Users\\user\\a.exe" 0707070707070707070707070707070707070707070707070707070707070707
+# subject 0, UnexaminedProgram
+Weak: file "C:\\Users\\user\\a.exe" 0707070707070707070707070707070707070707070707070707070707070707
+Weak: folder "C:\\Users\\user"
+Medium: file "C:\\Users\\user\\a.exe" 0707070707070707070707070707070707070707070707070707070707070707
+Medium: folder "C:\\Users\\user"
+Strong: file "C:\\Users\\user\\a.exe" 0707070707070707070707070707070707070707070707070707070707070707
+# subject 1, KnownMalware
+Weak: file "C:\\Users\\user\\a\u{202e}fdp.exe\nfile: b\u{1b}[2J" 0707070707070707070707070707070707070707070707070707070707070707
+Weak: folder "C:\\Users\\user"
+Medium: file "C:\\Users\\user\\a\u{202e}fdp.exe\nfile: b\u{1b}[2J" 0707070707070707070707070707070707070707070707070707070707070707
+Medium: folder "C:\\Users\\user"
+Strong: file "C:\\Users\\user\\a\u{202e}fdp.exe\nfile: b\u{1b}[2J" 0707070707070707070707070707070707070707070707070707070707070707
+# subject 1, SystemNameImitation
+Weak: file "C:\\Users\\user\\a\u{202e}fdp.exe\nfile: b\u{1b}[2J" 0707070707070707070707070707070707070707070707070707070707070707
+Weak: folder "C:\\Users\\user"
+Medium: file "C:\\Users\\user\\a\u{202e}fdp.exe\nfile: b\u{1b}[2J" 0707070707070707070707070707070707070707070707070707070707070707
+Medium: folder "C:\\Users\\user"
+Strong: file "C:\\Users\\user\\a\u{202e}fdp.exe\nfile: b\u{1b}[2J" 0707070707070707070707070707070707070707070707070707070707070707
+# subject 1, DocumentSpawnsInterpreter
+Weak: file "C:\\b�.exe" 0707070707070707070707070707070707070707070707070707070707070707
+Medium: file "C:\\b�.exe" 0707070707070707070707070707070707070707070707070707070707070707
+Strong: file "C:\\b�.exe" 0707070707070707070707070707070707070707070707070707070707070707
+# subject 1, AbusedWindowsTool
+Weak: file "C:\\b�.exe" 0707070707070707070707070707070707070707070707070707070707070707
+Medium: file "C:\\b�.exe" 0707070707070707070707070707070707070707070707070707070707070707
+Strong: file "C:\\b�.exe" 0707070707070707070707070707070707070707070707070707070707070707
+# subject 1, SuspiciousPowershell
+Weak: file "C:\\b�.exe" 0707070707070707070707070707070707070707070707070707070707070707
+Medium: file "C:\\b�.exe" 0707070707070707070707070707070707070707070707070707070707070707
+Strong: file "C:\\b�.exe" 0707070707070707070707070707070707070707070707070707070707070707
+# subject 1, YaraMatch
+Weak: file "C:\\Users\\user\\a\u{202e}fdp.exe\nfile: b\u{1b}[2J" 0707070707070707070707070707070707070707070707070707070707070707
+Weak: folder "C:\\Users\\user"
+Medium: file "C:\\Users\\user\\a\u{202e}fdp.exe\nfile: b\u{1b}[2J" 0707070707070707070707070707070707070707070707070707070707070707
+Medium: folder "C:\\Users\\user"
+Strong: file "C:\\Users\\user\\a\u{202e}fdp.exe\nfile: b\u{1b}[2J" 0707070707070707070707070707070707070707070707070707070707070707
+# subject 1, UnsignedUnusualFolder
+Weak: file "C:\\Users\\user\\a\u{202e}fdp.exe\nfile: b\u{1b}[2J" 0707070707070707070707070707070707070707070707070707070707070707
+Weak: folder "C:\\Users\\user"
+Medium: file "C:\\Users\\user\\a\u{202e}fdp.exe\nfile: b\u{1b}[2J" 0707070707070707070707070707070707070707070707070707070707070707
+Medium: folder "C:\\Users\\user"
+Strong: file "C:\\Users\\user\\a\u{202e}fdp.exe\nfile: b\u{1b}[2J" 0707070707070707070707070707070707070707070707070707070707070707
+# subject 1, UnexaminedProgram
+Weak: file "C:\\Users\\user\\a\u{202e}fdp.exe\nfile: b\u{1b}[2J" 0707070707070707070707070707070707070707070707070707070707070707
+Weak: folder "C:\\Users\\user"
+Medium: file "C:\\Users\\user\\a\u{202e}fdp.exe\nfile: b\u{1b}[2J" 0707070707070707070707070707070707070707070707070707070707070707
+Medium: folder "C:\\Users\\user"
+Strong: file "C:\\Users\\user\\a\u{202e}fdp.exe\nfile: b\u{1b}[2J" 0707070707070707070707070707070707070707070707070707070707070707
+# subject 2, KnownMalware
+Weak: file "C:\\b�.exe" 0707070707070707070707070707070707070707070707070707070707070707
+Medium: file "C:\\b�.exe" 0707070707070707070707070707070707070707070707070707070707070707
+Strong: file "C:\\b�.exe" 0707070707070707070707070707070707070707070707070707070707070707
+# subject 2, SystemNameImitation
+Weak: file "C:\\b�.exe" 0707070707070707070707070707070707070707070707070707070707070707
+Medium: file "C:\\b�.exe" 0707070707070707070707070707070707070707070707070707070707070707
+Strong: file "C:\\b�.exe" 0707070707070707070707070707070707070707070707070707070707070707
+# subject 2, DocumentSpawnsInterpreter
+Weak: file "C:\\Users\\user\\net\\proxy.exe" 0707070707070707070707070707070707070707070707070707070707070707
+Weak: folder "C:\\Users\\user\\net"
+Medium: file "C:\\Users\\user\\net\\proxy.exe" 0707070707070707070707070707070707070707070707070707070707070707
+Medium: folder "C:\\Users\\user\\net"
+Strong: file "C:\\Users\\user\\net\\proxy.exe" 0707070707070707070707070707070707070707070707070707070707070707
+# subject 2, AbusedWindowsTool
+Weak: file "C:\\Users\\user\\net\\proxy.exe" 0707070707070707070707070707070707070707070707070707070707070707
+Weak: folder "C:\\Users\\user\\net"
+Medium: file "C:\\Users\\user\\net\\proxy.exe" 0707070707070707070707070707070707070707070707070707070707070707
+Medium: folder "C:\\Users\\user\\net"
+Strong: file "C:\\Users\\user\\net\\proxy.exe" 0707070707070707070707070707070707070707070707070707070707070707
+# subject 2, SuspiciousPowershell
+Weak: file "C:\\Users\\user\\net\\proxy.exe" 0707070707070707070707070707070707070707070707070707070707070707
+Weak: folder "C:\\Users\\user\\net"
+Medium: file "C:\\Users\\user\\net\\proxy.exe" 0707070707070707070707070707070707070707070707070707070707070707
+Medium: folder "C:\\Users\\user\\net"
+Strong: file "C:\\Users\\user\\net\\proxy.exe" 0707070707070707070707070707070707070707070707070707070707070707
+# subject 2, YaraMatch
+Weak: file "C:\\b�.exe" 0707070707070707070707070707070707070707070707070707070707070707
+Medium: file "C:\\b�.exe" 0707070707070707070707070707070707070707070707070707070707070707
+Strong: file "C:\\b�.exe" 0707070707070707070707070707070707070707070707070707070707070707
+# subject 2, UnsignedUnusualFolder
+Weak: file "C:\\b�.exe" 0707070707070707070707070707070707070707070707070707070707070707
+Medium: file "C:\\b�.exe" 0707070707070707070707070707070707070707070707070707070707070707
+Strong: file "C:\\b�.exe" 0707070707070707070707070707070707070707070707070707070707070707
+# subject 2, UnexaminedProgram
+Weak: file "C:\\b�.exe" 0707070707070707070707070707070707070707070707070707070707070707
+Medium: file "C:\\b�.exe" 0707070707070707070707070707070707070707070707070707070707070707
+Strong: file "C:\\b�.exe" 0707070707070707070707070707070707070707070707070707070707070707
+# subject 3, KnownMalware
+Weak: file "C:\\Users\\user\\net\\proxy.exe" 0707070707070707070707070707070707070707070707070707070707070707
+Weak: folder "C:\\Users\\user\\net"
+Medium: file "C:\\Users\\user\\net\\proxy.exe" 0707070707070707070707070707070707070707070707070707070707070707
+Medium: folder "C:\\Users\\user\\net"
+Strong: file "C:\\Users\\user\\net\\proxy.exe" 0707070707070707070707070707070707070707070707070707070707070707
+# subject 3, SystemNameImitation
+Weak: file "C:\\Users\\user\\net\\proxy.exe" 0707070707070707070707070707070707070707070707070707070707070707
+Weak: folder "C:\\Users\\user\\net"
+Medium: file "C:\\Users\\user\\net\\proxy.exe" 0707070707070707070707070707070707070707070707070707070707070707
+Medium: folder "C:\\Users\\user\\net"
+Strong: file "C:\\Users\\user\\net\\proxy.exe" 0707070707070707070707070707070707070707070707070707070707070707
+# subject 3, YaraMatch
+Weak: file "C:\\Users\\user\\net\\proxy.exe" 0707070707070707070707070707070707070707070707070707070707070707
+Weak: folder "C:\\Users\\user\\net"
+Medium: file "C:\\Users\\user\\net\\proxy.exe" 0707070707070707070707070707070707070707070707070707070707070707
+Medium: folder "C:\\Users\\user\\net"
+Strong: file "C:\\Users\\user\\net\\proxy.exe" 0707070707070707070707070707070707070707070707070707070707070707
+# subject 3, UnsignedUnusualFolder
+Weak: file "C:\\Users\\user\\net\\proxy.exe" 0707070707070707070707070707070707070707070707070707070707070707
+Weak: folder "C:\\Users\\user\\net"
+Medium: file "C:\\Users\\user\\net\\proxy.exe" 0707070707070707070707070707070707070707070707070707070707070707
+Medium: folder "C:\\Users\\user\\net"
+Strong: file "C:\\Users\\user\\net\\proxy.exe" 0707070707070707070707070707070707070707070707070707070707070707
+# subject 3, UnexaminedProgram
+Weak: file "C:\\Users\\user\\net\\proxy.exe" 0707070707070707070707070707070707070707070707070707070707070707
+Weak: folder "C:\\Users\\user\\net"
+Medium: file "C:\\Users\\user\\net\\proxy.exe" 0707070707070707070707070707070707070707070707070707070707070707
+Medium: folder "C:\\Users\\user\\net"
+Strong: file "C:\\Users\\user\\net\\proxy.exe" 0707070707070707070707070707070707070707070707070707070707070707
+# subject 7, KnownMalware
+Weak: file "C:\\link\\c.exe" 0808080808080808080808080808080808080808080808080808080808080808
+Weak: folder "C:\\link"
+Medium: file "C:\\link\\c.exe" 0808080808080808080808080808080808080808080808080808080808080808
+Medium: folder "C:\\link"
+Strong: file "C:\\link\\c.exe" 0808080808080808080808080808080808080808080808080808080808080808
+# subject 7, SystemNameImitation
+Weak: file "C:\\link\\c.exe" 0808080808080808080808080808080808080808080808080808080808080808
+Weak: folder "C:\\link"
+Medium: file "C:\\link\\c.exe" 0808080808080808080808080808080808080808080808080808080808080808
+Medium: folder "C:\\link"
+Strong: file "C:\\link\\c.exe" 0808080808080808080808080808080808080808080808080808080808080808
+# subject 7, YaraMatch
+Weak: file "C:\\link\\c.exe" 0808080808080808080808080808080808080808080808080808080808080808
+Weak: folder "C:\\link"
+Medium: file "C:\\link\\c.exe" 0808080808080808080808080808080808080808080808080808080808080808
+Medium: folder "C:\\link"
+Strong: file "C:\\link\\c.exe" 0808080808080808080808080808080808080808080808080808080808080808
+# subject 7, UnsignedUnusualFolder
+Weak: file "C:\\link\\c.exe" 0808080808080808080808080808080808080808080808080808080808080808
+Weak: folder "C:\\link"
+Medium: file "C:\\link\\c.exe" 0808080808080808080808080808080808080808080808080808080808080808
+Medium: folder "C:\\link"
+Strong: file "C:\\link\\c.exe" 0808080808080808080808080808080808080808080808080808080808080808
+# subject 7, UnexaminedProgram
+Weak: file "C:\\link\\c.exe" 0808080808080808080808080808080808080808080808080808080808080808
+Weak: folder "C:\\link"
+Medium: file "C:\\link\\c.exe" 0808080808080808080808080808080808080808080808080808080808080808
+Medium: folder "C:\\link"
+Strong: file "C:\\link\\c.exe" 0808080808080808080808080808080808080808080808080808080808080808
+# subject 8, KnownMalware
+Weak: folder "C:\\Users\\user"
+Medium: folder "C:\\Users\\user"
+# subject 8, SystemNameImitation
+Weak: folder "C:\\Users\\user"
+Medium: folder "C:\\Users\\user"
+# subject 8, YaraMatch
+Weak: folder "C:\\Users\\user"
+Medium: folder "C:\\Users\\user"
+# subject 8, UnsignedUnusualFolder
+Weak: folder "C:\\Users\\user"
+Medium: folder "C:\\Users\\user"
+# subject 8, UnexaminedProgram
+Weak: folder "C:\\Users\\user"
+Medium: folder "C:\\Users\\user"
+# subject 9, KnownMalware
+Weak: folder "C:\\Users\\user"
+Medium: folder "C:\\Users\\user"
+# subject 9, SystemNameImitation
+Weak: folder "C:\\Users\\user"
+Medium: folder "C:\\Users\\user"
+# subject 9, YaraMatch
+Weak: folder "C:\\Users\\user"
+Medium: folder "C:\\Users\\user"
+# subject 9, UnsignedUnusualFolder
+Weak: folder "C:\\Users\\user"
+Medium: folder "C:\\Users\\user"
+# subject 9, UnexaminedProgram
+Weak: folder "C:\\Users\\user"
+Medium: folder "C:\\Users\\user"
+# subject 10, KnownMalware
+Weak: file "D:\\root.exe" 0909090909090909090909090909090909090909090909090909090909090909
+Medium: file "D:\\root.exe" 0909090909090909090909090909090909090909090909090909090909090909
+Strong: file "D:\\root.exe" 0909090909090909090909090909090909090909090909090909090909090909
+# subject 10, SystemNameImitation
+Weak: file "D:\\root.exe" 0909090909090909090909090909090909090909090909090909090909090909
+Medium: file "D:\\root.exe" 0909090909090909090909090909090909090909090909090909090909090909
+Strong: file "D:\\root.exe" 0909090909090909090909090909090909090909090909090909090909090909
+# subject 10, YaraMatch
+Weak: file "D:\\root.exe" 0909090909090909090909090909090909090909090909090909090909090909
+Medium: file "D:\\root.exe" 0909090909090909090909090909090909090909090909090909090909090909
+Strong: file "D:\\root.exe" 0909090909090909090909090909090909090909090909090909090909090909
+# subject 10, UnsignedUnusualFolder
+Weak: file "D:\\root.exe" 0909090909090909090909090909090909090909090909090909090909090909
+Medium: file "D:\\root.exe" 0909090909090909090909090909090909090909090909090909090909090909
+Strong: file "D:\\root.exe" 0909090909090909090909090909090909090909090909090909090909090909
+# subject 10, UnexaminedProgram
+Weak: file "D:\\root.exe" 0909090909090909090909090909090909090909090909090909090909090909
+Medium: file "D:\\root.exe" 0909090909090909090909090909090909090909090909090909090909090909
+Strong: file "D:\\root.exe" 0909090909090909090909090909090909090909090909090909090909090909
+# subject 13, KnownMalware
+Weak: folder "C:/Users/user"
+Medium: folder "C:/Users/user"
+# subject 13, SystemNameImitation
+Weak: folder "C:/Users/user"
+Medium: folder "C:/Users/user"
+# subject 13, YaraMatch
+Weak: folder "C:/Users/user"
+Medium: folder "C:/Users/user"
+# subject 13, UnsignedUnusualFolder
+Weak: folder "C:/Users/user"
+Medium: folder "C:/Users/user"
+# subject 13, UnexaminedProgram
+Weak: folder "C:/Users/user"
+Medium: folder "C:/Users/user"
+# subject 16, DefenderWeakened
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 16, DefenderNarrowExclusion
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 16, KnownMalware
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 16, SystemNameImitation
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 16, DocumentSpawnsInterpreter
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 16, AutostartHiddenInterpreter
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 16, AbusedWindowsTool
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 16, AutostartUnsigned
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 16, SuspiciousPowershell
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 16, YaraMatch
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 16, UnsignedUnusualFolder
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 16, RecurringDetection
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 16, FindingsFlood
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 16, UnexaminedProgram
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 16, OutsideExtension
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 16, UnsignedProxy
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 16, HostsRedirect
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 16, BrowserShortcut
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 16, UnreadHosts
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 16, UnreadFolder
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 17, DefenderWeakened
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 17, DefenderNarrowExclusion
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 17, KnownMalware
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 17, SystemNameImitation
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 17, DocumentSpawnsInterpreter
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 17, AutostartHiddenInterpreter
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 17, AbusedWindowsTool
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 17, AutostartUnsigned
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 17, SuspiciousPowershell
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 17, YaraMatch
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 17, UnsignedUnusualFolder
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 17, RecurringDetection
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 17, FindingsFlood
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 17, UnexaminedProgram
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 17, OutsideExtension
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 17, UnsignedProxy
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 17, HostsRedirect
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 17, BrowserShortcut
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 17, UnreadHosts
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 17, UnreadFolder
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 19, DefenderWeakened
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 19, DefenderNarrowExclusion
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 19, KnownMalware
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 19, SystemNameImitation
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 19, DocumentSpawnsInterpreter
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 19, AutostartHiddenInterpreter
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 19, AbusedWindowsTool
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 19, AutostartUnsigned
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 19, SuspiciousPowershell
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 19, YaraMatch
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 19, UnsignedUnusualFolder
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 19, RecurringDetection
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 19, FindingsFlood
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 19, UnexaminedProgram
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 19, OutsideExtension
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 19, UnsignedProxy
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 19, HostsRedirect
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 19, BrowserShortcut
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 19, UnreadHosts
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 19, UnreadFolder
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 20, DefenderWeakened
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 20, DefenderNarrowExclusion
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 20, KnownMalware
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 20, SystemNameImitation
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 20, DocumentSpawnsInterpreter
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 20, AutostartHiddenInterpreter
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 20, AbusedWindowsTool
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 20, AutostartUnsigned
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 20, SuspiciousPowershell
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 20, YaraMatch
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 20, UnsignedUnusualFolder
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 20, RecurringDetection
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 20, FindingsFlood
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 20, UnexaminedProgram
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 20, OutsideExtension
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 20, UnsignedProxy
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 20, HostsRedirect
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 20, BrowserShortcut
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 20, UnreadHosts
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 20, UnreadFolder
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 21, DefenderWeakened
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 21, DefenderNarrowExclusion
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 21, KnownMalware
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 21, SystemNameImitation
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 21, DocumentSpawnsInterpreter
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 21, AutostartHiddenInterpreter
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 21, AbusedWindowsTool
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 21, AutostartUnsigned
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 21, SuspiciousPowershell
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 21, YaraMatch
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 21, UnsignedUnusualFolder
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 21, RecurringDetection
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 21, FindingsFlood
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 21, UnexaminedProgram
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 21, OutsideExtension
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 21, UnsignedProxy
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 21, HostsRedirect
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 21, BrowserShortcut
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 21, UnreadHosts
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 21, UnreadFolder
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 22, DefenderWeakened
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 22, DefenderNarrowExclusion
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 22, KnownMalware
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 22, SystemNameImitation
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 22, DocumentSpawnsInterpreter
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 22, AutostartHiddenInterpreter
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 22, AbusedWindowsTool
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 22, AutostartUnsigned
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 22, SuspiciousPowershell
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 22, YaraMatch
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 22, UnsignedUnusualFolder
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 22, RecurringDetection
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 22, FindingsFlood
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 22, UnexaminedProgram
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 22, OutsideExtension
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 22, UnsignedProxy
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 22, HostsRedirect
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 22, BrowserShortcut
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 22, UnreadHosts
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 22, UnreadFolder
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 23, DefenderWeakened
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 23, DefenderNarrowExclusion
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 23, KnownMalware
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 23, SystemNameImitation
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 23, DocumentSpawnsInterpreter
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 23, AutostartHiddenInterpreter
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 23, AbusedWindowsTool
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 23, AutostartUnsigned
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 23, SuspiciousPowershell
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 23, YaraMatch
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 23, UnsignedUnusualFolder
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 23, RecurringDetection
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 23, FindingsFlood
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 23, UnexaminedProgram
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 23, OutsideExtension
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 23, UnsignedProxy
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 23, HostsRedirect
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 23, BrowserShortcut
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 23, UnreadHosts
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 23, UnreadFolder
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 24, DefenderWeakened
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 24, DefenderNarrowExclusion
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 24, KnownMalware
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 24, SystemNameImitation
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 24, DocumentSpawnsInterpreter
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 24, AutostartHiddenInterpreter
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 24, AbusedWindowsTool
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 24, AutostartUnsigned
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 24, SuspiciousPowershell
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 24, YaraMatch
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 24, UnsignedUnusualFolder
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 24, RecurringDetection
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 24, FindingsFlood
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 24, UnexaminedProgram
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 24, OutsideExtension
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 24, UnsignedProxy
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 24, HostsRedirect
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 24, BrowserShortcut
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 24, UnreadHosts
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 24, UnreadFolder
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 25, DefenderWeakened
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 25, DefenderNarrowExclusion
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 25, KnownMalware
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 25, SystemNameImitation
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 25, DocumentSpawnsInterpreter
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 25, AutostartHiddenInterpreter
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 25, AbusedWindowsTool
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 25, AutostartUnsigned
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 25, SuspiciousPowershell
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 25, YaraMatch
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 25, UnsignedUnusualFolder
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 25, RecurringDetection
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 25, FindingsFlood
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 25, UnexaminedProgram
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 25, OutsideExtension
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 25, UnsignedProxy
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 25, HostsRedirect
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 25, BrowserShortcut
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 25, UnreadHosts
+Weak: itself
+Medium: itself
+Strong: itself
+# subject 25, UnreadFolder
+Weak: itself
+Medium: itself
+Strong: itself

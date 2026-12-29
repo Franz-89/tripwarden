@@ -283,9 +283,9 @@ fn why_a_decision_cannot_be_taken_is_said() {
     bench.service.settings.observe_only = true;
     bench.input(Input::News(News::Status(bench.service.status())));
     let card = bench.card(id);
-    assert!(why_off(button(&card.buttons, act)).contains("only observing"));
+    assert!(why_off(button(&card.buttons, act)).contains("only watching"));
     let details = card.details.unwrap();
-    assert!(why_off(&details.actions[0].button).contains("only observing"));
+    assert!(why_off(&details.actions[0].button).contains("only watching"));
     // Nothing is touched by these.
     assert!(button(&card.buttons, "Ignore").press.is_ok());
     assert!(button(&card.buttons, "Dismiss").press.is_ok());
@@ -391,14 +391,14 @@ fn a_finding_with_a_great_many_actions_shows_the_first_and_says_so() {
     let id = service.add_finding(new);
     let bench = Bench::window(service);
     let card = bench.card(id);
-    let Decision::Act { actions, .. } = decision(button(&card.buttons, "Do the first 50")) else {
+    let Decision::Act { actions, .. } = decision(button(&card.buttons, "Do the first 150")) else {
         panic!();
     };
-    assert_eq!(actions, (0..50).collect::<Vec<u32>>());
+    assert_eq!(actions, (0..150).collect::<Vec<u32>>());
     let details = card.details.unwrap();
-    assert_eq!((details.actions.len(), details.clues.len()), (50, 30));
+    assert_eq!((details.actions.len(), details.clues.len()), (150, 30));
     let left = details.actions_left_out.as_deref();
-    assert_eq!(left, Some("150 more actions are not shown."));
+    assert_eq!(left, Some("50 more actions are not shown."));
     let left = details.clues_left_out.as_deref();
     assert_eq!(left, Some("170 more clues are not shown."));
     let one = &details.actions[1];

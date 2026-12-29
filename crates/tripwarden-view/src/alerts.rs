@@ -14,7 +14,8 @@ use crate::input::{Alert, Lost};
 use crate::link::Pages;
 use crate::rows::from_rules;
 use crate::status::lost_words;
-use crate::window_texts::{fill, texts};
+use crate::window_texts::texts;
+use crate::words::fill;
 
 const MINUTE: i64 = 60_000;
 /// High risks remembered, told or not. The service keeps 2,000 findings: beyond this many the

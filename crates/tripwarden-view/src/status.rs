@@ -9,6 +9,7 @@ use crate::input::{Lost, Tab};
 use crate::rights::Rights;
 use crate::views::{Labels, PageLabel, SettingView, SettingsView, StatusView, Tone};
 use crate::window_texts::{Texts, texts};
+use crate::words::words;
 
 /// Title and explanation of a missing connection.
 pub(crate) fn lost_words(lost: Lost, t: &Texts) -> (&str, &str) {
@@ -100,6 +101,8 @@ pub(crate) fn view(
 
 pub(crate) fn settings(settings: Option<Settings>, rights: Rights) -> SettingsView {
     let t = &texts(rights.language).settings;
+    // The names that the confirmation of a change says.
+    let names = &words(rights.language).settings;
     let row = |name: &String, more: &String, on: Option<bool>, setting: fn(bool) -> Setting| {
         // While it is not known, turning on what may be on already changes nothing.
         let to = !on.unwrap_or(false);
@@ -117,25 +120,25 @@ pub(crate) fn settings(settings: Option<Settings>, rights: Rights) -> SettingsVi
     SettingsView {
         settings: vec![
             row(
-                &t.observe_only,
+                &names.observe_only,
                 &t.observe_only_more,
                 on(|settings| settings.observe_only),
                 Setting::ObserveOnly,
             ),
             row(
-                &t.yara_rules,
+                &names.yara_rules,
                 &t.yara_rules_more,
                 on(|settings| settings.yara_rules),
                 Setting::YaraRules,
             ),
             row(
-                &t.hash_lists,
+                &names.hash_lists,
                 &t.hash_lists_more,
                 on(|settings| settings.hash_lists),
                 Setting::HashLists,
             ),
             row(
-                &t.full_script_logging,
+                &names.script_logging,
                 &t.full_script_logging_more,
                 on(|settings| settings.full_script_logging),
                 Setting::FullScriptLogging,

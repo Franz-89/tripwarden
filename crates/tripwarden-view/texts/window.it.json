@@ -237,6 +237,7 @@
     "other": "non fatto: errore di Windows {number}",
     "undone": "annullato",
     "undo": "Annulla",
+    "undo_first": "Annulla le prime {count}",
     "undo_all": "Annulla tutte e {count}",
     "left_out": {
       "one": "1 altra azione non è mostrata.",
@@ -268,14 +269,10 @@
     "remove": "Non ignorare più"
   },
   "settings": {
-    "observe_only": "Solo osservazione",
     "observe_only_more": "Tripwarden ti dice che cosa trova e non fa altro. Finché è attiva, nessuna azione si può eseguire.",
-    "yara_rules": "Regole YARA",
     "yara_rules_more": "Confronta i file con descrizioni di programmi sospetti. Trova di più, e può sbagliare più spesso.",
-    "hash_lists": "Elenchi di malware conosciuti",
     "hash_lists_more": "Confronta l'impronta dei file con elenchi di malware conosciuti, tenuti su questo PC.",
-    "full_script_logging": "Registrazione di tutti gli script",
-    "full_script_logging_more": "Windows annota il testo di ogni script di PowerShell, non solo di quelli sospetti. In quel testo possono esserci dati privati.",
+    "full_script_logging_more": "Windows annota il testo di ogni script di PowerShell, non solo di quelli sospetti. In quel testo possono esserci dati privati. Questa versione conserva la scelta ma non la applica ancora.",
     "turn_on": "Attiva",
     "turn_off": "Disattiva",
     "limits_title": "Che cosa Tripwarden non può fare",

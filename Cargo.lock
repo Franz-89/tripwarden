@@ -2106,6 +2106,7 @@ dependencies = [
  "tripwarden-replay",
  "tripwarden-rules",
  "tripwarden-service",
+ "tripwarden-view",
  "tripwarden-win",
  "windows-sys 0.101.0",
  "zip",
@@ -2240,6 +2241,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "tripwarden-cli",
  "tripwarden-core",
  "tripwarden-explain",
  "tripwarden-protocol",

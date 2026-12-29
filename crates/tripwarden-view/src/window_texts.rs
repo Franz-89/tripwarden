@@ -5,19 +5,9 @@ use std::sync::OnceLock;
 use serde::Deserialize;
 use tripwarden_explain::Language;
 
-/// Declares groups of texts that accept exactly the listed entries.
-macro_rules! texts {
-    ($($name:ident { $($field:ident: $type:ty),+ $(,)? })+) => {$(
-        #[derive(Default, Deserialize)]
-        #[serde(deny_unknown_fields)]
-        pub(crate) struct $name {
-            $(pub(crate) $field: $type,)+
-        }
-    )+};
-}
+use crate::words::{Counted, declare_texts};
 
-texts! {
-    Counted { one: String, many: String }
+declare_texts! {
     Rule { title: String, text: String }
     Texts {
         status: Status,
@@ -182,6 +172,7 @@ texts! {
         other: String,
         undone: String,
         undo: String,
+        undo_first: String,
         undo_all: String,
         left_out: Counted,
     }
@@ -207,13 +198,9 @@ texts! {
         remove: String,
     }
     Settings {
-        observe_only: String,
         observe_only_more: String,
-        yara_rules: String,
         yara_rules_more: String,
-        hash_lists: String,
         hash_lists_more: String,
-        full_script_logging: String,
         full_script_logging_more: String,
         turn_on: String,
         turn_off: String,
@@ -251,13 +238,6 @@ texts! {
 const ITALIAN: &str = include_str!("../texts/window.it.json");
 const ENGLISH: &str = include_str!("../texts/window.en.json");
 
-impl Counted {
-    pub fn of(&self, count: u64) -> String {
-        let template = if count == 1 { &self.one } else { &self.many };
-        fill(template, &[("count", &count.to_string())])
-    }
-}
-
 /// The texts of a language. The tests parse both embedded files, so the empty fallback is never
 /// seen.
 pub(crate) fn texts(language: Language) -> &'static Texts {
@@ -269,71 +249,16 @@ pub(crate) fn texts(language: Language) -> &'static Texts {
     slot.get_or_init(|| serde_json::from_str(json).unwrap_or_default())
 }
 
-/// Puts each value where its `{name}` is. The template is read once, so what a value holds is
-/// never expanded.
-pub(crate) fn fill(template: &str, values: &[(&str, &str)]) -> String {
-    let mut out = String::with_capacity(template.len());
-    let mut rest = template;
-    while let Some((before, after)) = rest.split_once('{') {
-        out.push_str(before);
-        let found = after.split_once('}').and_then(|(name, tail)| {
-            let (_, value) = values.iter().find(|(known, _)| *known == name)?;
-            Some((value, tail))
-        });
-        match found {
-            Some((value, tail)) => {
-                out.push_str(value);
-                rest = tail;
-            }
-            None => {
-                out.push('{');
-                rest = after;
-            }
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
-    use serde_json::Value;
-
     use super::*;
-
-    /// Each entry, by its path, with the `{names}` it holds.
-    fn entries(path: &str, value: &Value, out: &mut BTreeMap<String, Vec<String>>) {
-        if let Value::Object(map) = value {
-            for (key, inner) in map {
-                entries(&format!("{path}.{key}"), inner, out);
-            }
-        } else {
-            let text = value.as_str().unwrap();
-            assert!(!text.trim().is_empty(), "{path} is empty");
-            let parts = text.split('{').skip(1);
-            let names = parts.filter_map(|part| part.split_once('}'));
-            let mut names: Vec<String> = names.map(|(name, _)| name.to_owned()).collect();
-            names.sort();
-            out.insert(path.to_owned(), names);
-        }
-    }
+    use crate::words::tests::read;
 
     #[test]
     fn both_languages_have_every_text_with_the_same_placeholders() {
-        let [italian, english] = [ITALIAN, ENGLISH].map(|json| {
+        for json in [ITALIAN, ENGLISH] {
             serde_json::from_str::<Texts>(json).unwrap();
-            let mut out = BTreeMap::new();
-            entries("", &serde_json::from_str(json).unwrap(), &mut out);
-            out
-        });
-        assert_eq!(italian, english);
-    }
-
-    #[test]
-    fn a_value_is_never_expanded() {
-        let out = fill("{a} and {b} and {c} {", &[("a", "{b}"), ("b", "two {a}")]);
-        assert_eq!(out, "{b} and two {a} and {c} {");
+        }
+        assert_eq!(read(ITALIAN), read(ENGLISH));
     }
 }

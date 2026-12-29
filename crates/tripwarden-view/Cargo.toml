@@ -13,5 +13,8 @@ tripwarden-core.workspace = true
 tripwarden-explain = { path = "../tripwarden-explain" }
 tripwarden-protocol = { path = "../tripwarden-protocol" }
 
+[dev-dependencies]
+tripwarden-cli = { path = "../tripwarden-cli" }
+
 [lints]
 workspace = true

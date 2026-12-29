@@ -117,6 +117,9 @@ pub(crate) struct Findings {
     wanted: usize,
     /// The list was read once: from then on nothing moves by itself.
     settled: bool,
+    /// The page was shown afresh before the list was read on this connection: it is put in order
+    /// again when it is.
+    sorts_later: bool,
     pub shows_information: bool,
     pub shows_closed: bool,
 }
@@ -276,8 +279,14 @@ impl Findings {
 
     // Order.
 
+    /// The user comes back to the page.
+    pub fn show(&mut self) {
+        self.sort();
+        self.sorts_later = self.unread;
+    }
+
     /// Every row in the group where it belongs, the high risks first and then the newest.
-    pub fn sort(&mut self) {
+    fn sort(&mut self) {
         for group in [Group::Main, Group::Information, Group::Closed] {
             self.group_mut(group).clear();
         }
@@ -472,6 +481,10 @@ impl Findings {
             {
                 self.open(top.id);
             }
+            return;
+        }
+        if std::mem::take(&mut self.sorts_later) {
+            self.sort();
             return;
         }
         let over = self.rows.values().filter(|row| {

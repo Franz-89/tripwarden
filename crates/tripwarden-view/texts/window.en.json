@@ -30,7 +30,7 @@
       "one": "1 event came too fast to be examined. A check can make up for it.",
       "many": "{count} events came too fast to be examined. A check can make up for them."
     },
-    "observe_only": "Only observing: Tripwarden tells you and touches nothing."
+    "observe_only": "Only watching: Tripwarden tells you and touches nothing."
   },
   "check": {
     "start": "Check now",
@@ -124,7 +124,7 @@
   "off": {
     "away": "Tripwarden does not answer now.",
     "not_allowed": "Decisions work only once Tripwarden is installed: this copy could be changed by other programs.",
-    "observe_only": "Tripwarden is only observing. You can change this in the settings.",
+    "observe_only": "Tripwarden is only watching. You can change this in the settings.",
     "store": "Tripwarden cannot save on the disk now: make some room first."
   },
   "alerts": {
@@ -237,6 +237,7 @@
     "other": "not done: Windows error {number}",
     "undone": "undone",
     "undo": "Undo",
+    "undo_first": "Undo the first {count}",
     "undo_all": "Undo all {count}",
     "left_out": {
       "one": "1 more action is not shown.",
@@ -268,14 +269,10 @@
     "remove": "Stop ignoring"
   },
   "settings": {
-    "observe_only": "Only observe",
     "observe_only_more": "Tripwarden tells you what it finds and does nothing else. While this is on, no action can be run.",
-    "yara_rules": "YARA rules",
     "yara_rules_more": "Compares files with descriptions of suspicious programs. It finds more, and can be wrong more often.",
-    "hash_lists": "Lists of known malware",
     "hash_lists_more": "Compares the fingerprint of files with lists of known malware kept on this PC.",
-    "full_script_logging": "Record every script",
-    "full_script_logging_more": "Windows writes down the text of every PowerShell script, not only of the suspicious ones. That text can hold private data.",
+    "full_script_logging_more": "Windows writes down the text of every PowerShell script, not only of the suspicious ones. That text can hold private data. This version keeps the choice but does not apply it yet.",
     "turn_on": "Turn on",
     "turn_off": "Turn off",
     "limits_title": "What Tripwarden cannot do",

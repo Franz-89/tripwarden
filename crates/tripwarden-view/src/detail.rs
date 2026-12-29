@@ -6,11 +6,13 @@ use tripwarden_core::{Action, Finding};
 use tripwarden_explain::{Context, Moment, Section, clue_sentences, explain};
 use tripwarden_protocol::{FindingSummary, FindingView, IgnoreTarget};
 
-use crate::ignorable::scope;
-use crate::window_texts::{Counted, texts};
+use crate::decision::Decision;
+use crate::lines::scope;
+use crate::window_texts::texts;
+use crate::words::Counted;
 
-/// Actions and clues shown for one finding, the first ones.
-const MAX_ACTIONS: usize = 50;
+/// Actions and clues shown for one finding, the first ones. No more actions fit in one decision.
+const MAX_ACTIONS: usize = Decision::MAX_POSITIONS;
 const MAX_CLUES: usize = 30;
 
 /// An open card.

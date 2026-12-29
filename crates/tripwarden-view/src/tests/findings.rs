@@ -307,6 +307,22 @@ fn cards_keep_their_place_and_stay_open_when_the_connection_comes_back() {
 }
 
 #[test]
+fn a_page_shown_before_it_is_read_again_is_in_order_once_it_is() {
+    let (service, [_, _, info, ..]) = some();
+    let mut bench = Bench::window(service);
+    bench.user(UserAct::OpenCard(info));
+    bench.show(Tab::Settings);
+    bench.drop(Lost::Dropped);
+    // It rises while its card is open, and nobody hears of it.
+    bench
+        .service
+        .change(info, |view| view.finding.level = Level::High);
+    bench.show(Tab::Findings);
+    bench.wait(5 * SECOND);
+    assert_eq!(bench.main()[1], info, "among the high risks, by its time");
+}
+
+#[test]
 fn a_service_that_lost_its_findings_counts_again_from_the_start() {
     let (service, [_, _, _, open, ..]) = some();
     let mut bench = Bench::window(service);

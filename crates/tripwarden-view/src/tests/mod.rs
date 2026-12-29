@@ -6,7 +6,9 @@ mod check;
 mod connection;
 mod findings;
 mod lists;
+mod random;
 mod service;
+pub mod words;
 
 use std::collections::VecDeque;
 
