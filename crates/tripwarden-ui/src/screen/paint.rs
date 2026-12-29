@@ -1,11 +1,11 @@
 //! Draws a [`Layout`]: the cards first, then the floating bars over them.
-use super::{Block, ButtonPiece, Dot, Ink, Layout, State, Target, TextPiece};
+use super::{Block, ControlPiece, Ink, Layout, Look, Opening, State, Target, TextPiece};
 use crate::{
     TextStyle,
     gfx::Graphics,
     metrics::{self as m, Point, Rect},
     theme::{Color, Theme},
-    view::{Level, Tone},
+    view::{Level, Mark, Tone},
 };
 use windows_core::Result;
 
@@ -26,13 +26,13 @@ impl Theme {
         }
     }
 
-    fn dot(&self, dot: Dot) -> Color {
-        match dot {
-            Dot::Level(level) => self.level(level),
-            Dot::Tone(Tone::Good) => self.good,
-            Dot::Tone(Tone::Attention) => self.review,
-            Dot::Tone(Tone::Bad) => self.warning,
-            Dot::Tone(Tone::Off) => self.disabled,
+    fn mark(&self, mark: Mark) -> Color {
+        match mark {
+            Mark::Level(level) => self.level(level),
+            Mark::Tone(Tone::Good) => self.good,
+            Mark::Tone(Tone::Attention) => self.review,
+            Mark::Tone(Tone::Bad) => self.warning,
+            Mark::Tone(Tone::Off) => self.disabled,
         }
     }
 }
@@ -40,34 +40,43 @@ impl Theme {
 impl Layout {
     pub(crate) fn paint(&self, gfx: &mut Graphics, theme: &Theme, state: &State) -> Result<()> {
         // Whole pixels, or lines would jump apart by one while scrolling.
-        let scroll = gfx.snap(self.clamp_scroll(state.scroll));
-        for block in &self.blocks {
+        let state = &State {
+            scroll: gfx.snap(self.clamp_scroll(state.scroll)),
+            opening: state.opening.map(|opening| Opening {
+                missing: gfx.snap(opening.missing),
+                ..opening
+            }),
+            ..*state
+        };
+        for (block, place) in self.placed(state) {
             // A margin for the focus ring.
-            let place = block.rect.down(-scroll).expand(2.0 * m::FOCUS);
-            if place.bottom > 0.0 && place.top < self.height {
-                block.paint(gfx, theme, state, scroll)?;
+            let reach = place.expand(2.0 * m::FOCUS);
+            if reach.bottom > 0.0 && reach.top < self.height {
+                block.paint(gfx, theme, state, place)?;
             }
         }
-        if let Some(bar) = self.scrollbar(scroll) {
-            let active = state.hover == Some(Target::Scrollbar);
+        if let Some(bar) = self.scrollbar(state.scroll) {
+            let held = state.pressed == Some(Target::Scrollbar);
+            let active = held || state.hover == Some(Target::Scrollbar);
             let width = if active { m::SCROLL_HOVER } else { m::SCROLL };
             let thumb = Rect {
                 left: bar.thumb.right - width,
                 ..bar.thumb
             };
-            gfx.fill(
-                thumb,
-                if active {
-                    theme.secondary
-                } else {
-                    theme.border
-                },
-            );
+            let color = if active {
+                theme.secondary
+            } else {
+                theme.border
+            };
+            gfx.fill(thumb, color);
         }
         self.paint_top(gfx, theme, state)?;
         self.veil(gfx, self.viewport.bottom, self.height, &[self.footer]);
         gfx.glass(self.footer, self.footer.height() / 2.0);
-        self.footer_text.paint(gfx, theme, 0.0)
+        match &self.footer_text {
+            Some(text) => text.paint(gfx, theme, 0.0),
+            None => Ok(()),
+        }
     }
 
     /// Clears a strip of the window around the floating shapes, which still show what is
@@ -91,13 +100,17 @@ impl Layout {
             // A darker track lets the white lens read as raised.
             gfx.round(self.capsule, r, Color::rgb(0), 0.04);
         }
-        for (index, tab) in self.tabs.iter().enumerate() {
-            let target = Some(Target::Tab(index));
-            if index == self.selected_tab {
-                gfx.lens(tab.rect, r - m::LENS_PAD);
-            } else if state.hover == target {
+        let selected = self.selected_tab.and_then(|index| self.tabs.get(index));
+        for tab in &self.tabs {
+            let target = Some(Target::Tab(tab.page));
+            if state.hover == target && selected.is_none_or(|selected| selected.page != tab.page) {
                 gfx.hover(tab.rect, r - m::LENS_PAD);
             }
+        }
+        if let Some(tab) = selected {
+            gfx.lens(state.lens.unwrap_or(tab.rect), r - m::LENS_PAD);
+        }
+        for tab in &self.tabs {
             tab.label.paint(gfx, theme, 0.0)?;
             if let Some(badge) = &tab.badge {
                 let fill = theme.ink(badge.ink);
@@ -106,12 +119,15 @@ impl Layout {
             }
         }
         gfx.glass(self.gear, r);
+        if self.selected_tab.is_none() {
+            gfx.lens(self.gear.inset(m::LENS_PAD, m::LENS_PAD), r - m::LENS_PAD);
+        }
         if state.hover == Some(Target::Settings) {
             gfx.hover(self.gear, r);
         }
         gear(gfx, self.gear, theme.text)?;
-        for (index, tab) in self.tabs.iter().enumerate() {
-            if state.focus == Some(Target::Tab(index)) {
+        for tab in &self.tabs {
+            if state.focus == Some(Target::Tab(tab.page)) {
                 gfx.focus_ring(tab.rect, r - m::LENS_PAD);
             }
         }
@@ -123,8 +139,8 @@ impl Layout {
 }
 
 impl TextPiece {
-    fn paint(&self, gfx: &mut Graphics, theme: &Theme, scroll: f32) -> Result<()> {
-        let rect = self.rect.down(-scroll);
+    fn paint(&self, gfx: &mut Graphics, theme: &Theme, down: f32) -> Result<()> {
+        let rect = self.rect.down(down);
         let ink = theme.ink(self.ink);
         // Accents piled up on purpose must not reach the lines around.
         gfx.clip(rect.inset(-2.0, 0.0), |gfx| {
@@ -134,63 +150,107 @@ impl TextPiece {
 }
 
 impl Block {
-    fn paint(&self, gfx: &mut Graphics, theme: &Theme, state: &State, scroll: f32) -> Result<()> {
-        let rect = self.rect.down(-scroll);
-        gfx.card(rect);
-        if self.target.is_some() && state.hover == self.target {
-            gfx.hover(rect, m::CARD_RADIUS);
+    /// `place` is lower than the block is high while the card opens.
+    fn paint(&self, gfx: &mut Graphics, theme: &Theme, state: &State, place: Rect) -> Result<()> {
+        if !self.bare {
+            gfx.card(place);
         }
-        if let Some((dot, kind)) = self.dot {
-            let dot = dot.down(-scroll);
-            gfx.round(dot, dot.width() / 2.0, theme.dot(kind), 1.0);
+        if self.target.is_some() && state.hover == self.target {
+            gfx.hover(place, m::CARD_RADIUS);
+        }
+        if place.height() < self.rect.height() {
+            let inside = place.inset(1.0, 1.0);
+            gfx.clip(inside, |gfx| self.contents(gfx, theme, state, place.top))?;
+        } else {
+            self.contents(gfx, theme, state, place.top)?;
+        }
+        if self.target.is_some() && state.focus == self.target {
+            gfx.focus_ring(place, m::CARD_RADIUS);
+        }
+        Ok(())
+    }
+
+    fn contents(&self, gfx: &mut Graphics, theme: &Theme, state: &State, top: f32) -> Result<()> {
+        if let Some((dot, mark)) = self.dot {
+            let dot = dot.down(top);
+            gfx.round(dot, dot.width() / 2.0, theme.mark(mark), 1.0);
         }
         if let Some((arrow, open)) = self.chevron {
-            chevron(gfx, arrow.down(-scroll), open, theme.secondary)?;
+            chevron(gfx, arrow.down(top), open, theme.secondary)?;
         }
         for rule in &self.rules {
             // One pixel at every DPI.
-            gfx.hairline(rule.down(-scroll), theme.border);
+            gfx.hairline(rule.down(top), theme.border);
+        }
+        for track in &self.tracks {
+            gfx.track(track.down(top));
         }
         for text in &self.texts {
-            text.paint(gfx, theme, scroll)?;
+            text.paint(gfx, theme, top)?;
         }
-        for button in &self.buttons {
-            button.paint(gfx, theme, state, scroll)?;
-        }
-        if self.target.is_some() && state.focus == self.target {
-            gfx.focus_ring(rect, m::CARD_RADIUS);
+        for control in &self.controls {
+            control.paint(gfx, theme, state, top)?;
         }
         Ok(())
     }
 }
 
-impl ButtonPiece {
-    fn paint(&self, gfx: &mut Graphics, theme: &Theme, state: &State, scroll: f32) -> Result<()> {
-        let rect = self.rect.down(-scroll);
+impl ControlPiece {
+    fn paint(&self, gfx: &mut Graphics, theme: &Theme, state: &State, top: f32) -> Result<()> {
+        let rect = self.rect.down(top);
         let target = Some(self.target);
-        gfx.button(rect, self.enabled && state.hover == target);
-        if let Some(progress) = self.progress {
-            let done = Rect {
-                right: rect.left + rect.width() * progress,
-                ..rect
-            };
-            let alpha = if theme.dark { 0.30 } else { 0.22 };
-            gfx.clip(done, |gfx| {
-                gfx.round(rect, m::BUTTON_RADIUS, theme.accent, alpha);
-                Ok(())
-            })?;
-        }
-        if self.main && self.enabled {
-            gfx.outline(rect, m::BUTTON_RADIUS, theme.accent);
-        }
-        let ink = if self.enabled || self.progress.is_some() {
+        let hover = self.enabled && state.hover == target;
+        let pressed = self.enabled && state.pressed == target;
+        let mut ink = if self.enabled {
             theme.text
         } else {
             theme.disabled
         };
+        let mut radius = m::BUTTON_RADIUS;
+        match self.look {
+            Look::Plain => gfx.button(rect, hover, pressed),
+            Look::Main => {
+                gfx.button(rect, hover, pressed);
+                if self.enabled {
+                    gfx.outline(rect, radius, theme.accent);
+                }
+            }
+            Look::Progress(progress) => {
+                ink = theme.text;
+                gfx.button(rect, false, false);
+                let done = Rect {
+                    right: rect.left + rect.width() * progress,
+                    ..rect
+                };
+                let alpha = if theme.dark { 0.30 } else { 0.22 };
+                gfx.clip(done, |gfx| {
+                    gfx.round(rect, radius, theme.accent, alpha);
+                    Ok(())
+                })?;
+            }
+            Look::Option { selected } => {
+                radius = rect.height() / 2.0;
+                if selected {
+                    gfx.lens(rect, radius);
+                } else if hover {
+                    gfx.hover(rect, radius);
+                }
+            }
+            Look::Switch { on } => {
+                radius = rect.height() / 2.0;
+                if hover {
+                    gfx.hover(self.area.down(top).inset(0.0, 2.0), m::BUTTON_RADIUS);
+                }
+                let progress = match state.knob {
+                    Some((setting, progress)) if self.target == Target::Switch(setting) => progress,
+                    _ => f32::from(u8::from(on)),
+                };
+                gfx.toggle(rect, on, progress, hover, self.enabled);
+            }
+        }
         gfx.text(&self.label, rect.inset(4.0, 0.0), TextStyle::Center, ink)?;
         if state.focus == target {
-            gfx.focus_ring(rect, m::BUTTON_RADIUS);
+            gfx.focus_ring(rect, radius);
         }
         Ok(())
     }

@@ -4,6 +4,7 @@
 pub const DEFAULT_WIDTH: u32 = 1100;
 pub const DEFAULT_HEIGHT: u32 = 720;
 pub const MIN_WIDTH: u32 = 640;
+pub const MIN_HEIGHT: u32 = 400;
 pub const DEFAULT_DPI: u32 = 96;
 
 pub const TOP: f32 = 48.0;
@@ -30,6 +31,8 @@ pub const FOCUS: f32 = 2.0;
 pub const SCROLL: f32 = 8.0;
 pub const SCROLL_HOVER: f32 = 12.0;
 pub const MIN_THUMB: f32 = 24.0;
+pub const TOGGLE_WIDTH: f32 = 40.0;
+pub const TOGGLE_HEIGHT: f32 = 20.0;
 
 pub const BODY_TEXT: f32 = 12.0;
 pub const TAB_TEXT: f32 = 13.0;

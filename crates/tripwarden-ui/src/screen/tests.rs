@@ -1,80 +1,137 @@
 use super::*;
-use crate::{gfx::Graphics, metrics::Dpi, view::*};
+use crate::{metrics::Dpi, painter::Painter, view::*};
 
 /// Every character as wide as a wide letter: worse than any real text.
-struct Wide;
+pub(crate) struct Wide;
 impl Measure for Wide {
     fn width(&mut self, text: &str, _: TextStyle) -> Result<f32> {
         Ok(text.chars().count() as f32 * 9.0)
     }
 }
 
-fn button(label: &str, off: Option<&str>) -> ButtonView {
+pub(crate) fn button(id: u32, label: &str, off: Option<&str>) -> ButtonView {
     ButtonView {
+        id,
+        kind: ButtonKind::Plain,
         label: label.into(),
-        main: false,
         off: off.map(Into::into),
     }
 }
 
-fn finding(id: u64, name: &str) -> FindingView {
-    FindingView {
+/// A closed card.
+pub(crate) fn card(id: u64, name: &str) -> CardView {
+    CardView {
         id,
-        level: Level::High,
+        mark: Some(Mark::Level(Level::High)),
         title: "High risk".into(),
         when: "today, 18:48".into(),
+        path: None,
         summary: format!("“{name}”, which is not signed, started from an unusual folder. ")
             .repeat(4),
         buttons: vec![
-            button("Undo everything and move to quarantine", None),
+            button(1, "Undo everything and move to quarantine", None),
             button(
+                2,
                 "Remove the program that starts by itself",
-                Some("Only watching."),
+                Some(ONLY_WATCHING),
             ),
-            button("Forget", Some("Only watching.")),
-            button("Details", None),
+            button(3, "Forget", Some(ONLY_WATCHING)),
+            ButtonView {
+                kind: ButtonKind::Details,
+                ..button(0, "Details", None)
+            },
         ],
-        details: Some(DetailsView {
-            timeline_title: "What happened".into(),
-            timeline: vec![
-                MomentView {
-                    time: "18:48:04".into(),
-                    text: format!("{name} started."),
-                },
-                MomentView {
-                    time: String::new(),
-                    text: "2 more lines.".into(),
-                },
+        details: None,
+    }
+}
+
+const ONLY_WATCHING: &str = "Only watching.";
+
+pub(crate) fn details(name: &str) -> DetailsView {
+    let row = |label: String, value| RowView { label, value };
+    DetailsView {
+        timeline_title: "What happened".into(),
+        timeline: vec![
+            MomentView {
+                time: "18:48:04".into(),
+                text: format!("{name} started."),
+            },
+            MomentView {
+                time: String::new(),
+                text: "2 more lines.".into(),
+            },
+        ],
+        sections: vec![SectionView {
+            title: "Program".into(),
+            rows: vec![
+                row("Path".into(), format!(r"C:\Users\user\{name}")),
+                row(format!("Label {name}"), String::new()),
             ],
-            sections: vec![SectionView {
-                title: "Program".into(),
-                rows: vec![
-                    RowView {
-                        label: "Path".into(),
-                        value: format!(r"C:\Users\user\{name}"),
-                    },
-                    RowView {
-                        label: format!("Label {name}"),
-                        value: String::new(),
-                    },
-                ],
-            }],
+        }],
+    }
+}
+
+fn open_card(id: u64, name: &str) -> CardView {
+    CardView {
+        details: Some(details(name)),
+        ..card(id, name)
+    }
+}
+
+fn list(cards: Vec<CardView>) -> ListView {
+    ListView {
+        note: Some("Everything there is.".into()),
+        cards,
+        more: Some(MoreView {
+            label: "Show more".into(),
+            waiting: false,
         }),
     }
 }
 
-pub(crate) fn screen(name: &str) -> ScreenView {
+fn screen(page: PageView, name: &str) -> ScreenView {
     ScreenView {
-        tabs: ["Findings", "History", "Quarantine"]
-            .map(|label| TabView {
-                label: label.into(),
-                badge: Some(BadgeView {
-                    count: "12".into(),
-                    level: Level::High,
-                }),
-            })
-            .into(),
-        selected_tab: 0,
+        tabs: [
+            (Page::Findings, "Findings"),
+            (Page::History, "History"),
+            (Page::Quarantine, "Quarantine"),
+        ]
+        .map(|(page, label)| TabView {
+            page,
+            label: label.into(),
+            badge: Some(BadgeView {
+                count: "12".into(),
+                level: Level::High,
+            }),
+        })
+        .into(),
+        page,
+        footer: format!("1 to review, {name}"),
+    }
+}
+
+pub(crate) fn findings(cards: Vec<CardView>) -> ScreenView {
+    let page = FindingsView {
+        status: StatusView {
+            tone: Tone::Good,
+            headline: "Everything works".into(),
+            notes: Vec::new(),
+            check: CheckView {
+                label: "Check now".into(),
+                state: CheckState::Ready,
+            },
+        },
+        list: ListView {
+            cards,
+            ..ListView::default()
+        },
+        informative: None,
+    };
+    screen(PageView::Findings(page), "")
+}
+
+fn findings_page(name: &str) -> FindingsView {
+    FindingsView {
         status: StatusView {
             tone: Tone::Good,
             headline: "Everything works".into(),
@@ -86,15 +143,91 @@ pub(crate) fn screen(name: &str) -> ScreenView {
                 },
             },
         },
-        empty: Some("Nothing to review.".into()),
-        findings: vec![finding(1, name), finding(2, name)],
+        list: list(vec![open_card(1, name), card(2, name)]),
         informative: Some(GroupView {
             title: "Informative".into(),
             count: "1".into(),
-            open: Some(vec![finding(3, name)]),
+            open: Some(list(vec![open_card(3, name)])),
         }),
-        footer: format!("1 to review, {name}"),
     }
+}
+
+pub(crate) fn settings(name: &str, on: bool) -> ScreenView {
+    let row = |control, off: Option<&str>| SettingRow {
+        title: format!("Setting {name}"),
+        description: format!("What {name} does, in a line that may be longer than its place. ")
+            .repeat(2),
+        control,
+        off: off.map(Into::into),
+    };
+    let switch = |setting, on| SettingControl::Switch { setting, on };
+    let page = SettingsView {
+        header: header(name),
+        groups: vec![SettingsGroup {
+            title: format!("Group {name}"),
+            rows: vec![
+                row(
+                    SettingControl::Choice {
+                        setting: Setting::Theme,
+                        options: vec!["System".into(), "Light".into(), name.into()],
+                        selected: 1,
+                    },
+                    None,
+                ),
+                row(switch(Setting::ObserveOnly, on), None),
+                row(switch(Setting::YaraRules, true), Some("Not now.")),
+                row(
+                    SettingControl::Link {
+                        page: Page::Ignored,
+                        label: "Show".into(),
+                    },
+                    None,
+                ),
+            ],
+        }],
+        notes: vec![NoteView {
+            title: "Limits".into(),
+            paragraphs: vec![format!("It cannot see {name}."), "It is late.".into()],
+        }],
+    };
+    screen(PageView::Settings(page), name)
+}
+
+fn header(name: &str) -> HeaderView {
+    HeaderView {
+        back: "Back".into(),
+        title: format!("Title {name}"),
+    }
+}
+
+/// Every page, with a bit of everything.
+pub(crate) fn pages(name: &str) -> Vec<ScreenView> {
+    let held = CardView {
+        path: Some(format!(r"C:\Users\user\{name}\{name}")),
+        mark: None,
+        ..card(4, name)
+    };
+    let mut checking = findings_page(name);
+    checking.status.check = CheckView {
+        label: "300 of 1200".into(),
+        state: CheckState::Running {
+            done: 300,
+            total: 1200,
+            stop: Some("Stop".into()),
+        },
+    };
+    vec![
+        screen(PageView::Findings(findings_page(name)), name),
+        screen(PageView::Findings(checking), name),
+        screen(PageView::History(list(vec![open_card(5, name)])), name),
+        screen(PageView::Quarantine(list(vec![held.clone()])), name),
+        settings(name, true),
+        screen(PageView::Ignored(header(name), list(vec![held])), name),
+    ]
+}
+
+fn layout(view: &ScreenView, width: f32) -> Layout {
+    Layout::new(view, width, 720.0, &mut Wide, None).unwrap()
 }
 
 fn names() -> [String; 4] {
@@ -134,11 +267,11 @@ fn assert_inside(inner: Rect, outer: Rect) {
 
 fn contents(block: &Block) -> Vec<Rect> {
     let texts = block.texts.iter().map(|text| text.rect);
-    let buttons = block.buttons.iter().map(|button| button.rect);
+    let controls = block.controls.iter().map(|control| control.rect);
     let marks = block.dot.iter().map(|(rect, _)| *rect);
     let arrows = block.chevron.iter().map(|(rect, _)| *rect);
     texts
-        .chain(buttons)
+        .chain(controls)
         .chain(marks)
         .chain(arrows)
         .chain(block.rules.iter().copied())
@@ -164,31 +297,47 @@ fn check_geometry(layout: &Layout, dpi: Dpi) {
         tabs.push(tab.rect);
     }
     assert_apart(&tabs, dpi);
-    assert_inside(layout.footer_text.rect, layout.footer);
+    assert_inside(layout.footer_text.as_ref().unwrap().rect, layout.footer);
 
-    let cards: Vec<_> = layout.blocks.iter().map(|block| block.rect).collect();
-    assert_apart(&cards, dpi);
-    for pair in cards.windows(2) {
+    let places: Vec<_> = layout
+        .placed(&State::default())
+        .map(|(_, rect)| rect)
+        .collect();
+    assert_apart(&places, dpi);
+    for pair in places.windows(2) {
         assert!((pair[1].top - pair[0].bottom - m::GAP).abs() < 0.01);
     }
     for block in &layout.blocks {
-        assert_eq!(block.rect.left, m::EDGE);
-        assert_eq!(block.rect.right, layout.width - m::EDGE);
+        assert!(block.rect.left >= m::EDGE);
+        assert!(block.rect.right <= layout.width - m::EDGE);
+        assert_eq!(block.rect.top, 0.0);
         let contents = contents(block);
+        let margin = if block.bare { 0.0 } else { 8.0 };
         for &rect in &contents {
-            assert_inside(rect, block.rect.inset(8.0, 0.0));
+            assert_inside(rect, block.rect.inset(margin, 0.0));
         }
         assert_apart(&contents, dpi);
+        let areas: Vec<_> = block.controls.iter().map(|control| control.area).collect();
+        assert_apart(&areas, dpi);
+        for control in &block.controls {
+            assert_inside(control.rect, control.area);
+            assert_inside(control.area, block.rect);
+        }
+        for &track in &block.tracks {
+            assert_inside(track, block.rect);
+        }
     }
 }
 
 #[test]
 fn nothing_overlaps_or_leaves_its_card() {
     for name in names() {
-        for width in [m::MIN_WIDTH as f32, m::DEFAULT_WIDTH as f32] {
-            let layout = Layout::new(&screen(&name), width, 720.0, &mut Wide).unwrap();
-            for dpi in [96, 144, 192] {
-                check_geometry(&layout, Dpi::new(dpi));
+        for view in pages(&name) {
+            for width in [m::MIN_WIDTH as f32 - 16.0, m::DEFAULT_WIDTH as f32] {
+                let layout = layout(&view, width);
+                for dpi in [96, 120, 144, 192] {
+                    check_geometry(&layout, Dpi::new(dpi));
+                }
             }
         }
     }
@@ -197,26 +346,19 @@ fn nothing_overlaps_or_leaves_its_card() {
 #[test]
 fn real_text_fits_its_place_or_ends_with_an_ellipsis() {
     for dpi in [96, 144, 192].map(Dpi::new) {
-        let mut gfx = Graphics::new((1, 1), dpi).unwrap();
+        let mut painter = Painter::new().unwrap();
+        painter.resize((1, 1), dpi).unwrap();
         for name in names() {
-            for width in [m::MIN_WIDTH as f32, m::DEFAULT_WIDTH as f32] {
-                let mut view = screen(&name);
-                // No reason right under the note, in the same column.
-                view.status.check.state = CheckState::Ready;
-                let layout = Layout::new(&view, width, 720.0, &mut gfx).unwrap();
-                check_geometry(&layout, dpi);
-                for block in &layout.blocks {
-                    // Only the last line of a text may be too wide: another one follows a line
-                    // of the same column that is not full.
-                    for pair in block.texts.windows(2) {
-                        let same = pair[0].rect.left == pair[1].rect.left
-                            && pair[0].rect.bottom == pair[1].rect.top
-                            && (pair[0].ink, pair[0].style) == (pair[1].ink, pair[1].style);
-                        if same {
-                            let used = gfx.measure(&pair[0].text, pair[0].style).unwrap();
-                            let room = pair[0].rect.width();
-                            assert!(used <= room + 0.5, "{used} in {room}: {}", pair[0].text);
-                        }
+            for mut view in pages(&name) {
+                if let PageView::Findings(page) = &mut view.page {
+                    // No reason right under the note, in the same column.
+                    page.status.check.state = CheckState::Ready;
+                }
+                for width in [m::MIN_WIDTH as f32, m::DEFAULT_WIDTH as f32] {
+                    let layout = Layout::new(&view, width, 720.0, &mut painter, None).unwrap();
+                    check_geometry(&layout, dpi);
+                    if matches!(view.page, PageView::Findings(_)) {
+                        check_lines(&layout, &mut painter);
                     }
                 }
             }
@@ -224,101 +366,193 @@ fn real_text_fits_its_place_or_ends_with_an_ellipsis() {
     }
 }
 
+/// Only the last line of a text may be too wide: another one follows a line of the same column
+/// that is not full.
+fn check_lines(layout: &Layout, painter: &mut Painter) {
+    for block in &layout.blocks {
+        for pair in block.texts.windows(2) {
+            let same = pair[0].rect.left == pair[1].rect.left
+                && pair[0].rect.bottom == pair[1].rect.top
+                && (pair[0].ink, pair[0].style) == (pair[1].ink, pair[1].style);
+            if same {
+                let used = painter.width(&pair[0].text, pair[0].style).unwrap();
+                let room = pair[0].rect.width();
+                assert!(used <= room + 0.5, "{used} in {room}: {}", pair[0].text);
+            }
+        }
+    }
+}
+
 #[test]
-fn a_summary_has_three_lines_at_most() {
-    let mut view = screen("");
-    view.findings = vec![finding(1, &names()[1])];
-    view.findings[0].details = None;
-    let layout = Layout::new(&view, 640.0, 720.0, &mut Wide).unwrap();
-    let card = &layout.blocks[2];
+fn a_summary_has_three_lines_and_a_reason_is_said_once() {
+    let layout = layout(&findings(vec![card(1, &names()[1])]), 640.0);
+    let card = &layout.blocks[1];
     let summary = card.texts.iter().filter(|text| text.ink == Ink::Text);
     assert_eq!(summary.count(), 3);
-    // The same reason twice is said once.
-    let reasons = card
-        .texts
-        .iter()
-        .filter(|text| text.text == "Only watching.");
+    let reasons = card.texts.iter().filter(|text| text.text == ONLY_WATCHING);
     assert_eq!(reasons.count(), 1);
 }
 
 #[test]
-fn the_keyboard_follows_the_reading_order() {
+fn a_path_is_shown_to_its_last_character() {
+    let path = format!(r"C:\Users\user\{}\end.exe", "folder name\\".repeat(800));
+    let view = findings(vec![CardView {
+        path: Some(path.clone()),
+        ..card(1, "x")
+    }]);
     for width in [640.0, 1100.0] {
-        let layout = Layout::new(&screen("setup.exe"), width, 720.0, &mut Wide).unwrap();
-        let order = layout.focus_order();
-        assert_eq!(
-            order[..5],
-            [
-                Target::Tab(0),
-                Target::Tab(1),
-                Target::Tab(2),
-                Target::Settings,
-                // The check is off, so the first stop is in the first card.
-                Target::Button {
-                    finding: 1,
-                    index: 0
-                },
-            ]
-        );
-        assert!(!order.contains(&Target::Check));
-        assert!(order.contains(&Target::Group));
-        let controls = layout.controls(0.0);
-        for pair in controls.windows(2) {
-            let (a, b) = (pair[0].1, pair[1].1);
-            assert!(
-                b.top >= a.bottom || (b.left >= a.right && b.top < a.bottom),
-                "{:?} comes before {:?}",
-                pair[0].0,
-                pair[1].0
-            );
+        let layout = layout(&view, width);
+        let lines = layout.blocks[1].texts.iter().map(|text| text.text.as_str());
+        let shown: String = lines.collect::<Vec<_>>().concat();
+        let bare = |text: &str| text.replace(' ', "");
+        assert!(bare(&shown).contains(&bare(&path)));
+    }
+}
+
+/// Reading order: every control comes under or on the right of the one before.
+#[test]
+fn the_keyboard_follows_the_reading_order() {
+    for view in pages("setup.exe") {
+        for width in [640.0, 1100.0] {
+            let controls = layout(&view, width).controls(&State::default());
+            assert!(controls.len() > 5);
+            for pair in controls.windows(2) {
+                let (a, b) = (pair[0].1, pair[1].1);
+                assert!(
+                    b.top >= a.bottom || (b.left >= a.right && b.top < a.bottom),
+                    "{:?} comes before {:?}",
+                    pair[0].0,
+                    pair[1].0
+                );
+            }
         }
+    }
+}
+
+pub(crate) fn centre(rect: Rect) -> Point {
+    Point {
+        x: (rect.left + rect.right) / 2.0,
+        y: (rect.top + rect.bottom) / 2.0,
     }
 }
 
 #[test]
 fn a_click_finds_what_is_under_it() {
-    let layout = Layout::new(&screen("setup.exe"), 1100.0, 720.0, &mut Wide).unwrap();
-    let centre = |rect: Rect| Point {
-        x: (rect.left + rect.right) / 2.0,
-        y: (rect.top + rect.bottom) / 2.0,
-    };
-    assert!(layout.max_scroll > 0.0);
-    for scroll in [0.0, 200.0, f32::MAX] {
-        for (target, rect, enabled) in layout.controls(scroll) {
-            let point = centre(rect);
-            let floats = matches!(target, Target::Tab(_) | Target::Settings);
-            let reachable = enabled && (floats || layout.viewport.contains(point));
-            let hit = layout.hit(point, scroll);
-            assert_eq!(hit == Some(target), reachable, "{target:?} at {scroll}");
+    for view in pages("setup.exe") {
+        let layout = Layout::new(&view, 1100.0, 400.0, &mut Wide, None).unwrap();
+        assert!(layout.max_scroll > 0.0 || layout.blocks.len() < 4);
+        for scroll in [0.0, 100.0, f32::MAX] {
+            let state = State {
+                scroll,
+                ..State::default()
+            };
+            for (target, rect, enabled) in layout.controls(&state) {
+                let point = centre(rect);
+                let reachable = enabled && (target.floats() || layout.viewport.contains(point));
+                let hit = layout.hit(point, &state);
+                assert_eq!(hit == Some(target), reachable, "{target:?} at {scroll}");
+            }
         }
     }
-    let bar = layout.scrollbar(0.0).unwrap();
-    assert_eq!(layout.hit(centre(bar.track), 0.0), Some(Target::Scrollbar));
+}
+
+#[test]
+fn a_switch_takes_clicks_on_its_whole_row() {
+    let layout = layout(&settings("this", false), 1100.0);
+    let card = &layout.blocks[1];
+    let switch = Target::Switch(Setting::ObserveOnly);
+    let piece = card.controls.iter().find(|piece| piece.target == switch);
+    let area = piece.unwrap().area.down(card.top);
+    let left = Point {
+        x: area.left + 5.0,
+        y: area.top + 5.0,
+    };
+    assert_eq!(layout.hit(left, &State::default()), Some(switch));
+}
+
+#[test]
+fn settings_say_a_shared_reason_once() {
+    let mut view = settings("this", false);
+    if let PageView::Settings(page) = &mut view.page {
+        page.groups[0].rows[1].off = Some("Not now.".into());
+    }
+    let layout = layout(&view, 1100.0);
+    let texts = layout.blocks.iter().flat_map(|block| &block.texts);
+    assert_eq!(texts.filter(|text| text.text == "Not now.").count(), 1);
 }
 
 #[test]
 fn the_scrollbar_reaches_both_ends() {
-    let layout = Layout::new(&screen("setup.exe"), 1100.0, 720.0, &mut Wide).unwrap();
-    let (first, last) = (
-        layout.scrollbar(-5.0).unwrap(),
-        layout.scrollbar(f32::MAX).unwrap(),
-    );
-    assert_eq!(first.thumb.top, first.track.top);
-    assert!((last.thumb.bottom - last.track.bottom).abs() < 0.01);
+    let long = layout(&pages("setup.exe")[0], 1100.0);
+    let bars = [-5.0, f32::MAX].map(|scroll| long.scrollbar(scroll).unwrap());
+    assert_eq!(bars[0].thumb.top, bars[0].track.top);
+    assert!((bars[1].thumb.bottom - bars[1].track.bottom).abs() < 0.01);
+    assert_eq!(long.scroll_at(bars[0].thumb.top), 0.0);
+    assert!((long.scroll_at(bars[1].thumb.top) - long.max_scroll).abs() < 0.1);
+    let hit = long.hit(centre(bars[0].track), &State::default());
+    assert_eq!(hit, Some(Target::Scrollbar));
 
-    let mut short = screen("");
-    short.findings.clear();
-    short.informative = None;
-    let layout = Layout::new(&short, 1100.0, 720.0, &mut Wide).unwrap();
-    assert!(layout.scrollbar(0.0).is_none());
+    let short = layout(&findings(Vec::new()), 1100.0);
+    assert!(short.scrollbar(0.0).is_none());
+    assert_eq!(short.scroll_at(300.0), 0.0);
+}
+
+#[test]
+fn a_card_that_opens_pushes_the_others_down() {
+    let layout = layout(&pages("setup.exe")[0], 1100.0);
+    let state = State {
+        opening: Some(Opening {
+            card: 1,
+            missing: 60.0,
+        }),
+        ..State::default()
+    };
+    let still = layout.placed(&State::default());
+    let mut below = false;
+    for ((block, moving), (_, still)) in layout.placed(&state).zip(still) {
+        let opening = block.card == Some(1);
+        assert_eq!(moving.top, still.top - if below { 60.0 } else { 0.0 });
+        let missing = if below || opening { 60.0 } else { 0.0 };
+        assert_eq!(moving.bottom, still.bottom - missing);
+        below |= opening;
+    }
+    assert!(below);
+}
+
+#[test]
+fn unchanged_cards_are_not_measured_again() {
+    struct Counting(usize);
+    impl Measure for Counting {
+        fn width(&mut self, text: &str, style: TextStyle) -> Result<f32> {
+            self.0 += 1;
+            Wide.width(text, style)
+        }
+    }
+    let before = findings((0..200).map(|id| card(id, "setup.exe")).collect());
+    let mut measure = Counting(0);
+    let mut old = Layout::new(&before, 1100.0, 720.0, &mut measure, None).unwrap();
+    let whole = measure.0;
+
+    let mut cards: Vec<_> = (1..200).map(|id| card(id, "setup.exe")).collect();
+    cards.insert(0, card(900, "new.exe"));
+    cards[7] = open_card(7, "setup.exe");
+    let after = findings(cards);
+    measure.0 = 0;
+    let known = Some((&before, &mut old));
+    let quick = Layout::new(&after, 1100.0, 720.0, &mut measure, known).unwrap();
+    assert!(measure.0 < whole / 20, "{} of {whole}", measure.0);
+    let plain = layout(&after, 1100.0);
+    assert_eq!(format!("{quick:?}"), format!("{plain:?}"));
 }
 
 #[test]
 fn a_window_with_no_room_still_has_a_layout() {
     for (width, height) in [(0.0, 0.0), (1.0, 1.0), (60.0, 40.0)] {
         for name in names() {
-            let layout = Layout::new(&screen(&name), width, height, &mut Wide).unwrap();
-            assert!(layout.max_scroll.is_finite());
+            for view in pages(&name) {
+                let layout = Layout::new(&view, width, height, &mut Wide, None).unwrap();
+                assert!(layout.max_scroll.is_finite());
+            }
         }
     }
 }

@@ -1,9 +1,10 @@
 // From RustTaskManager, by the same author and under the same licence.
-//! The software renderer: our own shapes in a DIB, text by DirectWrite. It knows no window and
-//! never touches the screen: a frame ends in memory, and [`Graphics::image`] copies it out.
+//! The software renderer: our own shapes in a DIB, text by DirectWrite. A frame ends in memory;
+//! [`Graphics::present`] copies it to a window and [`Graphics::image`] to a picture. The screen is
+//! never read.
 use crate::{
     image::Image,
-    metrics::{self, Dpi, Point, Rect},
+    metrics::{Dpi, Point, Rect},
     theme::{Color, Theme},
 };
 use std::mem::{ManuallyDrop, size_of};
@@ -12,7 +13,10 @@ use windows::{
         Foundation::{COLORREF, E_FAIL},
         Graphics::{
             DirectWrite::*,
-            Gdi::{DIBSECTION, GetCurrentObject, GetObjectW, HDC, OBJ_BITMAP, SetPixelV},
+            Gdi::{
+                BitBlt, DIBSECTION, GetCurrentObject, GetObjectW, HDC, OBJ_BITMAP, SRCCOPY,
+                SetPixelV,
+            },
         },
     },
     core::Result,
@@ -146,6 +150,13 @@ impl Graphics {
         self.material.finish();
         self.text.evict();
         result
+    }
+
+    /// Copies the last frame to `dc`, the client area of a window.
+    pub(crate) fn present(&self, dc: HDC) -> Result<()> {
+        let (width, height) = (self.surface.width, self.surface.height);
+        // SAFETY: Both DCs are live, and Windows clips the copy to the destination.
+        unsafe { BitBlt(dc, 0, 0, width, height, Some(self.dc), 0, 0, SRCCOPY) }
     }
 
     /// A copy of the last frame.
@@ -389,10 +400,7 @@ impl Graphics {
 
     /// Width of `text` on one line, in DIPs.
     pub(crate) fn measure(&mut self, text: &str, style: TextStyle) -> Result<f32> {
-        let entry = self
-            .text
-            .layout(text, metrics::MAX_MEASURE, metrics::TOP, style)?;
-        Ok(entry.width)
+        self.text.width(text, style)
     }
 }
 

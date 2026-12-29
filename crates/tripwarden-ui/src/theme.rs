@@ -3,14 +3,17 @@
 use std::{mem::size_of, ptr::null_mut, sync::OnceLock};
 use windows_sys::{
     Win32::{
-        Foundation::ERROR_SUCCESS,
-        Graphics::Gdi::{
-            COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_WINDOW, COLOR_WINDOWTEXT, GetSysColor,
+        Foundation::{ERROR_SUCCESS, HWND},
+        Graphics::{
+            Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute},
+            Gdi::{COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_WINDOW, COLOR_WINDOWTEXT, GetSysColor},
         },
         System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
         UI::{
             Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
-            WindowsAndMessaging::{SPI_GETHIGHCONTRAST, SystemParametersInfoW},
+            WindowsAndMessaging::{
+                SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST, SystemParametersInfoW,
+            },
         },
     },
     core::PCWSTR,
@@ -66,6 +69,8 @@ pub struct Theme {
     pub dark: bool,
     pub transparent: bool,
     pub high_contrast: bool,
+    /// Whether things may slide instead of jumping.
+    pub motion: bool,
     pub background: Color,
     pub surface: Color,
     pub border: Color,
@@ -126,9 +131,11 @@ impl Theme {
             cbSize: size_of::<HIGHCONTRASTW>() as u32,
             ..Default::default()
         };
-        // SAFETY: SPI writes the documented HIGHCONTRASTW output synchronously.
+        let mut motion = 1_i32;
+        // SAFETY: SPI writes the documented HIGHCONTRASTW and BOOL outputs synchronously.
         unsafe {
             SystemParametersInfoW(SPI_GETHIGHCONTRAST, hc.cbSize, (&raw mut hc).cast(), 0);
+            SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut motion).cast(), 0);
         }
         let high_contrast = (hc.dwFlags & HCF_HIGHCONTRASTON != 0).then(|| {
             [
@@ -140,7 +147,7 @@ impl Theme {
             // SAFETY: GetSysColor takes a system color index and returns a COLORREF.
             .map(|index| opaque_color(unsafe { GetSysColor(index) }))
         });
-        Self::build(dark, accent, transparent, high_contrast)
+        Self::build(dark, accent, transparent, motion != 0, high_contrast)
     }
 
     /// Pure theme construction; `high_contrast` is there when it is on in Windows, and then
@@ -149,12 +156,14 @@ impl Theme {
         dark: bool,
         accent: Color,
         transparent: bool,
+        motion: bool,
         high_contrast: Option<[Color; 4]>,
     ) -> Self {
         match high_contrast {
             Some(colors) => Self::with_high_contrast(colors),
             None => Self {
                 transparent,
+                motion,
                 ..Self::new(dark, accent)
             },
         }
@@ -166,6 +175,7 @@ impl Theme {
             dark: bg.luminance() < fg.luminance(),
             high_contrast: true,
             transparent: false,
+            motion: false,
             background: bg,
             surface: bg,
             border: fg,
@@ -207,6 +217,7 @@ impl Theme {
             dark,
             high_contrast: false,
             transparent: true,
+            motion: true,
             background,
             surface,
             border,
@@ -218,6 +229,27 @@ impl Theme {
             warning,
             review,
             good,
+        }
+    }
+}
+
+impl Theme {
+    pub(crate) fn apply_title_bar(&self, window: HWND) {
+        let enabled = i32::from(self.dark);
+        // Older builds of Windows 10 knew the same BOOL as attribute 19.
+        for attribute in [DWMWA_USE_IMMERSIVE_DARK_MODE as u32, 19] {
+            // SAFETY: The caller owns a live window, and the value is a BOOL of the given size.
+            let status = unsafe {
+                DwmSetWindowAttribute(
+                    window,
+                    attribute,
+                    (&raw const enabled).cast(),
+                    size_of::<i32>() as u32,
+                )
+            };
+            if status >= 0 {
+                break;
+            }
         }
     }
 }
@@ -274,8 +306,8 @@ mod tests {
         let colors = [0x000000, 0xffffff, 0x1aebff, 0x3ff23f].map(Color::rgb);
         for preference in [System, Light, Dark] {
             let dark = resolve_dark(None, preference, false);
-            let theme = Theme::build(dark, Color::rgb(0x0067c0), true, Some(colors));
-            assert!(theme.high_contrast && theme.dark && !theme.transparent);
+            let theme = Theme::build(dark, Color::rgb(0x0067c0), true, true, Some(colors));
+            assert!(theme.high_contrast && theme.dark && !theme.transparent && !theme.motion);
             assert_eq!(theme.background, colors[0]);
             assert_eq!(theme.text, colors[1]);
         }

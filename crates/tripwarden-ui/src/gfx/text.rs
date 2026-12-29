@@ -16,6 +16,8 @@ use windows::{
 /// shown. A live DirectWrite layout holds about 15 KB of private memory, so only its glyph runs
 /// (a few hundred bytes) are kept.
 const LAYOUT_CAPACITY: usize = 32;
+/// Widths kept between layouts: most words of the findings are the same few hundred.
+const WIDTH_CAPACITY: usize = 16_384;
 const VARIABLE_FONT: PCWSTR = w!("Segoe UI Variable Text");
 const STANDARD_FONT: PCWSTR = w!("Segoe UI");
 /// Symbol fonts, newest first: Windows 11 ships the first, Windows 10 the second.
@@ -105,8 +107,6 @@ pub(super) struct CachedLayout {
     pub(super) recording: Recording,
     /// Ink extent relative to the layout box, so `text` knows what a draw can touch.
     pub(super) overhang: Overhang,
-    /// Width of the laid-out text, for measuring.
-    pub(super) width: f32,
     last_use: u64,
 }
 
@@ -265,6 +265,7 @@ pub(super) struct Text {
     tabular: IDWriteTypography,
     layouts: HashMap<LayoutShape, HashMap<String, CachedLayout>>,
     layout_count: usize,
+    widths: HashMap<TextStyle, HashMap<Box<str>, f32>>,
     usage: u64,
     frame_start: u64,
     pub(super) pixels_per_dip: f32,
@@ -313,6 +314,7 @@ impl Text {
             formats: Vec::new(),
             layouts: HashMap::new(),
             layout_count: 0,
+            widths: HashMap::new(),
             usage: 0,
             frame_start: 0,
             pixels_per_dip,
@@ -372,7 +374,53 @@ impl Text {
             .collect::<Result<_>>()?;
         self.layouts.clear();
         self.layout_count = 0;
+        self.widths.clear();
         Ok(())
+    }
+
+    fn create_layout(
+        &self,
+        text: &str,
+        width: f32,
+        height: f32,
+        style: TextStyle,
+    ) -> Result<IDWriteTextLayout> {
+        let utf16: Vec<_> = text.encode_utf16().collect();
+        // SAFETY: DirectWrite copies the string. The typography range covers exactly the
+        // provided UTF-16 code units.
+        unsafe {
+            let format = &self.formats[style as usize];
+            let layout = self
+                .factory
+                .CreateTextLayout(&utf16, format, width, height)?;
+            if style.numeric() {
+                layout.SetTypography(
+                    &self.tabular,
+                    DWRITE_TEXT_RANGE {
+                        startPosition: 0,
+                        length: utf16.len() as u32,
+                    },
+                )?;
+            }
+            Ok(layout)
+        }
+    }
+
+    /// Width of `text` on one line, in DIPs.
+    pub(super) fn width(&mut self, text: &str, style: TextStyle) -> Result<f32> {
+        if let Some(width) = self.widths.get(&style).and_then(|widths| widths.get(text)) {
+            return Ok(*width);
+        }
+        let layout = self.create_layout(text, metrics::MAX_MEASURE, metrics::TOP, style)?;
+        let mut size = DWRITE_TEXT_METRICS::default();
+        // SAFETY: The layout is live and the metrics output is writable.
+        unsafe { layout.GetMetrics(&mut size)? };
+        let widths = self.widths.entry(style).or_default();
+        if widths.len() >= WIDTH_CAPACITY {
+            widths.clear();
+        }
+        widths.insert(text.into(), size.width);
+        Ok(size.width)
     }
 
     /// Returns the recorded glyph runs of `text`, laying it out and recording it on a miss.
@@ -389,41 +437,22 @@ impl Text {
             height: height.to_bits(),
             style,
         };
-        let bucket = self.layouts.entry(shape).or_default();
-        if !bucket.contains_key(text) {
-            let utf16: Vec<_> = text.encode_utf16().collect();
-            // SAFETY: DirectWrite copies the string. The typography range covers exactly
-            // the provided UTF-16 code units.
-            let layout = unsafe {
-                let layout = self.factory.CreateTextLayout(
-                    &utf16,
-                    &self.formats[style as usize],
-                    width,
-                    height,
-                )?;
-                if style.numeric() {
-                    layout.SetTypography(
-                        &self.tabular,
-                        DWRITE_TEXT_RANGE {
-                            startPosition: 0,
-                            length: utf16.len() as u32,
-                        },
-                    )?;
-                }
-                layout
-            };
+        let known = self
+            .layouts
+            .get(&shape)
+            .is_some_and(|bucket| bucket.contains_key(text));
+        if !known {
+            let layout = self.create_layout(text, width, height, style)?;
             let recording = Arc::new(Mutex::new(Recording::default()));
             let recorder: IDWriteTextRenderer = RunRecorder {
                 recording: Arc::clone(&recording),
                 pixels_per_dip: self.pixels_per_dip,
             }
             .into();
-            let mut size = DWRITE_TEXT_METRICS::default();
             // SAFETY: The recorder ignores the null context and lives through the synchronous
-            // Draw call, and the metrics output is writable.
+            // Draw call.
             let ink = unsafe {
                 layout.Draw(None, &recorder, 0.0, 0.0)?;
-                layout.GetMetrics(&mut size)?;
                 layout.GetOverhangMetrics()?
             };
             drop(recorder);
@@ -432,7 +461,7 @@ impl Text {
             recording.indices.shrink_to_fit();
             recording.advances.shrink_to_fit();
             recording.offsets.shrink_to_fit();
-            bucket.insert(
+            self.layouts.entry(shape).or_default().insert(
                 text.to_owned(),
                 CachedLayout {
                     recording,
@@ -442,12 +471,12 @@ impl Text {
                         right: ink.right,
                         bottom: ink.bottom,
                     },
-                    width: size.width,
                     last_use: self.usage,
                 },
             );
             self.layout_count += 1;
         }
+        let bucket = self.layouts.get_mut(&shape).ok_or(E_FAIL)?;
         let entry = bucket.get_mut(text).ok_or(E_FAIL)?;
         entry.last_use = self.usage;
         Ok(entry)

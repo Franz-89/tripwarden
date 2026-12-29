@@ -55,6 +55,13 @@ I nomi dei campi delle viste sono tuoi; i vincoli no:
 - **Avvisi** come nella sezione 6 del progetto. Il testo viene da `explain`.
 - Memoria limitata: al massimo 500 segnalazioni e 500 righe per elenco; il resto con "carica altro".
 
+**La finestra esiste già** con dati inventati: `cargo run -p tripwarden-ui --example demo` (solo Windows). Ciò che le serve è in `crates/tripwarden-ui/src/view.rs`, le azioni dell'utente in `driver.rs`: fai combaciare i tipi, così la parte Windows li sostituisce con i tuoi. Le frasi di esempio in `examples/samples/` danno il tono.
+
+- Livello medio: "Da controllare", come in `explain`.
+- Annullare un'azione fatta si chiama **"Riporta com'era"**, mai "Annulla", che si legge come "chiudi".
+- In sola osservazione si spengono solo i pulsanti che toccano il PC, con il motivo una volta per scheda. "Ignora" e "Dettagli" restano.
+- Ogni pulsante ha un numero fisso, che non dipende dalla posizione.
+
 ## Le frasi di una decisione
 
 ```rust
@@ -67,6 +74,7 @@ impl Decision { pub fn to_args(&self) -> Vec<String>; pub fn from_args(args: &[S
 
 - Decisioni: azioni, archivia, ignora, togli da ignorati, annulla, ripristina, elimina, cambia impostazione.
 - I percorsi nella conferma sono **interi e veri**, puliti ma mai accorciati né con il nome utente nascosto: con quelli si decide.
+- Spazi ripetuti, iniziali e finali di un percorso si devono vedere: `fattura.pdf      .exe` è un trucco comune. Dillo con le parole, oltre che con il testo.
 - `from_args` accetta solo ciò che `to_args` produce: numeri e parole fisse. Tutto il resto è `None`.
 - Se la versione è cambiata rispetto a quella vista, la conferma lo dice per prima cosa.
 - Riusare `action_lines` e simili di `crates/tripwarden/src/commands.rs`, spostandoli, senza cambiare ciò che stampa il terminale.

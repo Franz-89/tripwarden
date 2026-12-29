@@ -6,6 +6,9 @@ use crate::{
     theme::Color,
 };
 
+const KNOB_INSET: f32 = 2.0;
+const DISABLED_ALPHA: f32 = 0.4;
+
 impl Graphics {
     /// A floating glass capsule or panel over what is already drawn.
     pub(crate) fn glass(&mut self, rect: Rect, radius: f32) {
@@ -52,9 +55,11 @@ impl Graphics {
         self.outline(rect, CARD_RADIUS, t.border);
     }
 
-    pub(crate) fn button(&mut self, rect: Rect, hover: bool) {
+    pub(crate) fn button(&mut self, rect: Rect, hover: bool, pressed: bool) {
         let t = self.material.theme();
-        let fill = if hover {
+        let fill = if pressed && !t.high_contrast {
+            t.hover.mix(t.text, 0.08)
+        } else if hover {
             t.hover
         } else if t.dark && !t.high_contrast {
             t.surface.mix(t.text, 0.06)
@@ -87,6 +92,54 @@ impl Graphics {
             let tone = Color::rgb(if t.dark { 0xffffff } else { 0 });
             self.round(rect, r, tone, 0.06);
         }
+    }
+
+    /// The capsule behind the options of a segmented control.
+    pub(crate) fn track(&mut self, rect: Rect) {
+        let t = self.material.theme();
+        let r = rect.height() / 2.0;
+        if t.high_contrast {
+            self.outline(rect, r, t.text);
+        } else if t.dark {
+            self.round(rect, r, Color::rgb(0xffffff), 0.06);
+        } else {
+            self.round(rect, r, Color::rgb(0), 0.05);
+        }
+    }
+
+    /// A pill switch; `progress` slides the knob from the left end, 0, to the right one, 1.
+    pub(crate) fn toggle(
+        &mut self,
+        rect: Rect,
+        on: bool,
+        progress: f32,
+        hover: bool,
+        enabled: bool,
+    ) {
+        let t = self.material.theme();
+        let alpha = if enabled { 1.0 } else { DISABLED_ALPHA };
+        let r = rect.height() / 2.0;
+        let mut fill = if on { t.accent } else { t.border };
+        if t.high_contrast && !on {
+            fill = t.background;
+        } else if hover && enabled {
+            fill = fill.mix(t.text, 0.15);
+        }
+        self.round(rect, r, fill, alpha);
+        if t.high_contrast {
+            self.outline(rect, r, if enabled { t.text } else { t.disabled });
+        }
+        let knob = match (t.high_contrast, on) {
+            (true, true) => t.background,
+            (false, true) => Color::rgb(0xffffff),
+            (_, false) => t.secondary,
+        };
+        let radius = r - KNOB_INSET;
+        let travel = (rect.width() - rect.height()).max(0.0);
+        let x = rect.left + r + travel * progress.clamp(0.0, 1.0);
+        let y = rect.top + r;
+        let place = Rect::new(x - radius, y - radius, x + radius, y + radius);
+        self.round(place, radius, knob, alpha);
     }
 
     /// The raised pill inside a segmented control.
