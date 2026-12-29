@@ -675,6 +675,7 @@ fn a_file_that_cannot_be_read_now_is_said_to_be_known_from_before() {
         let careful = values(&shown, "Careful");
         assert_eq!(careful.len(), 3);
         assert!(careful.iter().all(|said| said.contains(words)), "{why:?}");
+        assert_eq!(values(&shown, "When it is moved").len(), 1);
 
         // Never read, so nothing is known from before.
         let known = finding.programs[0].facts.as_mut().unwrap();

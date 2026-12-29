@@ -54,6 +54,8 @@ words! {
         seen_as: String,
         folder: String,
         sha256: String,
+        unreadable: String,
+        unreadable_moved: String,
         command: String,
         command_missing: String,
         characters: Counted,

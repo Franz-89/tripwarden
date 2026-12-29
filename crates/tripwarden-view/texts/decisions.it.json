@@ -20,6 +20,8 @@
     "seen_as": "Visto come",
     "folder": "Cartella",
     "sha256": "Impronta SHA-256",
+    "unreadable": "Quando viene spostato",
+    "unreadable_moved": "Solo se il contenuto ha ancora questa impronta: ora non si può leggere.",
     "command": "Comando",
     "command_missing": "Parte del comando che manca",
     "characters": { "one": "1 carattere", "many": "{count} caratteri" },

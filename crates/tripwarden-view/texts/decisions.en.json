@@ -20,6 +20,8 @@
     "seen_as": "Seen as",
     "folder": "Folder",
     "sha256": "SHA-256 fingerprint",
+    "unreadable": "When it is moved",
+    "unreadable_moved": "Only if its content is still the one with this fingerprint: it cannot be read now.",
     "command": "Command",
     "command_missing": "Missing from this command",
     "characters": { "one": "1 character", "many": "{count} characters" },

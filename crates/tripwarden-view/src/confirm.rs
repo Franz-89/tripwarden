@@ -591,11 +591,7 @@ impl Asking<'_> {
             if facts.on_disk() != file {
                 add(line(&details.real_path, self.style.path(facts.on_disk())));
             }
-            // With these two the finding goes by what was read before.
-            if facts.sha256.is_some()
-                && facts.signature.is_some()
-                && let Some(why) = facts.unexamined
-            {
+            if let Some(why) = facts.unreadable_now() {
                 let why = match why {
                     Unexamined::TooLarge => &details.stale_too_large,
                     Unexamined::Held => &details.stale_held,

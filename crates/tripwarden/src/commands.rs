@@ -217,12 +217,15 @@ fn fetch(client: &mut impl Link, finding: u64) -> Result<FindingView, Failure> {
     }
 }
 
-/// [`fetch`], refusing another revision than the one the user says they saw.
-fn fetch_seen(
-    client: &mut impl Link,
-    finding: u64,
-    approval: Approval,
-) -> Result<FindingView, Failure> {
+/// A finding as it is, and the revision of it that the user has seen.
+struct Seen {
+    view: FindingView,
+    revision: u64,
+}
+
+/// [`fetch`], for a decision about it. With `--yes` the user names the revision they saw, and the
+/// service says whether it still holds; who is asked at the console reads the finding as it is.
+fn fetch_seen(client: &mut impl Link, finding: u64, approval: Approval) -> Result<Seen, Failure> {
     // The arguments already ask for it: a change is never approved for whatever is there now.
     if approval.yes && approval.revision.is_none() {
         return Err(failed(
@@ -232,16 +235,65 @@ fn fetch_seen(
         ));
     }
     let view = fetch(client, finding)?;
-    match approval.revision {
-        Some(seen) if seen != view.revision => Err(refusal(
+    let revision = approval.revision.unwrap_or(view.revision);
+    let seen = Seen { view, revision };
+    if seen.is_older() && !approval.yes {
+        return Err(seen.changed());
+    }
+    Ok(seen)
+}
+
+impl Seen {
+    fn is_older(&self) -> bool {
+        self.revision != self.view.revision
+    }
+
+    fn changed(&self) -> Failure {
+        let finding = self.view.finding.id;
+        refusal(
             "changed",
             format!(
-                "finding {finding} has changed: it is at revision {}, not {seen}; \
+                "finding {finding} has changed: it is at revision {}, not {}; \
                  nothing was done; look again with `tripwarden show {finding}`",
-                view.revision
+                self.view.revision, self.revision
             ),
-        )),
-        _ => Ok(view),
+        )
+    }
+
+    /// What is wrong with a request about another revision is that the finding has changed.
+    fn allows<T>(&self, asked: Result<T, Failure>) -> Result<T, Failure> {
+        asked.map_err(|failure| {
+            if self.is_older() {
+                self.changed()
+            } else {
+                failure
+            }
+        })
+    }
+
+    /// Asks for a change, once it is approved. `text` says what it is, for who reads it before:
+    /// when the revision is another it is of the finding as it is now, so it is written only once
+    /// the service has said that this makes no difference.
+    fn decide(
+        &self,
+        client: &mut impl Link,
+        text: &[u8],
+        request: Request,
+        session: &mut Session,
+        approval: Approval,
+        out: &mut impl Write,
+    ) -> Result<Response, Failure> {
+        if !self.is_older() {
+            out.write_all(text).map_err(written)?;
+            confirm(session, approval, out)?;
+            return change(client, request);
+        }
+        let response = change(client, request).map_err(|failure| match failure.code {
+            "changed" => self.changed(),
+            _ => failure,
+        })?;
+        out.write_all(text).map_err(written)?;
+        Ok(response)
     }
 }
 
@@ -451,13 +503,19 @@ fn facts(facts: Option<&FileFacts>) -> Vec<String> {
         Some(Signature::Unsigned) => "not signed".to_owned(),
         None => unknown(),
     };
-    let unexamined = facts.and_then(|facts| facts.unexamined).map(|why| {
+    let unexamined = facts.and_then(|facts| Some((facts, facts.unexamined?)));
+    let unexamined = unexamined.map(|(facts, why)| {
         let why = match why {
             Unexamined::TooLarge => "it is too large",
             Unexamined::Held => "another program kept it open",
             Unexamined::Unreadable => "it could not be read",
         };
-        format!("not examined: {why}")
+        match facts.unreadable_now() {
+            Some(_) => {
+                format!("cannot be read now ({why}): what is said of it is from the last reading")
+            }
+            None => format!("not examined: {why}"),
+        }
     });
     let mut lines = vec![
         format!(
@@ -526,20 +584,20 @@ fn dismiss(
     session: &mut Session,
     out: &mut impl Write,
 ) -> Result<(), Failure> {
-    let view = fetch_seen(client, finding, approval)?;
-    pending(&view)?;
-    write_heading(&view, out)?;
+    let seen = fetch_seen(client, finding, approval)?;
+    seen.allows(pending(&seen.view))?;
+    let mut text = Vec::new();
+    write_heading(&seen.view, &mut text)?;
     say!(
-        out,
+        text,
         "This closes finding {finding} without running any action: nothing changes on the PC, \
          and what it is about may still be there."
     );
-    confirm(session, approval, out)?;
     let request = Request::Dismiss {
         finding,
-        revision: view.revision,
+        revision: seen.revision,
     };
-    done(change(client, request)?)?;
+    done(seen.decide(client, &text, request, session, approval, out)?)?;
     say!(out, "finding {finding} dismissed");
     Ok(())
 }
@@ -576,21 +634,20 @@ fn act(
     session: &mut Session,
     out: &mut impl Write,
 ) -> Result<(), Failure> {
-    let view = fetch_seen(client, finding, approval)?;
-    pending(&view)?;
+    let seen = fetch_seen(client, finding, approval)?;
+    let view = &seen.view;
     let actions = &view.finding.actions;
-    if actions.is_empty() {
-        return Err(refusal(
+    let numbers = pending(view).and_then(|()| match which {
+        _ if actions.is_empty() => Err(refusal(
             "no_action",
             format!(
                 "finding {finding} proposes no action; `tripwarden dismiss {finding}` closes it"
             ),
-        ));
-    }
-    let numbers = match which {
-        Choice::Numbers(numbers) => chosen(numbers, actions.len(), "action")?,
-        Choice::All => (1..).take(actions.len()).collect(),
-    };
+        )),
+        Choice::Numbers(numbers) => chosen(numbers, actions.len(), "action"),
+        Choice::All => Ok((1..).take(actions.len()).collect()),
+    });
+    let numbers: Vec<u32> = seen.allows(numbers)?;
     match client.ask(Request::Status)? {
         Response::Status(status) if status.settings.observe_only => {
             return Err(service_error(ErrorCode::ObserveOnly));
@@ -598,20 +655,21 @@ fn act(
         Response::Status(_) => {}
         other => return Err(unexpected(&other)),
     }
-    write_heading(&view, out)?;
-    say!(out, "This will be done:");
+    let mut text = Vec::new();
+    write_heading(view, &mut text)?;
+    say!(text, "This will be done:");
     for &number in &numbers {
         if let Some(action) = at(actions, number) {
-            write_numbered(number, &action_lines(action, Some(&view.finding)), "", out)?;
+            let lines = action_lines(action, Some(&view.finding));
+            write_numbered(number, &lines, "", &mut text)?;
         }
     }
-    confirm(session, approval, out)?;
     let request = Request::RunActions {
         finding,
-        revision: view.revision,
+        revision: seen.revision,
         actions: numbers.iter().map(|number| number - 1).collect(),
     };
-    match change(client, request)? {
+    match seen.decide(client, &text, request, session, approval, out)? {
         Response::Ran(run) => write_outcomes(&run, numbers.len(), &view.finding, out),
         other => Err(unexpected(&other)),
     }
@@ -954,7 +1012,8 @@ fn ignore(
     session: &mut Session,
     out: &mut impl Write,
 ) -> Result<(), Failure> {
-    let view = fetch_seen(client, finding, approval)?;
+    let seen = fetch_seen(client, finding, approval)?;
+    let view = &seen.view;
     let clues = &view.finding.clues;
     let clue = at(clues, number).ok_or_else(|| {
         refusal(
@@ -964,7 +1023,8 @@ fn ignore(
                 clues.len()
             ),
         )
-    })?;
+    });
+    let clue = seen.allows(clue)?;
     let scope = scope(&view.finding, clue, folder).ok_or_else(|| {
         let why = if folder {
             "a folder cannot be ignored for this clue"
@@ -972,17 +1032,18 @@ fn ignore(
             "there is nothing that can be ignored for this clue"
         };
         refusal("cannot_ignore", format!("{why}; nothing was done"))
-    })?;
-    write_heading(&view, out)?;
-    say!(out, "The rule {:?} will no longer report:", clue.rule);
+    });
+    let scope = seen.allows(scope)?;
+    let mut text = Vec::new();
+    write_heading(view, &mut text)?;
+    say!(text, "The rule {:?} will no longer report:", clue.rule);
     for line in scope_lines(&scope) {
-        say!(out, "  {line}");
+        say!(text, "  {line}");
     }
-    say!(out, "A finding in which everything is ignored is closed.");
-    confirm(session, approval, out)?;
+    say!(text, "A finding in which everything is ignored is closed.");
     let request = Request::AddIgnored {
         finding,
-        revision: view.revision,
+        revision: seen.revision,
         clue: number - 1,
         target: if folder {
             IgnoreTarget::Folder
@@ -990,7 +1051,7 @@ fn ignore(
             IgnoreTarget::Item
         },
     };
-    done(change(client, request)?)?;
+    done(seen.decide(client, &text, request, session, approval, out)?)?;
     say!(out, "ignored; `tripwarden ignored` lists what is");
     Ok(())
 }
@@ -1306,6 +1367,41 @@ mod tests {
     }
 
     #[test]
+    fn what_was_read_before_is_not_told_as_if_it_were_now() {
+        let hidden = |unexamined| {
+            let Response::Finding(mut view) = view(7, Vec::new()) else {
+                panic!("a finding");
+            };
+            let facts = view.finding.programs[0].facts.as_mut().unwrap();
+            facts.sha256 = Some(Sha256([0xab; 32]));
+            facts.signature = Some(Signature::Unsigned);
+            facts.unexamined = unexamined;
+            let path = facts.on_disk().clone();
+            view.finding.actions = vec![Action::Quarantine {
+                path,
+                sha256: Sha256([0xab; 32]),
+            }];
+            Response::Finding(view)
+        };
+        let of_the_file = "cannot be read now (another program kept it open)";
+        let of_the_action = "cannot be read now: it is moved only if";
+        let held = Some(Unexamined::Held);
+        let mut service = fake([hidden(held)]);
+        let (_, shown) = ran_with(&mut service, &["show", "3"], "", true);
+        assert!(shown.contains(of_the_file), "{shown}");
+        assert!(shown.contains(of_the_action), "{shown}");
+        assert!(!shown.contains("not examined"), "{shown}");
+        // Next to what the user is asked about.
+        let mut service = fake([hidden(held), status(false)]);
+        let (_, asked) = ran_with(&mut service, &["act", "3", "1"], "no\n", true);
+        assert!(asked.contains(of_the_action), "{asked}");
+
+        let mut service = fake([hidden(None)]);
+        let (_, shown) = ran_with(&mut service, &["show", "3"], "", true);
+        assert!(!shown.contains("cannot be read now"), "{shown}");
+    }
+
+    #[test]
     fn with_no_console_nothing_is_asked_or_done() {
         let mut service = fake([view(7, Vec::new())]);
         let (result, _) = ran_with(&mut service, &["dismiss", "3"], "yes\n", false);
@@ -1333,7 +1429,24 @@ mod tests {
 
     #[test]
     fn another_revision_than_the_one_seen_does_nothing() {
+        // Who is asked at the console is not asked about another one.
         let mut service = fake([view(8, two_actions())]);
+        let command = ["act", "3", "--all", "--revision", "7"];
+        let (result, out) = ran_with(&mut service, &command, "yes\n", true);
+        assert_eq!(result.unwrap_err().code, "changed");
+        assert_eq!((out.as_str(), changes(&service).len()), ("", 0));
+        // With `--yes` the service says whether it makes a difference.
+        let mut service = fake([view(8, two_actions()), Response::Error(ErrorCode::Changed)]);
+        let command = ["dismiss", "3", "--yes", "--revision", "7"];
+        let (result, out) = ran_with(&mut service, &command, "", false);
+        assert_eq!((result.unwrap_err().code, out.as_str()), ("changed", ""));
+        let request = Request::Dismiss {
+            finding: 3,
+            revision: 7,
+        };
+        assert_eq!(changes(&service), [&request]);
+
+        let mut service = fake([view(8, Vec::new())]);
         let command = ["act", "3", "--all", "--yes", "--revision", "7"];
         let (result, _) = ran_with(&mut service, &command, "", false);
         let error = result.unwrap_err();
@@ -1343,6 +1456,30 @@ mod tests {
             "{error:?}"
         );
         assert!(changes(&service).is_empty());
+    }
+
+    #[test]
+    fn an_older_revision_that_still_holds_is_carried_out_and_written() {
+        for answer in [Response::Done, Response::Error(ErrorCode::Internal)] {
+            let mut service = fake([view(8, two_actions()), answer.clone()]);
+            let command = ["dismiss", "3", "--yes", "--revision", "7"];
+            let (result, out) = ran_with(&mut service, &command, "", false);
+            let request = Request::Dismiss {
+                finding: 3,
+                revision: 7,
+            };
+            assert_eq!(changes(&service), [&request]);
+            if answer == Response::Done {
+                assert!(result.is_ok(), "{result:?}");
+                assert!(out.contains("This closes finding 3") && out.contains("dismissed"));
+            } else {
+                // It may have been done: that is said, and nothing else.
+                assert_eq!(
+                    (result.unwrap_err().code, out.as_str()),
+                    ("outcome_unknown", "")
+                );
+            }
+        }
     }
 
     #[test]

@@ -19,6 +19,8 @@
   "seen_as": "seen as",
   "folder": "folder:",
   "sha256": "sha256:",
+  "unreadable": "the file cannot be read now:",
+  "unreadable_moved": "it is moved only if this is still its content",
   "command": "command:",
   "command_missing": "missing from this command:",
   "characters": { "one": "1 character", "many": "{count} characters" },

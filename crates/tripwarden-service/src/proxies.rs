@@ -5,7 +5,7 @@
 //! user's requests fail nor writes the finding again and again.
 
 use std::collections::{HashMap, HashSet};
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::{Hash, Hasher};
 use std::num::NonZeroU64;
 
 use tripwarden_core::{Action, Finding, RuleId, Timestamp, WinPath};
@@ -13,6 +13,7 @@ use tripwarden_store::{State, StoredFinding, path_digest};
 
 use crate::clock::Timer;
 use crate::core::{Core, Output};
+use crate::digest::hasher;
 use crate::findings::Findings;
 
 /// How long a finding keeps warning about a proxy that is gone. One that comes back before is as
@@ -58,7 +59,7 @@ impl Versions {
 /// a proxy stays when it goes, and takes another time when it is back; the programs only
 /// suspected are those that were running then.
 pub(crate) fn without_proxies(finding: &Finding) -> u64 {
-    let mut hasher = DefaultHasher::new();
+    let mut hasher = hasher();
     finding.level.hash(&mut hasher);
     for clue in &finding.clues {
         (clue.rule, clue.weight, &clue.subject, &clue.detail).hash(&mut hasher);
@@ -133,19 +134,15 @@ impl Findings {
         programs.all(|program| warned.iter().any(|&(known, _)| known == program))
     }
 
-    /// Whether what the user asks for, having seen the version `seen`, holds for the finding as
-    /// it is now: it does when nothing but proxies went on or off since, unless one of the
+    /// Whether nothing but proxies went on or off since the version `seen`, unless one of the
     /// actions `chosen` now leaves without its program a proxy that version did not warn about.
-    pub fn still_holds<'a>(
+    pub fn only_proxies_since<'a>(
         &self,
         stored: &'a StoredFinding,
         seen: u64,
         mut chosen: impl Iterator<Item = &'a Action>,
     ) -> bool {
         let StoredFinding { entry, finding } = stored;
-        if seen == entry.revision {
-            return true;
-        }
         let Some(versions) = self.versions(entry.id) else {
             return false;
         };

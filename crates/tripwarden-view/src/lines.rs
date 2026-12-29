@@ -102,6 +102,10 @@ impl<'a> Style<'a> {
                 let links = seen_as(finding, path);
                 lines.extend(links.map(|link| line(&words.seen_as, self.path(link))));
                 lines.push(line(&words.sha256, sha256.to_string()));
+                // What the action goes by was read before.
+                if finding.is_some_and(|finding| finding.unreadable_now(action).is_some()) {
+                    lines.push(line(&words.unreadable, &*words.unreadable_moved));
+                }
                 (words.quarantine.clone(), lines)
             }
             Action::RemoveAutostart(entry) => {

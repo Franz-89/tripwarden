@@ -13,6 +13,7 @@ use crate::core::{Core, Output, to_store};
 use crate::findings::{is_closed, shown, summary};
 use crate::ignore;
 use crate::jobs::Reply;
+use crate::shown::Decision;
 
 impl Core {
     /// Answers a request, at once unless something must be done on the PC first: then the answer
@@ -176,13 +177,17 @@ impl Core {
         Ok(Response::Findings(page))
     }
 
-    fn show_finding(&self, id: u64) -> Result<Response, ErrorCode> {
+    fn show_finding(&mut self, id: u64) -> Result<Response, ErrorCode> {
         let stored = self
             .archive
             .finding(id)
             .map_err(|error| code(&error))?
             .ok_or(ErrorCode::NotFound)?;
         let state = self.findings.state(id).unwrap_or(stored.entry.state);
+        // Nothing can be decided about one that is closed.
+        if !is_closed(state) {
+            self.note_shown(&stored);
+        }
         Ok(Response::Finding(Box::new(FindingView {
             revision: stored.entry.revision,
             state: shown(state),
@@ -221,7 +226,8 @@ impl Core {
             .finding(id)
             .map_err(|error| code(&error))?
             .ok_or(ErrorCode::NotFound)?;
-        if !self.findings.still_holds(&stored, revision, [].iter()) {
+        let decision = Decision::Ignore(clue);
+        if !self.still_holds(&stored, revision, decision) {
             return Err(ErrorCode::Changed);
         }
         let finding = stored.finding;
@@ -258,7 +264,8 @@ impl Core {
             .finding(id)
             .map_err(|error| code(&error))?
             .ok_or(ErrorCode::NotFound)?;
-        if !self.findings.still_holds(&stored, revision, [].iter()) {
+        let decision = Decision::Dismiss;
+        if !self.still_holds(&stored, revision, decision) {
             return Err(ErrorCode::Changed);
         }
         let state = self.findings.state(id).unwrap_or(stored.entry.state);

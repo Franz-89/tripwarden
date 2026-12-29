@@ -195,6 +195,16 @@ excluded process: C:\Users\user\a\u{202e}fdp.exe\nfile: b\u{1b}[2J
 turn the protection of Microsoft Defender on
 # action 23 of a finding
 turn the protection of Microsoft Defender on
+# action 24 alone
+move the file to quarantine
+file: D:\held.exe
+sha256: abababababababababababababababababababababababababababababababab
+# action 24 of a finding
+move the file to quarantine
+file: D:\held.exe
+seen as C:\link\held.exe
+sha256: abababababababababababababababababababababababababababababababab
+the file cannot be read now: it is moved only if this is still its content
 # scope 0
 the file, while its content stays the same
 file: C:\Users\user\a.exe

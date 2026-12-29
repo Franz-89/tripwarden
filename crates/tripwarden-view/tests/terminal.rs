@@ -7,8 +7,8 @@ use tripwarden_cli::{COMMAND_CHARS, NAME_CHARS, shown};
 use tripwarden_core::{
     Action, AutostartEntry, AutostartKind, Browser, BrowserExtension, BrowserShortcut, Clue,
     ExclusionKind, ExtensionSource, FileFacts, Finding, HostsEntry, IgnoreScope, Level, ProcessKey,
-    Program, ProxyKind, ProxySetting, RuleId, Sha256, Subject, Timestamp, UserScope, Weight,
-    WinPath,
+    Program, ProxyKind, ProxySetting, RuleId, Sha256, Signature, Subject, Timestamp, Unexamined,
+    UserScope, Weight, WinPath,
 };
 use tripwarden_view::lines::{Style, scope};
 
@@ -126,6 +126,11 @@ fn finding() -> Finding {
             facts(r"C:\other\c.exe", Some(r"D:\real\c.exe"), Some(8)),
             facts(r"C:\Users\user\plain.exe", None, None),
             facts(r"D:\root.exe", None, Some(9)),
+            FileFacts {
+                signature: Some(Signature::Unsigned),
+                unexamined: Some(Unexamined::Held),
+                ..facts(r"C:\link\held.exe", Some(r"D:\held.exe"), Some(0xab))
+            },
         ],
         actions: Vec::new(),
         proxy_programs: vec![WinPath::new(r"C:\Users\user\net\proxy.exe")],
@@ -185,6 +190,7 @@ fn actions() -> Vec<Action> {
         });
     }
     actions.push(Action::EnableDefender);
+    actions.push(quarantine(WinPath::new(r"D:\held.exe")));
     actions
 }
 

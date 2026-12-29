@@ -1,7 +1,7 @@
 //! What the rules find: saved, compared with what is known already, and told.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::{Hash, Hasher};
 
 use tripwarden_core::{
     Action, Clue, FileAnalysis, Finding, Level, RuleId, Subject, Timestamp, UserScope,
@@ -10,6 +10,7 @@ use tripwarden_protocol::{FindingSummary, News};
 use tripwarden_store::{Error, Limit, MAX_FINDINGS, MovedFile, State, StoredFinding};
 
 use crate::core::{Core, Output};
+use crate::digest::{digest, hasher};
 use crate::facts::{self, Fact};
 use crate::flood::{FLOOD, Flood};
 use crate::ignore;
@@ -48,7 +49,7 @@ pub(crate) struct Known {
     /// The highest level the user was told about, or knows from an earlier run.
     told: Level,
     /// Findings of earlier runs it takes the place of.
-    replaces: Vec<u64>,
+    pub replaces: Vec<u64>,
     /// Set when it is only about the proxies of one user, which it says without naming them.
     proxies_of: Option<u64>,
 }
@@ -82,7 +83,7 @@ impl Known {
 
 #[derive(Default)]
 pub(crate) struct Findings {
-    known: BTreeMap<u64, Known>,
+    pub(crate) known: BTreeMap<u64, Known>,
     /// The findings of earlier runs, and those dismissed, by each of their pairs.
     earlier: HashMap<u64, Vec<u64>>,
     /// The findings that became part of another, and of which.
@@ -293,13 +294,15 @@ impl Findings {
         if reviews().count() < MAX_OPEN_REVIEW {
             return None;
         }
-        let mut crowds: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+        let mut crowds: HashMap<u64, Vec<u64>> = HashMap::new();
         for (_, id) in reviews() {
             if let Some(user) = self.known.get(&id).and_then(|known| known.proxies_of) {
                 crowds.entry(user).or_default().push(id);
             }
         }
-        let largest = crowds.into_values().max_by_key(Vec::len);
+        // Of two as large, the one with the latest finding.
+        let size = |crowd: &Vec<u64>| (crowd.len(), crowd.iter().copied().max());
+        let largest = crowds.into_values().max_by_key(size);
         let crowd = largest.filter(|crowd| crowd.len() > CROWD);
         crowd
             .and_then(|crowd| {
@@ -393,8 +396,11 @@ impl Core {
         }
         // A proxy that goes on or off is no change of what was found.
         let steady = without_proxies(&finding);
-        let same = self.findings.known.get(&id);
-        let same = same.filter(|known| known.steady == steady && known.state == state);
+        let last = self.findings.known.get(&id);
+        if last.is_some_and(|known| known.state != state) {
+            self.shown.forget(id);
+        }
+        let same = last.filter(|known| known.steady == steady && known.state == state);
         let changed = same.map_or(now, |known| known.changed);
         let versions = same.map(|known| known.versions.clone());
         self.findings.known.insert(
@@ -716,6 +722,7 @@ impl Core {
                 continue;
             }
             self.findings.known.remove(&entry.id);
+            self.shown.forget(entry.id);
             if entry.state == State::Open {
                 let summary = summary(&finding, entry.revision, State::SetAside);
                 out.push(Output::News(News::Finding(summary)));
@@ -753,6 +760,7 @@ impl Core {
             known.changed = now;
             known.versions = Versions::default();
         }
+        self.shown.forget(id);
         if is_closed(state) {
             self.notifier.forget(id);
             if id == FLOOD {
@@ -775,6 +783,7 @@ impl Core {
             return;
         }
         known.state = State::Superseded;
+        self.shown.forget(id);
         self.notifier.forget(id);
         self.tell_of(id, out);
         self.archive.drop_unsaved(id);
@@ -825,6 +834,7 @@ impl Core {
             }
             let known = &self.findings.known;
             self.analyses.retain(|id| known.contains_key(&id));
+            self.shown.retain(|id| known.contains_key(&id));
             return;
         };
         let kept: BTreeSet<u64> = store
@@ -838,6 +848,7 @@ impl Core {
             .retain(|id, _| kept.contains(id) || archive.is_unsaved(*id));
         let known = &self.findings.known;
         self.analyses.retain(|id| known.contains_key(&id));
+        self.shown.retain(|id| known.contains_key(&id));
         self.findings.earlier.retain(|_, ids| {
             ids.retain(|id| known.contains_key(id));
             !ids.is_empty()
@@ -864,11 +875,9 @@ fn proxies_of(finding: &Finding) -> Option<u64> {
         _ => None,
     });
     let first = users.next()??;
-    let mut hasher = DefaultHasher::new();
-    first.hash(&mut hasher);
     users
         .all(|user| user.is_some_and(|user| user == first))
-        .then(|| hasher.finish())
+        .then(|| digest(&first))
 }
 
 /// Whether there is nothing left to say about a finding. Setting one aside was nobody's choice.
@@ -926,20 +935,13 @@ pub(crate) fn shown(state: State) -> tripwarden_protocol::State {
 
 /// Sorted digests, to tell whether a list holds what another one does.
 fn digests(actions: &[Action]) -> Vec<u64> {
-    let mut digests: Vec<u64> = actions
-        .iter()
-        .map(|action| {
-            let mut hasher = DefaultHasher::new();
-            action.hash(&mut hasher);
-            hasher.finish()
-        })
-        .collect();
+    let mut digests: Vec<u64> = actions.iter().map(digest).collect();
     digests.sort_unstable();
     digests
 }
 
 fn content(finding: &Finding) -> u64 {
-    let mut hasher = DefaultHasher::new();
+    let mut hasher = hasher();
     finding.level.hash(&mut hasher);
     finding.clues.hash(&mut hasher);
     finding.programs.hash(&mut hasher);
