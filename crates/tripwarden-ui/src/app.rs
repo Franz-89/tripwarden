@@ -1,6 +1,7 @@
 // From RustTaskManager, by the same author and under the same licence.
 //! The window's own state: its size, its colours, its drawing.
 use crate::{
+    args::Goal,
     driver::{Driver, Waker},
     metrics::{Dpi, Point},
     painter::Painter,
@@ -196,6 +197,11 @@ impl App {
         } else {
             self.run(|ui, around| ui.refresh(around));
         }
+    }
+
+    /// Shows what the window was opened for.
+    pub(crate) fn open(&mut self, goal: Goal) {
+        self.run(|ui, around| ui.open(goal, around));
     }
 
     pub(crate) fn on_timer(&mut self) {

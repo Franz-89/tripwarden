@@ -101,6 +101,8 @@ Limiti noti: un file con più nomi (collegamenti fisici) non va in quarantena; c
 - [ ] Provare le nuove posizioni con il servizio come sistema: cartelle e registro degli altri utenti, collegati e scollegati, chiavi negate, disconnessione durante una lettura.
 - [x] La messa in ascolto delle cartelle e la lettura di quelle di avvio non fermano più il thread che sorveglia.
 - [ ] Falsi allarmi di Defender sui nostri programmi: il 28 dicembre 2026 ha messo in quarantena un programma dei test (`Bearfoos.A!ml`, giudizio automatico su un file senza firma). Prima di pubblicare: firma del codice, prova dei programmi finali con Defender e segnalazione a Microsoft dei falsi allarmi.
+- [ ] `tripwarden-win`: dare una chiave segreta alle impronte tenute in memoria (`monitor.rs` `digest_of`, `places/hosts.rs` `said`, `places/reader.rs` `digest`), come ha fatto il Mac nel servizio.
+- [ ] Provare a mano `--yes --revision N` su un programma che riparte ogni secondo, e un file tenuto bloccato e poi cancellato mentre il suo programma gira.
 - [ ] Riconoscere il programma delle attività pianificate che avviano un oggetto COM (124 su questo PC).
 
 ## Compito 6: interfaccia
@@ -110,7 +112,9 @@ Limiti noti: un file con più nomi (collegamenti fisici) non va in quarantena; c
 - [x] Crate `tripwarden-ui` con le basi grafiche di RustTaskManager e una schermata disegnata in memoria con dati inventati. Mostrare le immagini all'utente.
 - [x] Finestra vera: barra in alto, schede, segnalazioni con altezza variabile, scorrimento, tastiera, tema, DPI.
 - [ ] Unire `tripwarden-view` e collegare la finestra al servizio, con riconnessione.
-- [ ] Icona vicino all'orologio, notifiche, una sola finestra per sessione.
+- [x] Icona vicino all'orologio, notifiche, una sola finestra per sessione, con dati inventati. Misurata: 1,4 MB, CPU nulla.
+- [ ] Icona: clic veri del mouse, notifica vista sullo schermo, barra delle applicazioni chiara.
+- [ ] Testi inglesi della finestra e dell'icona, quando arrivano quelli di `tripwarden-view`.
 - [ ] `--decide`: rilettura, conferma con percorsi interi, esito; rifiuto se la cartella del programma è modificabile da altri.
 - [ ] Accessibilità (UI Automation); contrasto elevato e cambio di DPI provati in una finestra vera.
 - [ ] Misure: icona sotto 10 MB e CPU nulla a riposo, finestra sotto 40 MB.

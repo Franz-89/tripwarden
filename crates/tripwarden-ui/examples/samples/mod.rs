@@ -446,6 +446,13 @@ impl Driver for Demo {
     fn act(&mut self, act: Act) {
         match act {
             Act::Show(_) => {}
+            Act::Find(card) => {
+                self.group_open |= self.informative.iter().any(|entry| entry.id == card);
+                let mut all = self.findings.iter_mut().chain(&mut self.informative);
+                if let Some(entry) = all.find(|entry| entry.id == card) {
+                    entry.open = true;
+                }
+            }
             Act::Card { page, card, open } => {
                 let mut list = self.list(page, card).iter_mut();
                 if let Some(entry) = list.find(|entry| entry.id == card) {

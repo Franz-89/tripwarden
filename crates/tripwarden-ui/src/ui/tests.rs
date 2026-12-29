@@ -21,6 +21,11 @@ impl Driver for Fake {
                     view.details = open.then(|| details("setup.exe"));
                 }
             }
+            Act::Find(card) => {
+                for view in self.cards.iter_mut().filter(|view| view.id == card) {
+                    view.details = Some(details("setup.exe"));
+                }
+            }
             Act::Press { card, .. } => self.cards.retain(|view| view.id != card),
             Act::Switch { on, .. } => self.observe_only = on,
             _ => {}
@@ -488,4 +493,72 @@ fn nothing_is_drawn_when_nothing_changes() {
     assert!(!bench.ui.take_changes());
     bench.point(FIRST);
     assert!(bench.ui.take_changes());
+}
+
+fn find(bench: &mut Bench, number: u64) {
+    let goal = Goal::finding(number).unwrap();
+    bench.with(|ui, around| ui.open(goal, around));
+}
+
+/// Where the top of the card is, from the top of the content.
+fn top_of(bench: &Bench, card: u64) -> f32 {
+    let mut blocks = bench.ui.layout.blocks.iter();
+    let block = blocks.find(|block| block.card == Some(card)).unwrap();
+    block.top - bench.ui.state.scroll - bench.ui.layout.viewport.top
+}
+
+#[test]
+fn opening_on_a_finding_shows_its_card_open() {
+    let mut bench = Bench::new(30);
+    bench.key(Key::Settings);
+    find(&mut bench, 20);
+    assert_eq!(bench.ui.page, Page::Findings);
+    assert!(bench.fake.cards[19].details.is_some());
+    assert_eq!(top_of(&bench, 20), m::GAP / 2.0);
+
+    // It comes under the mouse by itself: a click meant for something else does nothing.
+    let point = bench.point(Target::Details(20));
+    bench.ui.wheel(120, None);
+    bench.wait(1000);
+    find(&mut bench, 20);
+    assert_eq!(top_of(&bench, 20), m::GAP / 2.0);
+    let acts = bench.fake.acts.len();
+    assert_eq!(bench.ui.under(), Some(Target::Details(20)));
+    bench.click_at(point);
+    assert_eq!(bench.fake.acts.len(), acts);
+    bench.wait(1000);
+    bench.click_at(point);
+    assert_eq!(bench.fake.acts.len(), acts + 1);
+}
+
+#[test]
+fn a_finding_that_is_still_to_be_read_is_waited_for() {
+    let mut bench = Bench::new(30);
+    let late = std::mem::take(&mut bench.fake.cards);
+    bench.news();
+    find(&mut bench, 20);
+    bench.fake.cards = late.clone();
+    bench.news();
+    assert_eq!(top_of(&bench, 20), m::GAP / 2.0);
+
+    // Not once the user went on to something else.
+    bench.fake.cards.clear();
+    bench.news();
+    find(&mut bench, 20);
+    bench.key(Key::Down);
+    bench.fake.cards = late;
+    bench.news();
+    assert_eq!(bench.ui.state.scroll, 0.0);
+}
+
+#[test]
+fn a_number_without_a_finding_changes_nothing() {
+    let mut bench = Bench::new(3);
+    let scroll = bench.ui.state.scroll;
+    find(&mut bench, 999);
+    bench.with(|ui, around| ui.open(Goal::Front, around));
+    assert_eq!(bench.ui.page, Page::Findings);
+    assert_eq!(bench.ui.state.scroll, scroll);
+    bench.with(|ui, around| ui.open(Goal::Settings, around));
+    assert_eq!(bench.ui.page, Page::Settings);
 }
