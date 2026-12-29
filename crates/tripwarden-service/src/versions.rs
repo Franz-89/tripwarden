@@ -6,12 +6,12 @@
 //! programs chooses what changes, so what is not known is never taken for the same.
 
 use std::collections::{BTreeSet, HashMap};
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::num::NonZeroU64;
 
 use tripwarden_core::{Action, Finding, ProcessKey, Program, RuleId, Subject, WinPath};
 use tripwarden_store::{StoredFinding, path_digest};
 
+use crate::digest::digest;
 use crate::findings::Findings;
 use crate::proxies::without_proxies;
 
@@ -267,12 +267,6 @@ fn itself(program: &Program) -> u64 {
     let process = (!known).then_some(program.process);
     let line = (&program.command_line, program.command_omitted);
     digest(&(process, &program.image, line, &program.facts))
-}
-
-fn digest(what: &impl Hash) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    what.hash(&mut hasher);
-    hasher.finish()
 }
 
 impl Findings {

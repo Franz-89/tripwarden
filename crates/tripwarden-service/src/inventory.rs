@@ -2,7 +2,6 @@
 //! is on, compared with those of the last run.
 
 use std::collections::BTreeMap;
-use std::hash::{DefaultHasher, Hash, Hasher};
 
 use tripwarden_core::{
     AutostartEntry, Change, Event, EventKind, ExclusionKind, Timestamp, UserScope,
@@ -10,6 +9,7 @@ use tripwarden_core::{
 use tripwarden_store as store;
 
 use crate::clock::Timer;
+use crate::digest::digest;
 use crate::places::Places;
 
 /// How often a changed inventory is saved at most.
@@ -205,19 +205,12 @@ fn record<T>(
 
 /// The target is left out: it is worked out from the command, not always in the same way.
 fn autostart_key(entry: &AutostartEntry) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    entry.kind.hash(&mut hasher);
-    for text in [&entry.location, &entry.name, &entry.command] {
-        text.to_lowercase().hash(&mut hasher);
-    }
-    hasher.finish()
+    let texts = [&entry.location, &entry.name, &entry.command];
+    digest(&(entry.kind, texts.map(|text| text.to_lowercase())))
 }
 
 fn exclusion_key(kind: ExclusionKind, value: &str) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    kind.hash(&mut hasher);
-    value.to_lowercase().hash(&mut hasher);
-    hasher.finish()
+    digest(&(kind, value.to_lowercase()))
 }
 
 #[cfg(test)]

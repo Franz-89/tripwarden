@@ -5,7 +5,6 @@
 //! last one that was: the requests, the actions and the notifications agree with what is saved.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 
 use tripwarden_core::{
@@ -14,6 +13,7 @@ use tripwarden_core::{
 
 use crate::clock::Timer;
 use crate::core::{Core, Output};
+use crate::digest::digest;
 use crate::facts;
 
 /// The least time between two versions of a finding, when the second adds only details.
@@ -221,12 +221,6 @@ impl Pace {
         };
         self.recent.insert(id, recent);
     }
-}
-
-fn digest(what: &impl Hash) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    what.hash(&mut hasher);
-    hasher.finish()
 }
 
 /// The programs of the processes that the clues are about.

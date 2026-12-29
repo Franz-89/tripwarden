@@ -1,7 +1,7 @@
 //! What the rules find: saved, compared with what is known already, and told.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::{Hash, Hasher};
 
 use tripwarden_core::{
     Action, Clue, FileAnalysis, Finding, Level, RuleId, Subject, Timestamp, UserScope,
@@ -10,6 +10,7 @@ use tripwarden_protocol::{FindingSummary, News};
 use tripwarden_store::{Error, Limit, MAX_FINDINGS, MovedFile, State, StoredFinding};
 
 use crate::core::{Core, Output};
+use crate::digest::{digest, hasher};
 use crate::facts::{self, Fact};
 use crate::flood::{FLOOD, Flood};
 use crate::ignore;
@@ -294,13 +295,15 @@ impl Findings {
         if reviews().count() < MAX_OPEN_REVIEW {
             return None;
         }
-        let mut crowds: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+        let mut crowds: HashMap<u64, Vec<u64>> = HashMap::new();
         for (_, id) in reviews() {
             if let Some(user) = self.known.get(&id).and_then(|known| known.proxies_of) {
                 crowds.entry(user).or_default().push(id);
             }
         }
-        let largest = crowds.into_values().max_by_key(Vec::len);
+        // Of two as large, the one with the latest finding.
+        let size = |crowd: &Vec<u64>| (crowd.len(), crowd.iter().copied().max());
+        let largest = crowds.into_values().max_by_key(size);
         let crowd = largest.filter(|crowd| crowd.len() > CROWD);
         crowd
             .and_then(|crowd| {
@@ -867,11 +870,9 @@ fn proxies_of(finding: &Finding) -> Option<u64> {
         _ => None,
     });
     let first = users.next()??;
-    let mut hasher = DefaultHasher::new();
-    first.hash(&mut hasher);
     users
         .all(|user| user.is_some_and(|user| user == first))
-        .then(|| hasher.finish())
+        .then(|| digest(&first))
 }
 
 /// Whether there is nothing left to say about a finding. Setting one aside was nobody's choice.
@@ -929,20 +930,13 @@ pub(crate) fn shown(state: State) -> tripwarden_protocol::State {
 
 /// Sorted digests, to tell whether a list holds what another one does.
 fn digests(actions: &[Action]) -> Vec<u64> {
-    let mut digests: Vec<u64> = actions
-        .iter()
-        .map(|action| {
-            let mut hasher = DefaultHasher::new();
-            action.hash(&mut hasher);
-            hasher.finish()
-        })
-        .collect();
+    let mut digests: Vec<u64> = actions.iter().map(digest).collect();
     digests.sort_unstable();
     digests
 }
 
 fn content(finding: &Finding) -> u64 {
-    let mut hasher = DefaultHasher::new();
+    let mut hasher = hasher();
     finding.level.hash(&mut hasher);
     finding.clues.hash(&mut hasher);
     finding.programs.hash(&mut hasher);

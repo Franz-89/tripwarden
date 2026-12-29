@@ -71,6 +71,7 @@ mod check;
 mod check_tests;
 mod clock;
 mod core;
+mod digest;
 mod facts;
 mod findings;
 mod flood;
