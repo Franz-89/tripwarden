@@ -2,12 +2,16 @@
 //! and running as it.
 //!
 //! What to do, and how to go back, is decided in `flow`, `wait` and `supervise`, which touch
-//! nothing; `files`, `scm` and `host` do it.
+//! nothing; `files`, `scm`, `parts`, `shortcut`, `closing` and `host` do it.
 
+mod closing;
 mod files;
 mod flow;
 mod host;
+mod parts;
+mod requests;
 mod scm;
+mod shortcut;
 mod supervise;
 mod wait;
 
@@ -20,16 +24,19 @@ use std::ptr;
 
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::UI::Shell::{
-    FOLDERID_ProgramData, FOLDERID_ProgramFiles, SHGetKnownFolderPath,
+    FOLDERID_CommonPrograms, FOLDERID_ProgramData, FOLDERID_ProgramFiles, SHGetKnownFolderPath,
 };
 use windows_sys::core::GUID;
 
 pub use files::{DATA_FOLDER_SDDL, grant_rules};
 pub use flow::Remove;
 pub use host::{Hosted, host};
+pub use parts::EVENT_ID;
 
+use closing::Windows;
 use files::Files;
 use flow::Program;
+use parts::{LocalMachine, Parts};
 use scm::Scm;
 
 /// The name of the folders below those of Windows.
@@ -61,32 +68,41 @@ pub fn data_folder() -> io::Result<PathBuf> {
     Ok(known_folder(&FOLDERID_ProgramData)?.join(FOLDER))
 }
 
-fn this_pc(running: &Path) -> Result<(Files, Scm), String> {
+type ThisPc = (Files, Scm, Parts<LocalMachine, Windows>);
+
+fn this_pc(running: &Path) -> Result<ThisPc, String> {
     let failed = |error: io::Error| error.to_string();
     let program = known_folder(&FOLDERID_ProgramFiles)
         .map_err(failed)?
         .join(FOLDER);
     let scm = Scm::new(program.join(Program::Service.file_name()));
+    let parts = Parts {
+        window: program.join(Program::Window.file_name()),
+        start_menu: known_folder(&FOLDERID_CommonPrograms).ok(),
+        registry: LocalMachine,
+        processes: Windows::new(program.clone()),
+    };
     let files = Files::new(
         running.to_owned(),
         program,
         data_folder().map_err(failed)?,
-        files::delete_at_restart,
+        requests::delete_at_restart,
     );
-    Ok((files, scm))
+    Ok((files, scm, parts))
 }
 
 /// Installs the programs beside `running`, the path of this one, or installs them over an
 /// earlier version. Returns what to tell the user.
 pub fn install(running: &Path, elevated: bool, start: bool) -> Result<Vec<String>, String> {
-    let (mut files, mut scm) = this_pc(running)?;
-    flow::install(&mut files, &mut scm, elevated, start)
+    let (mut files, mut scm, mut parts) = this_pc(running)?;
+    flow::install(&mut files, &mut scm, &mut parts, elevated, start)
 }
 
-/// Removes the service and the programs, and the data only when asked.
+/// Removes the service, the programs and what Windows shows of them, and the data only when
+/// asked.
 pub fn uninstall(elevated: bool, remove: Remove) -> Result<Vec<String>, String> {
-    let (mut files, mut scm) = this_pc(Path::new(""))?;
-    flow::uninstall(&mut files, &mut scm, elevated, remove)
+    let (mut files, mut scm, mut parts) = this_pc(Path::new(""))?;
+    flow::uninstall(&mut files, &mut scm, &mut parts, elevated, remove)
 }
 
 pub fn start(elevated: bool) -> Result<Vec<String>, String> {

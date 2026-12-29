@@ -308,7 +308,7 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         name: "install",
-        summary: "install the service on this PC",
+        summary: "install the service, the window and the icon on this PC",
         usage: &["[--start]"],
         options: &[("--start", "start the service at once")],
         examples: &["tripwarden install --start"],
@@ -317,7 +317,7 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         name: "uninstall",
-        summary: "remove the service from this PC",
+        summary: "remove the service, the window and the icon from this PC",
         usage: &["[--delete-data [--delete-quarantine-too]]"],
         options: &[
             ("--delete-data", "remove also the data, but the quarantine"),

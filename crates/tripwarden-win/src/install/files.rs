@@ -7,7 +7,6 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, Write};
-use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
@@ -21,33 +20,34 @@ use windows_sys::Win32::Foundation::{ERROR_SUCCESS, GENERIC_ALL, GENERIC_READ, G
 use windows_sys::Win32::Security::Authorization::{SE_FILE_OBJECT, SetSecurityInfo};
 use windows_sys::Win32::Security::{
     ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner,
-    OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSID, SECURITY_ATTRIBUTES,
+    OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSID,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, DELETE, FILE_APPEND_DATA,
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, GetFileInformationByHandle,
-    MOVEFILE_DELAY_UNTIL_REBOOT, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-    READ_CONTROL, WRITE_DAC, WRITE_OWNER,
+    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA,
+    GetFileInformationByHandle, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
 };
 
 use super::flow::{Data, Disk, Folder, PROGRAMS, Program, Step};
+use super::requests::{create_folder, insistent, move_new, patient, remove, remove_if_there};
 use crate::access::{self, Descriptor};
 use crate::{sandbox, secret_key};
 
+mod replacing;
+
 /// Full control for the system and administrators only; users and the analyzer's kind of
 /// container may read and run. Nothing is inherited from above.
-const PROGRAM_FOLDER_SDDL: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)\
+pub(super) const PROGRAM_FOLDER_SDDL: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)\
                                    (A;OICI;0x1200a9;;;AC)(A;OICI;0x1200a9;;;S-1-15-2-2)";
-const PROGRAM_FILE_SDDL: &str = "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;BU)\
+pub(super) const PROGRAM_FILE_SDDL: &str = "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;BU)\
                                  (A;;0x1200a9;;;AC)(A;;0x1200a9;;;S-1-15-2-2)";
 /// The system and administrators only, as the service itself makes it.
 pub const DATA_FOLDER_SDDL: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
 
 /// Every right that changes a folder or what is in it.
-const CHANGES: u32 = FILE_WRITE_DATA
+pub(super) const CHANGES: u32 = FILE_WRITE_DATA
     | FILE_APPEND_DATA
     | FILE_WRITE_EA
     | FILE_WRITE_ATTRIBUTES
@@ -62,20 +62,26 @@ const RULES: &str = "rules.bin";
 /// The folder of the rules the service downloads.
 const DOWNLOADED_RULES: &str = "rules";
 const LOCK: &str = "Tripwarden.lock";
+/// So that no user can hold it when a run could not remove it.
+const LOCK_SDDL: &str = "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)";
 const QUARANTINE: &str = "quarantine";
 const NEW: &str = ".new";
-const OLD: &str = ".old-";
+const OLD: &str = ".old";
+/// Of a new version that was taken away again.
+const BACK: &str = ".new-back";
 const REMOVED: &str = ".removed-";
 
-/// Has Windows delete a file, or an empty folder, at its next start.
-pub(crate) fn delete_at_restart(path: &Path) -> io::Result<()> {
-    let path = wide(path);
-    // SAFETY: a NUL-terminated path; no new name means deletion.
-    let done = unsafe { MoveFileExW(path.as_ptr(), ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT) != 0 };
-    if done {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
+/// Keeps other installations out while it is there.
+struct Lock {
+    path: PathBuf,
+    file: Option<File>,
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        // Closed first: another run that takes it now keeps it from being removed.
+        drop(self.file.take());
+        let _ = remove_if_there(&self.path);
     }
 }
 
@@ -87,12 +93,17 @@ pub(crate) struct Files {
     at_restart: fn(&Path) -> io::Result<()>,
     sources: Vec<(Program, File)>,
     held: Vec<File>,
+    /// The folder of the programs, held so that names can be added to it.
+    names: Option<File>,
+    /// Ends the names of the files this run makes beside the programs.
+    run: String,
+    lock: Option<Lock>,
     /// The programs put in place, with where the one before went.
     switched: Vec<(Program, Option<PathBuf>)>,
 }
 
 /// A folder as it is found.
-enum Found {
+pub(super) enum Found {
     Missing,
     /// Made by the system or an administrator and open to no other; held.
     Ours(File),
@@ -114,6 +125,9 @@ impl Files {
             at_restart,
             sources: Vec::new(),
             held: Vec::new(),
+            names: None,
+            run: unique(),
+            lock: None,
             switched: Vec::new(),
         }
     }
@@ -123,14 +137,14 @@ impl Files {
     }
 
     fn staged(&self, program: Program) -> PathBuf {
-        self.program.join(format!("{}{NEW}", program.file_name()))
+        self.beside(program, NEW)
     }
 
     /// Whether the programs to install are the installed ones themselves.
     fn in_place(&self) -> bool {
-        let source = self.running.parent().map(fs::canonicalize);
+        let real = |path: &Path| patient(|| fs::canonicalize(path));
         matches!(
-            (source, fs::canonicalize(&self.program)),
+            (self.running.parent().map(real), real(&self.program)),
             (Some(Ok(source)), Ok(installed)) if source == installed
         )
     }
@@ -138,7 +152,7 @@ impl Files {
     /// Removes what earlier steps, or an interrupted run, left beside the programs. A program
     /// that was replaced is kept when nothing has taken its place, unless `all` is removed.
     fn remove_leftovers(&self, all: bool, told: &mut Vec<String>) {
-        let Ok(entries) = fs::read_dir(&self.program) else {
+        let Ok(entries) = patient(|| fs::read_dir(&self.program)) else {
             return;
         };
         for entry in entries.flatten() {
@@ -146,7 +160,7 @@ impl Files {
             let Some(name) = name.to_str() else { continue };
             let left = PROGRAMS.iter().any(|&program| {
                 name.strip_prefix(program.file_name()).is_some_and(|rest| {
-                    rest == NEW
+                    rest.starts_with(NEW)
                         || rest.starts_with(REMOVED)
                         || (rest.starts_with(OLD) && (all || self.installed(program).exists()))
                 })
@@ -155,7 +169,7 @@ impl Files {
                 continue;
             }
             // A program that is still running cannot be deleted.
-            if fs::remove_file(entry.path()).is_err() {
+            if remove_if_there(&entry.path()).is_err() {
                 told.push(match (self.at_restart)(&entry.path()) {
                     Ok(()) => format!("{name} is in use: Windows deletes it at its next start"),
                     Err(error) => format!("{name} could not be deleted: {error}"),
@@ -170,22 +184,30 @@ impl Disk for Files {
         // In Program Files itself, where no ordinary user can make it first, and there before
         // and after the folder of the programs. A named object could be taken by anyone.
         let path = self.program.with_file_name(LOCK);
-        let lock = OpenOptions::new()
-            .access_mode(GENERIC_WRITE | DELETE)
-            .create(true)
-            .truncate(false)
-            .write(true)
+        let mut how = OpenOptions::new();
+        how.write(true)
             .share_mode(0)
-            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(&path)
-            .map_err(|error| {
-                format!(
-                    "another installation or removal is already running, or {} cannot be \
-                     made: {error}. Nothing was changed.",
-                    path.display()
-                )
-            })?;
-        self.held.push(lock);
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        let made = match patient(|| secret_key::create(&path, LOCK_SDDL)) {
+            // Left by a run that was interrupted, or held by one that is not.
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                patient(|| how.open(&path))
+            }
+            made => made,
+        };
+        let file = made.map_err(|error| {
+            format!(
+                "another installation or removal is already running, or {} cannot be made: \
+                 {error}. Nothing was changed.",
+                path.display()
+            )
+        })?;
+        self.lock = Some(Lock {
+            path,
+            file: Some(file),
+        });
+        // The folder may be held by another: tried again when it is prepared.
+        let _ = self.repair();
         Ok(())
     }
 
@@ -196,22 +218,22 @@ impl Disk for Files {
             .is_some_and(|name| name.eq_ignore_ascii_case(Program::Service.file_name()));
         let folder = self.running.parent().filter(|_| named).ok_or_else(|| {
             format!(
-                "run the program under its name, {}, beside {}",
+                "run the program under its name, {}, beside {} and {}",
                 Program::Service.file_name(),
-                Program::Analyzer.file_name()
+                Program::Analyzer.file_name(),
+                Program::Window.file_name()
             )
         })?;
         self.sources.clear();
         for program in PROGRAMS {
             let path = folder.join(program.file_name());
             let failed = |error: io::Error| format!("{} cannot be read: {error}", path.display());
-            let file = OpenOptions::new()
-                .access_mode(GENERIC_READ)
+            let mut how = OpenOptions::new();
+            how.access_mode(GENERIC_READ)
                 // Nobody writes, renames or deletes it until it has been copied.
                 .share_mode(FILE_SHARE_READ)
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                .open(&path)
-                .map_err(failed)?;
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+            let file = patient(|| how.open(&path)).map_err(failed)?;
             let attributes = file.metadata().map_err(failed)?.file_attributes();
             if attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
                 return Err(format!("{} is not an ordinary file", path.display()));
@@ -231,6 +253,9 @@ impl Disk for Files {
         match inspect(path, forbidden).map_err(failed)? {
             Found::Ours(held) => {
                 self.held.push(held);
+                if folder == Folder::Program {
+                    self.names = Some(self.hold_names()?);
+                }
                 return Ok(told);
             }
             Found::Missing => {}
@@ -256,6 +281,9 @@ impl Disk for Files {
             Found::Ours(held) => self.held.push(held),
             _ => return Err(format!("{} changed while it was made", path.display())),
         }
+        if folder == Folder::Program {
+            self.names = Some(self.hold_names()?);
+        }
         Ok(told)
     }
 
@@ -266,7 +294,6 @@ impl Disk for Files {
             return Ok(Vec::new());
         }
         let new = self.staged(program);
-        remove_if_there(&new).map_err(failed)?;
         let source = self
             .sources
             .iter_mut()
@@ -274,12 +301,13 @@ impl Disk for Files {
             .map(|(_, file)| file)
             .ok_or_else(|| format!("{name} has not been opened"))?;
         source.rewind().map_err(failed)?;
-        let mut copy = secret_key::create(&new, PROGRAM_FILE_SDDL).map_err(failed)?;
+        let made = patient(|| secret_key::create(&new, PROGRAM_FILE_SDDL));
+        let mut copy = made.map_err(failed)?;
         let read = digest(source, &mut copy).map_err(failed)?;
         copy.sync_all().map_err(failed)?;
         drop(copy);
         // What is on the disk, not what was meant to be written there.
-        let written = File::open(&new)
+        let written = insistent(|| File::open(&new))
             .and_then(|mut file| digest(&mut file, &mut io::sink()))
             .map_err(failed)?;
         if written != read {
@@ -288,51 +316,15 @@ impl Disk for Files {
         Ok(vec![format!("{name}: SHA-256 {written}")])
     }
 
-    fn switch_in(&mut self, program: Program) -> Step {
+    fn switch_in(&mut self) -> Step {
         if self.in_place() {
             return Ok(());
         }
-        let name = program.file_name();
-        let failed = |error: io::Error| format!("{name} cannot be replaced: {error}");
-        let (installed, new) = (self.installed(program), self.staged(program));
-        let mut old = None;
-        if installed.try_exists().map_err(failed)? {
-            // A second name for the program that is there, so that replacing it is one step and
-            // the service never lacks its program, not even after a power cut.
-            let second = self.program.join(format!("{name}{OLD}{}", unique()));
-            fs::hard_link(&installed, &second).map_err(failed)?;
-            old = Some(second);
-        }
-        if let Err(error) = rename_over(&new, &installed) {
-            if let Some(old) = &old {
-                let _ = fs::remove_file(old);
-            }
-            return Err(failed(error));
-        }
-        self.switched.push((program, old));
-        Ok(())
+        self.put_in()
     }
 
-    fn switch_back(&mut self, program: Program) -> Step {
-        let Some(at) = self.switched.iter().position(|(of, _)| *of == program) else {
-            return Ok(());
-        };
-        let (_, old) = self.switched.remove(at);
-        let failed = |error: io::Error| error.to_string();
-        let installed = self.installed(program);
-        let Some(old) = old else {
-            return move_new(&installed, &self.staged(program)).map_err(failed);
-        };
-        // Never takes a program away without having the other to put in its place.
-        if !old.try_exists().map_err(failed)? {
-            return Err(format!("{} is gone", old.display()));
-        }
-        if rename_over(&old, &installed).is_err() {
-            // A program that is running can be renamed, not replaced.
-            move_new(&installed, &self.staged(program)).map_err(failed)?;
-            move_new(&old, &installed).map_err(failed)?;
-        }
-        Ok(())
+    fn switch_back(&mut self) -> Step {
+        self.put_back()
     }
 
     fn finish(&mut self) -> Vec<String> {
@@ -389,7 +381,7 @@ impl Disk for Files {
         }
         self.remove_leftovers(true, &mut told);
         drop(held);
-        match fs::remove_dir(&path) {
+        match remove(&path) {
             Ok(()) => told.push(format!("{} is removed", path.display())),
             Err(error) => {
                 // Deleted at the next start too when by then nothing is left in it.
@@ -410,20 +402,21 @@ impl Disk for Files {
             Found::Ours(_) => {}
         }
         // Removes links themselves and never follows them. The stored key is in the folder.
+        // Without a time limit, as it may be large: no other can open anything in it.
         fs::remove_dir_all(&self.data).map_err(failed)
     }
 }
 
-fn inspect(path: &Path, forbidden: u32) -> io::Result<Found> {
-    let opened = OpenOptions::new()
+pub(super) fn inspect(path: &Path, forbidden: u32) -> io::Result<Found> {
+    let mut how = OpenOptions::new();
+    how
         // Listing is asked for so that the share mode counts: for a handle that only reads
         // attributes and permissions it is not looked at.
         .access_mode(FILE_LIST_DIRECTORY | READ_CONTROL | FILE_READ_ATTRIBUTES)
         // Without `FILE_SHARE_DELETE`: while held it keeps its name.
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path);
-    let file = match opened {
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+    let file = match patient(|| how.open(path)) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Found::Missing),
         // Not even its permissions may be read.
@@ -447,22 +440,6 @@ fn set_aside(path: &Path) -> io::Result<PathBuf> {
     let aside = PathBuf::from(name);
     move_new(path, &aside)?;
     Ok(aside)
-}
-
-/// Makes the folder with its security from the start; fails when something is there.
-fn create_folder(path: &Path, sddl: &str) -> io::Result<()> {
-    let descriptor = Descriptor::new(sddl)?;
-    let attributes = SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: descriptor.as_ptr(),
-        bInheritHandle: 0,
-    };
-    let path = wide(path);
-    // SAFETY: a NUL-terminated path; the attributes and their descriptor outlive the call.
-    if unsafe { CreateDirectoryW(path.as_ptr(), &attributes) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
 }
 
 /// Lets the analyzer's container read the rules file, which keeps nothing inherited; without
@@ -578,38 +555,6 @@ fn unique() -> String {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_millis());
     format!("{now}-{}", COUNT.fetch_add(1, Ordering::Relaxed))
-}
-
-fn remove_if_there(path: &Path) -> io::Result<()> {
-    match fs::remove_file(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        done => done,
-    }
-}
-
-/// Gives `from` the name `to`, taking it in one step from what has it.
-fn rename_over(from: &Path, to: &Path) -> io::Result<()> {
-    let (from, to) = (wide(from), wide(to));
-    let how = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
-    // SAFETY: two NUL-terminated paths.
-    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), how) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-/// Renames `from` to `to`, which must not be there.
-fn move_new(from: &Path, to: &Path) -> io::Result<()> {
-    let (from, to) = (wide(from), wide(to));
-    // SAFETY: two NUL-terminated paths.
-    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-fn wide(path: &Path) -> Vec<u16> {
-    path.as_os_str().encode_wide().chain([0]).collect()
 }
 
 #[cfg(test)]

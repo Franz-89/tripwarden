@@ -465,7 +465,6 @@ pub(crate) fn long_path(path: String) -> String {
 }
 
 /// The 8.3 name of `path`, or `None` on a disk that does not create them.
-#[cfg(test)]
 pub(crate) fn short_path(path: &Path) -> Option<String> {
     use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
     let wide = to_wide_null(path.as_os_str());

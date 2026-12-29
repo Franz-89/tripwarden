@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::os::windows::fs::{OpenOptionsExt, symlink_file};
 use std::process::{Child, Command, Stdio};
 
-use super::super::flow::{self, Remove, Services, State};
+use super::super::flow::{self, Closed, Desktop, Outcome, Part, Remove, Services, State};
 use super::*;
 
 thread_local! {
@@ -34,7 +34,7 @@ impl Root {
         root
     }
 
-    /// Puts both programs, of a version, in the folder they are installed from.
+    /// Puts the programs, of a version, in the folder they are installed from.
     fn offer(&self, version: &str) {
         for program in PROGRAMS {
             let path = self.0.join("downloads").join(program.file_name());
@@ -59,12 +59,20 @@ impl Root {
     }
 
     fn install(&self) -> Step<Vec<String>> {
-        flow::install(&mut self.files(), &mut Service::default(), true, false)
+        let mut service = Service::default();
+        flow::install(&mut self.files(), &mut service, &mut NoDesktop, true, false)
     }
 
     fn uninstall(&self, data: bool, quarantine: bool) -> Step<Vec<String>> {
         let remove = Remove { data, quarantine };
-        flow::uninstall(&mut self.files(), &mut Service::default(), true, remove)
+        let mut service = Service::default();
+        flow::uninstall(
+            &mut self.files(),
+            &mut service,
+            &mut NoDesktop,
+            true,
+            remove,
+        )
     }
 
     /// The names in the program folder, and what the programs hold.
@@ -111,6 +119,7 @@ impl Drop for Root {
 fn version(version: &str) -> Vec<(String, String)> {
     vec![
         ("tripwarden-scan.exe".into(), format!("{version} Analyzer")),
+        ("tripwarden-ui.exe".into(), format!("{version} Window")),
         ("tripwarden.exe".into(), format!("{version} Service")),
     ]
 }
@@ -145,6 +154,27 @@ impl Services for Service {
     fn stop(&mut self) -> Step {
         self.0 = Some(State::Stopped);
         Ok(())
+    }
+}
+
+mod locks;
+mod switching;
+mod window;
+
+/// Nothing runs, and what is added is nowhere.
+struct NoDesktop;
+
+impl Desktop for NoDesktop {
+    fn close(&mut self) -> Closed {
+        Closed::default()
+    }
+
+    fn add(&mut self, _part: Part) -> Step<Outcome> {
+        Ok(Outcome::Unchanged)
+    }
+
+    fn remove(&mut self, _part: Part) -> Step<Outcome> {
+        Ok(Outcome::Unchanged)
     }
 }
 
@@ -183,13 +213,13 @@ fn junction(link: &Path, target: &Path) {
 }
 
 #[test]
-fn only_the_two_programs_are_installed_and_only_the_system_may_change_them() {
+fn only_the_programs_are_installed_and_only_the_system_may_change_them() {
     let root = Root::new();
     let told = root.install().unwrap();
     assert_eq!(root.installed(), version("new"));
     assert_eq!(
         told.iter().filter(|line| line.contains("SHA-256")).count(),
-        2
+        3
     );
 
     let program = opened(&root.program());
@@ -274,17 +304,20 @@ fn a_folder_that_another_holds_stops_the_installation() {
 
 #[test]
 fn a_program_that_is_a_link_or_is_missing_stops_before_anything_is_made() {
-    let root = Root::new();
-    let analyzer = root.source().with_file_name("tripwarden-scan.exe");
-    fs::remove_file(&analyzer).unwrap();
-    root.install().unwrap_err();
-    assert!(!root.program().exists() && !root.data().exists());
+    for name in ["tripwarden-scan.exe", "tripwarden-ui.exe"] {
+        let root = Root::new();
+        let beside = root.source().with_file_name(name);
+        fs::remove_file(&beside).unwrap();
+        let error = root.install().unwrap_err();
+        assert!(error.contains(name), "{error}");
+        assert!(!root.program().exists() && !root.data().exists());
 
-    fs::write(root.0.join("elsewhere/other.exe"), "other").unwrap();
-    symlink_file(root.0.join("elsewhere/other.exe"), &analyzer).unwrap();
-    let error = root.install().unwrap_err();
-    assert!(error.contains("ordinary file"), "{error}");
-    assert!(!root.program().exists() && !root.data().exists());
+        fs::write(root.0.join("elsewhere/other.exe"), "other").unwrap();
+        symlink_file(root.0.join("elsewhere/other.exe"), &beside).unwrap();
+        let error = root.install().unwrap_err();
+        assert!(error.contains("ordinary file"), "{error}");
+        assert!(!root.program().exists() && !root.data().exists());
+    }
 }
 
 /// Fails at one step, after the programs have been moved as far as that step.
@@ -321,12 +354,12 @@ impl Disk for Faulty<Files> {
         self.step()?;
         self.inner.lock()
     }
-    fn switch_in(&mut self, program: Program) -> Step {
+    fn switch_in(&mut self) -> Step {
         self.step()?;
-        self.inner.switch_in(program)
+        self.inner.switch_in()
     }
-    fn switch_back(&mut self, program: Program) -> Step {
-        self.inner.switch_back(program)
+    fn switch_back(&mut self) -> Step {
+        self.inner.switch_back()
     }
     fn finish(&mut self) -> Vec<String> {
         self.inner.finish()
@@ -374,7 +407,7 @@ impl Services for Faulty<Service> {
 #[test]
 fn an_upgrade_that_fails_at_any_step_keeps_the_old_programs() {
     // Every step of an upgrade of a running service but the rules, which only warn.
-    for fail_at in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14] {
+    for fail_at in (1..=14).filter(|&step| step != 12) {
         let root = Root::new();
         root.offer("old");
         root.install().unwrap();
@@ -390,7 +423,7 @@ fn an_upgrade_that_fails_at_any_step_keeps_the_old_programs() {
             steps,
             fail_at,
         };
-        flow::install(&mut disk, &mut service, true, false).unwrap_err();
+        flow::install(&mut disk, &mut service, &mut NoDesktop, true, false).unwrap_err();
         assert_eq!(root.installed(), version("old"), "step {fail_at}");
         assert_eq!(service.inner.0, Some(State::Active), "step {fail_at}");
         drop(disk);
@@ -422,7 +455,8 @@ fn running_it_from_the_installed_folder_replaces_nothing() {
     root.install().unwrap();
     let running = root.program().join("tripwarden.exe");
     let mut files = Files::new(running, root.program(), root.data(), record);
-    flow::install(&mut files, &mut Service::default(), true, false).unwrap();
+    let mut service = Service::default();
+    flow::install(&mut files, &mut service, &mut NoDesktop, true, false).unwrap();
     assert_eq!(root.installed(), version("new"));
 }
 
@@ -642,15 +676,17 @@ fn an_installed_program_stays_when_the_one_before_is_gone() {
     root.offer("later");
     let mut files = root.files();
     files.open_sources().unwrap();
-    files.stage(Program::Service).unwrap();
-    files.switch_in(Program::Service).unwrap();
+    for program in PROGRAMS {
+        files.stage(program).unwrap();
+    }
+    files.switch_in().unwrap();
     for entry in fs::read_dir(root.program()).unwrap() {
         let path = entry.unwrap().path();
         if path.to_str().unwrap().contains(OLD) {
             fs::remove_file(path).unwrap();
         }
     }
-    files.switch_back(Program::Service).unwrap_err();
+    files.switch_back().unwrap_err();
     let program = fs::read_to_string(root.program().join("tripwarden.exe")).unwrap();
     assert_eq!(program, "later Service");
 }

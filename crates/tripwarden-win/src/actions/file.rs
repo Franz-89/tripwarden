@@ -36,6 +36,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     GetFileInformationByHandleEx, GetFinalPathNameByHandleW, SetFileInformationByHandle,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows_sys::core::PCWSTR;
 
 use super::{failure, win32};
 use crate::winpath::patience::{PATIENCE, bounded, within};
@@ -277,15 +278,20 @@ pub(super) fn set_security(file: &File, descriptor: &[u8]) -> Result<(), Failure
 }
 
 /// Turns on what lets this process open what a list shuts it out of, and give a file back to
-/// its owner, who may be another account. It has no effect on a token without the privileges:
-/// those calls then fail on their own.
+/// its owner, who may be another account.
 pub(super) fn enable_backup_privileges() {
+    enable_privileges(&[SE_BACKUP_NAME, SE_RESTORE_NAME]);
+}
+
+/// It has no effect on a token without the privileges: the calls that need them then fail on
+/// their own.
+pub(crate) fn enable_privileges(names: &[PCWSTR]) {
     let mut token = ptr::null_mut();
     // SAFETY: the pseudo handle of this process; `token` receives a handle closed below.
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &mut token) } == 0 {
         return;
     }
-    for name in [SE_BACKUP_NAME, SE_RESTORE_NAME] {
+    for &name in names {
         let mut privileges = TOKEN_PRIVILEGES {
             PrivilegeCount: 1,
             Privileges: [LUID_AND_ATTRIBUTES {

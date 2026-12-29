@@ -1,20 +1,24 @@
 //! What installing, uninstalling, starting and stopping do, in which order, and how they go
-//! back when a step fails. Nothing here touches the PC: that is for [`Disk`] and [`Services`].
+//! back when a step fails. Nothing here touches the PC: that is for [`Disk`], [`Services`] and
+//! [`Desktop`].
 
-/// The two programs that are installed, and nothing else.
+/// The programs that are installed, and nothing else.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Program {
     Service,
     Analyzer,
+    /// The window and the icon beside the clock.
+    Window,
 }
 
-pub(crate) const PROGRAMS: [Program; 2] = [Program::Service, Program::Analyzer];
+pub(crate) const PROGRAMS: [Program; 3] = [Program::Service, Program::Analyzer, Program::Window];
 
 impl Program {
     pub fn file_name(self) -> &'static str {
         match self {
             Self::Service => "tripwarden.exe",
             Self::Analyzer => "tripwarden-scan.exe",
+            Self::Window => "tripwarden-ui.exe",
         }
     }
 }
@@ -58,10 +62,10 @@ pub(crate) trait Disk {
     fn prepare(&mut self, folder: Folder) -> Step<Vec<String>>;
     /// Copies the program beside the installed one, which stays as it is.
     fn stage(&mut self, program: Program) -> Step<Vec<String>>;
-    /// Puts the copy in the place of the installed program, keeping that one.
-    fn switch_in(&mut self, program: Program) -> Step;
-    /// Undoes [`Disk::switch_in`].
-    fn switch_back(&mut self, program: Program) -> Step;
+    /// Puts the copies in the place of the installed programs, all or none, keeping those.
+    fn switch_in(&mut self) -> Step;
+    /// Undoes [`Disk::switch_in`], for all or none.
+    fn switch_back(&mut self) -> Step;
     /// Removes the copies and the programs that were replaced.
     fn finish(&mut self) -> Vec<String>;
     /// Lets the analyzer read the rules, when there are some.
@@ -86,13 +90,77 @@ pub(crate) trait Services {
     fn stop(&mut self) -> Step;
 }
 
+/// What an installation adds to Windows, beside its files and the service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Part {
+    /// The source of our messages in the event log.
+    EventSource,
+    /// The window in the Start menu of every user.
+    Shortcut,
+    /// The icon, started when a user signs in.
+    Autostart,
+}
+
+/// What came of adding or removing a [`Part`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    Changed,
+    /// It was already so.
+    Unchanged,
+    /// Another has its place, which is named here: it was left alone.
+    NotOurs(String),
+}
+
+/// What came of closing the windows and icons.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Closed {
+    /// How many were closed.
+    pub count: usize,
+    /// Which could not be, and why.
+    pub left: Option<String>,
+    /// What to tell the user.
+    pub told: Vec<String>,
+}
+
+/// What every user of the PC sees of an installation.
+pub(crate) trait Desktop {
+    /// Closes the icons and windows of the installed program in every session, and waits until
+    /// their processes have ended.
+    fn close(&mut self) -> Closed;
+    /// Adds the part, never over something that is not ours.
+    fn add(&mut self, part: Part) -> Step<Outcome>;
+    /// Removes the part, only if it is ours.
+    fn remove(&mut self, part: Part) -> Step<Outcome>;
+}
+
 const ADMINISTRATOR: &str = "Run this command as administrator. Nothing was changed.";
+const COMES_BACK: &str =
+    "the icons and windows of Tripwarden were closed: the icon starts again at the next sign in";
+
+/// What to do after a failure. A second run finds the service stopped, and by itself leaves it so.
+/// One that was stopped before this run may have run until an earlier one was interrupted, or an
+/// administrator may have stopped or disabled it: only the user knows.
+fn again(before: State) -> &'static str {
+    match before {
+        State::Active => "Run `install --start` again.",
+        State::Stopped => {
+            "Run `install --start` again, or `install` if the service is to stay stopped."
+        }
+        State::Absent => "Run `install` again.",
+    }
+}
+
+/// The error, then what else there is to say.
+fn lines(error: String, more: Vec<String>) -> String {
+    more.into_iter().fold(error, |all, more| all + "\n" + &more)
+}
 
 /// Installs, or installs over what is there. A service that was running runs again; one that
 /// was not is started only with `start`. Returns what to tell the user.
 pub(crate) fn install(
     disk: &mut impl Disk,
     services: &mut impl Services,
+    desktop: &mut impl Desktop,
     elevated: bool,
     start: bool,
 ) -> Step<Vec<String>> {
@@ -116,14 +184,100 @@ pub(crate) fn install(
             }
         }
     }
-    let mut switched = Vec::new();
+    let closed = desktop.close();
+    told.extend(closed.told);
+    // A program that runs can be replaced: any user could otherwise prevent an upgrade.
+    if let Some(left) = closed.left {
+        told.push(format!(
+            "warning: {left}. It is the old version until the next sign in"
+        ));
+    }
+    let mut switched = false;
     let done = replace(disk, services, before, start, &mut switched, &mut told);
     if let Err(error) = done {
-        let kept = go_back(disk, services, before, &switched);
-        return Err(kept.into_iter().fold(error, |all, more| all + "\n" + &more));
+        let mut more = if error.kept {
+            disk.finish();
+            add_parts(desktop)
+        } else {
+            go_back(disk, services, before, switched)
+        };
+        if closed.count > 0 {
+            more.push(COMES_BACK.into());
+        }
+        return Err(lines(error.text, more));
     }
     told.extend(disk.finish());
+    told.extend(add_parts(desktop));
+    // A power cut during an earlier run leaves a service that was running stopped.
+    if before != State::Active && !start {
+        told.push("the service is not running: start it with `tripwarden start`".into());
+    }
     Ok(told)
+}
+
+/// Adds what is not in the folders, the autostart last: by then what it starts is there. The PC
+/// is protected without any of it, so nothing here undoes an installation.
+fn add_parts(desktop: &mut impl Desktop) -> Vec<String> {
+    let mut told = Vec::new();
+    let mut add = |part| {
+        let without = match part {
+            Part::EventSource => "the event log of Windows adds a line of its own to our messages",
+            Part::Shortcut => "the window is not in the Start menu",
+            Part::Autostart => "the icon does not start with Windows",
+        };
+        match desktop.add(part) {
+            Ok(Outcome::Changed | Outcome::Unchanged) => return true,
+            Ok(Outcome::NotOurs(place)) => told.push(format!(
+                "warning: {place} is there and is not ours. It is left as it is: {without}"
+            )),
+            Err(error) => told.push(format!("warning: {error}: {without}")),
+        }
+        false
+    };
+    add(Part::EventSource);
+    let shortcut = add(Part::Shortcut);
+    let autostart = add(Part::Autostart);
+    if shortcut {
+        told.push("the window is in the Start menu, as Tripwarden".into());
+    }
+    if autostart {
+        // Started from here it would have the rights of an administrator.
+        told.push(
+            "the icon beside the clock is not started now: it starts for each user at the next \
+             sign in"
+                .into(),
+        );
+    }
+    told
+}
+
+/// Removes the part. Whether it was there and is gone.
+fn remove_part(desktop: &mut impl Desktop, part: Part, told: &mut Vec<String>) -> bool {
+    match desktop.remove(part) {
+        Ok(outcome) => {
+            if let Outcome::NotOurs(place) = &outcome {
+                told.push(format!("{place} is not ours: it is left alone"));
+            }
+            outcome == Outcome::Changed
+        }
+        Err(error) => {
+            told.push(format!("warning: {error}"));
+            false
+        }
+    }
+}
+
+/// Why an installation did not end as asked.
+struct Failure {
+    text: String,
+    /// What is there stays, to be looked into.
+    kept: bool,
+}
+
+impl From<String> for Failure {
+    fn from(text: String) -> Self {
+        Self { text, kept: false }
+    }
 }
 
 /// Stops the service and keeps it stopped. It is waited for first while it can still start by
@@ -141,16 +295,14 @@ fn replace(
     services: &mut impl Services,
     before: State,
     start: bool,
-    switched: &mut Vec<Program>,
+    switched: &mut bool,
     told: &mut Vec<String>,
-) -> Step {
+) -> Result<(), Failure> {
     if before != State::Absent {
         quiet(services)?;
     }
-    for program in PROGRAMS {
-        disk.switch_in(program)?;
-        switched.push(program);
-    }
+    disk.switch_in()?;
+    *switched = true;
     // Without the rules everything else still protects.
     if let Err(error) = disk.grant_rules() {
         told.push(format!(
@@ -161,17 +313,17 @@ fn replace(
     if (before == State::Active || start)
         && let Err(error) = services.start()
     {
-        // With no earlier version there is nothing to go back to: what is there stays, to be
-        // looked into.
+        // With no earlier version there is nothing to go back to.
         if before == State::Absent {
-            switched.clear();
-            disk.finish();
-            return Err(format!(
-                "installed, but the service did not start: {error}\nSee the log in the data \
-                 folder and the Application event log."
-            ));
+            return Err(Failure {
+                text: format!(
+                    "installed, but the service did not start: {error}\nSee the log in the data \
+                     folder and the Application event log."
+                ),
+                kept: true,
+            });
         }
-        return Err(format!("the new version did not start: {error}"));
+        return Err(format!("the new version did not start: {error}").into());
     }
     Ok(())
 }
@@ -181,11 +333,10 @@ fn go_back(
     disk: &mut impl Disk,
     services: &mut impl Services,
     before: State,
-    switched: &[Program],
+    switched: bool,
 ) -> Vec<String> {
     let mut failed = Vec::new();
-    // A first installation that failed to start is kept whole.
-    if before == State::Absent && switched.is_empty() {
+    if before == State::Absent && !switched {
         disk.finish();
         return failed;
     }
@@ -193,24 +344,23 @@ fn go_back(
     let there = services.state() != Ok(State::Absent);
     let mut ended = true;
     if there
-        && !switched.is_empty()
+        && switched
         && let Err(error) = quiet(services)
     {
         ended = false;
         failed.push(format!(
-            "the new version is left in place, as the service cannot be stopped: {error}\n\
-             Run install again."
+            "the new version is left in place, as the service cannot be stopped: {error}\n{}",
+            again(before)
         ));
     }
-    if ended {
-        for &program in switched.iter().rev() {
-            if let Err(error) = disk.switch_back(program) {
-                failed.push(format!(
-                    "{} could not be put back: {error}",
-                    program.file_name()
-                ));
-            }
-        }
+    if ended
+        && switched
+        && let Err(error) = disk.switch_back()
+    {
+        failed.push(format!(
+            "the programs could not be put back: {error}\n{}",
+            again(before)
+        ));
     }
     if before == State::Absent {
         if ended
@@ -221,7 +371,8 @@ fn go_back(
         }
     } else if let Err(error) = services.configure() {
         failed.push(format!(
-            "the service could not be set up again: {error}\nRun install again."
+            "the service could not be set up again: {error}\n{}",
+            again(before)
         ));
     }
     disk.finish();
@@ -230,7 +381,8 @@ fn go_back(
         && let Err(error) = services.start()
     {
         failed.push(format!(
-            "the service could not be started again: {error}\nRun install again."
+            "the service could not be started again: {error}\n{}",
+            again(before)
         ));
     }
     failed
@@ -263,9 +415,42 @@ fn may_delete(disk: &mut impl Disk, remove: Remove) -> Step {
     }
 }
 
+/// Puts the service, and the autostart when it was removed, back as they were: the programs
+/// are still there. Returns what could not be.
+fn stay(
+    services: &mut impl Services,
+    desktop: &mut impl Desktop,
+    before: State,
+    autostart: bool,
+) -> Vec<String> {
+    let mut failed = Vec::new();
+    // It may be held.
+    if let Err(error) = services.configure() {
+        failed.push(format!("the service could not be set up again: {error}"));
+    } else if before == State::Active {
+        if services.state() != Ok(State::Stopped) {
+            // Nothing can start it before it has ended, which may be long after this.
+            failed.push(
+                "the service may still be stopping: if it is stopped later, start it with \
+                 `tripwarden start`"
+                    .into(),
+            );
+        } else if let Err(error) = services.start() {
+            failed.push(format!(
+                "the service could not be started again: {error}\nStart it with `tripwarden start`."
+            ));
+        }
+    }
+    if autostart && let Err(error) = desktop.add(Part::Autostart) {
+        failed.push(format!("the icon does not start with Windows: {error}"));
+    }
+    failed
+}
+
 pub(crate) fn uninstall(
     disk: &mut impl Disk,
     services: &mut impl Services,
+    desktop: &mut impl Desktop,
     elevated: bool,
     remove: Remove,
 ) -> Step<Vec<String>> {
@@ -276,15 +461,28 @@ pub(crate) fn uninstall(
     if remove.data {
         may_delete(disk, remove)?;
     }
-    if services.state()? != State::Absent {
-        if let Err(error) = quiet(services) {
-            // As it was, but perhaps held: nothing else has changed.
-            let _ = services.configure();
-            return Err(error);
-        }
-        services.delete()?;
+    let state = services.state()?;
+    let mut told = Vec::new();
+    // First, so that no sign in starts the icon while the programs go.
+    let autostart = remove_part(desktop, Part::Autostart, &mut told);
+    let closed = desktop.close();
+    told.extend(closed.told);
+    // A program in use can still be removed: Windows deletes it at its next start.
+    if let Some(left) = closed.left {
+        told.push(format!("warning: {left}. It runs until its user signs out"));
     }
-    let mut told = disk.remove_programs()?;
+    if state != State::Absent
+        && let Err(error) = quiet(services).and_then(|()| services.delete())
+    {
+        let mut more = stay(services, desktop, state, autostart);
+        if closed.count > 0 && autostart {
+            more.push(COMES_BACK.into());
+        }
+        return Err(lines(error, more));
+    }
+    remove_part(desktop, Part::Shortcut, &mut told);
+    remove_part(desktop, Part::EventSource, &mut told);
+    told.extend(disk.remove_programs()?);
     if remove.data {
         // Looked at again: the service may have put a file in quarantine while it stopped.
         may_delete(disk, remove)

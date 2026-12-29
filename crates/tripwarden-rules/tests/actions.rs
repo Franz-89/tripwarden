@@ -601,6 +601,58 @@ fn actions_disappear_and_come_back_with_the_change() {
     }
 }
 
+/// What the installation adds is not suspicious, though it is not signed, because only an
+/// administrator can write where it is. Nothing is granted to the name or to the program.
+#[test]
+fn our_own_installation_is_quiet_and_its_name_grants_nothing() {
+    const WINDOW: &str = r"C:\Program Files\Tripwarden\tripwarden-ui.exe";
+    const SERVICE: &str = r"C:\Program Files\Tripwarden\tripwarden.exe";
+    let run = r"HKLM\Software\Microsoft\Windows\CurrentVersion\Run";
+    let icon = AutostartEntry {
+        location: run.into(),
+        ..entry("Tripwarden", &format!("\"{WINDOW}\" --tray"), WINDOW)
+    };
+    let service = AutostartEntry {
+        kind: AutostartKind::Service,
+        location: "Services".into(),
+        ..entry("Tripwarden", &format!("\"{SERVICE}\" service"), SERVICE)
+    };
+    let installed = || {
+        let mut b = Bench::new();
+        let explorer = b.run(None, EXPLORER, Microsoft);
+        for (program, item) in [(SERVICE, &service), (WINDOW, &icon)] {
+            b.facts(program, Unsigned);
+            b.autostart(Change::Added, item);
+            b.start(Some(explorer), program, &item.command);
+        }
+        b
+    };
+    assert!(installed().live.is_empty(), "{:#?}", installed().live);
+
+    let impostor = r"C:\Users\u\AppData\Local\Tripwarden\tripwarden-ui.exe";
+    for (location, command, target) in [
+        // Changed, and added for one user under the same name.
+        (run, format!("\"{impostor}\" --tray"), impostor),
+        (r"HKCU\Run", format!("\"{impostor}\" --tray"), impostor),
+        (run, HIDDEN.to_owned(), PS),
+    ] {
+        let mut b = installed();
+        b.facts(impostor, Unsigned);
+        b.facts(PS, Microsoft);
+        let item = AutostartEntry {
+            location: location.into(),
+            ..entry("Tripwarden", &command, target)
+        };
+        b.autostart(Change::Added, &item);
+        let actions = b.actions();
+        assert!(
+            actions.contains(&Action::RemoveAutostart(item)),
+            "{location} {command}: {:#?}",
+            b.live
+        );
+    }
+}
+
 #[test]
 fn a_changed_autostart_command_does_not_remove_the_old_entry() {
     let old = entry("n", HIDDEN, PS);

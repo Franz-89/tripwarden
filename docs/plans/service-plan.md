@@ -94,7 +94,7 @@ Limiti noti: un file con più nomi (collegamenti fisici) non va in quarantena; c
 - [x] I file letti senza richiesta si aprono seguendo i collegamenti uno per uno, solo verso dischi di questo PC.
 - [x] Quarantena di un file che sta dietro un collegamento tra cartelle: la segnalazione porta il percorso reale, lo mostra con quello visto e agisce lì. Dietro un collegamento è proposta solo per ciò che il file contiene.
 - [ ] Provare a mano una cartella di avvio o di collegamenti tenuta bloccata da un altro programma, una negata e un disco davvero lento.
-- [ ] Registrare la sorgente `Tripwarden` nel registro eventi all'installazione, e toglierla alla disinstallazione: senza, Windows aggiunge una riga di avviso al messaggio.
+- [ ] Sorgente `Tripwarden` del registro eventi: il codice la registra all'installazione e la toglie alla disinstallazione. Da vedere nella macchina virtuale che il messaggio non abbia la riga di avviso.
 - [x] Chiamare `places_listed` dopo ogni lettura completa delle nuove posizioni.
 - [x] Cartelle di collegamenti e di avvio con troppe voci: lette a turni fino in fondo, prima i file notificati. Nel caso peggiore, con 100.000 voci finte, circa due ore; con migliaia di file bloccati, di più.
 - [x] Una cartella riempita apposta diventa una segnalazione. Quelle in rete, su dischi assenti o dietro un collegamento si vedono solo nello stato.
@@ -125,7 +125,10 @@ Limiti noti: un file con più nomi (collegamenti fisici) non va in quarantena; c
 - [x] Accessibilità (UI Automation, provata con un client vero nelle prove), contrasto elevato con i colori dei temi di Windows, cambio di DPI in finestre vere.
 - [ ] Provare con l'Assistente vocale o NVDA, il contrasto elevato di Windows acceso e un secondo schermo.
 - [x] Misure con il servizio vero: icona 1,6 MB, finestra 9,1 MB, CPU nulla in 30 secondi a riposo.
+- [x] L'installazione porta anche la finestra: programma, icona all'accesso di ogni utente, menu Start; aggiornamento e disinstallazione chiudono le icone. Provata con cartelle temporanee e un sistema simulato.
+- [x] Un utente comune che tiene bloccati i file non può fermare l'installatore per sempre né lasciare il servizio senza programma: i tre programmi restano della stessa versione, vecchia o nuova.
 - [ ] Nella macchina virtuale: decisioni con la conferma di Windows, più utenti, avvio con Windows.
+- [ ] Nella macchina virtuale: passi 7, 9 e 10 di [install.md](../install.md), con la corrente tolta durante un aggiornamento.
 
 ## Compito 7: verifica
 

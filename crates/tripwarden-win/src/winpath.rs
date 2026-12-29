@@ -517,8 +517,8 @@ pub(crate) mod oplock {
 
     use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, GENERIC_READ, WAIT_OBJECT_0};
     use windows_sys::Win32::Storage::FileSystem::{
-        DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE,
+        DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
     use windows_sys::Win32::System::IO::{
         CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED,
@@ -572,6 +572,12 @@ pub(crate) mod oplock {
         /// Read and handle caching, which leaves others reading: they wait to rename or delete.
         pub(crate) fn shared_file(path: &Path) -> Self {
             Self::take(path, GENERIC_READ, CACHE_READ | CACHE_HANDLE)
+        }
+
+        /// As [`Oplock::shared_file`] on a handle that only looks at attributes, which no share
+        /// mode keeps out.
+        pub(crate) fn attributes_only(path: &Path) -> Self {
+            Self::take(path, FILE_READ_ATTRIBUTES, CACHE_READ | CACHE_HANDLE)
         }
 
         /// On a folder, held with the right to delete it: whoever does not share that waits.

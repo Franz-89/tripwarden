@@ -21,8 +21,8 @@ use windows_sys::Win32::System::Variant::{
 };
 use windows_sys::core::{BSTR, GUID, HRESULT, PCWSTR, PWSTR};
 
-const CLSID_SHELL_LINK: GUID = GUID::from_u128(0x00021401_0000_0000_c000_000000000046);
-const IID_SHELL_LINK: GUID = GUID::from_u128(0x000214f9_0000_0000_c000_000000000046);
+pub(crate) const CLSID_SHELL_LINK: GUID = GUID::from_u128(0x00021401_0000_0000_c000_000000000046);
+pub(crate) const IID_SHELL_LINK: GUID = GUID::from_u128(0x000214f9_0000_0000_c000_000000000046);
 const IID_PERSIST_FILE: GUID = GUID::from_u128(0x0000010b_0000_0000_c000_000000000046);
 const CLSID_WBEM_LOCATOR: GUID = GUID::from_u128(0x4590f811_1d3a_11d0_891f_00aa004b2e24);
 const IID_WBEM_LOCATOR: GUID = GUID::from_u128(0xdc12a687_737f_11cf_884d_00aa004b2e24);
@@ -134,7 +134,7 @@ impl Interface {
         Self::take(status, pointer)
     }
 
-    fn query(&self, id: &GUID) -> Result<Self, HRESULT> {
+    pub(crate) fn query(&self, id: &GUID) -> Result<Self, HRESULT> {
         let mut pointer = ptr::null_mut();
         // SAFETY: `QueryInterface` has this signature on every interface.
         let status = unsafe {

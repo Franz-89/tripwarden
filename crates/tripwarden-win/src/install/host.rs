@@ -20,6 +20,7 @@ use windows_sys::Win32::System::Services::{
     SERVICE_WIN32_OWN_PROCESS, SetServiceStatus, StartServiceCtrlDispatcherW,
 };
 
+use super::parts::EVENT_ID;
 use super::scm::NAME;
 use super::supervise::{Report, STOP_LIMIT, Seen, supervise};
 
@@ -189,13 +190,13 @@ fn event(message: &str) {
         return;
     }
     let strings = [text.as_ptr()];
-    // SAFETY: the source is open; one NUL-terminated string, no identifier and no data.
+    // SAFETY: the source is open; one NUL-terminated string and no data.
     unsafe {
         ReportEventW(
             source,
             EVENTLOG_ERROR_TYPE,
             0,
-            0,
+            EVENT_ID,
             ptr::null_mut(),
             1,
             0,

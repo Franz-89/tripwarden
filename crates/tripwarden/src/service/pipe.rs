@@ -9,6 +9,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use tripwarden_service::MAX_ASKED;
+use tripwarden_win::install::EVENT_ID;
 use tripwarden_win::pipe::{Limits, Server};
 use windows_sys::Win32::System::EventLog::{
     DeregisterEventSource, EVENTLOG_WARNING_TYPE, RegisterEventSourceW, ReportEventW,
@@ -76,13 +77,13 @@ pub(crate) fn warn_in_windows(message: &str) {
         return;
     }
     let strings = [text.as_ptr()];
-    // SAFETY: the source is open; one NUL-terminated string, no identifier and no data.
+    // SAFETY: the source is open; one NUL-terminated string and no data.
     unsafe {
         ReportEventW(
             source,
             EVENTLOG_WARNING_TYPE,
             0,
-            0,
+            EVENT_ID,
             ptr::null_mut(),
             1,
             0,

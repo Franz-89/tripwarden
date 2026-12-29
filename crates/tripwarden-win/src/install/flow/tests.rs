@@ -1,8 +1,10 @@
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use super::*;
+
+mod desktop;
 
 /// A PC in memory. The programs are told by their version.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14,7 +16,15 @@ struct Pc {
     /// Kept from starting while the programs are replaced.
     held: bool,
     data: Data,
+    /// Those of ours that are there.
+    parts: BTreeSet<Part>,
+    /// Those whose place another has.
+    taken: BTreeSet<Part>,
+    /// Icons and windows that run.
+    running: usize,
 }
+
+const PARTS: [Part; 3] = [Part::EventSource, Part::Shortcut, Part::Autostart];
 
 impl Pc {
     fn new() -> Self {
@@ -25,6 +35,9 @@ impl Pc {
             service: State::Absent,
             held: false,
             data: Data::Missing,
+            parts: BTreeSet::new(),
+            taken: BTreeSet::new(),
+            running: 0,
         }
     }
 
@@ -35,6 +48,7 @@ impl Pc {
         }
         pc.service = service;
         pc.data = Data::Ours { quarantined: 0 };
+        pc.parts = PARTS.into();
         pc
     }
 
@@ -89,12 +103,14 @@ impl Fake {
     }
 
     fn install(&self, start: bool) -> Step<Vec<String>> {
-        install(&mut self.clone(), &mut self.clone(), true, start)
+        let (mut disk, mut services, mut desktop) = (self.clone(), self.clone(), self.clone());
+        install(&mut disk, &mut services, &mut desktop, true, start)
     }
 
     fn uninstall(&self, data: bool, quarantine: bool) -> Step<Vec<String>> {
         let remove = Remove { data, quarantine };
-        uninstall(&mut self.clone(), &mut self.clone(), true, remove)
+        let (mut disk, mut services, mut desktop) = (self.clone(), self.clone(), self.clone());
+        uninstall(&mut disk, &mut services, &mut desktop, true, remove)
     }
 }
 
@@ -126,29 +142,19 @@ impl Disk for Fake {
         Ok(Vec::new())
     }
 
-    fn switch_in(&mut self, program: Program) -> Step {
-        self.step(format!("switch_in {program:?}"))?;
+    fn switch_in(&mut self) -> Step {
+        self.step("switch_in")?;
         assert_ne!(self.pc().service, State::Active, "replaced while running");
         self.change(|pc| {
-            let name = program.file_name();
-            let new = pc.staged.remove(name).expect("staged");
-            if let Some(old) = pc.installed.insert(name, new) {
-                pc.old.insert(name, old);
-            }
+            pc.old = std::mem::replace(&mut pc.installed, std::mem::take(&mut pc.staged));
         });
         Ok(())
     }
 
-    fn switch_back(&mut self, program: Program) -> Step {
-        self.step(format!("switch_back {program:?}"))?;
+    fn switch_back(&mut self) -> Step {
+        self.step("switch_back")?;
         assert_ne!(self.pc().service, State::Active, "replaced while running");
-        self.change(|pc| {
-            let name = program.file_name();
-            match pc.old.remove(name) {
-                Some(old) => pc.installed.insert(name, old),
-                None => pc.installed.remove(name),
-            };
-        });
+        self.change(|pc| pc.installed = std::mem::take(&mut pc.old));
         Ok(())
     }
 
@@ -238,13 +244,61 @@ impl Services for Fake {
     }
 }
 
+impl Desktop for Fake {
+    fn close(&mut self) -> Closed {
+        if let Err(left) = self.step("close") {
+            return Closed {
+                left: Some(left),
+                ..Closed::default()
+            };
+        }
+        let count = self.pc().running;
+        self.change(|pc| pc.running = 0);
+        Closed {
+            count,
+            ..Closed::default()
+        }
+    }
+
+    fn add(&mut self, part: Part) -> Step<Outcome> {
+        self.step(format!("add {part:?}"))?;
+        let complete = self.pc().installed.len() == PROGRAMS.len();
+        assert!(complete, "added without the programs");
+        if self.pc().taken.contains(&part) {
+            return Ok(Outcome::NotOurs("the place".into()));
+        }
+        let mut new = false;
+        self.change(|pc| new = pc.parts.insert(part));
+        Ok(if new {
+            Outcome::Changed
+        } else {
+            Outcome::Unchanged
+        })
+    }
+
+    fn remove(&mut self, part: Part) -> Step<Outcome> {
+        self.step(format!("remove {part:?}"))?;
+        if self.pc().taken.contains(&part) {
+            return Ok(Outcome::NotOurs("the place".into()));
+        }
+        let mut there = false;
+        self.change(|pc| there = pc.parts.remove(&part));
+        Ok(if there {
+            Outcome::Changed
+        } else {
+            Outcome::Unchanged
+        })
+    }
+}
+
 #[test]
 fn without_elevation_nothing_is_even_looked_at() {
     let fake = Fake::new(Pc::new());
-    let error = install(&mut fake.clone(), &mut fake.clone(), false, true).unwrap_err();
+    let mut all = (fake.clone(), fake.clone(), fake.clone());
+    let error = install(&mut all.0, &mut all.1, &mut all.2, false, true).unwrap_err();
     assert!(error.contains("administrator"), "{error}");
     let remove = Remove::default();
-    uninstall(&mut fake.clone(), &mut fake.clone(), false, remove).unwrap_err();
+    uninstall(&mut all.0, &mut all.1, &mut all.2, false, remove).unwrap_err();
     start(&mut fake.clone(), false).unwrap_err();
     stop(&mut fake.clone(), false).unwrap_err();
     assert_eq!(fake.calls(), Vec::<String>::new());
@@ -255,7 +309,7 @@ fn a_first_installation_does_not_start_unless_asked() {
     let fake = Fake::new(Pc::new());
     fake.install(false).unwrap();
     assert_eq!(fake.pc().service, State::Stopped);
-    assert_eq!(fake.pc().versions(), [NEW, NEW]);
+    assert_eq!(fake.pc().versions(), [NEW; 3]);
     assert!(!fake.calls().contains(&"start".to_owned()));
 
     let fake = Fake::new(Pc::new());
@@ -277,27 +331,32 @@ fn everything_is_checked_and_copied_before_the_service_is_stopped() {
             "prepare Data",
             "stage Service",
             "stage Analyzer",
+            "stage Window",
+            "close",
             "stop",
             "hold",
             "stop",
-            "switch_in Service",
-            "switch_in Analyzer",
+            "switch_in",
             "grant_rules",
             "configure",
             "start",
             "finish",
+            "add EventSource",
+            "add Shortcut",
+            "add Autostart",
         ]
     );
     assert_eq!(fake.pc().service, State::Active);
-    assert_eq!(fake.pc().versions(), [NEW, NEW]);
+    assert_eq!(fake.pc().versions(), [NEW; 3]);
 }
 
 #[test]
-fn a_stopped_service_stays_stopped() {
+fn a_stopped_service_stays_stopped_and_the_user_is_told() {
     let fake = Fake::new(Pc::with(1, State::Stopped));
-    fake.install(false).unwrap();
+    let told = fake.install(false).unwrap();
+    assert!(told.iter().any(|line| line.contains("`tripwarden start`")));
     assert_eq!(fake.pc().service, State::Stopped);
-    assert_eq!(fake.pc().versions(), [NEW, NEW]);
+    assert_eq!(fake.pc().versions(), [NEW; 3]);
 }
 
 #[test]
@@ -312,7 +371,11 @@ fn a_failure_at_any_step_leaves_one_version_and_a_second_run_repairs() {
         let clean = Fake::new(before.clone());
         clean.install(start).unwrap();
         let steps = clean.calls().len();
-        for fail_at in 1..steps {
+        for fail_at in 1..=steps {
+            // It cannot fail.
+            if clean.calls()[fail_at - 1] == "finish" {
+                continue;
+            }
             let fake = Fake::new(before.clone());
             fake.0.borrow_mut().fail_at = Some(fail_at);
             let result = fake.install(start);
@@ -325,15 +388,30 @@ fn a_failure_at_any_step_leaves_one_version_and_a_second_run_repairs() {
                     let told = result.unwrap();
                     assert!(told.iter().any(|line| line.contains("rules")), "{context}");
                 }
-                // The first installation stays, to be looked into.
+                "close" => {
+                    let told = result.unwrap();
+                    let warned = told.iter().any(|line| line.starts_with("warning: close "));
+                    assert!(warned, "{told:?}, {context}");
+                    assert_eq!(pc.versions(), [NEW; 3], "{context}");
+                }
+                // The first installation stays, to be looked into, and is whole.
                 "start" if before.service == State::Absent => {
                     result.unwrap_err();
-                    assert_eq!(pc.versions(), [NEW, NEW], "{context}");
+                    assert_eq!(pc.versions(), [NEW; 3], "{context}");
+                    assert_eq!(pc.parts, PARTS.into(), "{context}");
+                }
+                // The PC is protected without them.
+                part if part.starts_with("add ") => {
+                    let told = result.unwrap();
+                    let warned = told.iter().any(|line| line.starts_with("warning: add "));
+                    assert!(warned, "{told:?}, {context}");
+                    assert_eq!(pc.versions(), [NEW; 3], "{context}");
                 }
                 _ => {
                     result.unwrap_err();
                     assert_eq!(pc.versions(), before.versions(), "{context}");
                     assert_eq!(pc.service, before.service, "{context}");
+                    assert_eq!(pc.parts, before.parts, "{context}");
                     assert!(!pc.held, "{context}");
                 }
             }
@@ -341,7 +419,8 @@ fn a_failure_at_any_step_leaves_one_version_and_a_second_run_repairs() {
 
             fake.0.borrow_mut().fail_at = None;
             fake.install(start).unwrap();
-            assert_eq!(fake.pc().versions(), [NEW, NEW], "{context}");
+            assert_eq!(fake.pc().versions(), [NEW; 3], "{context}");
+            assert_eq!(fake.pc().parts, PARTS.into(), "{context}");
         }
     }
 }
@@ -352,17 +431,21 @@ fn uninstalling_keeps_the_data() {
     fake.uninstall(false, false).unwrap();
     let pc = fake.pc();
     assert_eq!(pc.service, State::Absent);
-    assert!(pc.installed.is_empty());
+    assert!(pc.installed.is_empty() && pc.parts.is_empty());
     assert_eq!(pc.data, Data::Ours { quarantined: 0 });
     assert_eq!(
         fake.calls(),
         [
             "lock",
             "state",
+            "remove Autostart",
+            "close",
             "stop",
             "hold",
             "stop",
             "delete",
+            "remove Shortcut",
+            "remove EventSource",
             "remove_programs"
         ]
     );
@@ -394,8 +477,8 @@ fn a_data_folder_of_another_is_not_deleted() {
 #[test]
 fn a_service_that_does_not_stop_is_left_with_its_programs() {
     let fake = Fake::new(Pc::with(1, State::Active));
-    // lock, state, stop
-    fake.0.borrow_mut().fail_at = Some(3);
+    // lock, state, autostart, close, stop
+    fake.0.borrow_mut().fail_at = Some(5);
     fake.uninstall(false, false).unwrap_err();
     assert_eq!(fake.pc(), Pc::with(1, State::Active));
 }
@@ -429,7 +512,15 @@ fn a_file_quarantined_while_stopping_keeps_the_data() {
         data: true,
         quarantine: false,
     };
-    let error = uninstall(&mut fake.clone(), &mut Late(fake.clone()), true, remove).unwrap_err();
+    let (mut disk, mut desktop) = (fake.clone(), fake.clone());
+    let error = uninstall(
+        &mut disk,
+        &mut Late(fake.clone()),
+        &mut desktop,
+        true,
+        remove,
+    );
+    let error = error.unwrap_err();
     assert!(error.contains("1 file"), "{error}");
     assert_eq!(fake.pc().data, Data::Ours { quarantined: 1 });
 }
@@ -450,18 +541,50 @@ fn start_and_stop_say_when_there_is_no_service() {
 }
 
 #[test]
+fn a_service_found_stopped_may_have_run_before_a_power_cut() {
+    let fake = Fake::new(Pc::with(1, State::Stopped));
+    struct Refusing(Fake);
+    impl Services for Refusing {
+        fn state(&mut self) -> Step<State> {
+            self.0.state()
+        }
+        fn hold(&mut self) -> Step {
+            self.0.hold()
+        }
+        fn configure(&mut self) -> Step {
+            Err("refused".into())
+        }
+        fn delete(&mut self) -> Step {
+            self.0.delete()
+        }
+        fn start(&mut self) -> Step {
+            self.0.start()
+        }
+        fn stop(&mut self) -> Step {
+            self.0.stop()
+        }
+    }
+    let (mut disk, mut desktop) = (fake.clone(), fake.clone());
+    let done = install(&mut disk, &mut Refusing(fake), &mut desktop, true, false);
+    let error = done.unwrap_err();
+    assert!(error.contains("`install --start` again, or"), "{error}");
+}
+
+#[test]
 fn a_new_version_that_cannot_be_stopped_is_left_in_place() {
     let fake = Fake::new(Pc::with(1, State::Active));
     {
         let mut world = fake.0.borrow_mut();
-        // lock, state, open, two folders, two copies, stop, hold, stop, two switches, rules,
-        // configure, start
-        world.fail_at = Some(15);
+        // lock, state, open, two folders, three copies, close, stop, hold, stop, switch,
+        // rules, configure, start
+        world.fail_at = Some(16);
         world.stuck_after_switch = true;
     }
     let error = fake.install(false).unwrap_err();
     assert!(error.contains("new version is left"), "{error}");
-    assert_eq!(fake.pc().versions(), [NEW, NEW]);
+    // The next run finds the service stopped, and would leave it so.
+    assert!(error.contains("`install --start` again"), "{error}");
+    assert_eq!(fake.pc().versions(), [NEW; 3]);
     assert!(!fake.pc().held);
     assert!(
         !fake

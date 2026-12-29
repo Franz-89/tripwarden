@@ -6,7 +6,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 
 const HEADER_BYTES: usize = 0x4C;
 /// `00021401-0000-0000-C000-000000000046`.
-const CLASS: [u8; 16] = [
+pub(crate) const CLASS: [u8; 16] = [
     0x01, 0x14, 0x02, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46,
 ];
 const HAS_ID_LIST: u32 = 0x1;
@@ -31,7 +31,7 @@ const MAX_INFO_BYTES: usize = 64 * 1024;
 const MAX_CHARS: usize = 32_767;
 
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(super) struct Link {
+pub(crate) struct Link {
     /// The paths the file names, the one Windows prefers first. They can disagree.
     pub targets: Vec<String>,
     /// Relative to the folder of the shortcut.
@@ -42,7 +42,7 @@ pub(super) struct Link {
 /// `None` when the file is not a shortcut, is cut short of what it announces, or holds text
 /// longer than Windows takes. An error says that the file could not be read, or that what it
 /// says is beyond what is loaded: that is not to say it is no shortcut.
-pub(super) fn parse(file: &mut (impl Read + Seek)) -> io::Result<Option<Link>> {
+pub(crate) fn parse(file: &mut (impl Read + Seek)) -> io::Result<Option<Link>> {
     match read(file) {
         Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
         read => read,

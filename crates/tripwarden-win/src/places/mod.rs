@@ -4,7 +4,7 @@
 
 mod extensions;
 mod hosts;
-mod lnk;
+pub(crate) mod lnk;
 mod proxy;
 #[cfg(windows)]
 mod reader;
