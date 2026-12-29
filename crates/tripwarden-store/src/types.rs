@@ -1,7 +1,8 @@
 //! What callers put in and get back.
 
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::{BuildHasher, RandomState};
 use std::num::NonZeroU64;
+use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
 use tripwarden_core::{
@@ -163,11 +164,14 @@ pub struct MovedFile {
     pub finding: u64,
 }
 
-/// Stands for a path in memory. It changes with the version of the program: never save it.
+/// Drawn once for each process: with a known key, whoever chooses the paths finds two with the
+/// same digest in minutes.
+static KEY: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+
+/// Stands for a path in memory, until the process ends: never save it, and make nothing depend on
+/// its value or on the order of two of them.
 pub fn path_digest(path: &WinPath) -> NonZeroU64 {
-    let mut hasher = DefaultHasher::new();
-    path.hash(&mut hasher);
-    NonZeroU64::new(hasher.finish()).unwrap_or(NonZeroU64::MIN)
+    NonZeroU64::new(KEY.hash_one(path)).unwrap_or(NonZeroU64::MIN)
 }
 
 /// Bytes as hexadecimal text: a list of numbers would be twice as long.
@@ -209,5 +213,24 @@ mod hex {
             Some(bytes) if odd.is_empty() => Ok(Some(bytes)),
             _ => Err(de::Error::custom("not hexadecimal")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    use super::*;
+
+    #[test]
+    fn the_digest_of_a_path_has_a_key_of_its_own() {
+        let path = WinPath::new(r"C:\Users\user\a.exe");
+        let mut plain = DefaultHasher::new();
+        path.hash(&mut plain);
+        assert_ne!(path_digest(&path).get(), plain.finish());
+        // The same for any spelling, everywhere in the process.
+        let other = WinPath::new(r"c:/users/USER/A.exe");
+        let elsewhere = std::thread::spawn(move || path_digest(&other));
+        assert_eq!(path_digest(&path), elsewhere.join().unwrap());
     }
 }

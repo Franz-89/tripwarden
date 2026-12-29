@@ -87,6 +87,7 @@
     "proxy_left_at_start": "Dal prossimo avvio di Windows il browser non andrà più in rete, finché non togli a mano l'impostazione del proxy, in Windows: Impostazioni > Rete e Internet > Proxy.",
     "terminate": "Chiude “{program}” (processo {pid}). Non si può annullare: eventuale lavoro non salvato in quel programma va perso.",
     "quarantine": "Sposta “{path}” in quarantena, dove non può più avviarsi. Si può ripristinare.",
+    "quarantine_unread": "Il file ora non si riesce a leggere: l'azione si basa su ciò che si era letto prima, e lo sposta solo se il contenuto è ancora lo stesso.",
     "remove_autostart": "Rimuove l'avvio automatico “{name}”. Si può ripristinare.",
     "remove_exclusion": "Fa controllare di nuovo a Defender “{value}”. Si può annullare.",
     "enable_defender": "Riattiva Microsoft Defender. Su un PC gestito da un'organizzazione può non riuscire."
@@ -108,6 +109,10 @@
     "signature_unsigned": "nessuna",
     "hash": "Impronta SHA-256",
     "real_path": "Dove si trova davvero",
+    "unreadable_now": "Ora non leggibile",
+    "unreadable_now_too_large": "il file è troppo grande: gli altri dati sono dell'ultima lettura",
+    "unreadable_now_held": "un altro programma tiene aperto il file: gli altri dati sono dell'ultima lettura",
+    "unreadable_now_failed": "la lettura del file non è riuscita: gli altri dati sono dell'ultima lettura",
     "from_internet": "Scaricato da Internet",
     "hidden": "Nascosto",
     "yes": "sì",

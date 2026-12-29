@@ -1,10 +1,11 @@
 //! What the clues of a finding say, kept short, to tell a new fact from one known already.
 
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::num::NonZeroU64;
 
 use tripwarden_core::{Change, Clue, Finding, RuleId, Sha256, Subject, Timestamp, Weight, WinPath};
 use tripwarden_store::{MovedFile, path_digest};
+
+use crate::digest::digest;
 
 /// Facts remembered of one finding at most: those of its clues, and as many of earlier findings.
 const MAX_FACTS: usize = 200;
@@ -125,22 +126,19 @@ pub(crate) fn defender_off() -> u64 {
 }
 
 fn pair(clue: &Clue) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    clue.rule.hash(&mut hasher);
+    let rule = clue.rule;
     match &clue.subject {
-        Subject::Exclusion { kind, value } => (kind, value.to_lowercase()).hash(&mut hasher),
+        Subject::Exclusion { kind, value } => digest(&(rule, kind, value.to_lowercase())),
         // The same subject for every threat.
-        Subject::Defender => clue.detail.hash(&mut hasher),
-        subject => subject.hash(&mut hasher),
+        Subject::Defender => digest(&(rule, &clue.detail)),
+        subject => digest(&(rule, subject)),
     }
-    hasher.finish()
 }
 
 /// A digest of the content of the file a clue is about.
 fn content(finding: &Finding, clue: &Clue) -> Option<NonZeroU64> {
-    let mut hasher = DefaultHasher::new();
-    content_of(finding, file_of(clue)?)?.hash(&mut hasher);
-    NonZeroU64::new(hasher.finish()).or(Some(NonZeroU64::MIN))
+    let content = digest(&content_of(finding, file_of(clue)?)?);
+    NonZeroU64::new(content).or(Some(NonZeroU64::MIN))
 }
 
 /// The file a clue is about, when its content says whether it is the same thing.

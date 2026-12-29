@@ -5,7 +5,6 @@
 //! last one that was: the requests, the actions and the notifications agree with what is saved.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 
 use tripwarden_core::{
@@ -14,6 +13,7 @@ use tripwarden_core::{
 
 use crate::clock::Timer;
 use crate::core::{Core, Output};
+use crate::digest::digest;
 use crate::facts;
 
 /// The least time between two versions of a finding, when the second adds only details.
@@ -122,11 +122,10 @@ impl Pace {
     /// Whether the version of this finding that waits names a process that `seen` does not, with
     /// a command line that is not there either.
     pub fn hides_a_line(&self, id: u64, seen: &Finding) -> bool {
-        let held = self.recent.get(&id).and_then(|recent| recent.held.as_ref());
-        held.is_some_and(|held| {
+        self.waiting(id).is_some_and(|waiting| {
             let known: HashSet<_> = named(seen).map(|program| program.process).collect();
             let lines: HashSet<u64> = named(seen).map(line).collect();
-            named(&held.finding)
+            named(waiting)
                 .any(|program| !known.contains(&program.process) && !lines.contains(&line(program)))
         })
     }
@@ -149,6 +148,11 @@ impl Pace {
             bytes,
             order,
         });
+    }
+
+    /// The version that waits, if any.
+    pub fn waiting(&self, id: u64) -> Option<&Finding> {
+        Some(&self.recent.get(&id)?.held.as_ref()?.finding)
     }
 
     /// Takes the version that waits, if any.
@@ -217,12 +221,6 @@ impl Pace {
         };
         self.recent.insert(id, recent);
     }
-}
-
-fn digest(what: &impl Hash) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    what.hash(&mut hasher);
-    hasher.finish()
 }
 
 /// The programs of the processes that the clues are about.

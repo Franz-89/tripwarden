@@ -23,6 +23,7 @@ use crate::jobs::{Job, Jobs};
 use crate::notify::Notifier;
 use crate::pace::Pace;
 use crate::scan::Scans;
+use crate::shown::Shown;
 
 /// How the service behaves until the user changes it.
 const DEFAULTS: Settings = Settings {
@@ -169,6 +170,7 @@ pub struct Core {
     pub(crate) scans: Scans,
     pub(crate) jobs: Jobs,
     pub(crate) pace: Pace,
+    pub(crate) shown: Shown,
     pub(crate) settings: Settings,
     /// The Windows folder, whose content no action touches.
     pub(crate) windows: String,
@@ -219,6 +221,7 @@ impl Core {
             scans: Scans::default(),
             jobs: Jobs::default(),
             pace: Pace::default(),
+            shown: Shown::default(),
             settings: DEFAULTS,
             windows,
             stopping: false,

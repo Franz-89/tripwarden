@@ -71,6 +71,7 @@ mod check;
 mod check_tests;
 mod clock;
 mod core;
+mod digest;
 mod facts;
 mod findings;
 mod flood;
@@ -85,6 +86,7 @@ mod places;
 mod proxies;
 mod requests;
 mod scan;
+mod shown;
 
 pub use core::{CheckProgress, Core, CoreConfig, OpenError, Output, Reading};
 pub use jobs::{Job, JobResult, Reply};

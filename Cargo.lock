@@ -2203,8 +2203,12 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "tempfile",
+ "tripwarden-actions",
  "tripwarden-core",
  "tripwarden-protocol",
+ "tripwarden-rules",
+ "tripwarden-service",
 ]
 
 [[package]]

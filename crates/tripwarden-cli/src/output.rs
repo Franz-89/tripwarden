@@ -518,6 +518,7 @@ struct Facts {
     signature: Option<Signature>,
     from_internet: Option<bool>,
     hidden: Option<bool>,
+    /// With both a content and a signature, those were read before and it cannot be read now.
     not_examined: Option<&'static str>,
 }
 
@@ -578,10 +579,23 @@ fn program(program: core::Program) -> Program {
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum ActionKind {
-    TerminateProcess { process: Process },
-    Quarantine { path: Path, sha256: String },
-    RemoveAutostart { entry: Autostart },
-    RemoveExclusion { kind: &'static str, value: String },
+    TerminateProcess {
+        process: Process,
+    },
+    Quarantine {
+        path: Path,
+        sha256: String,
+        /// The file cannot be read now: `sha256` is what was read before.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        not_examined: Option<&'static str>,
+    },
+    RemoveAutostart {
+        entry: Autostart,
+    },
+    RemoveExclusion {
+        kind: &'static str,
+        value: String,
+    },
     EnableDefender,
 }
 
@@ -601,6 +615,7 @@ pub(crate) struct Action {
 fn action(number: u32, action: core::Action, finding: Option<&core::Finding>) -> Action {
     use core::Action as From;
     let breaks_proxy = finding.is_some_and(|finding| finding.breaks_proxy(&action));
+    let unreadable_now = finding.and_then(|finding| finding.unreadable_now(&action));
     let action = match action {
         From::TerminateProcess(key) => ActionKind::TerminateProcess {
             process: process(key),
@@ -608,6 +623,7 @@ fn action(number: u32, action: core::Action, finding: Option<&core::Finding>) ->
         From::Quarantine { path: file, sha256 } => ActionKind::Quarantine {
             path: path(file),
             sha256: sha256.to_string(),
+            not_examined: unreadable_now.map(unexamined),
         },
         From::RemoveAutostart(entry) => ActionKind::RemoveAutostart {
             entry: autostart(entry),
