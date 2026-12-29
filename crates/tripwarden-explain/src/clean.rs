@@ -27,7 +27,13 @@ fn is_break(c: char) -> bool {
 /// A run of line breaks and tabs becomes one space. Other control and
 /// invisible characters become `U+FFFD`, so the reader sees that something was
 /// there. An emoji or symbol keeps the one selector that picks its style.
-pub(crate) fn clean(text: &str, max_chars: usize) -> String {
+///
+/// ```
+/// use tripwarden_explain::clean;
+///
+/// assert_eq!(clean("a\u{202e}fdp.exe\nb", 100), "a\u{fffd}fdp.exe b");
+/// ```
+pub fn clean(text: &str, max_chars: usize) -> String {
     let mut out = String::with_capacity(text.len());
     let mut previous = ' ';
     let mut in_break = false;
