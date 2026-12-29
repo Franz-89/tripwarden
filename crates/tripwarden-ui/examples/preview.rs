@@ -5,6 +5,8 @@
 fn main() {}
 
 #[cfg(windows)]
+mod contrast;
+#[cfg(windows)]
 mod png;
 #[cfg(windows)]
 mod samples;
@@ -17,6 +19,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(windows)]
 mod windows_only {
     use crate::{
+        contrast,
         png::png,
         samples::{Demo, News},
     };
@@ -210,16 +213,40 @@ mod windows_only {
                 false,
             )
         });
-        let contrast =
-            Theme::with_high_contrast([0x000000, 0xffffff, 0x1aebff, 0x3ff23f].map(Color::rgb));
-        for (name, page) in [
-            ("contrast-findings", Page::Findings),
-            ("contrast-settings", Page::Settings),
-        ] {
-            shots.push(Shot {
-                theme: contrast,
-                ..Shot::new(name, demo().view(page), true)
-            });
+        for look in contrast::names() {
+            let Some(theme) = contrast::named(look).map(Theme::with_high_contrast) else {
+                continue;
+            };
+            let mut checking = findings(|demo| demo.act(UserAct::Group { open: true }));
+            if let PageView::Findings(page) = &mut checking.page {
+                page.status.check = CheckView {
+                    label: "500 di 1200".into(),
+                    state: CheckState::Running {
+                        done: 500,
+                        total: 1200,
+                        stop: Some("Ferma".into()),
+                    },
+                };
+            }
+            let over = |target| State {
+                hover: Some(target),
+                focus: Some(target),
+                ..State::default()
+            };
+            for (name, view, state) in [
+                ("findings", checking, over(Target::StopCheck)),
+                (
+                    "settings",
+                    demo().view(Page::Settings),
+                    over(Target::Switch(Setting::HashLists)),
+                ),
+            ] {
+                shots.push(Shot {
+                    theme,
+                    state,
+                    ..Shot::new(&format!("contrast-{look}-{name}"), view, true)
+                });
+            }
         }
         shots.push(Shot::new("hostile", hostile(), false));
         shots

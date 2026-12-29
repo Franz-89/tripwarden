@@ -11,14 +11,14 @@ use tripwarden_view::Confirmation;
 
 const LANGUAGE: Language = Language::English;
 
-fn task(pretended: &Pretended, decision: Decision) -> Task {
+pub(super) fn task(pretended: &Pretended, decision: Decision) -> Task {
     let service = Service::pretended(&pretended.name, &pretended.owner);
     // As it arrives: in words.
     let decision = Decision::from_args(&decision.to_args()).unwrap();
     Task::read(service, decision, LANGUAGE)
 }
 
-fn act(pretended: &Pretended, finding: u64, actions: &[u32]) -> Decision {
+pub(super) fn act(pretended: &Pretended, finding: u64, actions: &[u32]) -> Decision {
     Decision::Act {
         finding,
         revision: pretended.pc().revision_of(finding),
@@ -26,7 +26,7 @@ fn act(pretended: &Pretended, finding: u64, actions: &[u32]) -> Decision {
     }
 }
 
-fn asked(task: &Task) -> Confirmation {
+pub(super) fn asked(task: &Task) -> Confirmation {
     match task.first_stage() {
         Stage::Asking(asked) => asked,
         stage => panic!("{stage:?}"),
@@ -40,7 +40,7 @@ fn values(asked: &Confirmation) -> Vec<&str> {
 }
 
 /// What was asked that changes something.
-fn changes(pretended: &Pretended) -> usize {
+pub(super) fn changes(pretended: &Pretended) -> usize {
     let pc = pretended.pc();
     let asked = pc.asked.iter();
     asked
@@ -182,8 +182,9 @@ fn without_the_fonts_of_windows_nothing_is_asked() {
         let decision = act(&pretended, LINKED, &[1]);
         let mut told = String::new();
         let painter = Err(windows_core::Error::empty());
-        let end = open(service.clone(), decision, look, painter, |text| {
-            told = text.into();
+        let show = |_, _, _| -> Result<Closed> { panic!("a window") };
+        let end = open(service.clone(), decision, look, painter, show, |text, _| {
+            told = text.into()
         });
         assert_eq!(end.unwrap(), End::Failed);
         assert!(!told.is_empty() && !told.contains("  "), "{told}");

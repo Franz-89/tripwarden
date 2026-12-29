@@ -41,11 +41,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         println!("cargo:rustc-link-arg-bins={argument}");
         println!("cargo:rustc-link-arg-examples={argument}");
     }
-    // Libraries come from System32 only. DirectWrite is loaded when the window first draws: the
-    // icon lives without it.
+    // Libraries come from System32 only. DirectWrite is loaded when the window first draws, and
+    // UI Automation when a screen reader first asks: the icon lives without them.
     for argument in [
         "/DEPENDENTLOADFLAG:0x800",
         "/DELAYLOAD:dwrite.dll",
+        "/DELAYLOAD:uiautomationcore.dll",
+        "/DELAYLOAD:oleaut32.dll",
         "delayimp.lib",
     ] {
         println!("cargo:rustc-link-arg-bins={argument}");

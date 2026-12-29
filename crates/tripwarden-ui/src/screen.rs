@@ -18,6 +18,7 @@ pub(crate) mod tests;
 mod wrap;
 
 pub use card::{Block, ControlPiece, Look};
+pub(crate) use settings::shared_reason;
 pub use sheet::{Content, Sheet};
 use wrap::one_line;
 

@@ -3,7 +3,7 @@ use std::sync::{
     Arc, Mutex, PoisonError,
     atomic::{AtomicBool, AtomicIsize, Ordering},
 };
-use tripwarden_view::{Page, ScreenView, Theme, UserAct};
+use tripwarden_view::{Labels, Page, ScreenView, Theme, UserAct};
 use windows_sys::Win32::{
     Foundation::HWND,
     UI::WindowsAndMessaging::{PostMessageW, WM_APP},
@@ -20,6 +20,9 @@ pub trait Driver {
     fn view(&self, page: Page) -> ScreenView;
 
     fn theme(&self) -> Theme;
+
+    /// The names of what is only a sign on the screen.
+    fn labels(&self) -> Labels;
 }
 
 pub(crate) const WAKE: u32 = WM_APP + 1;

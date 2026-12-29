@@ -115,13 +115,15 @@ Limiti noti: un file con più nomi (collegamenti fisici) non va in quarantena; c
 - [x] Unire `tripwarden-view` e collegare la finestra e l'icona, con riconnessione. Provato con un servizio finto sulla pipe.
 - [x] Finestra e icona con il servizio vero in sola osservazione, non installato: lettura, arresto e riavvio del servizio con riconnessione.
 - [x] Icona vicino all'orologio, notifiche, una sola finestra per sessione, con dati inventati. Misurata: 1,4 MB, CPU nulla.
-- [ ] Icona: clic veri del mouse, notifica vista sullo schermo, barra delle applicazioni chiara.
+- [x] Icona: si vede su barra chiara e scura, con forme diverse per ogni stato.
+- [ ] Icona: clic veri del mouse, notifica vista sullo schermo.
 - [x] Testi inglesi della finestra e dell'icona, da `tripwarden-view`.
 - [ ] Unire l'[ottavo giro](../handoff/eighth-round.md) del Mac: meno pulsanti, testi mancanti (tre sono scritti in `decide.rs`), punti minori della revisione.
 - [x] `--decide`: rilettura, conferma con percorsi interi, esito; rifiuto se la cartella del programma è modificabile da altri. Disegna solo con i caratteri della cartella di Windows. Provato con il servizio finto, senza la conferma di Windows.
-- [ ] `--decide`: se il disegno fallisce sempre, la finestra si ridisegna di continuo (non conferma mai). Fermarsi con un messaggio dopo qualche tentativo.
+- [x] `--decide`: se il disegno fallisce sempre, la finestra si ridisegna di continuo (non conferma mai). Fermarsi con un messaggio dopo qualche tentativo.
 - [x] `analyzer.rs`, `run`: un programma di analisi che sta finendo può far segnare come fallito il file successivo finché non cambia. Riprovare una volta con un programma nuovo.
-- [ ] Accessibilità (UI Automation); contrasto elevato e cambio di DPI provati in una finestra vera.
+- [x] Accessibilità (UI Automation, provata con un client vero nelle prove), contrasto elevato con i colori dei temi di Windows, cambio di DPI in finestre vere.
+- [ ] Provare con l'Assistente vocale o NVDA, il contrasto elevato di Windows acceso e un secondo schermo.
 - [x] Misure con il servizio vero: icona 1,6 MB, finestra 9,1 MB, CPU nulla in 30 secondi a riposo.
 - [ ] Nella macchina virtuale: decisioni con la conferma di Windows, più utenti, avvio con Windows.
 

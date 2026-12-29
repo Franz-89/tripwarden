@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     screen::tests::{Wide, card, centre, details, findings, settings},
-    view::{CardView, ListView, Theme},
+    view::{CardView, Labels, ListView, Theme},
 };
 
 /// Shows what it holds and writes down what it is told.
@@ -54,6 +54,10 @@ impl Driver for Fake {
 
     fn theme(&self) -> Theme {
         Theme::Light
+    }
+
+    fn labels(&self) -> Labels {
+        crate::uia::tests::labels()
     }
 }
 

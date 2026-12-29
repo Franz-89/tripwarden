@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use windows_core::Result;
 
 mod arrange;
+mod serve;
 #[cfg(test)]
 mod tests;
 
@@ -82,6 +83,8 @@ pub(crate) struct Ui {
     opening: Option<(Opening, Instant)>,
     /// The switch and its new position.
     knob: Option<(Setting, bool, Instant)>,
+    /// Another number for every new layout.
+    generation: u64,
 }
 
 impl Ui {
@@ -108,7 +111,21 @@ impl Ui {
             lens: None,
             opening: None,
             knob: None,
+            generation: 0,
         })
+    }
+
+    pub(crate) fn view(&self) -> &ScreenView {
+        &self.view
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Where the keyboard is, shown or not.
+    pub(crate) fn focus(&self) -> Option<Target> {
+        self.focus
     }
 
     pub(crate) fn layout(&self) -> &Layout {
@@ -342,11 +359,6 @@ impl Ui {
             Key::End => self.scroll_by(self.layout.max_scroll),
         }
         Ok(true)
-    }
-
-    fn usable(&self, target: Target) -> bool {
-        let mut controls = self.layout.controls(&self.state).into_iter();
-        controls.any(|(other, _, enabled)| other == target && enabled)
     }
 
     /// Moves the focus to the next control that can be used, around the ends.

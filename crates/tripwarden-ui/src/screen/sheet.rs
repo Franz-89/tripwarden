@@ -96,6 +96,10 @@ impl Sheet {
         &self.page
     }
 
+    pub(crate) fn buttons(&self) -> &[ControlPiece] {
+        &self.buttons
+    }
+
     /// Whether the last card is all in sight.
     pub(crate) fn at_the_end(&self, scroll: f32) -> bool {
         // Less than a line: rounding must not keep the button off.

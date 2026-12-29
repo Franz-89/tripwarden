@@ -20,6 +20,12 @@ const PARAGRAPH_GAP: f32 = 8.0;
 const DESCRIPTION_LINES: usize = 3;
 const PARAGRAPH_LINES: usize = 12;
 
+/// A reason that several rows share is said once, at the top.
+pub(crate) fn shared_reason(view: &SettingsGroup) -> Option<&str> {
+    let reasons = || view.rows.iter().filter_map(|row| row.off.as_deref());
+    reasons().find(|reason| reasons().filter(|other| other == reason).count() > 1)
+}
+
 impl Cards<'_> {
     fn title(&mut self, block: &mut Block, title: &str) -> f32 {
         block.texts.push(TextPiece {
@@ -34,9 +40,7 @@ impl Cards<'_> {
     pub(super) fn settings(&mut self, view: &SettingsGroup) -> Result<Block> {
         let mut block = Block::default();
         let mut y = self.title(&mut block, &view.title);
-        // A reason that several rows share is said once, at the top.
-        let reasons = || view.rows.iter().filter_map(|row| row.off.as_deref());
-        let shared = reasons().find(|reason| reasons().filter(|other| other == reason).count() > 1);
+        let shared = shared_reason(view);
         if let Some(reason) = shared {
             let columns = (self.text_left(), self.reading_right());
             y = self.paragraph(&mut block, reason, Ink::Secondary, columns, y, NOTE_LINES)?;

@@ -7,6 +7,7 @@ use crate::{
     instance::{self, COME_FORWARD},
     metrics::{self as m, Dpi, Point},
     ui::Key,
+    uia,
 };
 use std::{
     cell::RefCell,
@@ -19,8 +20,8 @@ use windows_sys::{
     Win32::{
         Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::Gdi::{
-            BeginPaint, DC_BRUSH, EndPaint, FillRect, GetStockObject, InvalidateRect,
-            MONITOR_DEFAULTTONULL, MonitorFromRect, PAINTSTRUCT, SetDCBrushColor,
+            BeginPaint, DC_BRUSH, EndPaint, FillRect, GetStockObject, InvalidateRect, PAINTSTRUCT,
+            SetDCBrushColor,
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::{
@@ -36,6 +37,10 @@ use windows_sys::{
     },
     core::PCWSTR,
 };
+
+mod place;
+
+use place::{place, placement};
 
 /// The number of the program's icon in `resources.rc`.
 const ICON: usize = 1;
@@ -88,6 +93,11 @@ thread_local! {
 impl Window {
     /// Shows the window until the user closes it, and tells where it was then.
     pub fn run(self, driver: Box<dyn Driver>) -> Result<Option<Placement>> {
+        self.open(driver, true)
+    }
+
+    /// Only a test leaves it hidden.
+    pub(crate) fn open(self, driver: Box<dyn Driver>, shown: bool) -> Result<Option<Placement>> {
         let class = instance::window_class();
         let handle = Handle::new(class, &self.title, WS_OVERLAPPEDWINDOW, Some(window_proc))?;
         let window = handle.window;
@@ -104,10 +114,10 @@ impl Window {
         self.waker.attach(window);
         // SAFETY: The window is live and belongs to this thread.
         unsafe {
-            let command = if maximized {
-                SW_SHOWMAXIMIZED
-            } else {
-                SW_SHOWNORMAL
+            let command = match (shown, maximized) {
+                (false, _) => SW_HIDE,
+                (_, true) => SW_SHOWMAXIMIZED,
+                (_, false) => SW_SHOWNORMAL,
             };
             ShowWindow(window, command);
         }
@@ -187,82 +197,6 @@ fn icon(instance: HINSTANCE, side: SYSTEM_METRICS_INDEX) -> HICON {
     }
 }
 
-/// Puts the hidden window where it was, or gives it the default size on the monitor that Windows
-/// chose. Returns whether to show it maximised.
-fn place(window: HWND, placement: Option<Placement>) -> bool {
-    let known = placement.filter(|place| place.width > 0 && place.height > 0);
-    if let Some(place) = known {
-        let rect = RECT {
-            left: place.x,
-            top: place.y,
-            right: place.x.saturating_add(place.width),
-            bottom: place.y.saturating_add(place.height),
-        };
-        let position = WINDOWPLACEMENT {
-            length: size_of::<WINDOWPLACEMENT>() as u32,
-            showCmd: SW_HIDE as u32,
-            rcNormalPosition: rect,
-            ..Default::default()
-        };
-        // SAFETY: The structures are initialized and the window is live. A place whose title bar
-        // is on no monitor is left out: the window could not be moved from there.
-        unsafe {
-            if !MonitorFromRect(&title_bar(&rect), MONITOR_DEFAULTTONULL).is_null() {
-                let before = GetDpiForWindow(window);
-                SetWindowPlacement(window, &position);
-                if GetDpiForWindow(window) != before {
-                    // Windows scaled the size for the other monitor: it was already right.
-                    SetWindowPlacement(window, &position);
-                }
-                return place.maximized;
-            }
-        }
-    }
-    let dpi = dpi(window);
-    let [width, height] = [m::DEFAULT_WIDTH, m::DEFAULT_HEIGHT].map(|side| dpi.pixels(side as f32));
-    let flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
-    // SAFETY: The window is live.
-    unsafe { SetWindowPos(window, null_mut(), 0, 0, width, height, flags) };
-    known.is_some_and(|place| place.maximized)
-}
-
-/// Enough of the top of a window to take it with the mouse.
-fn title_bar(window: &RECT) -> RECT {
-    const TALL: i32 = 24;
-    const SIDES: i32 = 48;
-    let wide = window.right.saturating_sub(window.left) > 3 * SIDES;
-    let side = if wide { SIDES } else { 0 };
-    RECT {
-        left: window.left + side,
-        top: window.top,
-        right: window.right - side,
-        bottom: window.bottom.min(window.top.saturating_add(TALL)),
-    }
-}
-
-fn placement(window: HWND) -> Option<Placement> {
-    let mut placement = WINDOWPLACEMENT {
-        length: size_of::<WINDOWPLACEMENT>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: The window is live and the structure, with its length, is writable.
-    if unsafe { GetWindowPlacement(window, &mut placement) } == 0 {
-        return None;
-    }
-    let rect = placement.rcNormalPosition;
-    Some(Placement {
-        x: rect.left,
-        y: rect.top,
-        width: rect.right.saturating_sub(rect.left),
-        height: rect.bottom.saturating_sub(rect.top),
-        maximized: if placement.showCmd == SW_SHOWMINIMIZED as u32 {
-            placement.flags & WPF_RESTORETOMAXIMIZED != 0
-        } else {
-            placement.showCmd == SW_SHOWMAXIMIZED as u32
-        },
-    })
-}
-
 pub(crate) fn message_loop() -> Result<()> {
     let mut message = MSG::default();
     loop {
@@ -287,12 +221,18 @@ fn with_app<T>(window: HWND, call: impl FnOnce(&mut App) -> T) -> Option<T> {
 
 /// Calls the app now, or posts `again` to do it later.
 fn or_later(window: HWND, again: u32, call: impl FnOnce(&mut App)) {
+    or_again(window, again, with_app(window, call));
+}
+
+/// Posts `again` when nothing was `done`, because the app of the window is busy.
+pub(crate) fn or_again<T>(window: HWND, again: u32, done: Option<T>) -> Option<T> {
     // SAFETY: Reading the pointer of a live window, and posting a message without pointers.
     unsafe {
-        if GetWindowLongPtrW(window, GWLP_USERDATA) != 0 && with_app(window, call).is_none() {
+        if done.is_none() && GetWindowLongPtrW(window, GWLP_USERDATA) != 0 {
             PostMessageW(window, again, 0, 0);
         }
     }
+    done
 }
 
 extern "system" fn window_proc(
@@ -320,7 +260,7 @@ extern "system" fn window_proc(
             return 0;
         }
         WM_DPICHANGED => {
-            take_proposed_place(window, lparam);
+            take_proposed_place(window, wparam, lparam);
             or_later(window, AGAIN_GEOMETRY, App::on_geometry);
             return 0;
         }
@@ -332,6 +272,24 @@ extern "system" fn window_proc(
         WAKE => {
             or_later(window, WAKE, App::on_wake);
             return 0;
+        }
+        WM_GETOBJECT if uia::is_asked(lparam) => {
+            if let Some(bridge) = with_app(window, App::reader).flatten() {
+                return uia::answer(bridge, wparam, lparam);
+            }
+        }
+        uia::ACT => {
+            or_later(window, uia::ACT, App::serve);
+            return 0;
+        }
+        uia::TELL => {
+            if let Some(news) = with_app(window, App::news).flatten() {
+                news.tell();
+            }
+            return 0;
+        }
+        WM_SETFOCUS => {
+            with_app(window, App::keyboard);
         }
         COME_FORWARD => {
             let goal = instance::read_message(wparam, lparam);
@@ -389,6 +347,9 @@ extern "system" fn window_proc(
         }
         WM_DESTROY => {
             LAST_PLACEMENT.set(placement(window));
+            if let Some(bridge) = with_app(window, App::part).flatten() {
+                uia::part(bridge);
+            }
             // SAFETY: The window goes away on the thread of the message loop.
             unsafe { PostQuitMessage(0) };
             return 0;
@@ -404,7 +365,8 @@ extern "system" fn window_proc(
 }
 
 /// Moves the window where Windows proposes with WM_DPICHANGED.
-pub(crate) fn take_proposed_place(window: HWND, lparam: LPARAM) {
+pub(crate) fn take_proposed_place(window: HWND, wparam: WPARAM, lparam: LPARAM) {
+    crate::pretend::dpi_changed(wparam as u32 & 0xffff);
     // SAFETY: Windows provides a readable RECT for the duration of the message.
     unsafe {
         let rect = &*(lparam as *const RECT);
@@ -507,8 +469,10 @@ pub(crate) fn wheel_lines() -> Option<u32> {
 }
 
 pub(crate) fn dpi(window: HWND) -> Dpi {
-    // SAFETY: The window is live.
-    Dpi::new(unsafe { GetDpiForWindow(window) })
+    crate::pretend::dpi_now().unwrap_or_else(|| {
+        // SAFETY: The window is live.
+        Dpi::new(unsafe { GetDpiForWindow(window) })
+    })
 }
 
 pub(crate) fn point(window: HWND, lparam: LPARAM) -> Point {
@@ -561,54 +525,6 @@ pub(crate) fn animation_timer(window: HWND, active: bool) {
             SetTimer(window, MOTION_TIMER, MOTION_INTERVAL_MS, None);
         } else {
             KillTimer(window, MOTION_TIMER);
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_window_far_from_every_screen_comes_back() {
-        let class = format!("Tripwarden.Test.{}", std::process::id());
-        let class = class.encode_utf16().chain([0]).collect();
-        let handle = Handle::new(class, "", WS_OVERLAPPEDWINDOW, Some(DefWindowProcW)).unwrap();
-        let reachable = |place: Placement| {
-            let rect = RECT {
-                left: place.x,
-                top: place.y,
-                right: place.x + place.width,
-                bottom: place.y + place.height,
-            };
-            // SAFETY: The rectangle is readable.
-            unsafe { !MonitorFromRect(&title_bar(&rect), MONITOR_DEFAULTTONULL).is_null() }
-        };
-        let near = Placement {
-            x: 40,
-            y: 50,
-            width: 900,
-            height: 600,
-            maximized: false,
-        };
-        assert!(!place(handle.window, Some(near)));
-        assert!(placement(handle.window).is_some_and(reachable));
-        for (x, y) in [
-            (60_000, 60_000),
-            (-60_000, 50),
-            (i32::MIN, i32::MIN),
-            (i32::MAX, i32::MAX),
-            // Only the bottom is on the screen.
-            (40, -590),
-        ] {
-            let far = Placement {
-                x,
-                y,
-                maximized: true,
-                ..near
-            };
-            assert!(place(handle.window, Some(far)));
-            assert!(placement(handle.window).is_some_and(reachable), "{x} {y}");
         }
     }
 }

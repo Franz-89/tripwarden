@@ -56,6 +56,7 @@ impl Ui {
             Some((&self.view, &mut self.layout)),
         )?;
         self.layout = layout;
+        self.generation += 1;
         if let Some(view) = view {
             self.view = view;
         }

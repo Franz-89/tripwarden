@@ -18,6 +18,8 @@ mod live;
 pub mod metrics;
 mod painter;
 pub mod preferences;
+#[doc(hidden)]
+pub mod pretend;
 #[cfg(test)]
 #[path = "../examples/pretended/mod.rs"]
 mod pretended;
@@ -26,6 +28,7 @@ pub mod screen;
 pub mod theme;
 mod tray;
 mod ui;
+mod uia;
 mod window;
 
 pub use app::Placement;

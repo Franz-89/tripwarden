@@ -3,11 +3,18 @@
 //! pictures of everything and no window. With `--service` only the service, until its input ends:
 //! the lines `away`, `back` and `touch <finding>` make something happen.
 //! `--pipe <name> <owner>` before the rest uses a service that is already there, and
-//! `--decide <words>` is what the window starts.
+//! `--decide <words>` is what the window starts. `--contrast <theme>` and `--dpi <number>`, before
+//! the rest too, pretend high contrast and another screen; a second `--dpi` moves the window there
+//! after two seconds.
 
 #[cfg(not(windows))]
 fn main() {}
 
+#[cfg(windows)]
+#[path = "../contrast/mod.rs"]
+mod contrast;
+#[cfg(windows)]
+mod moves;
 #[cfg(windows)]
 mod pictures;
 #[cfg(windows)]
@@ -24,12 +31,13 @@ fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
 
 #[cfg(windows)]
 mod windows_only {
-    use crate::{pictures, pretended::Pretended};
+    use crate::{contrast, moves, pictures, pretended::Pretended};
     use std::{env, error::Error, path::Path, process::ExitCode};
     use tripwarden_ui::{
         Asker, Live, Service, Tray, TrayHandle, Waker, Window,
         args::Goal,
         decide::{self, End, Look},
+        pretend,
         view::Decision,
     };
 
@@ -47,8 +55,23 @@ mod windows_only {
             (started.name.clone(), started.owner.clone())
         };
         let service = Service::pretended(&name, &owner);
+        let mut passed = vec!["--pipe".to_owned(), name, owner];
+        let mut screen = None;
+        while let ["--contrast" | "--dpi", value, ..] = words[..] {
+            if words[0] == "--dpi" {
+                let dpi = value.parse()?;
+                match screen {
+                    None => pretend::dpi(dpi),
+                    Some(before) => moves::later(before, dpi),
+                }
+                screen.get_or_insert(dpi);
+            } else {
+                pretend::contrast(contrast::named(value).ok_or("no such theme")?);
+            }
+            passed.extend(words.drain(..2).map(str::to_owned));
+        }
         match (words[..].split_first(), &ours) {
-            (None, _) => window(service, &["--pipe", &name, &owner]),
+            (None, _) => window(service, &passed),
             (Some((&"--tray", [])), _) => tray(service),
             (Some((&"--service", [])), Some(_)) => serve(ours),
             (Some((&"--decide", words)), _) => decide(service, words),
@@ -56,7 +79,7 @@ mod windows_only {
                 pictures::save(Path::new(folder), pretended)?;
                 Ok(ExitCode::SUCCESS)
             }
-            _ => Err("usage: live [--pipe <name> <owner>] [--tray | --service | --pictures <folder> | --decide <words>]".into()),
+            _ => Err("usage: live [--pipe <name> <owner>] [--contrast <theme>] [--dpi <number>] [--tray | --service | --pictures <folder> | --decide <words>]".into()),
         }
     }
 
@@ -74,9 +97,10 @@ mod windows_only {
         Ok(ExitCode::SUCCESS)
     }
 
-    fn window(service: Service, arguments: &[&str]) -> Done {
+    fn window(service: Service, arguments: &[String]) -> Done {
+        let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
         let waker = Waker::default();
-        let asker = Asker::example(env::current_exe()?, arguments);
+        let asker = Asker::example(env::current_exe()?, &arguments);
         let live = Live::window(service, waker.clone(), None, Some(asker))?;
         let window = Window {
             title: "Tripwarden: prova".into(),

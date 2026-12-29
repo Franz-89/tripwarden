@@ -19,17 +19,21 @@ use windows_sys::{
     Win32::{
         Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation},
         System::Threading::{GetCurrentProcess, OpenProcessToken},
-        UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW},
+        UI::WindowsAndMessaging::{
+            MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MessageBoxW,
+        },
     },
     w,
 };
 
 mod dialog;
+mod message;
 #[cfg(test)]
 mod tests;
 mod window;
 
 use dialog::{Dialog, Stage, Words};
+use window::{Closed, Untold};
 
 /// For each thing read before the user is asked.
 const READING: Duration = Duration::from_secs(20);
@@ -77,7 +81,7 @@ impl End {
 /// Shows what `decision` would do now, and has it done if the user confirms.
 pub fn run(service: Service, decision: Decision, look: Look) -> Result<End> {
     let painter = Painter::with_fonts_of_windows();
-    open(service, decision, look, painter, message_box)
+    open(service, decision, look, painter, window::run, message_box)
 }
 
 fn open(
@@ -85,32 +89,47 @@ fn open(
     decision: Decision,
     look: Look,
     painter: Result<Painter>,
-    tell: impl FnOnce(&str),
+    show: impl FnOnce(Task, Theme, Painter) -> Result<Closed>,
+    tell: impl FnOnce(&str, End),
 ) -> Result<End> {
     // With other fonts the question could say anything.
     let Ok(painter) = painter else {
-        // `tripwarden-view` has no words for this.
-        tell(match look.language {
-            Language::Italian => {
-                "I caratteri di Windows non si possono usare, quindi la richiesta di conferma \
-                 non può essere mostrata. Non è stato fatto niente."
-            }
-            Language::English => {
-                "The fonts of Windows cannot be used, so the question cannot be shown. \
-                 Nothing was done."
-            }
-        });
+        tell(unseen(look.language), End::Failed);
         return Ok(End::Failed);
     };
     // There is no window until there is something to say.
     let task = Task::read(service, decision, look.language);
-    window::run(task, look.theme, painter)
+    let Closed { end, untold } = show(task, look.theme, painter)?;
+    match untold {
+        Some(Untold::Question) => tell(unseen(look.language), end),
+        Some(Untold::Outcome(outcome)) => tell(&message::short(&outcome), end),
+        None => {}
+    }
+    Ok(end)
+}
+
+/// `tripwarden-view` has no words for this.
+fn unseen(language: Language) -> &'static str {
+    match language {
+        Language::Italian => {
+            "I caratteri di Windows non si possono usare, quindi la richiesta di conferma \
+             non può essere mostrata. Non è stato fatto niente."
+        }
+        Language::English => {
+            "The fonts of Windows cannot be used, so the question cannot be shown. \
+             Nothing was done."
+        }
+    }
 }
 
 /// Drawn by Windows, and with nothing to decide.
-fn message_box(text: &str) {
+fn message_box(text: &str, end: End) {
     let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
-    let style = MB_OK | MB_ICONERROR | MB_SETFOREGROUND;
+    let icon = match end {
+        End::Done => MB_ICONINFORMATION,
+        End::Cancelled | End::Failed => MB_ICONERROR,
+    };
+    let style = MB_OK | icon | MB_SETFOREGROUND;
     // SAFETY: Both strings are NUL terminated and live through the call.
     unsafe { MessageBoxW(null_mut(), text.as_ptr(), w!("Tripwarden"), style) };
 }

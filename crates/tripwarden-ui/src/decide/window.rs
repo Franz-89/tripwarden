@@ -12,15 +12,15 @@ use super::{
 use crate::{
     app::Geometry,
     driver::{Mailbox, WAKE, Waker},
-    metrics::{Dpi, Point},
+    metrics::Point,
     painter::Painter,
     theme::Theme,
+    uia::{self, Reader},
     window::{self, Handle},
 };
 use std::{
-    cell::RefCell,
-    mem::size_of,
-    ptr::null_mut,
+    cell::{Cell, RefCell},
+    mem::Discriminant,
     thread,
     time::{Duration, Instant},
 };
@@ -28,18 +28,23 @@ use tripwarden_view::{Outcome, Theme as ThemePreference};
 use windows::Win32::Graphics::Gdi::HDC;
 use windows_core::Result;
 use windows_sys::Win32::{
-    Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+    Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
     Graphics::Gdi::{
-        BeginPaint, DC_BRUSH, EndPaint, FillRect, GetMonitorInfoW, GetStockObject,
-        MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, PAINTSTRUCT, SetDCBrushColor,
+        BeginPaint, DC_BRUSH, EndPaint, FillRect, GetStockObject, PAINTSTRUCT, SetDCBrushColor,
     },
     UI::{
         Controls::WM_MOUSELEAVE,
-        HiDpi::AdjustWindowRectExForDpi,
         Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture},
         WindowsAndMessaging::*,
     },
 };
+
+mod place;
+mod reader;
+#[cfg(test)]
+mod tests;
+
+use place::{frame, is_in_front, place};
 
 const CLASS: &str = "Tripwarden.Decision";
 /// In DIPs, without the frame. A fingerprint takes one line.
@@ -50,6 +55,27 @@ const MOST: f32 = 0.85;
 /// When a decision can be confirmed, or whether the window is in front has to be looked at again.
 const READY_TIMER: usize = 1;
 const LOOK_AGAIN: Duration = Duration::from_millis(200);
+/// When to try again after a drawing that failed, and how many in a row are enough.
+const DRAW_TIMER: usize = 2;
+const DRAW_AGAIN: Duration = Duration::from_millis(200);
+const MOST_FAILURES: u32 = 5;
+
+thread_local! {
+    /// The window of this thread was told to close, maybe while the app was busy.
+    static CLOSING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// How it ended, and what the window should have shown and could not.
+pub(super) struct Closed {
+    pub(super) end: End,
+    pub(super) untold: Option<Untold>,
+}
+
+pub(super) enum Untold {
+    /// Nothing was done.
+    Question,
+    Outcome(Outcome),
+}
 
 struct App {
     window: HWND,
@@ -65,9 +91,30 @@ struct App {
     /// Closed by the user while it was being carried out: the process ends with it.
     hidden: bool,
     end: End,
+    /// Tries to draw that failed since the last one that did not.
+    failures: u32,
+    /// The next try is already set.
+    trying: bool,
+    /// It could not be drawn: what there is to say is said without this window.
+    unseen: bool,
+    reader: Reader,
+    /// What the reader knows: the sheet, and whether it can be confirmed.
+    read: (u64, bool),
+    /// The stage that the reader was told.
+    told: Option<Discriminant<Stage>>,
 }
 
-pub(super) fn run(task: Task, preference: ThemePreference, mut painter: Painter) -> Result<End> {
+pub(super) fn run(task: Task, preference: ThemePreference, painter: Painter) -> Result<Closed> {
+    open(task, preference, painter, SW_SHOWNORMAL)
+}
+
+fn open(
+    task: Task,
+    preference: ThemePreference,
+    mut painter: Painter,
+    show: SHOW_WINDOW_CMD,
+) -> Result<Closed> {
+    CLOSING.set(false);
     let class = CLASS.encode_utf16().chain([0]).collect();
     let handle = Handle::new(class, "Tripwarden", WS_OVERLAPPEDWINDOW, Some(window_proc))?;
     let window = handle.window;
@@ -93,6 +140,12 @@ pub(super) fn run(task: Task, preference: ThemePreference, mut painter: Painter)
         drawn: false,
         letters: Mailbox::new(waker.clone()),
         hidden: false,
+        failures: 0,
+        trying: false,
+        unseen: false,
+        reader: Reader::default(),
+        read: (0, false),
+        told: None,
     });
     // SAFETY: The cell outlives the pointer: WM_NCDESTROY clears it when the window closes, and
     // the lines after the loop do when the loop fails.
@@ -100,8 +153,10 @@ pub(super) fn run(task: Task, preference: ThemePreference, mut painter: Painter)
     waker.attach(window);
     // SAFETY: The window is live and belongs to this thread.
     unsafe {
-        ShowWindow(window, SW_SHOWNORMAL);
-        SetForegroundWindow(window);
+        ShowWindow(window, show);
+        if show != SW_HIDE {
+            SetForegroundWindow(window);
+        }
     }
     with_app(window, App::activated);
     let result = window::message_loop();
@@ -113,66 +168,17 @@ pub(super) fn run(task: Task, preference: ThemePreference, mut painter: Painter)
         }
     }
     drop(handle);
-    result.map(|()| app.into_inner().end)
-}
-
-/// Puts the hidden window in the middle of the screen where the mouse is, as high as what it says
-/// if there is room.
-fn place(window: HWND, task: &Task, painter: &mut Painter) -> Result<()> {
-    let mut mouse = POINT::default();
-    let mut monitor = MONITORINFO {
-        cbSize: size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: The outputs are writable and have their size. The window is live.
-    unsafe {
-        GetCursorPos(&mut mouse);
-        GetMonitorInfoW(
-            MonitorFromPoint(mouse, MONITOR_DEFAULTTOPRIMARY),
-            &mut monitor,
-        );
-    }
-    let work = monitor.rcWork;
-    let flags = SWP_NOZORDER | SWP_NOACTIVATE;
-    // There first, so that it has the DPI of that screen.
-    // SAFETY: The window is live.
-    unsafe {
-        SetWindowPos(
-            window,
-            null_mut(),
-            work.left,
-            work.top,
-            0,
-            0,
-            flags | SWP_NOSIZE,
-        )
-    };
-    let dpi = window::dpi(window);
-    painter.resize((1, 1), dpi)?;
-    let whole = task.dialog((WIDTH, 0.0), painter)?.sheet().whole_height();
-    let (width, height) = frame(dpi, (WIDTH, whole.ceil().max(LEAST.1)));
-    let (across, down) = (work.right - work.left, work.bottom - work.top);
-    let most = |side: i32| (side as f32 * MOST) as i32;
-    let (width, height) = (width.min(most(across)), height.min(most(down)));
-    let (left, top) = (
-        work.left + (across - width) / 2,
-        work.top + (down - height) / 2,
-    );
-    // SAFETY: The window is live.
-    unsafe { SetWindowPos(window, null_mut(), left, top, width, height, flags) };
-    Ok(())
-}
-
-/// The size of a window, in pixels, whose inside has this one in DIPs.
-fn frame(dpi: Dpi, (width, height): (f32, f32)) -> (i32, i32) {
-    let mut rect = RECT {
-        right: dpi.pixels(width),
-        bottom: dpi.pixels(height),
-        ..Default::default()
-    };
-    // SAFETY: The rectangle is writable.
-    unsafe { AdjustWindowRectExForDpi(&mut rect, WS_OVERLAPPEDWINDOW, 0, 0, dpi.value()) };
-    (rect.right - rect.left, rect.bottom - rect.top)
+    result?;
+    let app = app.into_inner();
+    let untold = app.unseen.then(|| match app.dialog.stage() {
+        Stage::Asking(_) => Untold::Question,
+        Stage::Working(_) => Untold::Outcome(app.task.unanswered()),
+        Stage::Over(outcome) => Untold::Outcome(outcome.clone()),
+    });
+    Ok(Closed {
+        end: app.end,
+        untold,
+    })
 }
 
 impl App {
@@ -181,14 +187,14 @@ impl App {
             self.drawn = false;
             window::invalidate(self.window);
         }
+        self.inform();
     }
 
     /// The window is active. For Windows it can be so behind the one of another program, and it
     /// says nothing more when it then comes to the front: until it does, this looks again.
     fn activated(&mut self) {
         let now = Instant::now();
-        // SAFETY: The call has no preconditions.
-        let wait = if unsafe { GetForegroundWindow() } == self.window {
+        let wait = if is_in_front(self.window) {
             self.dialog.in_front(now);
             TOO_SOON
         } else {
@@ -200,12 +206,26 @@ impl App {
         self.after();
     }
 
+    /// Another window is active: when this one is again, everything starts as the first time.
+    fn deactivated(&mut self) {
+        // SAFETY: The window belongs to this thread.
+        unsafe { KillTimer(self.window, READY_TIMER) };
+        self.dialog.behind(Instant::now());
+        self.after();
+    }
+
     fn on_timer(&mut self) {
         // SAFETY: The window belongs to this thread.
         unsafe { KillTimer(self.window, READY_TIMER) };
         if self.dialog.is_in_front() {
-            // The timer of Windows may be a little early.
-            self.dialog.look(Instant::now() + Duration::from_millis(30));
+            let now = Instant::now();
+            self.dialog.look(now);
+            if let Some(rest) = self.dialog.too_soon(now) {
+                // The timer of Windows may be a little early.
+                let rest = rest.as_millis() as u32 + 1;
+                // SAFETY: The window belongs to this thread and the timer has no callback.
+                unsafe { SetTimer(self.window, READY_TIMER, rest, None) };
+            }
             self.after();
         } else if matches!(self.dialog.stage(), Stage::Asking(_)) {
             self.activated();
@@ -213,6 +233,12 @@ impl App {
     }
 
     fn event(&mut self, happen: impl FnOnce(&mut Dialog, Instant) -> Wish) -> bool {
+        if self.dialog.is_in_front() && !is_in_front(self.window) {
+            self.activated();
+        }
+        if CLOSING.get() {
+            self.dialog.leave(Instant::now());
+        }
         let wish = happen(&mut self.dialog, Instant::now());
         let leave = match wish {
             Wish::Nothing => false,
@@ -255,6 +281,7 @@ impl App {
 
     /// Returns whether to close the window now.
     fn leave(&mut self) -> bool {
+        self.dialog.leave(Instant::now());
         if !matches!(self.dialog.stage(), Stage::Working(_)) {
             return true;
         }
@@ -275,6 +302,14 @@ impl App {
         }
         self.after();
         self.hidden && matches!(self.dialog.stage(), Stage::Over(_))
+    }
+
+    /// The window is on a screen with another DPI, where everything has another size.
+    fn on_dpi(&mut self) {
+        self.on_geometry();
+        self.dialog.forget_reading(Instant::now());
+        self.dialog.redraw();
+        self.after();
     }
 
     fn on_geometry(&mut self) {
@@ -322,16 +357,44 @@ impl App {
     fn paint(&mut self, dc: HDC) -> bool {
         let done = self.draw(dc);
         if done {
+            self.failures = 0;
             self.dialog.presented(Instant::now());
+            // The button may have become usable.
+            self.after();
         } else {
             self.dialog.not_presented(Instant::now());
+            // Not at once, or it would do nothing else. Windows may ask for more drawings before:
+            // they neither count nor put it off.
+            if !std::mem::replace(&mut self.trying, true) {
+                self.failures += 1;
+                // SAFETY: The window belongs to this thread and the timer has no callback.
+                unsafe { SetTimer(self.window, DRAW_TIMER, DRAW_AGAIN.as_millis() as u32, None) };
+            }
         }
-        // The button may have become usable.
-        self.after();
         done
     }
 
+    /// Some time after a drawing that failed. Returns whether to close the window now.
+    fn on_draw_timer(&mut self) -> bool {
+        // SAFETY: The window belongs to this thread.
+        unsafe { KillTimer(self.window, DRAW_TIMER) };
+        self.trying = false;
+        if self.failures < MOST_FAILURES {
+            window::invalidate(self.window);
+            return false;
+        }
+        self.unseen = true;
+        if matches!(self.dialog.stage(), Stage::Asking(_)) {
+            self.end = End::Failed;
+        }
+        self.leave()
+    }
+
     fn draw(&mut self, dc: HDC) -> bool {
+        #[cfg(test)]
+        if tests::is_broken() {
+            return false;
+        }
         for _ in 0..2 {
             if !self.drawn {
                 let (sheet, state) = (self.dialog.sheet(), self.dialog.state());
@@ -391,15 +454,40 @@ extern "system" fn window_proc(
             return 0;
         }
         WM_DPICHANGED => {
-            window::take_proposed_place(window, lparam);
-            with_app(window, App::on_geometry);
+            window::take_proposed_place(window, wparam, lparam);
+            with_app(window, App::on_dpi);
             return 0;
+        }
+        WM_GETOBJECT if uia::is_asked(lparam) => {
+            if let Some(bridge) = with_app(window, App::reader).flatten() {
+                return uia::answer(bridge, wparam, lparam);
+            }
+        }
+        uia::ACT => {
+            let leave = with_app(window, App::serve);
+            close_if(window, window::or_again(window, uia::ACT, leave));
+            return 0;
+        }
+        uia::TELL => {
+            if let Some(news) = with_app(window, App::news).flatten() {
+                news.tell();
+            }
+            return 0;
+        }
+        WM_SETFOCUS => {
+            with_app(window, App::keyboard);
         }
         WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED | WM_DWMCOLORIZATIONCOLORCHANGED => {
             with_app(window, App::on_setting_change);
         }
-        WM_ACTIVATE if wparam & 0xffff != WA_INACTIVE as usize => {
-            with_app(window, App::activated);
+        WM_ACTIVATE => {
+            let active = wparam & 0xffff != WA_INACTIVE as usize;
+            let told = if active {
+                App::activated
+            } else {
+                App::deactivated
+            };
+            with_app(window, told);
         }
         WAKE => {
             close_if(window, with_app(window, App::on_wake));
@@ -407,6 +495,10 @@ extern "system" fn window_proc(
         }
         WM_TIMER if wparam == READY_TIMER => {
             with_app(window, App::on_timer);
+            return 0;
+        }
+        WM_TIMER if wparam == DRAW_TIMER => {
+            close_if(window, with_app(window, App::on_draw_timer));
             return 0;
         }
         WM_MOUSEMOVE => {
@@ -473,10 +565,15 @@ extern "system" fn window_proc(
             }
         }
         WM_CLOSE => {
-            close_if(window, with_app(window, App::leave));
+            CLOSING.set(true);
+            let leave = with_app(window, App::leave);
+            close_if(window, window::or_again(window, WM_CLOSE, leave));
             return 0;
         }
         WM_DESTROY => {
+            if let Some(bridge) = with_app(window, App::part).flatten() {
+                uia::part(bridge);
+            }
             // SAFETY: The window goes away on the thread of the message loop.
             unsafe { PostQuitMessage(0) };
             return 0;

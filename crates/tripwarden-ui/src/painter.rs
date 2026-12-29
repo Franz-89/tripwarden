@@ -70,9 +70,12 @@ impl Measure for Painter {
 mod tests {
     use super::*;
     use crate::{
-        screen::tests::{card, findings, pages},
+        screen::{
+            Target,
+            tests::{card, findings, pages},
+        },
         theme::Color,
-        view::ScreenView,
+        view::{CheckState, PageView, ScreenView},
     };
 
     fn draw(
@@ -109,6 +112,35 @@ mod tests {
                     assert!(image == draw(&mut fresh, &view, size, dpi, look));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn the_keyboard_is_seen_on_a_check_that_runs() {
+        let mut view = findings(Vec::new());
+        if let PageView::Findings(page) = &mut view.page {
+            page.status.check.state = CheckState::Running {
+                done: 5,
+                total: 9,
+                stop: None,
+            };
+        }
+        let mut painter = Painter::new().unwrap();
+        painter.resize((640, 400), Dpi::new(96)).unwrap();
+        let layout = Layout::new(&view, 640.0, 400.0, &mut painter, None).unwrap();
+        for theme in [
+            Theme::new(false, Color::rgb(0x0067c0)),
+            Theme::with_high_contrast(crate::theme::tests::BLACK),
+        ] {
+            let [with, without] = [Some(Target::Check), None].map(|focus| {
+                let state = State {
+                    focus,
+                    ..State::default()
+                };
+                painter.draw(&layout, &theme, &state).unwrap();
+                painter.image()
+            });
+            assert!(with != without, "high contrast: {}", theme.high_contrast);
         }
     }
 

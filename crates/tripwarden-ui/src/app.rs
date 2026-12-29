@@ -7,10 +7,11 @@ use crate::{
     painter::Painter,
     theme::Theme,
     ui::{Around, Key, Ui},
-    view::Theme as ThemePreference,
+    uia::{self, Bridge, News, Reader},
+    view::{Page, PageView, StatusView, Theme as ThemePreference},
     window,
 };
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 use windows::Win32::Graphics::Gdi::HDC;
 use windows_core::Result;
 use windows_sys::Win32::Foundation::HWND;
@@ -55,6 +56,11 @@ pub(crate) struct App {
     /// Something changed while the window was minimised.
     stale: bool,
     timer: bool,
+    reader: Reader,
+    /// The layout that the reader knows.
+    read: u64,
+    /// The state of the PC that the reader was told.
+    told: Option<StatusView>,
 }
 
 impl App {
@@ -78,6 +84,9 @@ impl App {
             drawn: false,
             stale: false,
             timer: false,
+            reader: Reader::default(),
+            read: 0,
+            told: None,
         })
     }
 
@@ -117,6 +126,88 @@ impl App {
             self.timer = timer;
             window::animation_timer(self.window, timer);
         }
+        self.inform(false);
+    }
+
+    fn tree(&self) -> uia::Tree {
+        let ui = &self.ui;
+        let mut tree = uia::page(ui.view(), ui.layout(), &self.driver.labels());
+        tree.view = self.look(tree.view);
+        tree
+    }
+
+    fn look(&self, view: uia::View) -> uia::View {
+        uia::View {
+            scroll: self.ui.state().scroll,
+            focus: self.ui.focus(),
+            ..view
+        }
+    }
+
+    /// Tells the reader, if there is one, what is on the screen now. `news` when something may
+    /// have happened that this page does not show.
+    fn inform(&mut self, news: bool) {
+        let Some(bridge) = self.reader.bridge() else {
+            return;
+        };
+        let generation = self.ui.generation();
+        if std::mem::replace(&mut self.read, generation) != generation {
+            let tree = self.tree();
+            self.reader.show(tree, self.geometry.dpi);
+        } else {
+            let view = self.look(bridge.view());
+            self.reader.look(view);
+        }
+        if news
+            && let Some(status) = self.status()
+            && let Some(before) = self.told.replace(status)
+            && let Some(now) = &self.told
+            && let Some(text) = uia::news(&before, now)
+        {
+            self.reader.say(text);
+        }
+        self.reader.post();
+    }
+
+    fn status(&self) -> Option<StatusView> {
+        match self.driver.view(Page::Findings).page {
+            PageView::Findings(page) => Some(page.status),
+            _ => None,
+        }
+    }
+
+    /// A screen reader asks what is in the window.
+    pub(crate) fn reader(&mut self) -> Option<Arc<Bridge>> {
+        if !self.reader.is_there() {
+            let tree = self.tree();
+            self.read = self.ui.generation();
+            self.told = self.status();
+            self.reader.arrive(self.window, self.geometry.dpi, tree);
+        }
+        self.reader.bridge()
+    }
+
+    /// The reader asked for something to be done.
+    pub(crate) fn serve(&mut self) {
+        let Some(bridge) = self.reader.bridge() else {
+            return;
+        };
+        for act in bridge.acts() {
+            self.run(|ui, around| ui.serve(act, around));
+        }
+    }
+
+    pub(crate) fn news(&mut self) -> Option<News> {
+        self.reader.news()
+    }
+
+    /// The keyboard came to the window.
+    pub(crate) fn keyboard(&mut self) {
+        self.reader.focus();
+    }
+
+    pub(crate) fn part(&mut self) -> Option<Arc<Bridge>> {
+        self.reader.end()
     }
 
     fn restart(&mut self) {
@@ -197,6 +288,7 @@ impl App {
             self.stale = true;
         } else {
             self.run(|ui, around| ui.refresh(around));
+            self.inform(true);
         }
     }
 

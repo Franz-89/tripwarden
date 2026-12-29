@@ -117,7 +117,12 @@ impl Layout {
             gfx.lens(state.lens.unwrap_or(tab.rect), r - m::LENS_PAD);
         }
         for tab in &self.tabs {
-            tab.label.paint(gfx, theme, 0.0)?;
+            let ink = if selected.is_some_and(|selected| selected.page == tab.page) {
+                theme.on_lens()
+            } else {
+                theme.ink(tab.label.ink)
+            };
+            tab.label.paint_with(gfx, ink, 0.0)?;
             if let Some(badge) = &tab.badge {
                 let fill = theme.ink(badge.ink);
                 gfx.round(badge.rect, badge.rect.height() / 2.0, fill, 1.0);
@@ -131,7 +136,12 @@ impl Layout {
         if state.hover == Some(Target::Settings) {
             gfx.hover(self.gear, r);
         }
-        gear(gfx, self.gear, theme.text)?;
+        let ink = if self.selected_tab.is_none() {
+            theme.on_lens()
+        } else {
+            theme.text
+        };
+        gear(gfx, self.gear, ink)?;
         for tab in &self.tabs {
             if state.focus == Some(Target::Tab(tab.page)) {
                 gfx.focus_ring(tab.rect, r - m::LENS_PAD);
@@ -166,8 +176,11 @@ impl Sheet {
 
 impl TextPiece {
     fn paint(&self, gfx: &mut Graphics, theme: &Theme, down: f32) -> Result<()> {
+        self.paint_with(gfx, theme.ink(self.ink), down)
+    }
+
+    fn paint_with(&self, gfx: &mut Graphics, ink: Color, down: f32) -> Result<()> {
         let rect = self.rect.down(down);
-        let ink = theme.ink(self.ink);
         // Accents piled up on purpose must not reach the lines around.
         gfx.clip(rect.inset(-2.0, 0.0), |gfx| {
             gfx.text(&self.text, rect, self.style, ink)
@@ -227,12 +240,16 @@ impl ControlPiece {
         let target = Some(self.target);
         let hover = self.enabled && state.hover == target;
         let pressed = self.enabled && state.pressed == target;
-        let mut ink = if self.enabled {
-            theme.text
-        } else {
+        let mut ink = if !self.enabled {
             theme.disabled
+        } else if theme.high_contrast && (hover || pressed) {
+            theme.on_accent
+        } else {
+            theme.button_text
         };
         let mut radius = m::BUTTON_RADIUS;
+        let mut covered = None;
+        let inside = rect.inset(4.0, 0.0);
         match self.look {
             Look::Plain => gfx.button(rect, hover, pressed),
             Look::Main => {
@@ -242,21 +259,34 @@ impl ControlPiece {
                 }
             }
             Look::Progress(progress) => {
-                ink = theme.text;
+                ink = theme.button_text;
                 gfx.button(rect, false, false);
                 let done = Rect {
                     right: rect.left + rect.width() * progress,
                     ..rect
                 };
-                let alpha = if theme.dark { 0.30 } else { 0.22 };
-                gfx.clip(done, |gfx| {
-                    gfx.round(rect, radius, theme.accent, alpha);
-                    Ok(())
-                })?;
+                if theme.high_contrast {
+                    covered = Some(done);
+                } else {
+                    let alpha = if theme.dark { 0.30 } else { 0.22 };
+                    gfx.clip(done, |gfx| {
+                        gfx.round(rect, radius, theme.accent, alpha);
+                        Ok(())
+                    })?;
+                }
             }
             Look::Option { selected } => {
                 radius = rect.height() / 2.0;
-                if selected {
+                if self.enabled {
+                    ink = if selected {
+                        theme.on_lens()
+                    } else {
+                        theme.text
+                    };
+                }
+                if selected && theme.high_contrast && !self.enabled {
+                    gfx.outline(rect, radius, theme.disabled);
+                } else if selected {
                     gfx.lens(rect, radius);
                 } else if hover {
                     gfx.hover(rect, radius);
@@ -274,7 +304,14 @@ impl ControlPiece {
                 gfx.toggle(rect, on, progress, hover, self.enabled);
             }
         }
-        gfx.text(&self.label, rect.inset(4.0, 0.0), TextStyle::Center, ink)?;
+        gfx.text(&self.label, inside, TextStyle::Center, ink)?;
+        if let Some(done) = covered {
+            // The label again, in the colour for what is behind it here.
+            gfx.clip(done, |gfx| {
+                gfx.round(rect, radius, theme.accent, 1.0);
+                gfx.text(&self.label, inside, TextStyle::Center, theme.on_accent)
+            })?;
+        }
         if state.focus == target {
             gfx.focus_ring(rect, radius);
         }

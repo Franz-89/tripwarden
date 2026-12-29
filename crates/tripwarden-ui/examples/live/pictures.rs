@@ -1,5 +1,7 @@
-//! Pictures of what the model says, in both languages and in both themes.
+//! Pictures of what the model says, in both languages and in both themes, and some of them in high
+//! contrast and at other sizes of the screen.
 use crate::{
+    contrast,
     png::png,
     pretended::{
         Pretended,
@@ -40,17 +42,41 @@ struct Album<'a> {
     asking: Painter,
 }
 
+/// How to draw something, and what to call it.
+type Look = (String, Theme, u32);
+
 impl Album<'_> {
-    fn themes() -> [(&'static str, Theme); 2] {
+    /// For everything.
+    fn themes() -> Vec<Look> {
         [("light", false), ("dark", true)]
-            .map(|(name, dark)| (name, Theme::new(dark, Color::rgb(0x0067c0))))
+            .map(|(name, dark)| (name.into(), Theme::new(dark, Color::rgb(0x0067c0)), 96))
+            .into()
+    }
+
+    /// For some.
+    fn others() -> Vec<Look> {
+        let contrasts = contrast::names().filter_map(|name| {
+            let theme = Theme::with_high_contrast(contrast::named(name)?);
+            Some((format!("contrast-{name}"), theme, 96))
+        });
+        let sizes = [(144, false), (192, true)].map(|(dpi, dark)| {
+            let theme = Theme::new(dark, Color::rgb(0x0067c0));
+            (format!("{dpi}-dpi"), theme, dpi)
+        });
+        contrasts.chain(sizes).collect()
     }
 
     fn page(&mut self, name: &str, live: &Live, page: Page, scroll: f32) -> Done {
         let (width, height) = (DEFAULT_WIDTH, DEFAULT_HEIGHT);
         let view = live.view(page);
-        for (look, theme) in Self::themes() {
-            self.painter.resize((width, height), Dpi::new(96))?;
+        let mut looks = Self::themes();
+        if name == "en-findings-open" || name == "en-settings" {
+            looks.extend(Self::others());
+        }
+        for (look, theme, dpi) in looks {
+            let dpi = Dpi::new(dpi);
+            let size = [width, height].map(|side| dpi.pixels(side as f32) as u32);
+            self.painter.resize(size.into(), dpi)?;
             let (width, height) = (width as f32, height as f32);
             let layout = Layout::new(&view, width, height, &mut self.painter, None)?;
             let state = State {
@@ -65,20 +91,25 @@ impl Album<'_> {
     }
 
     fn sheet(&mut self, name: &str, content: &Content<'_>, scroll: f32) -> Done {
-        self.asking.resize((1, 1), Dpi::new(96))?;
-        let whole = Sheet::new(content, WIDTH, 0.0, &mut self.asking)?.whole_height();
-        let height = whole.ceil().clamp(220.0, MOST);
-        self.asking
-            .resize((WIDTH as u32, height as u32), Dpi::new(96))?;
-        let mut sheet = Sheet::new(content, WIDTH, height, &mut self.asking)?;
-        let all_seen = whole <= height || scroll > 0.0;
-        sheet.allow_confirming(all_seen && matches!(content, Content::Asking(_)));
-        let state = State {
-            scroll,
-            focus: Some(Target::Cancel),
-            ..State::default()
-        };
-        for (look, theme) in Self::themes() {
+        let mut looks = Self::themes();
+        if ["en-ask-changed", "en-ask-link", "en-working"].contains(&name) {
+            looks.extend(Self::others());
+        }
+        for (look, theme, dpi) in looks {
+            let dpi = Dpi::new(dpi);
+            self.asking.resize((1, 1), dpi)?;
+            let whole = Sheet::new(content, WIDTH, 0.0, &mut self.asking)?.whole_height();
+            let height = whole.ceil().clamp(220.0, MOST);
+            let size = [WIDTH, height].map(|side| dpi.pixels(side) as u32);
+            self.asking.resize(size.into(), dpi)?;
+            let mut sheet = Sheet::new(content, WIDTH, height, &mut self.asking)?;
+            let all_seen = whole <= height || scroll > 0.0;
+            sheet.allow_confirming(all_seen && matches!(content, Content::Asking(_)));
+            let state = State {
+                scroll,
+                focus: Some(Target::Cancel),
+                ..State::default()
+            };
             self.asking.draw_sheet(&sheet, &theme, &state)?;
             let image = self.asking.image();
             self.save(&format!("{name}-{look}"), &image)?;

@@ -7,7 +7,10 @@ use windows_sys::{
         Foundation::{ERROR_SUCCESS, HWND},
         Graphics::{
             Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute},
-            Gdi::{COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_WINDOW, COLOR_WINDOWTEXT, GetSysColor},
+            Gdi::{
+                COLOR_BTNFACE, COLOR_BTNTEXT, COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT,
+                COLOR_WINDOW, COLOR_WINDOWTEXT, GetSysColor,
+            },
         },
         System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
         UI::{
@@ -65,6 +68,83 @@ impl Color {
     }
 }
 
+/// The colours of Windows in high contrast. Only these pairs are sure to be readable: `text` on
+/// `window`, `button_text` on `button`, `highlight_text` on `highlight`, and `grey` on the first
+/// two.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Contrast {
+    pub window: Color,
+    pub text: Color,
+    pub button: Color,
+    pub button_text: Color,
+    pub highlight: Color,
+    pub highlight_text: Color,
+    /// What cannot be used.
+    pub grey: Color,
+}
+
+impl Contrast {
+    /// Black and white, for what must be readable whatever the colours of Windows are.
+    const FIXED: Self = Self {
+        window: Color::rgb(0x000000),
+        text: Color::rgb(0xffffff),
+        button: Color::rgb(0x000000),
+        button_text: Color::rgb(0xffffff),
+        highlight: Color::rgb(0xffffff),
+        highlight_text: Color::rgb(0x000000),
+        grey: Color::rgb(0xa6a6a6),
+    };
+
+    /// These, or the fixed ones if something could not be read, or the ring around what has the
+    /// keyboard not be seen.
+    fn or_readable(self) -> Self {
+        let readable = [
+            (self.text, self.window),
+            (self.button_text, self.button),
+            (self.grey, self.button),
+            (self.highlight_text, self.highlight),
+            (self.highlight, self.window),
+        ]
+        .into_iter()
+        .all(|(one, other)| one.contrast(other) >= 3.0);
+        if readable { self } else { Self::FIXED }
+    }
+
+    /// `None` when high contrast is off.
+    fn now() -> Option<Self> {
+        if let Some(pretended) = crate::pretend::contrast_now() {
+            return Some(pretended);
+        }
+        let mut state = HIGHCONTRASTW {
+            cbSize: size_of::<HIGHCONTRASTW>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: SPI writes the documented HIGHCONTRASTW, whose size it is given.
+        unsafe {
+            SystemParametersInfoW(
+                SPI_GETHIGHCONTRAST,
+                state.cbSize,
+                (&raw mut state).cast(),
+                0,
+            )
+        };
+        if state.dwFlags & HCF_HIGHCONTRASTON == 0 {
+            return None;
+        }
+        // SAFETY: GetSysColor takes a system color index and returns a COLORREF.
+        let color = |index| opaque_color(unsafe { GetSysColor(index) });
+        Some(Self {
+            window: color(COLOR_WINDOW),
+            text: color(COLOR_WINDOWTEXT),
+            button: color(COLOR_BTNFACE),
+            button_text: color(COLOR_BTNTEXT),
+            highlight: color(COLOR_HIGHLIGHT),
+            highlight_text: color(COLOR_HIGHLIGHTTEXT),
+            grey: color(COLOR_GRAYTEXT),
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Theme {
     pub dark: bool,
@@ -79,8 +159,13 @@ pub struct Theme {
     pub secondary: Color,
     /// The label of a button that is off; the reason is written beside it in `secondary`.
     pub disabled: Color,
+    /// Behind the label of a button, and the label.
+    pub button: Color,
+    pub button_text: Color,
     pub hover: Color,
     pub accent: Color,
+    /// What is drawn on `accent`.
+    pub on_accent: Color,
     /// High risk.
     pub warning: Color,
     /// To review.
@@ -113,42 +198,34 @@ impl Theme {
                 std::env::var("TRIPWARDEN_UI_TRANSPARENCY").as_deref() == Ok("0"),
             )
         });
-        Self::with(preference, forced, opaque)
+        Self::with(preference, forced, opaque, Contrast::now())
     }
 
-    /// Like [`Theme::current`], without looking at the environment.
+    /// Like [`Theme::current`], without looking at the environment, and never with colours that
+    /// hide the words: any program of the user can change those of Windows.
     pub(crate) fn plain(preference: ThemePreference) -> Self {
-        Self::with(preference, None, false)
+        let contrast = Contrast::now().map(Contrast::or_readable);
+        Self::with(preference, None, false, contrast)
     }
 
-    fn with(preference: ThemePreference, forced: Option<bool>, opaque: bool) -> Self {
+    fn with(
+        preference: ThemePreference,
+        forced: Option<bool>,
+        opaque: bool,
+        contrast: Option<Contrast>,
+    ) -> Self {
         let system_dark = registry_dword(PERSONALIZE, w!("AppsUseLightTheme")) == Some(0);
         let dark = resolve_dark(forced, preference, system_dark);
         let accent = registry_dword(w!("Software\\Microsoft\\Windows\\DWM"), w!("AccentColor"))
             .map_or(Color::rgb(0x0067c0), opaque_color);
         let transparent =
             !opaque && registry_dword(PERSONALIZE, w!("EnableTransparency")) != Some(0);
-        let mut hc = HIGHCONTRASTW {
-            cbSize: size_of::<HIGHCONTRASTW>() as u32,
-            ..Default::default()
-        };
         let mut motion = 1_i32;
-        // SAFETY: SPI writes the documented HIGHCONTRASTW and BOOL outputs synchronously.
+        // SAFETY: SPI writes the documented BOOL output synchronously.
         unsafe {
-            SystemParametersInfoW(SPI_GETHIGHCONTRAST, hc.cbSize, (&raw mut hc).cast(), 0);
-            SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut motion).cast(), 0);
-        }
-        let high_contrast = (hc.dwFlags & HCF_HIGHCONTRASTON != 0).then(|| {
-            [
-                COLOR_WINDOW,
-                COLOR_WINDOWTEXT,
-                COLOR_HIGHLIGHT,
-                COLOR_GRAYTEXT,
-            ]
-            // SAFETY: GetSysColor takes a system color index and returns a COLORREF.
-            .map(|index| opaque_color(unsafe { GetSysColor(index) }))
-        });
-        Self::build(dark, accent, transparent, motion != 0, high_contrast)
+            SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut motion).cast(), 0)
+        };
+        Self::build(dark, accent, transparent, motion != 0, contrast)
     }
 
     /// Pure theme construction; `high_contrast` is there when it is on in Windows, and then
@@ -158,7 +235,7 @@ impl Theme {
         accent: Color,
         transparent: bool,
         motion: bool,
-        high_contrast: Option<[Color; 4]>,
+        high_contrast: Option<Contrast>,
     ) -> Self {
         match high_contrast {
             Some(colors) => Self::with_high_contrast(colors),
@@ -170,8 +247,9 @@ impl Theme {
         }
     }
 
-    /// Only the colours of Windows: `[window, text, highlight, gray text]`.
-    pub fn with_high_contrast([bg, fg, highlight, gray]: [Color; 4]) -> Self {
+    /// Only the colours of Windows.
+    pub fn with_high_contrast(colors: Contrast) -> Self {
+        let (bg, fg) = (colors.window, colors.text);
         Self {
             dark: bg.luminance() < fg.luminance(),
             high_contrast: true,
@@ -182,9 +260,12 @@ impl Theme {
             border: fg,
             text: fg,
             secondary: fg,
-            disabled: gray,
-            hover: bg,
-            accent: highlight,
+            disabled: colors.grey,
+            button: colors.button,
+            button_text: colors.button_text,
+            hover: colors.highlight,
+            accent: colors.highlight,
+            on_accent: colors.highlight_text,
             warning: fg,
             review: fg,
             good: fg,
@@ -225,8 +306,15 @@ impl Theme {
             text,
             secondary,
             disabled: secondary.mix(surface, 0.4),
+            button: if dark {
+                surface.mix(text, 0.06)
+            } else {
+                surface
+            },
+            button_text: text,
             hover,
             accent,
+            on_accent: Color::rgb(0xffffff),
             warning,
             review,
             good,
@@ -235,6 +323,15 @@ impl Theme {
 }
 
 impl Theme {
+    /// What is drawn on the pill of what is selected.
+    pub(crate) fn on_lens(&self) -> Color {
+        if self.high_contrast {
+            self.on_accent
+        } else {
+            self.text
+        }
+    }
+
     pub(crate) fn apply_title_bar(&self, window: HWND) {
         let enabled = i32::from(self.dark);
         // Older builds of Windows 10 knew the same BOOL as attribute 19.
@@ -280,9 +377,20 @@ fn registry_dword(path: PCWSTR, name: PCWSTR) -> Option<u32> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use ThemePreference::{Dark, Light, System};
+
+    /// "High contrast black", as Windows 10 has it.
+    pub(crate) const BLACK: Contrast = Contrast {
+        window: Color::rgb(0x000000),
+        text: Color::rgb(0xffffff),
+        button: Color::rgb(0x000000),
+        button_text: Color::rgb(0xffffff),
+        highlight: Color::rgb(0x1aebff),
+        highlight_text: Color::rgb(0x000000),
+        grey: Color::rgb(0x3ff23f),
+    };
 
     #[test]
     fn resolve_dark_follows_system_by_default() {
@@ -304,14 +412,80 @@ mod tests {
 
     #[test]
     fn high_contrast_wins_over_preference() {
-        let colors = [0x000000, 0xffffff, 0x1aebff, 0x3ff23f].map(Color::rgb);
+        let colors = BLACK;
         for preference in [System, Light, Dark] {
             let dark = resolve_dark(None, preference, false);
             let theme = Theme::build(dark, Color::rgb(0x0067c0), true, true, Some(colors));
             assert!(theme.high_contrast && theme.dark && !theme.transparent && !theme.motion);
-            assert_eq!(theme.background, colors[0]);
-            assert_eq!(theme.text, colors[1]);
+            assert_eq!(theme.background, colors.window);
+            assert_eq!(theme.text, colors.text);
         }
+    }
+
+    #[test]
+    fn both_windows_take_the_contrast_of_windows() {
+        std::thread::spawn(|| {
+            crate::pretend::contrast(BLACK);
+            for theme in [Theme::current(Light), Theme::plain(Light)] {
+                assert_eq!(theme, Theme::with_high_contrast(BLACK));
+            }
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn a_decision_is_not_asked_in_colours_that_hide_it() {
+        std::thread::spawn(|| {
+            let near = |color: Color| color.mix(Color::rgb(0x808080), 0.3);
+            for hidden in [
+                Contrast {
+                    text: near(BLACK.window),
+                    ..BLACK
+                },
+                Contrast {
+                    window: BLACK.text,
+                    ..BLACK
+                },
+                Contrast {
+                    button_text: BLACK.button,
+                    ..BLACK
+                },
+                Contrast {
+                    button: near(BLACK.button_text),
+                    ..BLACK
+                },
+                Contrast {
+                    grey: near(BLACK.button),
+                    ..BLACK
+                },
+                Contrast {
+                    highlight_text: near(BLACK.highlight),
+                    ..BLACK
+                },
+                Contrast {
+                    highlight: near(BLACK.window),
+                    highlight_text: Color::rgb(0xffffff),
+                    ..BLACK
+                },
+            ] {
+                crate::pretend::contrast(hidden);
+                assert_eq!(Theme::current(Light), Theme::with_high_contrast(hidden));
+                let theme = Theme::plain(Light);
+                assert!(theme.high_contrast);
+                for (one, other) in [
+                    (theme.text, theme.background),
+                    (theme.button_text, theme.button),
+                    (theme.disabled, theme.button),
+                    (theme.on_accent, theme.accent),
+                    (theme.accent, theme.background),
+                ] {
+                    assert!(one.contrast(other) >= 4.5, "{hidden:?}");
+                }
+            }
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

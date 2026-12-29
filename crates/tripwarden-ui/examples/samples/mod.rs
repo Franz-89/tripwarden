@@ -535,4 +535,15 @@ impl Driver for Demo {
             _ => Theme::System,
         }
     }
+
+    fn labels(&self) -> Labels {
+        let nobody = Context {
+            user_name: String::new(),
+            computer_name: String::new(),
+            now: Timestamp(0),
+            utc_offset_minutes: 0,
+            language: Language::Italian,
+        };
+        Model::new(Kind::Window, nobody).labels()
+    }
 }

@@ -52,6 +52,7 @@ fn sheet() -> tripwarden_ui::Image {
         (16, 8),
         (20, 6),
         (24, 5),
+        (32, 4),
         (256, 1),
     ];
     let half = shown

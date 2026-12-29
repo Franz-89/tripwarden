@@ -59,12 +59,10 @@ impl Graphics {
         let t = self.material.theme();
         let fill = if pressed && !t.high_contrast {
             t.hover.mix(t.text, 0.08)
-        } else if hover {
+        } else if hover || pressed {
             t.hover
-        } else if t.dark && !t.high_contrast {
-            t.surface.mix(t.text, 0.06)
         } else {
-            t.surface
+            t.button
         };
         self.round(rect, BUTTON_RADIUS, fill, 1.0);
         self.outline(rect, BUTTON_RADIUS, t.border);
@@ -87,7 +85,7 @@ impl Graphics {
     pub(crate) fn hover(&mut self, rect: Rect, r: f32) {
         let t = self.material.theme();
         if t.high_contrast {
-            self.outline(rect, r, t.text);
+            self.outline(rect, r, t.accent);
         } else {
             let tone = Color::rgb(if t.dark { 0xffffff } else { 0 });
             self.round(rect, r, tone, 0.06);
@@ -117,11 +115,22 @@ impl Graphics {
         enabled: bool,
     ) {
         let t = self.material.theme();
-        let alpha = if enabled { 1.0 } else { DISABLED_ALPHA };
         let r = rect.height() / 2.0;
+        // Mixed with what is beneath, a colour of Windows would no longer be one.
+        let alpha = if enabled || t.high_contrast {
+            1.0
+        } else {
+            DISABLED_ALPHA
+        };
         let mut fill = if on { t.accent } else { t.border };
-        if t.high_contrast && !on {
-            fill = t.background;
+        let mut knob = if on { t.on_accent } else { t.secondary };
+        if t.high_contrast {
+            let ink = if enabled { t.text } else { t.disabled };
+            (fill, knob) = match (on, enabled) {
+                (true, true) => (t.accent, t.on_accent),
+                (true, false) => (ink, t.background),
+                (false, _) => (t.background, ink),
+            };
         } else if hover && enabled {
             fill = fill.mix(t.text, 0.15);
         }
@@ -129,11 +138,6 @@ impl Graphics {
         if t.high_contrast {
             self.outline(rect, r, if enabled { t.text } else { t.disabled });
         }
-        let knob = match (t.high_contrast, on) {
-            (true, true) => t.background,
-            (false, true) => Color::rgb(0xffffff),
-            (_, false) => t.secondary,
-        };
         let radius = r - KNOB_INSET;
         let travel = (rect.width() - rect.height()).max(0.0);
         let x = rect.left + r + travel * progress.clamp(0.0, 1.0);
@@ -142,12 +146,13 @@ impl Graphics {
         self.round(place, radius, knob, alpha);
     }
 
-    /// The raised pill inside a segmented control.
+    /// The raised pill inside a segmented control. What is on it is in [`Theme::on_lens`].
+    ///
+    /// [`Theme::on_lens`]: crate::theme::Theme::on_lens
     pub(crate) fn lens(&mut self, rect: Rect, r: f32) {
         let t = self.material.theme();
         if t.high_contrast {
-            self.round(rect, r, t.background, 1.0);
-            self.outline(rect, r, t.text);
+            self.round(rect, r, t.accent, 1.0);
         } else if t.dark {
             self.round(rect, r, Color::rgb(0xffffff), 0.13);
             let area = self.to_pixels(rect);

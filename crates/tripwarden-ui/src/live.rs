@@ -179,6 +179,10 @@ impl Driver for Live {
     fn theme(&self) -> Theme {
         self.model.theme()
     }
+
+    fn labels(&self) -> Labels {
+        self.model.labels()
+    }
 }
 
 impl TrayDriver for Live {
