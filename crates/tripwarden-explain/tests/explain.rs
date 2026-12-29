@@ -7,7 +7,7 @@ use tripwarden_core::{
     Action, AutostartEntry, AutostartKind, Change, Clue, ExclusionKind, FileFacts, Finding, Level,
     ProcessKey, Program, RuleId, Sha256, Signature, Subject, Timestamp, Weight, WinPath,
 };
-use tripwarden_explain::{Context, Explanation, Language, explain};
+use tripwarden_explain::{Context, Explanation, Language, explain, when};
 
 /// 2026-12-27 00:00:00 UTC.
 const DAY: i64 = 20_814 * 86_400_000;
@@ -440,6 +440,22 @@ fn the_design_example() {
             ),
         ]
     );
+}
+
+#[test]
+fn a_time_alone_is_told_as_in_an_explanation() {
+    let finding = design_example();
+    let latest = finding.clues.iter().map(|clue| clue.at).max().unwrap();
+    for language in [Language::Italian, Language::English] {
+        let mut context = context(language);
+        for days in 0..3 {
+            context.now = Timestamp(latest.0 + days * 86_400_000);
+            assert_eq!(when(latest, &context), explain(&finding, &context).when);
+        }
+    }
+    for edge in [i64::MIN, i64::MAX] {
+        assert!(!when(Timestamp(edge), &context(Language::English)).is_empty());
+    }
 }
 
 #[test]

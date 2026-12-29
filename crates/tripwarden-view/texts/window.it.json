@@ -1,0 +1,404 @@
+{
+  "status": {
+    "connecting": "Collegamento al servizio…",
+    "stopped": "Il servizio è fermo",
+    "stopped_more": "Tripwarden adesso non controlla niente. Riparte con Windows, oppure dai servizi di Windows.",
+    "name_taken": "Un altro programma si spaccia per Tripwarden",
+    "name_taken_more": "Non fidarti di quello che dice. Riavvia Windows e, se succede ancora, fai controllare il PC.",
+    "other_version": "Tripwarden ha un'altra versione",
+    "other_version_more": "Questa finestra e il servizio non si capiscono. Chiudi questa finestra e riaprila.",
+    "dropped": "Il collegamento al servizio è caduto",
+    "dropped_more": "Sto riprovando. Quello che vedi può essere vecchio.",
+    "not_protecting": "Tripwarden non sta controllando questo PC",
+    "high": {
+      "one": "C'è un rischio alto da controllare",
+      "many": "Ci sono {count} rischi alti da controllare"
+    },
+    "review": {
+      "one": "C'è qualcosa da controllare",
+      "many": "Ci sono {count} cose da controllare"
+    },
+    "partly": "Tripwarden funziona solo in parte",
+    "events_missed": "A Tripwarden è sfuggito qualcosa",
+    "working": "Tutto funziona",
+    "collector": "Quello che succede sul PC non viene letto.",
+    "analyzer": "I file nuovi non vengono esaminati.",
+    "hash_lists": "Gli elenchi dei malware conosciuti non vengono usati.",
+    "yara_rules": "Le regole YARA, che descrivono i file sospetti, non vengono usate.",
+    "store": "Non si riesce a salvare sul disco: segnalazioni e decisioni possono andare perse.",
+    "lost_events": {
+      "one": "1 evento è arrivato troppo in fretta per essere esaminato. Un controllo può rimediare.",
+      "many": "{count} eventi sono arrivati troppo in fretta per essere esaminati. Un controllo può rimediare."
+    },
+    "observe_only": "Solo osservazione: Tripwarden segnala e non tocca niente.",
+    "checking": "Controllo di tutto il PC: i programmi aperti e quelli che partono da soli."
+  },
+  "footer": {
+    "away": "Non collegato al servizio",
+    "nothing": "niente da controllare",
+    "high": {
+      "one": "1 rischio alto",
+      "many": "{count} rischi alti"
+    },
+    "review": {
+      "one": "1 da controllare",
+      "many": "{count} da controllare"
+    },
+    "information": {
+      "one": "1 informativa",
+      "many": "{count} informative"
+    },
+    "information_more": "{count} o più informative",
+    "no_events": "nessun evento perso",
+    "events": {
+      "one": "1 evento perso",
+      "many": "{count} eventi persi"
+    },
+    "thousands": "."
+  },
+  "check": {
+    "start": "Controlla ora",
+    "starting": "Avvio…",
+    "running": "{done} di {total}",
+    "running_unknown": "In corso…",
+    "stop": "Ferma",
+    "stopping": "Mi fermo…",
+    "others": "Questo controllo lo ha chiesto qualcun altro: può fermarlo solo chi lo ha chiesto o un amministratore.",
+    "wait": "Di nuovo tra {time}",
+    "wait_some": "Di nuovo tra qualche minuto",
+    "away": "Il controllo torna disponibile quando il servizio riparte.",
+    "soon": "Il controllo è disponibile tra un momento.",
+    "failed": "Il controllo non è partito. Puoi riprovare.",
+    "stop_failed": "Non sono riuscito a fermare il controllo. Puoi riprovare.",
+    "last_complete": "L'ultimo controllo è arrivato in fondo.",
+    "last_stopped": "L'ultimo controllo è stato fermato prima della fine.",
+    "last_incomplete": "L'ultimo controllo non è riuscito a leggere tutto.",
+    "last_service": "L'ultimo controllo è finito prima perché Tripwarden si stava chiudendo.",
+    "when": "Quando: {when}.",
+    "not_read": {
+      "one": "1 elemento non è stato letto.",
+      "many": "{count} elementi non sono stati letti."
+    },
+    "waiting": {
+      "one": "Almeno 1 file era ancora da esaminare: può ancora spuntare qualcosa.",
+      "many": "Almeno {count} file erano ancora da esaminare: può ancora spuntare qualcosa."
+    }
+  },
+  "findings": {
+    "none": "Nessuna segnalazione da controllare. Tripwarden non può vedere tutto: questo non garantisce che il PC sia pulito.",
+    "failed": "Non riesco a leggere le segnalazioni. Riprovo tra poco.",
+    "missing": "La segnalazione che hai chiesto non c'è più.",
+    "unread": "Non riesco a leggere la segnalazione che hai chiesto. Puoi riprovare.",
+    "information": "Informative",
+    "closed": "Chiuse",
+    "or_more": "{count} o più"
+  },
+  "lists": {
+    "more": "Mostra altre",
+    "loading_more": "Lettura in corso…",
+    "rest": "C'è dell'altro. Il resto si può elencare dal terminale, con il comando tripwarden.",
+    "loading": "Lettura in corso…",
+    "away": "L'elenco si vede quando il servizio riparte.",
+    "failed": "Non riesco a leggere questo elenco. Riprovo tra poco.",
+    "no_history": "Tripwarden non ha ancora fatto niente.",
+    "no_quarantine": "La quarantena è vuota.",
+    "no_ignored": "Non ignori niente."
+  },
+  "card": {
+    "high": "Rischio alto",
+    "review": "Da controllare",
+    "info": "Informazione",
+    "resolved": "Chiusa: sono state eseguite delle azioni",
+    "ignored": "Chiusa: hai scelto di ignorarla",
+    "superseded": "Chiusa: ora fa parte di un'altra segnalazione",
+    "set_aside": "Messa da parte per mancanza di spazio: nessuno ha deciso niente.",
+    "dismissed": "Chiusa senza fare niente",
+    "unknown_rule": "Qualcosa da sapere",
+    "more_reasons": {
+      "one": "E un altro motivo.",
+      "many": "E altri {count} motivi."
+    },
+    "details": "Dettagli",
+    "hide": "Nascondi dettagli",
+    "timeline": "Che cosa è successo",
+    "reading": "Lettura dei dettagli…",
+    "too_large": "I dettagli di questa segnalazione sono troppo lunghi per essere mostrati.",
+    "gone": "Tripwarden non ha più i dettagli di questa segnalazione.",
+    "failed": "Non riesco a leggere i dettagli.",
+    "old": "Non riesco a rileggere i dettagli: questi possono essere vecchi.",
+    "again": "Riprova",
+    "careful": "Attenzione ai nomi",
+    "possible": "Che cosa si può fare",
+    "act_many": "Fai tutte e {count}",
+    "act_first": "Fai le prime {count}",
+    "act_two": "{first} e {second}",
+    "act_more": "{first}, {second} e altro",
+    "terminate": "Chiudi il programma",
+    "terminate_one": "Chiudi “{name}”",
+    "terminate_unknown": "Chiudi il programma numero {pid}",
+    "quarantine": "Metti in quarantena",
+    "quarantine_one": "Metti in quarantena “{name}”",
+    "remove_autostart": "Togli l'avvio automatico",
+    "remove_autostart_one": "Togli l'avvio automatico “{name}”",
+    "remove_exclusion": "Fallo ricontrollare a Defender",
+    "remove_exclusion_one": "Fai ricontrollare “{name}” a Defender",
+    "enable_defender": "Riattiva Defender",
+    "dismiss": "Archivia",
+    "ignore": "Ignora",
+    "ignore_one": "Ignora “{name}”",
+    "ignore_folder": "Ignora tutta la cartella",
+    "ignore_folder_one": "Ignora la cartella “{name}”",
+    "told_apart": "{label} ({tag})",
+    "others": "Altro",
+    "actions_left_out": {
+      "one": "1 altra azione non è mostrata.",
+      "many": "Altre {count} azioni non sono mostrate."
+    },
+    "clues_left_out": {
+      "one": "Si può ignorare un'altra cosa, dal terminale.",
+      "many": "Si possono ignorare altre {count} cose, dal terminale."
+    }
+  },
+  "off": {
+    "away": "Si può fare quando il servizio riparte.",
+    "not_allowed": "Per decidere serve Tripwarden installato: questa copia potrebbe essere cambiata da altri programmi.",
+    "observe_only": "In sola osservazione le azioni sono spente. Si cambia nelle impostazioni.",
+    "store": "Tripwarden adesso non riesce a salvare sul disco. Può mancare spazio: liberane un po' e riprova."
+  },
+  "alerts": {
+    "many": {
+      "one": "1 rischio alto",
+      "many": "{count} rischi alti"
+    },
+    "newest": "L'ultimo: {title}. Fai clic per vederli tutti."
+  },
+  "rules": {
+    "defender_weakened": {
+      "title": "Defender è stato indebolito",
+      "text": "Microsoft Defender è spento, oppure deve saltare una parte grande del PC.",
+      "tag": "Defender indebolito"
+    },
+    "defender_narrow_exclusion": {
+      "title": "Defender salta qualcosa",
+      "text": "Microsoft Defender è impostato per saltare un file, una cartella o un programma.",
+      "tag": "Defender lo salta"
+    },
+    "known_malware": {
+      "title": "Malware conosciuto",
+      "text": "Un file è riconosciuto come malware.",
+      "tag": "malware conosciuto"
+    },
+    "system_name_imitation": {
+      "title": "Un programma si spaccia per Windows",
+      "text": "Un programma ha il nome di uno di Windows, ma non si trova dove Windows lo tiene.",
+      "tag": "nome di Windows"
+    },
+    "document_spawns_interpreter": {
+      "title": "Un programma per documenti ha avviato comandi",
+      "text": "Un programma che apre documenti ne ha avviato uno che può eseguire comandi.",
+      "tag": "da un documento"
+    },
+    "autostart_hidden_interpreter": {
+      "title": "Un comando nascosto parte da solo",
+      "text": "Qualcosa è impostato per partire da solo ed esegue un comando nascosto o preso da Internet.",
+      "tag": "comando nascosto"
+    },
+    "abused_windows_tool": {
+      "title": "Uno strumento di Windows forse usato male",
+      "text": "Un programma non firmato ha avviato uno strumento di Windows spesso sfruttato dai malware.",
+      "tag": "strumento di Windows"
+    },
+    "autostart_unsigned": {
+      "title": "Un programma non firmato parte da solo",
+      "text": "Un programma non firmato è impostato per partire da solo.",
+      "tag": "non firmato"
+    },
+    "suspicious_powershell": {
+      "title": "Un comando sospetto",
+      "text": "Un comando di PowerShell si nasconde, è scritto in modo illeggibile o scarica ed esegue qualcosa.",
+      "tag": "PowerShell"
+    },
+    "yara_match": {
+      "title": "Un file sembra sospetto",
+      "text": "Il contenuto di un file corrisponde a una regola che descrive programmi sospetti.",
+      "tag": "regola YARA"
+    },
+    "unsigned_unusual_folder": {
+      "title": "Un programma è partito da una cartella insolita",
+      "text": "Un programma non firmato è partito da una cartella da cui di solito non partono programmi.",
+      "tag": "cartella insolita"
+    },
+    "recurring_detection": {
+      "title": "La stessa minaccia continua a tornare",
+      "text": "Defender ha trovato la stessa minaccia almeno tre volte in 30 giorni.",
+      "tag": "torna sempre"
+    },
+    "findings_flood": {
+      "title": "Troppe segnalazioni insieme",
+      "text": "Le segnalazioni sono così tante che alcune hanno perso il posto. Può essere fatto apposta, per nascondere una minaccia vera.",
+      "tag": "troppe segnalazioni"
+    },
+    "unexamined_program": {
+      "title": "Un programma non si è potuto controllare",
+      "text": "Un programma è troppo grande o non si riesce a leggere: non si sa se è firmato.",
+      "tag": "non controllato"
+    },
+    "outside_extension": {
+      "title": "Un'estensione del browser arriva da fuori",
+      "text": "Un'estensione non è stata aggiunta dal browser. Può leggere e cambiare le pagine che visiti.",
+      "tag": "estensione"
+    },
+    "unsigned_proxy": {
+      "title": "Il browser passa da un programma",
+      "text": "Il browser passa da un programma di questo PC senza una firma valida, che può vedere cosa fai online.",
+      "tag": "proxy"
+    },
+    "hosts_redirect": {
+      "title": "Il nome di un sito porta altrove",
+      "text": "Un file di Windows fa portare il nome di un sito da un'altra parte, o da nessuna.",
+      "tag": "nome di un sito"
+    },
+    "browser_shortcut": {
+      "title": "Un collegamento del browser è alterato",
+      "text": "Un collegamento apre il browser con un'opzione pericolosa, o insieme a un indirizzo.",
+      "tag": "collegamento"
+    },
+    "unread_hosts": {
+      "title": "Un file di Windows non si può controllare",
+      "text": "Il file hosts, che decide dove portano i nomi dei siti, non si riesce a leggere.",
+      "tag": "file hosts"
+    },
+    "unread_folder": {
+      "title": "Una cartella non si può controllare",
+      "text": "Una cartella che può far partire programmi non si riesce a leggere fino in fondo.",
+      "tag": "cartella non letta"
+    }
+  },
+  "history": {
+    "terminate_done": "Chiuso il programma numero {pid}",
+    "terminate_failed": "Il programma numero {pid} non è stato chiuso",
+    "terminate_open": "Chiusura del programma numero {pid}",
+    "quarantine_done": "Messo in quarantena “{name}”",
+    "quarantine_failed": "“{name}” non è stato messo in quarantena",
+    "quarantine_open": "Spostamento in quarantena di “{name}”",
+    "remove_autostart_done": "Tolto l'avvio automatico “{name}”",
+    "remove_autostart_failed": "L'avvio automatico “{name}” non è stato tolto",
+    "remove_autostart_open": "Rimozione dell'avvio automatico “{name}”",
+    "remove_exclusion_done": "Tolta l'esclusione di Defender “{name}”",
+    "remove_exclusion_failed": "L'esclusione di Defender “{name}” non è stata tolta",
+    "remove_exclusion_open": "Rimozione dell'esclusione di Defender “{name}”",
+    "enable_defender_done": "Riattivato Microsoft Defender",
+    "enable_defender_failed": "Microsoft Defender non è stato riattivato",
+    "enable_defender_open": "Riattivazione di Microsoft Defender",
+    "all_done": "Fatto.",
+    "partly_done": "Fatto solo in parte: {done} di {count}. Nei dettagli c'è che cosa manca.",
+    "none_done": "Non riuscito: {why}",
+    "not_known": "Non si sa com'è finita: è in corso, o si è interrotta a metà.",
+    "all_undone": "Tutto è tornato com'era.",
+    "partly_undone": "Solo una parte è tornata com'era: {done} di {count}.",
+    "undo": "Riporta com'era",
+    "undo_first": "Riporta com'erano le prime {count}",
+    "undo_one": "Riporta com'era “{name}”",
+    "off_undone": "È già stato riportato com'era.",
+    "off_nothing": "Non è stato cambiato niente.",
+    "off_closed": "Windows non permette di riaprire un programma chiuso.",
+    "off_never": "Questo non si può riportare com'era.",
+    "left_out": {
+      "one": "1 altra azione non è mostrata.",
+      "many": "Altre {count} azioni non sono mostrate."
+    }
+  },
+  "quarantine": {
+    "size_bytes": {
+      "one": "1 byte",
+      "many": "{count} byte"
+    },
+    "decimal_mark": ",",
+    "summary": "Dalla segnalazione {finding}. {size}",
+    "file": "File",
+    "path": "Percorso",
+    "finding": "Segnalazione",
+    "size": "Dimensione",
+    "sha256": "Impronta SHA-256",
+    "restore": "Ripristina",
+    "delete": "Elimina"
+  },
+  "ignored": {
+    "file": "Il file “{name}”",
+    "file_more": "Riconosciuto dalla sua impronta: se il file cambia, Tripwarden torna ad avvisarti.",
+    "folder": "La cartella “{name}”",
+    "folder_more": "Tutto quello che contiene, tranne ciò che è molto sospetto.",
+    "autostart": "L'avvio automatico “{name}”",
+    "autostart_more": "Vale finché avvia lo stesso comando.",
+    "exclusion": "L'esclusione di Defender “{name}”",
+    "exclusion_more": "Vale solo per questa.",
+    "extension": "L'estensione del browser “{name}”",
+    "extension_more": "Vale finché arriva dallo stesso posto.",
+    "proxy": "L'impostazione del proxy “{name}”",
+    "proxy_more": "Vale finché la serve lo stesso programma.",
+    "hosts": "La riga del file hosts per “{name}”",
+    "hosts_more": "Vale finché porta allo stesso indirizzo.",
+    "shortcut": "Il collegamento del browser “{name}”",
+    "shortcut_more": "Vale finché apre la stessa cosa.",
+    "about": "Riguarda: {rule}.",
+    "what": "Che cosa si ignora",
+    "remove": "Non ignorare più"
+  },
+  "settings": {
+    "title": "Impostazioni",
+    "back": "Indietro",
+    "look": "Aspetto",
+    "theme": "Tema",
+    "theme_more": "Sistema segue l'aspetto scelto in Windows.",
+    "theme_system": "Sistema",
+    "theme_light": "Chiaro",
+    "theme_dark": "Scuro",
+    "language": "Lingua",
+    "language_more": "Per la finestra e per gli avvisi.",
+    "italian": "Italiano",
+    "english": "English",
+    "protection": "Protezione",
+    "protection_later": "Le impostazioni della protezione si vedono quando il servizio riparte.",
+    "observe_only_more": "Tripwarden segnala e non tocca niente: i pulsanti che agiscono sono spenti.",
+    "yara_rules_more": "Cerca dentro i file i segni di famiglie di malware conosciute.",
+    "hash_lists_more": "Confronta l'impronta dei file con gli elenchi tenuti qui; nessun file lascia il PC.",
+    "script_logging_more": "Windows annota il testo di ogni script PowerShell, che può contenere password. Questa versione conserva la scelta ma non la applica ancora.",
+    "ignored": "Elementi ignorati",
+    "ignored_more": "Quello di cui hai chiesto di non essere più avvisato.",
+    "show": "Mostra",
+    "limits": "Che cosa Tripwarden non può fare",
+    "limit_late": "Reagisce in pochi secondi: un programma malevolo può agire prima dell'avviso.",
+    "limit_administrator": "Un malware con privilegi di amministratore può fermarlo, e la conferma di amministratore di Windows a volte si può aggirare.",
+    "limit_backup": "Non sostituisce i backup e gli aggiornamenti.",
+    "about": "Informazioni",
+    "about_more": "Tripwarden {version}. Lavora accanto a Microsoft Defender e non lo sostituisce."
+  },
+  "tabs": {
+    "findings": "Segnalazioni",
+    "history": "Cronologia",
+    "quarantine": "Quarantena"
+  },
+  "icon": {
+    "tooltip": "Tripwarden: {headline}",
+    "stopped": "Tripwarden: il servizio è fermo, adesso non controlla niente",
+    "checking": "Controllo del PC in corso.",
+    "wait": "Per il prossimo controllo aspetta qualche minuto."
+  },
+  "labels": {
+    "app": "Tripwarden",
+    "menu_open": "&Apri Tripwarden",
+    "menu_check": "&Controlla ora",
+    "menu_settings": "&Impostazioni",
+    "menu_close": "C&hiudi l'icona",
+    "protection_goes_on": "La protezione continua anche senza icona",
+    "protection_is_off": "Il servizio è fermo: la protezione è già spenta",
+    "protection_not_working": "La protezione è già spenta: la finestra dice perché",
+    "protection_unknown": "Il servizio non risponde: chiudere l'icona non cambia niente",
+    "no_window_title": "La finestra non si è aperta",
+    "no_window_text": "Windows non ha avviato tripwarden-ui.exe. Riprova tra un momento.",
+    "settings": "Impostazioni",
+    "close": "Chiudi",
+    "minimize": "Riduci a icona",
+    "maximize": "Ingrandisci"
+  }
+}

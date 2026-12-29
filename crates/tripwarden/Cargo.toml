@@ -17,6 +17,7 @@ tripwarden-protocol = { path = "../tripwarden-protocol" }
 tripwarden-replay = { path = "../tripwarden-replay" }
 tripwarden-rules = { path = "../tripwarden-rules" }
 tripwarden-service = { path = "../tripwarden-service" }
+tripwarden-view = { path = "../tripwarden-view" }
 tripwarden-win.workspace = true
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
