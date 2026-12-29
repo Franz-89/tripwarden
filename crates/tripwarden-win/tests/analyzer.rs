@@ -10,7 +10,7 @@ use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::{Folder, probe};
+use common::{Folder, probe, run};
 use sha2::{Digest, Sha256};
 use tripwarden_core::event::WinPath;
 use tripwarden_core::file::{AnalysisOutcome, FileAnalysis};
@@ -249,11 +249,8 @@ fn only_a_local_file_named_as_it_is_gets_opened() {
 fn a_file_kept_online_is_not_read() {
     let setup = Setup::new();
     let online = setup.file("online.bin", b"content");
-    let marked = std::process::Command::new("attrib")
-        .args(["+O", &online.text])
-        .status()
-        .unwrap();
-    assert!(marked.success());
+    let marked = run(Command::new("attrib").args(["+O", &online.text]));
+    assert!(marked.status.success());
     let analysis = setup.analyzer().analyze(&online);
     assert_eq!(
         reason(&analysis),
@@ -284,7 +281,8 @@ fn scan_program() -> PathBuf {
     if !cfg!(debug_assertions) {
         build.arg("--release");
     }
-    assert!(build.status().unwrap().success());
+    let built = run(&mut build);
+    assert!(built.status.success(), "{built:?}");
     let profile = if cfg!(debug_assertions) {
         "debug"
     } else {
@@ -327,13 +325,9 @@ fn the_real_program_matches_invented_rules_in_the_sandbox() {
         "#,
     );
     let rules = shared.0.join("rules.bin");
-    let compiled = Command::new(&program)
-        .arg("--compile")
-        .arg(&source)
-        .arg("--output")
-        .arg(&rules)
-        .output()
-        .unwrap();
+    let mut compile = Command::new(&program);
+    compile.arg("--compile").arg(&source);
+    let compiled = run(compile.arg("--output").arg(&rules));
     assert!(compiled.status.success(), "{compiled:?}");
 
     let files = Folder::private();

@@ -3,7 +3,7 @@
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tripwarden_win::sandbox::container_sid;
@@ -22,6 +22,17 @@ pub fn built(name: &str) -> PathBuf {
         .find(|path| path.is_file());
     found
         .unwrap_or_else(|| panic!("{name} was not built; run `cargo test` without a target filter"))
+}
+
+/// Runs `command` to its end. Started without the guard it could inherit the pipes of a sandboxed
+/// program of another test, and hold them open for as long as it runs.
+pub fn run(command: &mut Command) -> Output {
+    command.stdin(Stdio::null());
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let starting = tripwarden_win::starting_programs();
+    let child = command.spawn();
+    drop(starting);
+    child.unwrap().wait_with_output().unwrap()
 }
 
 /// A temporary folder, removed at the end. Only the folders made here change permissions.
@@ -52,10 +63,8 @@ impl Folder {
         let grant = format!("*{sid}:(OI)(CI)(RX)");
         let icacls =
             Path::new(&std::env::var_os("SystemRoot").unwrap()).join("System32/icacls.exe");
-        let done = Command::new(icacls)
-            .args([self.0.as_os_str(), OsStr::new("/grant"), OsStr::new(&grant)])
-            .output()
-            .unwrap();
+        let arguments = [self.0.as_os_str(), OsStr::new("/grant"), OsStr::new(&grant)];
+        let done = run(Command::new(icacls).args(arguments));
         assert!(done.status.success(), "icacls: {done:?}");
     }
 

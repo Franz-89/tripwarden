@@ -60,8 +60,11 @@ pub mod secret_key;
 
 /// Held while a program is created, never while it runs. The sandbox makes its pipes inheritable
 /// for a moment, and a program created meanwhile without a list of handles would inherit them.
+///
+/// Public for the tests, which start programs next to the sandbox.
+#[doc(hidden)]
 #[cfg(windows)]
-pub(crate) fn starting_programs() -> std::sync::MutexGuard<'static, ()> {
+pub fn starting_programs() -> std::sync::MutexGuard<'static, ()> {
     static STARTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
     // It guards no data: a panic while it was held leaves nothing half done.
     STARTING
