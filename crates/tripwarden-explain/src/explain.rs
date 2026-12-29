@@ -81,14 +81,6 @@ pub struct ActionText {
     pub text: String,
 }
 
-/// What each clue of `finding` says, in the order of [`Finding::clues`], without personal data. The
-/// timeline of [`explain`] follows time instead, and tells what is repeated once.
-pub fn clue_sentences(finding: &Finding, context: &Context) -> Vec<String> {
-    let writer = Writer::new(finding, context);
-    let clues = finding.clues.iter();
-    clues.map(|clue| sentence(&writer.clause(clue))).collect()
-}
-
 /// When something happened, in the words that [`explain`] uses.
 pub fn when(at: Timestamp, context: &Context) -> String {
     let texts = texts(context.language);

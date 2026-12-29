@@ -1,15 +1,34 @@
-//! How the service is, in one title and a few lines.
+//! How the service is, in one title and a few lines, and what stands around every page.
 
-use tripwarden_explain::Context;
-use tripwarden_protocol::{Part, Setting, Settings, Status};
+use tripwarden_core::Level;
+use tripwarden_explain::{Context, Language};
+use tripwarden_protocol::{Part, Status};
 
 use crate::check::Check;
-use crate::decision::Decision;
-use crate::input::{Lost, Tab};
-use crate::rights::Rights;
-use crate::views::{Labels, PageLabel, SettingView, SettingsView, StatusView, Tone};
+use crate::input::Lost;
+use crate::views::{BadgeView, Labels, Page, StatusView, TabView, Tone};
 use crate::window_texts::{Texts, texts};
-use crate::words::words;
+use crate::words::fill;
+
+/// A number with its thousands apart.
+pub(crate) fn number(value: impl TryInto<u64>, language: Language) -> String {
+    let digits = value.try_into().unwrap_or(u64::MAX).to_string();
+    let apart = &texts(language).footer.thousands;
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index) % 3 == 0 {
+            out.push_str(apart);
+        }
+        out.push(digit);
+    }
+    out
+}
+
+/// A number that may be too low.
+pub(crate) fn or_more(value: usize, language: Language) -> String {
+    let count = number(value, language);
+    fill(&texts(language).findings.or_more, &[("count", &count)])
+}
 
 /// Title and explanation of a missing connection.
 pub(crate) fn lost_words(lost: Lost, t: &Texts) -> (&str, &str) {
@@ -32,22 +51,23 @@ pub(crate) fn view(
     let all = texts(context.language);
     let t = &all.status;
     let Some(status) = status else {
-        let (tone, title, lines) = match lost {
-            None => (Tone::Off, &*t.connecting, Vec::new()),
-            Some(why) => {
-                let (title, more) = lost_words(why, all);
-                let tone = match why {
-                    Lost::NameTaken => Tone::Bad,
-                    Lost::Stopped | Lost::OtherVersion | Lost::Dropped => Tone::Off,
-                };
-                (tone, title, vec![more.to_owned()])
-            }
+        let Some(why) = lost else {
+            return StatusView {
+                tone: Tone::Off,
+                headline: t.connecting.clone(),
+                notes: Vec::new(),
+                check: check.view(context, Some(&all.check.soon)),
+            };
         };
+        let (headline, more) = lost_words(why, all);
         return StatusView {
-            tone,
-            title: title.to_owned(),
-            lines,
-            check: check.view(context, Some(&all.off.away)),
+            tone: match why {
+                Lost::NameTaken => Tone::Bad,
+                Lost::Stopped | Lost::OtherVersion | Lost::Dropped => Tone::Off,
+            },
+            headline: headline.to_owned(),
+            notes: vec![more.to_owned()],
+            check: check.view(context, Some(&all.check.away)),
         };
     };
 
@@ -79,114 +99,128 @@ pub(crate) fn view(
             (Tone::Good, t.working.clone())
         });
     }
-    let mut said = said.into_iter();
-    let (tone, title) = said.next().unwrap_or((Tone::Off, t.connecting.clone()));
-    let mut lines: Vec<String> = said.map(|(_, text)| text).collect();
-    lines.extend(failed.into_iter().flatten().cloned());
+    let (tone, headline) = said.remove(0);
+    // The footer counts them: here only what the title does not say. High risks are said again
+    // when nothing is being watched.
+    let mut notes: Vec<String> = said.into_iter().map(|(_, text)| text + ".").collect();
+    notes.extend(failed.into_iter().flatten().cloned());
     if status.lost_events > 0 {
-        lines.push(t.lost_events.of(status.lost_events));
+        notes.push(t.lost_events.of(status.lost_events));
     }
+    notes.extend(check.note(context).map(str::to_owned));
     if status.settings.observe_only {
-        lines.push(t.observe_only.clone());
+        notes.push(t.observe_only.clone());
     }
-    lines.extend(check.last_line(context));
+    notes.extend(check.last_line(context));
     let off = (!status.protecting).then_some(&*t.not_protecting);
     StatusView {
         tone,
-        title,
-        lines,
+        headline,
+        notes,
         check: check.view(context, off),
     }
 }
 
-pub(crate) fn settings(settings: Option<Settings>, rights: Rights) -> SettingsView {
-    let t = &texts(rights.language).settings;
-    // The names that the confirmation of a change says.
-    let names = &words(rights.language).settings;
-    let row = |name: &String, more: &String, on: Option<bool>, setting: fn(bool) -> Setting| {
-        // While it is not known, turning on what may be on already changes nothing.
-        let to = !on.unwrap_or(false);
-        SettingView {
-            name: name.clone(),
-            explanation: more.clone(),
-            on,
-            button: rights.button(
-                if to { &*t.turn_on } else { &*t.turn_off },
-                Decision::Set(setting(to)),
-            ),
-        }
-    };
-    let on = |of: fn(Settings) -> bool| settings.map(of);
-    SettingsView {
-        settings: vec![
-            row(
-                &names.observe_only,
-                &t.observe_only_more,
-                on(|settings| settings.observe_only),
-                Setting::ObserveOnly,
-            ),
-            row(
-                &names.yara_rules,
-                &t.yara_rules_more,
-                on(|settings| settings.yara_rules),
-                Setting::YaraRules,
-            ),
-            row(
-                &names.hash_lists,
-                &t.hash_lists_more,
-                on(|settings| settings.hash_lists),
-                Setting::HashLists,
-            ),
-            row(
-                &names.script_logging,
-                &t.full_script_logging_more,
-                on(|settings| settings.full_script_logging),
-                Setting::FullScriptLogging,
-            ),
-        ],
-        limits_title: t.limits_title.clone(),
-        limits: vec![
-            t.limit_late.clone(),
-            t.limit_administrator.clone(),
-            t.limit_backup.clone(),
-        ],
-    }
+/// The findings waiting for the user, and the worst of them.
+pub(crate) fn tabs(status: Option<&Status>, language: Language) -> Vec<TabView> {
+    let t = &texts(language).tabs;
+    let badge = status.and_then(|status| {
+        let count = status.open_high.saturating_add(status.open_review);
+        (count > 0).then(|| BadgeView {
+            count: number(count, language),
+            level: if status.open_high > 0 {
+                Level::High
+            } else {
+                Level::Review
+            },
+        })
+    });
+    let tabs = [
+        (Page::Findings, &t.findings, badge),
+        (Page::History, &t.history, None),
+        (Page::Quarantine, &t.quarantine, None),
+    ];
+    let tabs = tabs.map(|(page, label, badge)| TabView {
+        page,
+        label: label.clone(),
+        badge,
+    });
+    tabs.into()
 }
 
-pub(crate) fn labels(status: Option<&Status>, context: &Context) -> Labels {
-    let t = &texts(context.language).labels;
-    let count = status.map(|status| status.open_high.saturating_add(status.open_review));
-    let pages = [
-        (Tab::Findings, &t.findings, count),
-        (Tab::History, &t.history, None),
-        (Tab::Quarantine, &t.quarantine, None),
-        (Tab::Ignored, &t.ignored, None),
-        (Tab::Settings, &t.settings, None),
-    ];
+/// The findings that are only information: how many are known, and whether there may be more.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Informative {
+    pub count: usize,
+    pub all: bool,
+}
+
+/// One line at the bottom: what there is to look at, and whether anything was missed.
+/// `informative` only when the list was read.
+pub(crate) fn footer(
+    status: Option<&Status>,
+    informative: Option<Informative>,
+    language: Language,
+) -> String {
+    let t = &texts(language).footer;
+    let Some(status) = status else {
+        return t.away.clone();
+    };
+    let mut parts = Vec::new();
+    if status.open_high > 0 {
+        parts.push(t.high.of(status.open_high.into()));
+    }
+    if status.open_review > 0 {
+        parts.push(t.review.of(status.open_review.into()));
+    } else if status.open_high == 0 {
+        parts.push(t.nothing.clone());
+    }
+    parts.extend(informative.map(|informative| {
+        let count = u64::try_from(informative.count).unwrap_or(u64::MAX);
+        if informative.all {
+            t.information.of(count)
+        } else {
+            let count = number(count, language);
+            fill(&t.information_more, &[("count", &count)])
+        }
+    }));
+    parts.push(match status.lost_events {
+        0 => t.no_events.clone(),
+        lost => t.events.of(lost),
+    });
+    let line = parts.join(" · ");
+    let mut chars = line.chars();
+    let first = chars.next().map(|c| c.to_uppercase().to_string());
+    first.unwrap_or_default() + chars.as_str()
+}
+
+pub(crate) fn labels(language: Language) -> Labels {
+    let t = &texts(language).labels;
     Labels {
         app: t.app.clone(),
-        pages: pages
-            .map(|(page, text, count)| PageLabel {
-                page,
-                text: text.clone(),
-                count,
-            })
-            .into(),
-        theme: t.theme.clone(),
-        theme_system: t.theme_system.clone(),
-        theme_light: t.theme_light.clone(),
-        theme_dark: t.theme_dark.clone(),
-        language: t.language.clone(),
-        italian: t.italian.clone(),
-        english: t.english.clone(),
-        timeline: t.timeline.clone(),
-        actions: t.actions.clone(),
-        clues: t.clues.clone(),
-        technical: t.technical.clone(),
         open: t.open.clone(),
+        settings: t.settings.clone(),
         quit: t.quit.clone(),
         close: t.close.clone(),
         minimize: t.minimize.clone(),
         maximize: t.maximize.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_number_has_its_thousands_apart() {
+        for (value, shown) in [
+            (0, "0"),
+            (999, "999"),
+            (1_200, "1,200"),
+            (12_345_678, "12,345,678"),
+        ] {
+            assert_eq!(number(value, Language::English), shown);
+        }
+        assert_eq!(number(1_200, Language::Italian), "1.200");
     }
 }

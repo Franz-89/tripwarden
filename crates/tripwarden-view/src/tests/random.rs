@@ -25,32 +25,36 @@ impl Dice {
 
 const LEVELS: [Level; 3] = [Level::Info, Level::Review, Level::High];
 
-/// Every act that a button on the screen offers.
+/// Every act that something on the screen offers.
 fn acts(model: &Model) -> Vec<UserAct> {
-    let view = model.findings();
-    let mut buttons: Vec<Button> = Vec::new();
-    buttons.extend(model.status().check.button);
-    buttons.extend(view.more.button);
-    for card in [view.main, view.information.cards, view.closed.cards].concat() {
-        buttons.extend(card.buttons);
-        if let Some(details) = card.details {
-            buttons.extend(details.again);
-            buttons.extend(details.actions.into_iter().map(|action| action.button));
+    let mut acts = vec![UserAct::CheckNow, UserAct::StopCheck];
+    for list in [
+        List::Findings,
+        List::Informative,
+        List::Closed,
+        List::History,
+    ] {
+        acts.push(UserAct::LoadMore(list));
+    }
+    for page in PAGES {
+        for card in model.screen(page).page.cards() {
+            acts.extend(card.buttons.iter().map(|button| UserAct::Press {
+                page,
+                card: card.id,
+                button: button.id,
+            }));
         }
     }
-    buttons
-        .into_iter()
-        .filter_map(|button| button.press.ok())
-        .collect()
+    acts
 }
 
 fn step(bench: &mut Bench, dice: &mut Dice, ids: &mut Vec<u64>) {
     let tabs = [
-        Tab::Findings,
-        Tab::Findings,
-        Tab::History,
-        Tab::Ignored,
-        Tab::Settings,
+        Page::Findings,
+        Page::Findings,
+        Page::History,
+        Page::Ignored,
+        Page::Settings,
     ];
     match dice.roll(22) {
         0..=2 => {
@@ -84,8 +88,12 @@ fn step(bench: &mut Bench, dice: &mut Dice, ids: &mut Vec<u64>) {
             }
         }
         12 => bench.show(tabs[dice.roll(5)]),
-        13 => bench.user(UserAct::ShowInformation(dice.roll(2) == 0)),
-        14 => bench.user(UserAct::ShowClosed(dice.roll(2) == 0)),
+        13 => bench.user(UserAct::Group {
+            open: dice.roll(2) == 0,
+        }),
+        14 => bench.user(UserAct::Closed {
+            open: dice.roll(2) == 0,
+        }),
         15 => {
             if bench.up {
                 bench.held = false;
@@ -139,8 +147,8 @@ fn whatever_happens_the_window_ends_up_showing_what_the_service_has() {
         bench.answer_held();
         bench.wait(120 * SECOND);
         assert!(bench.up);
-        bench.show(Tab::Settings);
-        bench.show(Tab::Findings);
+        bench.show(Page::Settings);
+        bench.show(Page::Findings);
         bench.wait(10 * SECOND);
 
         let mut main = bench.main();
@@ -149,25 +157,35 @@ fn whatever_happens_the_window_ends_up_showing_what_the_service_has() {
         open.extend(bench.service.open(Level::Review));
         open.sort_unstable();
         assert_eq!(main, open, "seed {seed}");
-        for card in bench.model.findings().main {
+        for card in bench.model.findings().list.cards {
             let known = bench.service.summary(card.id);
-            assert_eq!((card.revision, card.level), (known.revision, known.level));
-            let Some(details) = card.details else {
+            assert_eq!(card.mark, Some(Mark::Level(known.level)));
+            if card.details.is_none() {
                 continue;
-            };
-            assert_eq!(details.note, None, "seed {seed}");
-            for button in details.actions.iter().map(|action| &action.button) {
-                if let Ok(UserAct::Decide(Decision::Act { revision, .. })) = &button.press {
-                    assert_eq!(*revision, known.revision, "seed {seed}");
-                }
+            }
+            let mut numbers: Vec<u32> = card.buttons.iter().map(|button| button.id).collect();
+            numbers.sort_unstable();
+            numbers.dedup();
+            assert_eq!(numbers.len(), card.buttons.len(), "{:?}", labels(&card));
+            // What is there to be pressed is about the last version.
+            for one in card
+                .buttons
+                .iter()
+                .filter(|one| one.id != 0 && one.off.is_none())
+            {
+                let before = bench.decided.len();
+                bench.press_number(Page::Findings, card.id, one.id);
+                let revision = match bench.decided[before] {
+                    Decision::Act { revision, .. }
+                    | Decision::Dismiss { revision, .. }
+                    | Decision::Ignore { revision, .. } => revision,
+                    ref other => panic!("{other:?}"),
+                };
+                assert_eq!(revision, known.revision, "seed {seed}");
             }
         }
         let texts = crate::decision_tests::texts(&screen(&bench.model));
-        assert!(
-            texts
-                .iter()
-                .all(|text| !text.is_empty() && !text.contains('{'))
-        );
+        assert!(texts.iter().all(|text| !text.contains(['{', '}'])));
     }
 }
 

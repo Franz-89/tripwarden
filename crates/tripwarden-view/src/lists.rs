@@ -1,17 +1,24 @@
 //! A list that is read a page at a time and only while its page is shown.
 
+use std::collections::VecDeque;
+
 use tripwarden_core::Timestamp;
+use tripwarden_explain::Context;
 
 use crate::clock::{Pause, Soonest, Timer};
-use crate::findings::{MOST, PAGE};
-use crate::input::{List, UserAct};
+use crate::findings::{MAX_OPEN, MOST, PAGE};
 use crate::link::Pages;
-use crate::rights::Rights;
-use crate::views::{Button, ListView, MoreView};
+use crate::offers::{Choice, Rights};
+use crate::rows::Entry;
+use crate::views::{ListView, MoreView};
 use crate::window_texts::texts;
 
 /// The least time between two readings from the top.
 const APART: i64 = 2_000;
+
+/// A button that is there and does nothing now.
+#[derive(Debug)]
+pub(crate) struct Off;
 
 #[derive(Debug)]
 struct Reading<Row> {
@@ -21,8 +28,9 @@ struct Reading<Row> {
 
 #[derive(Debug)]
 pub(crate) struct Listing<Row> {
-    list: List,
     pub rows: Vec<Row>,
+    /// The open cards, the one opened first at the front.
+    open: VecDeque<u64>,
     /// The cursor of what follows; `None` when nothing does.
     next: Option<u64>,
     /// What is being read. The rows shown stay until it is whole.
@@ -38,11 +46,11 @@ pub(crate) struct Listing<Row> {
     pause: Pause,
 }
 
-impl<Row: Clone> Listing<Row> {
-    pub fn new(list: List) -> Self {
+impl<Row: Entry> Listing<Row> {
+    pub fn new() -> Self {
         Self {
-            list,
             rows: Vec::new(),
+            open: VecDeque::new(),
             next: None,
             reading: None,
             more: false,
@@ -123,6 +131,9 @@ impl<Row: Clone> Listing<Row> {
             return;
         }
         self.rows = reading.rows;
+        let rows = &self.rows;
+        self.open
+            .retain(|&id| rows.iter().any(|row| row.id() == id));
         self.next = next.filter(|_| goes_on);
         self.loaded = true;
         self.more = false;
@@ -138,66 +149,72 @@ impl<Row: Clone> Listing<Row> {
         self.leave();
     }
 
-    pub fn view<Shown>(
-        &self,
-        rights: Rights,
-        none: &str,
-        show: impl Fn(&Row) -> Shown,
-    ) -> ListView<Shown> {
+    /// Opens or closes a card. One too many closes the one opened first.
+    pub fn open(&mut self, id: u64, open: bool) {
+        self.open.retain(|&other| other != id);
+        if open && self.rows.iter().any(|row| row.id() == id) {
+            if self.open.len() >= MAX_OPEN {
+                self.open.pop_front();
+            }
+            self.open.push_back(id);
+        }
+    }
+
+    pub fn is_open(&self, id: u64) -> bool {
+        self.open.contains(&id)
+    }
+
+    /// What the button with this number on this card does, if it is there; `Err` when it is
+    /// there and off.
+    pub fn choice(&self, id: u64, button: u32, rights: Rights) -> Option<Result<Choice, Off>> {
+        let row = self.rows.iter().find(|row| row.id() == id)?;
+        let offers = row.offers(rights, self.open.contains(&id));
+        let offer = offers.into_iter().find(|one| one.button.id == button)?;
+        Some(if offer.button.off.is_none() {
+            Ok(offer.choice)
+        } else {
+            Err(Off)
+        })
+    }
+
+    /// `none`: what to say when there is nothing.
+    pub fn view(&self, rights: Rights, context: &Context, none: &str) -> ListView {
         let t = &texts(rights.language).lists;
+        let has_more = self.next.is_some();
         let note = if self.pause.is_failing() {
             Some(&*t.failed)
         } else if !self.loaded {
-            Some(&*t.loading)
+            Some(if rights.up { &*t.loading } else { &*t.away })
         } else if self.rows.is_empty() {
             Some(none)
         } else {
-            None
+            has_no_room(has_more, self.rows.len()).then_some(&*t.rest)
         };
+        let card = |row: &Row| row.card(rights, context, self.open.contains(&row.id()));
         ListView {
-            loading: !self.loaded,
             note: note.map(str::to_owned),
-            rows: self.rows.iter().map(show).collect(),
-            more: more(
-                rights,
-                self.next.is_some(),
-                self.more,
-                self.rows.len(),
-                self.list,
-            ),
+            cards: self.rows.iter().map(card).collect(),
+            more: more(rights, has_more, self.more, self.rows.len()),
         }
     }
 }
 
-/// The end of a list of `count` rows.
+/// Whether there is more than can be kept, with `count` rows.
+pub(crate) fn has_no_room(has_more: bool, count: usize) -> bool {
+    has_more && count >= MOST
+}
+
+/// The button after the last of `count` rows, while the user can ask for more.
 pub(crate) fn more(
     rights: Rights,
     has_more: bool,
-    loading: bool,
+    waiting: bool,
     count: usize,
-    list: List,
-) -> MoreView {
-    let t = texts(rights.language);
-    let full = count >= MOST;
-    let button = (has_more && !full).then(|| {
-        let press = if loading {
-            Err(t.lists.loading_more.clone())
-        } else if !rights.up {
-            Err(t.off.away.clone())
-        } else {
-            Ok(UserAct::LoadMore(list))
-        };
-        Button {
-            text: if loading {
-                t.lists.loading_more.clone()
-            } else {
-                t.lists.more.clone()
-            },
-            press,
-        }
-    });
-    MoreView {
-        button,
-        note: (has_more && full).then(|| t.lists.rest.clone()),
-    }
+) -> Option<MoreView> {
+    let t = &texts(rights.language).lists;
+    let label = if waiting { &t.loading_more } else { &t.more };
+    (has_more && rights.up && count < MOST).then(|| MoreView {
+        label: label.clone(),
+        waiting,
+    })
 }

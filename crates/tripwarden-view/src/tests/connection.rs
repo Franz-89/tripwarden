@@ -16,7 +16,7 @@ fn a_service_that_is_missing_is_looked_for_less_and_less_often() {
     let mut bench = Bench::new(Kind::Window);
     bench.reachable = Err(Lost::Stopped);
     bench.input(Input::Woken);
-    assert_eq!(bench.model.status().title, "Tripwarden is not running");
+    assert_eq!(bench.headline(), "The service is stopped");
     assert_eq!(bench.model.status().tone, Tone::Off);
     let redraws = bench.redraws;
     bench.wait(130 * SECOND);
@@ -137,7 +137,7 @@ fn nothing_is_awaited_after_the_connection_is_lost() {
         let answer = Ok(response);
         bench.input(Input::Answer { ticket, answer });
     }
-    assert!(bench.model.findings().main.is_empty());
+    assert!(bench.main().is_empty());
     bench.input(Input::Answer {
         ticket: u64::MAX,
         answer: Err(Failed::Unreadable),
@@ -169,7 +169,7 @@ fn a_clock_that_goes_back_does_not_stop_the_requests() {
     let ids: Vec<u64> = (0..20).map(|_| service.add(Level::Review, START)).collect();
     let mut bench = Bench::window(service);
     for &id in &ids {
-        bench.user(UserAct::OpenCard(id));
+        bench.open(id);
     }
     assert!(bench.details_read().len() <= 10);
     bench.now -= 86_400 * SECOND;
@@ -219,8 +219,13 @@ fn an_answer_of_another_kind_is_a_failure() {
     service.instead.push((|_| true, Response::SetAside(3)));
     let mut bench = Bench::with(Kind::Window, service);
     bench.input(Input::Woken);
-    bench.user(UserAct::OpenCard(1));
-    for tab in [Tab::History, Tab::Quarantine, Tab::Ignored, Tab::Settings] {
+    bench.open(1);
+    for tab in [
+        Page::History,
+        Page::Quarantine,
+        Page::Ignored,
+        Page::Settings,
+    ] {
         bench.show(tab);
         bench.wait(60 * SECOND);
     }
@@ -259,7 +264,7 @@ fn a_hostile_clock_neither_stops_the_model_nor_makes_it_run() {
                     let news = bench.service.change(high, |_| ());
                     bench.news(news);
                 }
-                3 => bench.show([Tab::History, Tab::Findings][round / 5 % 2]),
+                3 => bench.show([Page::History, Page::Findings][round / 5 % 2]),
                 _ => {}
             }
             bench.wake();
@@ -270,10 +275,10 @@ fn a_hostile_clock_neither_stops_the_model_nor_makes_it_run() {
         bench.now = START;
         bench.sent.clear();
         bench.good_clock = true;
-        bench.show(Tab::Findings);
+        bench.show(Page::Findings);
         bench.wake();
         bench.wait(61 * SECOND);
-        assert_eq!(bench.model.status().title, "1 high risk to look at");
+        assert_eq!(bench.headline(), "There is a high risk to look at");
         if kind == Kind::Window {
             assert_eq!(bench.main(), [high]);
         }

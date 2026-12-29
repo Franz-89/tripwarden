@@ -17,7 +17,7 @@ use tripwarden_explain::{Context, Language};
 use tripwarden_protocol::{News, Request, Response};
 
 use crate::views::*;
-use crate::{Alert, Decision, Effect, Failed, Input, Kind, List, Lost, Model, Tab, UserAct};
+use crate::{Alert, Decision, Effect, Failed, Input, Kind, Lost, Model, Preference, UserAct};
 use service::Service;
 
 /// 2026-12-27 18:00:00 UTC.
@@ -34,26 +34,24 @@ pub fn context(language: Language) -> Context {
     }
 }
 
+pub const PAGES: [Page; 5] = [
+    Page::Findings,
+    Page::History,
+    Page::Quarantine,
+    Page::Settings,
+    Page::Ignored,
+];
+
 /// Everything that is shown.
 #[derive(Debug, PartialEq, serde::Serialize)]
 pub struct Screen {
-    status: StatusView,
-    findings: FindingsView,
-    history: ListView<RunView>,
-    quarantine: ListView<ItemView>,
-    ignored: ListView<IgnoredView>,
-    settings: SettingsView,
-    labels: Labels,
+    pub pages: Vec<ScreenView>,
+    pub labels: Labels,
 }
 
 pub fn screen(model: &Model) -> Screen {
     Screen {
-        status: model.status(),
-        findings: model.findings(),
-        history: model.history(),
-        quarantine: model.quarantine(),
-        ignored: model.ignored(),
-        settings: model.settings(),
+        pages: PAGES.map(|page| model.screen(page)).into(),
         labels: model.labels(),
     }
 }
@@ -76,6 +74,9 @@ pub struct Bench {
     pub connects: Vec<i64>,
     pub alerts: Vec<(i64, Alert)>,
     pub decided: Vec<Decision>,
+    pub kept: Vec<Preference>,
+    /// The last redraw came from a press on a button that is gone.
+    late: bool,
     pub redraws: usize,
     pub woken: usize,
     /// Off where comparing everything each time would take too long.
@@ -104,6 +105,8 @@ impl Bench {
             connects: Vec::new(),
             alerts: Vec::new(),
             decided: Vec::new(),
+            kept: Vec::new(),
+            late: false,
             redraws: 0,
             woken: 0,
             compares: true,
@@ -140,7 +143,8 @@ impl Bench {
         assert!(redraws == 0 || effects.last() == Some(&Effect::Redraw));
         if let Some(before) = before {
             let after = screen(&self.model);
-            assert_eq!(redraws == 1, before != after, "{told}\n{after:#?}");
+            let late = std::mem::take(&mut self.late) && before == after;
+            assert_eq!(redraws == 1 && !late, before != after, "{told}\n{after:#?}");
         }
         self.redraws += redraws;
         let wakes = effects.iter().filter(|e| matches!(e, Effect::WakeAt(_)));
@@ -186,6 +190,7 @@ impl Bench {
             }
             Effect::Alert(alert) => self.alerts.push((self.now, alert)),
             Effect::Decide(decision) => self.decided.push(decision),
+            Effect::Prefer(preference) => self.kept.push(preference),
             Effect::Redraw => {}
         }
     }
@@ -252,8 +257,42 @@ impl Bench {
         self.input(Input::User(act));
     }
 
-    pub fn show(&mut self, tab: Tab) {
-        self.user(UserAct::Show(tab));
+    pub fn show(&mut self, page: Page) {
+        self.user(UserAct::Show(page));
+    }
+
+    pub fn open(&mut self, card: u64) {
+        self.open_on(Page::Findings, card, true);
+    }
+
+    pub fn close(&mut self, card: u64) {
+        self.open_on(Page::Findings, card, false);
+    }
+
+    pub fn open_on(&mut self, page: Page, card: u64, open: bool) {
+        self.user(UserAct::Card { page, card, open });
+    }
+
+    /// Presses a button that may be gone.
+    pub fn press_number(&mut self, page: Page, card: u64, button: u32) {
+        let view = self.model.screen(page).page;
+        let mut cards = view.cards();
+        let there = cards.find(|view| view.id == card);
+        self.late = !there.is_some_and(|card| card.buttons.iter().any(|one| one.id == button));
+        drop(cards);
+        self.user(UserAct::Press { page, card, button });
+        self.late = false;
+    }
+
+    /// Presses the button with this label, and says what was asked to be decided.
+    pub fn press(&mut self, page: Page, card: u64, label: &str) -> Option<Decision> {
+        let view = self.model.screen(page).page;
+        let mut cards = view.cards();
+        let view = cards.find(|view| view.id == card).expect("no such card");
+        let id = button(view, label).id;
+        let before = self.decided.len();
+        self.press_number(page, card, id);
+        self.decided.get(before).cloned()
     }
 
     pub fn drop(&mut self, why: Lost) {
@@ -285,26 +324,76 @@ impl Bench {
         ids.collect()
     }
 
+    /// What there is to look at, in the order shown.
     pub fn main(&self) -> Vec<u64> {
-        ids(&self.model.findings().main)
+        ids(&self.model.findings().list.cards)
+    }
+
+    /// The informative ones shown, when their group is open.
+    pub fn informative(&self) -> Vec<u64> {
+        shown(self.model.findings().informative)
+    }
+
+    pub fn closed(&self) -> Vec<u64> {
+        shown(self.model.findings().closed)
+    }
+
+    /// The numbers that the two groups have beside their titles.
+    pub fn counts(&self) -> [String; 2] {
+        let view = self.model.findings();
+        [view.informative, view.closed]
+            .map(|group| group.map_or_else(|| "none".into(), |group| group.count))
+    }
+
+    /// The same, as far as they are known.
+    pub fn kept(&self) -> [usize; 2] {
+        self.counts().map(|count| {
+            let digits: String = count.chars().filter(char::is_ascii_digit).collect();
+            digits.parse().unwrap_or(0)
+        })
+    }
+
+    pub fn is_reading(&self) -> bool {
+        self.model.findings().list.note.as_deref() == Some("Reading…")
+    }
+
+    pub fn headline(&self) -> String {
+        self.model.status().headline
     }
 
     pub fn card(&self, id: u64) -> CardView {
-        let view = self.model.findings();
-        let groups = [view.main, view.information.cards, view.closed.cards];
-        let mut cards = groups.into_iter().flatten();
-        cards
-            .find(|card| card.id == id)
-            .expect("the card is not shown")
+        let page = PageView::Findings(self.model.findings());
+        let card = page.cards().find(|card| card.id == id).cloned();
+        card.expect("the card is not shown")
     }
+}
+
+fn shown(group: Option<GroupView>) -> Vec<u64> {
+    let list = group.and_then(|group| group.open);
+    list.map_or_else(Vec::new, |list| ids(&list.cards))
 }
 
 pub fn ids(cards: &[CardView]) -> Vec<u64> {
     cards.iter().map(|card| card.id).collect()
 }
 
-/// The button with this text.
-pub fn button<'a>(buttons: &'a [Button], text: &str) -> &'a Button {
-    let found = buttons.iter().find(|button| button.text == text);
-    found.unwrap_or_else(|| panic!("no {text:?} among {buttons:#?}"))
+pub fn labels(card: &CardView) -> Vec<&str> {
+    card.buttons.iter().map(|button| &*button.label).collect()
+}
+
+/// The button with this label.
+pub fn button<'a>(card: &'a CardView, label: &str) -> &'a ButtonView {
+    let found = card.buttons.iter().find(|button| button.label == label);
+    found.unwrap_or_else(|| panic!("no {label:?} among {:?}", labels(card)))
+}
+
+/// Every text among the details, in a line.
+pub fn details_text(card: &CardView) -> String {
+    let details = card.details.as_ref().expect("the card is closed");
+    let moments = details.timeline.iter().map(|moment| moment.text.clone());
+    let rows = details.sections.iter().flat_map(|section| {
+        let rows = section.rows.iter();
+        rows.map(|row| format!("[{}] {}: {}", section.title, row.label, row.value))
+    });
+    moments.chain(rows).collect::<Vec<String>>().join("\n")
 }

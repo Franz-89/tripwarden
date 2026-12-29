@@ -5,8 +5,8 @@ use tripwarden_explain::{Context, when};
 use tripwarden_protocol::{CheckOutcome, CheckResult, ErrorCode, Response};
 
 use crate::clock::{Soonest, Timer};
-use crate::input::{Kind, UserAct};
-use crate::views::{Button, CheckState, CheckView};
+use crate::input::Kind;
+use crate::views::{CheckState, CheckView};
 use crate::window_texts::texts;
 use crate::words::fill;
 
@@ -33,7 +33,7 @@ pub(crate) struct Check {
     ours: Option<bool>,
     /// The service took note that it has to end.
     stopping: bool,
-    wait: Option<(Timer, u32)>,
+    wait: Option<Timer>,
     /// The last wish that failed.
     failed: Option<Wish>,
     /// The last one that ended, and when if it was while this program looked.
@@ -132,8 +132,7 @@ impl Check {
             }
             (Wish::Start, Some(&Response::CheckTooSoon { seconds })) => {
                 let seconds = seconds.clamp(1, MAX_WAIT);
-                let timer = Timer::new(now, i64::from(seconds) * SECOND);
-                self.wait = Some((timer, seconds));
+                self.wait = Some(Timer::new(now, i64::from(seconds) * SECOND));
             }
             (Wish::Stop, Some(Response::Done)) => self.stopping = self.running,
             (Wish::Stop, Some(Response::Error(ErrorCode::OthersCheck))) => self.ours = Some(false),
@@ -152,7 +151,7 @@ impl Check {
 
     /// Ends the wait when it is over; `soonest` learns when there is something to show.
     pub fn pass(&mut self, now: Timestamp, soonest: &mut Soonest) {
-        let Some((timer, _)) = &mut self.wait else {
+        let Some(timer) = &mut self.wait else {
             return;
         };
         if timer.is_over(now) {
@@ -168,100 +167,75 @@ impl Check {
         soonest.add(Timestamp(now.0.saturating_add(next)));
     }
 
-    /// Seconds left to wait, as shown.
-    pub fn seconds(&self, now: Timestamp) -> Option<u32> {
-        let (timer, asked) = self.wait.as_ref()?;
-        match self.kind {
-            Kind::Tray => Some(*asked),
-            Kind::Window => u32::try_from((timer.left(now) + SECOND - 1) / SECOND).ok(),
-        }
+    /// Seconds left to wait.
+    fn seconds(&self, now: Timestamp) -> Option<u32> {
+        let left = self.wait.as_ref()?.left(now);
+        u32::try_from((left + SECOND - 1) / SECOND).ok()
     }
 
     /// `off` says why no check can be asked for.
     pub fn view(&self, context: &Context, off: Option<&str>) -> CheckView {
         let t = &texts(context.language).check;
-        let act = |text: &String, act| {
-            Some(Button {
-                text: text.clone(),
-                press: Ok(act),
-            })
-        };
-        let pressed = |text: &String| {
-            Some(Button {
-                text: text.clone(),
-                press: Err(text.clone()),
-            })
-        };
-        let view = |state, text: &str, note: Option<&String>, button| CheckView {
+        let view = |label: &str, state| CheckView {
+            label: label.to_owned(),
             state,
-            text: text.to_owned(),
-            note: note.cloned(),
-            button,
         };
-        if let Some(why) = off {
-            let button = Button {
-                text: t.start.clone(),
-                press: Err(why.to_owned()),
-            };
-            return view(CheckState::Unavailable, why, None, Some(button));
+        if let Some(reason) = off {
+            let reason = reason.to_owned();
+            return view(&t.start, CheckState::Unavailable { reason });
         }
+        let running = |stop: Option<&String>| CheckState::Running {
+            done: self.done.into(),
+            total: self.total.into(),
+            stop: stop.cloned(),
+        };
         if self.running {
-            let (done, total) = (self.done, self.total);
-            let numbers = [("done", &*done.to_string()), ("total", &total.to_string())];
-            let text = match total {
-                0 => t.running_unknown.clone(),
-                _ => fill(&t.running, &numbers),
-            };
-            if self.ours == Some(false) {
-                return view(
-                    CheckState::Others { done, total },
-                    &text,
-                    Some(&t.others),
-                    None,
-                );
+            if self.is_stopping() {
+                return view(&t.stopping, running(None));
             }
-            let button = if self.stopping || self.wish == Some(Wish::Stop) {
-                pressed(&t.stopping)
-            } else {
-                act(&t.stop, UserAct::StopCheck)
+            let number = |count: u32| crate::status::number(count, context.language);
+            let label = match self.total {
+                0 => t.running_unknown.clone(),
+                total => {
+                    let (done, total) = (number(self.done), number(total));
+                    fill(&t.running, &[("done", &done), ("total", &total)])
+                }
             };
-            let note = (self.failed == Some(Wish::Stop)).then_some(&t.stop_failed);
-            return view(CheckState::Running { done, total }, &text, note, button);
+            let stop = (self.ours != Some(false)).then_some(&t.stop);
+            return view(&label, running(stop));
         }
         if self.wish == Some(Wish::Start) {
-            return view(
-                CheckState::Starting,
-                &t.starting,
-                None,
-                pressed(&t.starting),
-            );
+            return view(&t.starting, running(None));
         }
-        if let Some(seconds) = self.seconds(context.now) {
-            let text = match self.kind {
-                Kind::Window => {
-                    let time = format!("{}:{:02}", seconds / 60, seconds % 60);
-                    fill(&t.wait, &[("time", &time)])
-                }
-                Kind::Tray => t.wait_some.clone(),
-            };
-            let button = Button {
-                text: t.start.clone(),
-                press: Err(t.wait_why.clone()),
-            };
-            return view(
-                CheckState::Wait { seconds },
-                &text,
-                Some(&t.wait_why),
-                Some(button),
-            );
+        match self.seconds(context.now) {
+            Some(seconds) if self.kind == Kind::Window => {
+                let time = format!("{}:{:02}", seconds / 60, seconds % 60);
+                view(&fill(&t.wait, &[("time", &time)]), CheckState::Wait)
+            }
+            Some(_) => view(&t.wait_some, CheckState::Wait),
+            None => view(&t.start, CheckState::Ready),
         }
-        let note = (self.failed == Some(Wish::Start)).then_some(&t.failed);
-        view(
-            CheckState::Ready,
-            &t.start,
-            note,
-            act(&t.start, UserAct::CheckNow),
-        )
+    }
+
+    fn is_stopping(&self) -> bool {
+        self.stopping || self.wish == Some(Wish::Stop)
+    }
+
+    /// What there is to say of the one under way, or of a wish that failed.
+    pub fn note(&self, context: &Context) -> Option<&'static str> {
+        let all = texts(context.language);
+        let t = &all.check;
+        if self.failed == Some(Wish::Stop) && self.running {
+            Some(&t.stop_failed)
+        } else if self.failed == Some(Wish::Start) && !self.running {
+            Some(&t.failed)
+        } else if self.running && self.ours == Some(false) {
+            Some(&t.others)
+        } else if self.running {
+            Some(&all.status.checking)
+        } else {
+            None
+        }
     }
 
     /// How the last check went. It does not say that the PC is clean: the findings speak.

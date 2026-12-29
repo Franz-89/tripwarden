@@ -108,7 +108,7 @@ fn those_found_at_the_start_and_after_a_reconnection_are_told_together() {
     let mut icon = Bench::ready(Kind::Tray, service);
     assert_eq!(told(&icon), [("3 high risks", Some(old[2]))]);
     assert_eq!(icon.count(is_page), 3, "only as far as the high ones");
-    assert_eq!(icon.model.findings().main.len(), 0);
+    assert_eq!(icon.main().len(), 0);
 
     icon.drop(Lost::Dropped);
     let new: Vec<u64> = (0..2)
@@ -196,7 +196,7 @@ fn one_that_waits_is_told_although_the_service_went_away() {
     assert_eq!(told(&icon)[1..], [("High risk", Some(second))]);
     // The absence comes in its turn.
     icon.wait(MINUTE);
-    assert_eq!(told(&icon)[2..], [("Tripwarden is not running", None)]);
+    assert_eq!(told(&icon)[2..], [("The service is stopped", None)]);
 }
 
 #[test]
@@ -229,7 +229,7 @@ fn a_service_that_stays_away_is_told_once_until_it_is_back() {
     icon.wait(59 * SECOND);
     assert!(icon.alerts.is_empty());
     icon.wait(SECOND);
-    assert_eq!(told(&icon), [("Tripwarden is not running", None)]);
+    assert_eq!(told(&icon), [("The service is stopped", None)]);
     icon.wait(60 * MINUTE);
     assert_eq!(icon.alerts.len(), 1);
 
@@ -298,7 +298,14 @@ fn the_icon_rests_while_nothing_happens() {
     icon.wait(24 * 60 * MINUTE);
     assert_eq!((icon.woken, icon.sent.len()), (woken, sent));
     // Nor does it follow what is done in a window.
-    for act in [UserAct::Show(Tab::History), UserAct::OpenCard(1)] {
+    for act in [
+        UserAct::Show(Page::History),
+        UserAct::Card {
+            page: Page::Findings,
+            card: 1,
+            open: true,
+        },
+    ] {
         icon.user(act);
     }
     assert_eq!(icon.sent.len(), sent);

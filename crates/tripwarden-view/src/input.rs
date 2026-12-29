@@ -1,10 +1,11 @@
 //! What goes into the model and what comes out of it.
 
 use tripwarden_core::Timestamp;
-use tripwarden_explain::Context;
+use tripwarden_explain::{Context, Language};
 use tripwarden_protocol::{News, Request, Response};
 
 use crate::decision::Decision;
+use crate::views::{List, Page, Setting, Theme};
 
 /// Which of the two programs that show something this is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +55,8 @@ pub enum Input {
     Woken,
     /// Who reads, their language or their time zone, is not what it was.
     Reader(Context),
+    /// The look that was kept from the last time.
+    Theme(Theme),
     /// Whether this copy of the program may ask for a decision; it may until told otherwise.
     Decisions {
         possible: bool,
@@ -62,40 +65,50 @@ pub enum Input {
     DecisionOver,
 }
 
-/// The pages of the window.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Tab {
-    Findings,
-    History,
-    Quarantine,
-    Ignored,
-    Settings,
-}
-
-/// The lists that are read a page at a time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum List {
-    Findings,
-    History,
-    Quarantine,
-    Ignored,
-}
-
 /// Something the user did in the window.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UserAct {
-    Show(Tab),
-    OpenCard(u64),
-    CloseCard(u64),
-    /// Opens or closes the group of the findings that are only information.
-    ShowInformation(bool),
-    /// Opens or closes the group of the findings that are over.
-    ShowClosed(bool),
+    Show(Page),
+    /// Opens or closes a card. A click on a notification is this too, also before there is a
+    /// connection: the finding is read and shown wherever it is.
+    Card {
+        page: Page,
+        card: u64,
+        open: bool,
+    },
+    /// Opens or closes the informative findings.
+    Group {
+        open: bool,
+    },
+    /// Opens or closes the findings that are over.
+    Closed {
+        open: bool,
+    },
     CheckNow,
     StopCheck,
     LoadMore(List),
-    /// Presses a button that carries a decision.
-    Decide(Decision),
+    /// Presses a button of a card, by its number.
+    Press {
+        page: Page,
+        card: u64,
+        button: u32,
+    },
+    /// Picks one of the options of a setting, by its position.
+    Choose {
+        setting: Setting,
+        option: usize,
+    },
+    Switch {
+        setting: Setting,
+        on: bool,
+    },
+}
+
+/// What the user chose for this program alone, to be kept for the next time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Preference {
+    Theme(Theme),
+    Language(Language),
 }
 
 /// Something to do, in the order given.
@@ -113,6 +126,8 @@ pub enum Effect {
     Alert(Alert),
     /// Have the user confirm this in a program with the rights to do it.
     Decide(Decision),
+    /// Keep this for the next time. It is in use already.
+    Prefer(Preference),
     /// Something shown has changed.
     Redraw,
 }

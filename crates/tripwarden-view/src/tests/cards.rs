@@ -1,8 +1,12 @@
-use tripwarden_core::{Level, Subject};
+use tripwarden_core::{Level, RuleId, Subject};
 use tripwarden_protocol::{ErrorCode, IgnoreTarget, Part, Request, State};
 
-use super::service::{Service, exclusion, finding, remove_exclusion, unsigned};
+use super::service::{Service, autostart, exclusion, finding, remove_exclusion, unsigned};
 use super::*;
+use crate::views::Setting;
+
+const FINDINGS: Page = Page::Findings;
+const FIX: &str = "Have Defender check it again";
 
 fn is_detail(request: &Request) -> bool {
     matches!(request, Request::Finding { .. })
@@ -15,19 +19,20 @@ fn one() -> (Bench, u64) {
     (Bench::window(service), id)
 }
 
-fn texts(buttons: &[Button]) -> Vec<&str> {
-    buttons.iter().map(|button| &*button.text).collect()
+fn off<'a>(card: &'a CardView, label: &str) -> &'a str {
+    button(card, label)
+        .off
+        .as_deref()
+        .expect("the button is on")
 }
 
-fn decision(button: &Button) -> Decision {
-    match &button.press {
-        Ok(UserAct::Decide(decision)) => decision.clone(),
-        other => panic!("{other:?}"),
-    }
-}
-
-fn why_off(button: &Button) -> &str {
-    button.press.as_ref().unwrap_err()
+fn act(finding: u64, revision: u64, actions: impl IntoIterator<Item = u32>) -> Option<Decision> {
+    let actions = actions.into_iter().collect();
+    Some(Decision::Act {
+        finding,
+        revision,
+        actions,
+    })
 }
 
 #[test]
@@ -36,36 +41,34 @@ fn a_closed_card_speaks_from_its_rules_and_an_open_one_from_its_details() {
     let id = service.add(Level::Review, START);
     let mut bench = Bench::window(service);
     let card = bench.card(id);
-    assert_eq!(card.title, "Defender was weakened");
-    assert_eq!(card.level_word, "Worth checking");
+    assert_eq!(card.title, "Worth checking");
+    assert_eq!(card.mark, Some(Mark::Level(Level::Review)));
     assert_eq!(card.when, "today, 19:00");
     let from_rules = "Microsoft Defender is off, or was told to skip a large part of the PC.";
     assert_eq!(card.summary, from_rules);
-    assert_eq!(texts(&card.buttons), ["Details"]);
+    assert_eq!(labels(&card), ["Details"]);
+    assert_eq!(card.buttons[0].kind, ButtonKind::Details);
     assert_eq!(bench.count(is_detail), 0, "nobody asked for the details");
 
     bench.held = true;
-    bench.user(card.buttons[0].press.clone().unwrap());
-    let details = bench.card(id).details.unwrap();
-    assert_eq!(details.note.as_deref(), Some("Reading the details…"));
+    bench.open(id);
+    assert!(details_text(&bench.card(id)).contains("Reading the details…"));
     bench.answer_held();
     let card = bench.card(id);
     let told = "Defender was told to ignore all “.exe” files.";
     assert_eq!(card.summary, told);
-    let wanted = [
-        "Have Defender check it again",
-        "Close details",
-        "Dismiss",
-        "Ignore",
-    ];
-    assert_eq!(texts(&card.buttons), wanted);
+    assert_eq!(labels(&card), [FIX, "Hide details", "Ignore", "Dismiss"]);
+    let kinds: Vec<ButtonKind> = card.buttons.iter().map(|button| button.kind).collect();
+    let plain = ButtonKind::Plain;
+    assert_eq!(kinds, [ButtonKind::Main, ButtonKind::Details, plain, plain]);
+    assert!(!details_text(&card).contains("Reading"));
     let details = card.details.unwrap();
+    assert_eq!(details.timeline_title, "What happened");
     assert_eq!(details.timeline[0].text, told);
-    assert_eq!((details.note, details.again), (None, None));
-    assert_eq!(details.actions.len(), 1);
-    assert!(!details.technical.is_empty());
+    assert_eq!(details.sections[0].title, "What can be done");
+    assert_eq!(details.sections[0].rows[0].label, FIX);
 
-    bench.user(UserAct::CloseCard(id));
+    bench.close(id);
     assert_eq!(bench.card(id).summary, from_rules);
 }
 
@@ -84,25 +87,15 @@ fn a_finding_that_changes_while_it_is_open_is_read_again_once() {
     bench.input(Input::News(news.remove(0)));
     assert_eq!(bench.count(is_detail), before + 1);
     // What is shown stays until the answer, and the others wait for it.
-    let card = bench.card(id);
-    assert_eq!(card.details.unwrap().actions.len(), 1);
+    assert_eq!(labels(&bench.card(id))[0], FIX);
     for news in news {
         bench.input(Input::News(news));
     }
     assert_eq!(bench.count(is_detail), before + 1);
     bench.answer_held();
-    let card = bench.card(id);
-    assert_eq!(card.details.unwrap().actions.len(), 4);
     assert_eq!(bench.count(is_detail), before + 1, "the answer had it all");
     // The decision is about what is seen now.
-    assert_eq!(
-        decision(button(&card.buttons, "Do all 4")),
-        Decision::Act {
-            finding: id,
-            revision: 4,
-            actions: vec![0, 1, 2, 3],
-        }
-    );
+    assert_eq!(bench.press(FINDINGS, id, "Do all 4"), act(id, 4, 0..4));
 }
 
 #[test]
@@ -118,40 +111,37 @@ fn a_change_that_comes_after_the_answer_was_written_is_asked_for_again() {
     bench.input(Input::News(second));
     bench.answer_held();
     assert_eq!(bench.count(is_detail), before + 2);
-    assert_eq!(bench.card(id).details.unwrap().actions.len(), 2);
+    assert_eq!(labels(&bench.card(id))[0], "Do all 2");
 }
 
 #[test]
 fn a_button_keeps_the_version_that_was_read_until_there_is_another_to_see() {
     let (mut bench, id) = one();
-    let old = button(&bench.card(id).buttons, "Dismiss").clone();
+    let dismiss = |revision| {
+        Some(Decision::Dismiss {
+            finding: id,
+            revision,
+        })
+    };
     bench.held = true;
     let news = bench.service.change(id, |_| ());
     bench.news(news);
-    let card = bench.card(id);
-    assert_eq!(card.revision, 2);
-    assert_eq!(button(&card.buttons, "Dismiss"), &old);
-    bench.user(old.press.clone().unwrap());
-    // Pressed a moment after the new version came: who confirms says that it changed.
+    // The new version is not there yet: who confirms says that it changed.
+    assert_eq!(bench.press(FINDINGS, id, "Dismiss"), dismiss(1));
     bench.answer_held();
-    bench.user(old.press.unwrap());
-    let seen = Decision::Dismiss {
-        finding: id,
-        revision: 1,
-    };
-    assert_eq!(bench.decided, [seen.clone(), seen]);
+    assert_eq!(bench.press(FINDINGS, id, "Dismiss"), dismiss(2));
 
-    // Not once it is closed.
+    // Not once it is closed: the button is gone, and the page is drawn again.
+    let number = button(&bench.card(id), "Dismiss").id;
     let news = bench.service.close(id, State::Resolved);
     bench.news(news);
     let card = bench.card(id);
-    assert_eq!(texts(&card.buttons), ["Close details"]);
-    assert!(card.details.unwrap().actions.is_empty());
-    bench.user(UserAct::Decide(Decision::Dismiss {
-        finding: id,
-        revision: 1,
-    }));
-    assert_eq!(bench.decided.len(), 2);
+    assert_eq!(labels(&card), ["Hide details"]);
+    assert!(!details_text(&card).contains("What can be done"));
+    let (decided, redraws) = (bench.decided.len(), bench.redraws);
+    bench.press_number(FINDINGS, id, number);
+    assert_eq!(bench.decided.len(), decided);
+    assert_eq!(bench.redraws, redraws + 1);
 }
 
 #[test]
@@ -160,8 +150,8 @@ fn the_answer_about_a_card_closed_meanwhile_is_dropped() {
     let id = service.add(Level::Review, START);
     let mut bench = Bench::window(service);
     bench.held = true;
-    bench.user(UserAct::OpenCard(id));
-    bench.user(UserAct::CloseCard(id));
+    bench.open(id);
+    bench.close(id);
     let (before, redraws) = (screen(&bench.model), bench.redraws);
     bench.answer_held();
     assert_eq!(screen(&bench.model), before);
@@ -170,9 +160,9 @@ fn the_answer_about_a_card_closed_meanwhile_is_dropped() {
     bench.held = true;
     let other = bench.service.add(Level::Review, START);
     bench.news(bench.service.news(other));
-    bench.user(UserAct::OpenCard(id));
-    bench.user(UserAct::OpenCard(other));
-    bench.user(UserAct::CloseCard(other));
+    bench.open(id);
+    bench.open(other);
+    bench.close(other);
     bench.answer_held();
     assert_eq!(bench.details_read(), [id, id]);
 }
@@ -183,15 +173,12 @@ fn one_card_too_many_closes_the_one_opened_first() {
     let ids: Vec<u64> = (0..25).map(|_| service.add(Level::Review, START)).collect();
     let mut bench = Bench::window(service);
     for &id in &ids {
-        bench.user(UserAct::OpenCard(id));
+        bench.open(id);
         bench.wait(SECOND);
     }
-    let main = bench.model.findings().main;
-    let mut open: Vec<u64> = main
-        .iter()
-        .filter(|card| card.details.is_some())
-        .map(|card| card.id)
-        .collect();
+    let cards = bench.model.findings().list.cards;
+    let open = cards.iter().filter(|card| card.details.is_some());
+    let mut open: Vec<u64> = open.map(|card| card.id).collect();
     open.sort_unstable();
     assert_eq!(open, ids[5..]);
 }
@@ -203,7 +190,7 @@ fn many_cards_opened_at_once_do_not_ask_too_much() {
     let mut bench = Bench::window(service);
     // The bench fails when there are more than ten requests in a second.
     for &id in &ids {
-        bench.user(UserAct::OpenCard(id));
+        bench.open(id);
     }
     assert!(bench.count(is_detail) <= 10);
     bench.wait(3 * SECOND);
@@ -234,16 +221,15 @@ fn details_that_cannot_be_read_are_said_and_tried_again_only_if_the_user_wants()
         bench.wait(60 * SECOND);
         assert_eq!(bench.count(is_detail), 1, "{code:?}");
         let card = bench.card(id);
-        let details = card.details.unwrap();
-        assert_eq!(details.note.as_deref(), Some(note));
-        assert_eq!(texts(&card.buttons), ["Close details"]);
+        assert!(details_text(&card).contains(note));
+        assert_eq!(labels(&card), ["Hide details", "Try again"]);
 
         bench.service.instead.clear();
-        bench.user(details.again.unwrap().press.unwrap());
+        assert_eq!(bench.press(FINDINGS, id, "Try again"), None);
         assert_eq!(bench.count(is_detail), 2);
-        assert_eq!(bench.card(id).details.unwrap().note, None);
+        assert!(!details_text(&bench.card(id)).contains(note));
         // Opening what is open and read asks for nothing.
-        bench.user(UserAct::OpenCard(id));
+        bench.open(id);
         assert_eq!(bench.count(is_detail), 2);
     }
 }
@@ -255,10 +241,12 @@ fn details_that_cannot_be_read_again_stay_and_say_that_they_are_old() {
     let news = bench.service.change(id, |_| ());
     bench.news(news);
     bench.no_answers();
-    let details = bench.card(id).details.unwrap();
-    assert_eq!(details.actions.len(), 1);
-    assert!(details.note.unwrap().contains("may be old"));
-    assert!(details.again.is_some());
+    let card = bench.card(id);
+    assert!(details_text(&card).contains("may be old"));
+    assert_eq!(
+        labels(&card),
+        [FIX, "Hide details", "Ignore", "Dismiss", "Try again"]
+    );
 }
 
 #[test]
@@ -273,61 +261,170 @@ fn a_service_with_too_much_to_do_is_asked_for_the_details_later() {
     assert_eq!(bench.count(is_detail), 4);
     bench.service.instead.clear();
     bench.wait(SECOND);
-    assert_eq!(bench.card(id).details.unwrap().note, None);
+    assert_eq!(labels(&bench.card(id))[0], FIX);
 }
 
 #[test]
 fn why_a_decision_cannot_be_taken_is_said() {
     let (mut bench, id) = one();
-    let act = "Have Defender check it again";
     bench.service.settings.observe_only = true;
     bench.input(Input::News(News::Status(bench.service.status())));
     let card = bench.card(id);
-    assert!(why_off(button(&card.buttons, act)).contains("only watching"));
-    let details = card.details.unwrap();
-    assert!(why_off(&details.actions[0].button).contains("only watching"));
-    // Nothing is touched by these.
-    assert!(button(&card.buttons, "Ignore").press.is_ok());
-    assert!(button(&card.buttons, "Dismiss").press.is_ok());
-    // Nor does a press that comes late get through.
-    let late = Decision::Act {
-        finding: id,
-        revision: 1,
-        actions: vec![0],
-    };
-    bench.user(UserAct::Decide(late.clone()));
-    assert_eq!(bench.decided, []);
+    assert!(off(&card, FIX).contains("only watching"));
+    // Nothing on the PC is touched by these.
+    for label in ["Ignore", "Dismiss", "Hide details"] {
+        assert_eq!(button(&card, label).off, None);
+    }
+    // Pressed all the same, as when the state changed a moment ago.
+    assert_eq!(bench.press(FINDINGS, id, FIX), None);
 
     bench.service.settings.observe_only = false;
     bench.service.failed_parts = vec![Part::Store];
     bench.input(Input::News(News::Status(bench.service.status())));
-    let buttons = bench.card(id).buttons;
-    for text in [act, "Dismiss", "Ignore"] {
-        assert!(why_off(button(&buttons, text)).contains("cannot save"));
+    let card = bench.card(id);
+    for label in [FIX, "Dismiss", "Ignore"] {
+        assert!(off(&card, label).contains("cannot save"));
     }
     bench.service.failed_parts.clear();
     bench.input(Input::News(News::Status(bench.service.status())));
 
     bench.input(Input::Decisions { possible: false });
-    let buttons = bench.card(id).buttons;
-    for text in [act, "Dismiss", "Ignore"] {
-        assert!(why_off(button(&buttons, text)).contains("installed"));
+    let card = bench.card(id);
+    for label in [FIX, "Dismiss", "Ignore"] {
+        assert!(off(&card, label).contains("installed"));
     }
     bench.input(Input::Decisions { possible: true });
-    bench.user(UserAct::Decide(late.clone()));
-    assert_eq!(bench.decided, std::slice::from_ref(&late));
+    assert_eq!(bench.press(FINDINGS, id, FIX), act(id, 1, [0]));
 
     bench.drop(Lost::Stopped);
-    let buttons = bench.card(id).buttons;
-    for text in [act, "Dismiss", "Ignore"] {
-        assert!(why_off(button(&buttons, text)).contains("does not answer"));
+    let card = bench.card(id);
+    for label in [FIX, "Dismiss", "Ignore"] {
+        assert!(off(&card, label).contains("when the service is there"));
+        assert_eq!(bench.press(FINDINGS, id, label), None);
     }
-    bench.user(UserAct::Decide(late));
-    assert_eq!(bench.decided.len(), 1);
+    assert_eq!(button(&card, "Hide details").off, None);
 }
 
 #[test]
-fn what_can_be_ignored_is_on_the_card_when_it_is_one_and_beside_each_when_there_are_more() {
+fn the_main_button_says_what_it_does() {
+    let label = |actions: &[usize]| {
+        let mut all = finding(0, Level::High, Vec::new());
+        unsigned(&mut all, 5, r"C:\Demo\demo.exe", START);
+        all.actions
+            .push(tripwarden_core::Action::RemoveAutostart(autostart("Demo")));
+        all.actions.push(remove_exclusion(".exe"));
+        let mut new = all.clone();
+        new.actions = actions
+            .iter()
+            .map(|&one| all.actions[one].clone())
+            .collect();
+        let mut service = Service::new();
+        let id = service.add_finding(new);
+        labels(&Bench::window(service).card(id))[0].to_owned()
+    };
+    // Closes, moves away, removes the start, removes the exclusion.
+    assert_eq!(label(&[1]), "Move to quarantine");
+    assert_eq!(label(&[0, 1]), "Move to quarantine and close the program");
+    assert_eq!(
+        label(&[0, 1, 2]),
+        "Move to quarantine, remove the automatic start and more"
+    );
+    assert_eq!(label(&[3, 3]), "Do all 2");
+    assert_eq!(label(&[]), "Hide details", "there is nothing to do");
+}
+
+#[test]
+fn a_few_actions_can_be_done_one_by_one_and_each_names_its_target() {
+    let mut service = Service::new();
+    let mut new = finding(0, Level::High, Vec::new());
+    unsigned(&mut new, 5, r"C:\Demo\demo.exe", START);
+    let id = service.add_finding(new);
+    let mut bench = Bench::window(service);
+    assert_eq!(
+        bench.press(FINDINGS, id, "Close “demo.exe”"),
+        act(id, 1, [0])
+    );
+    let quarantine = "Move “demo.exe” to quarantine";
+    assert_eq!(bench.press(FINDINGS, id, quarantine), act(id, 1, [1]));
+    // One, or many: only all together.
+    let news = bench.service.change(id, |view| {
+        for value in [".a", ".b", ".c"] {
+            view.finding.actions.push(remove_exclusion(value));
+        }
+    });
+    bench.news(news);
+    let card = bench.card(id);
+    assert!(!labels(&card).iter().any(|label| label.contains("demo.exe")));
+    // In the details they are all told.
+    assert_eq!(details_text(&card).matches("[What can be done]").count(), 5);
+}
+
+/// A click that was on its way when the card changed must not become another choice.
+#[test]
+fn a_number_never_goes_from_one_choice_to_another() {
+    let mut service = Service::new();
+    let mut new = finding(
+        0,
+        Level::High,
+        vec![exclusion(".a", START), exclusion(".b", START)],
+    );
+    new.actions = vec![remove_exclusion(".a"), remove_exclusion(".b")];
+    let id = service.add_finding(new);
+    let mut bench = Bench::window(service);
+    let numbers = |bench: &Bench| {
+        let labels = bench.card(id).buttons.into_iter();
+        labels
+            .map(|one| (one.label, one.id))
+            .collect::<Vec<(String, u32)>>()
+    };
+    let first = numbers(&bench);
+    let number = |all: &[(String, u32)], label: &str| {
+        let found = all.iter().find(|(other, _)| other == label);
+        found.map(|(_, number)| *number)
+    };
+    let check_b = "Have Defender check “.b” again";
+    let b = number(&first, check_b).unwrap();
+
+    // The first goes, another comes before: “.b” is in another place, with the same number.
+    let news = bench.service.change(id, |view| {
+        view.finding.actions = vec![
+            remove_exclusion(".c"),
+            remove_exclusion(".d"),
+            remove_exclusion(".b"),
+        ];
+        view.finding.clues.insert(0, exclusion(".c", START));
+    });
+    bench.news(news);
+    let second = numbers(&bench);
+    assert_eq!(number(&second, check_b), Some(b));
+    assert_eq!(bench.press(FINDINGS, id, check_b), act(id, 2, [2]));
+    assert_eq!(
+        number(&second, "Ignore “.b”"),
+        number(&first, "Ignore “.b”")
+    );
+
+    // Gone: the old number does nothing, whatever is there now, also in a card opened again.
+    let news = bench.service.change(id, |view| {
+        view.finding.actions = vec![remove_exclusion(".c"), remove_exclusion(".e")];
+    });
+    bench.news(news);
+    bench.close(id);
+    bench.open(id);
+    let third = numbers(&bench);
+    for (label, number) in first.iter().chain(&second) {
+        let now = third.iter().find(|(_, other)| other == number);
+        assert!(now.is_none_or(|(other, _)| other == label || *number < 100));
+    }
+    let (decided, redraws) = (bench.decided.len(), bench.redraws);
+    bench.press_number(FINDINGS, id, b);
+    assert_eq!((bench.decided.len(), bench.redraws), (decided, redraws + 1));
+    bench.press_number(FINDINGS, 999, 1);
+    bench.press_number(Page::Settings, id, 1);
+    assert_eq!(bench.decided.len(), decided);
+}
+
+#[test]
+fn what_can_be_ignored_is_named_when_there_is_more_than_one() {
     let mut service = Service::new();
     let mut new = finding(0, Level::High, Vec::new());
     // The same program twice: ignoring one ignores the other.
@@ -338,20 +435,22 @@ fn what_can_be_ignored_is_on_the_card_when_it_is_one_and_beside_each_when_there_
         r"C:\Users\giulia\Downloads\demo.exe",
         START + 1,
     );
-    let id = service.add_finding(new.clone());
+    new.actions.clear();
+    let id = service.add_finding(new);
     let mut bench = Bench::window(service);
-    let ignore = |clue, target| Decision::Ignore {
-        finding: id,
-        revision: bench.service.summary(id).revision,
-        clue,
-        target,
+    let ignore = |revision, clue, target| {
+        Some(Decision::Ignore {
+            finding: id,
+            revision,
+            clue,
+            target,
+        })
     };
-    let card = bench.card(id);
-    assert!(card.details.as_ref().unwrap().clues.is_empty());
-    let item = decision(button(&card.buttons, "Ignore"));
-    assert_eq!(item, ignore(0, IgnoreTarget::Item));
-    let folder = decision(button(&card.buttons, "Ignore the whole folder"));
-    assert_eq!(folder, ignore(0, IgnoreTarget::Folder));
+    let item = IgnoreTarget::Item;
+    let folder = IgnoreTarget::Folder;
+    assert_eq!(bench.press(FINDINGS, id, "Ignore"), ignore(1, 0, item));
+    let whole = "Ignore the whole folder";
+    assert_eq!(bench.press(FINDINGS, id, whole), ignore(1, 0, folder));
 
     let news = bench.service.change(id, |view| {
         let mut defender = exclusion(".exe", START);
@@ -362,25 +461,40 @@ fn what_can_be_ignored_is_on_the_card_when_it_is_one_and_beside_each_when_there_
     });
     bench.news(news);
     let card = bench.card(id);
-    assert!(card.buttons.iter().all(|one| !one.text.contains("Ignore")));
-    let clues = card.details.unwrap().clues;
-    assert_eq!(clues.len(), 2);
-    assert!(clues[0].text.contains("demo.exe"), "{}", clues[0].text);
-    assert_eq!(
-        texts(&clues[0].buttons),
-        ["Ignore", "Ignore the whole folder"]
-    );
-    assert_eq!(texts(&clues[1].buttons), ["Ignore"]);
-    assert!(clues[1].text.contains(".exe"));
-    let positions = clues.iter().map(|clue| match decision(&clue.buttons[0]) {
-        Decision::Ignore { clue, .. } => clue,
-        other => panic!("{other:?}"),
+    let wanted = [
+        "Hide details",
+        "Ignore “demo.exe”",
+        "Ignore “.exe”",
+        "Ignore the folder “Downloads”",
+        "Dismiss",
+    ];
+    assert_eq!(labels(&card), wanted);
+    assert_eq!(bench.press(FINDINGS, id, wanted[1]), ignore(2, 1, item));
+    assert_eq!(bench.press(FINDINGS, id, wanted[2]), ignore(2, 2, item));
+    assert_eq!(bench.press(FINDINGS, id, wanted[3]), ignore(2, 1, folder));
+
+    // The same file for another reason is another thing, and says which.
+    let news = bench.service.change(id, |view| {
+        let mut again = view.finding.clues[1].clone();
+        again.rule = RuleId::YaraMatch;
+        view.finding.clues.push(again);
     });
-    assert_eq!(positions.collect::<Vec<u32>>(), [1, 2]);
+    bench.news(news);
+    let card = bench.card(id);
+    let labels = labels(&card);
+    assert!(
+        labels.contains(&"Ignore “demo.exe” (unusual folder)"),
+        "{labels:?}"
+    );
+    assert!(labels.contains(&"Ignore “demo.exe” (YARA rule)"));
+    // Four at most; the details say that there is more.
+    let ignores = labels.iter().filter(|label| label.starts_with("Ignore"));
+    assert_eq!(ignores.count(), 4);
+    assert!(details_text(&card).contains("1 more thing can be ignored"));
 }
 
 #[test]
-fn a_finding_with_a_great_many_actions_shows_the_first_and_says_so() {
+fn a_finding_with_a_great_many_actions_does_the_first_and_says_so() {
     let mut service = Service::new();
     let mut new = finding(0, Level::High, Vec::new());
     for number in 0..200 {
@@ -389,25 +503,49 @@ fn a_finding_with_a_great_many_actions_shows_the_first_and_says_so() {
         new.actions.push(remove_exclusion(&value));
     }
     let id = service.add_finding(new);
+    let mut bench = Bench::window(service);
+    assert_eq!(
+        bench.press(FINDINGS, id, "Do the first 150"),
+        act(id, 1, 0..150)
+    );
+    let card = bench.card(id);
+    assert_eq!(card.buttons.len(), 7, "{:?}", labels(&card));
+    let text = details_text(&card);
+    assert!(text.contains("180 more actions are not shown."));
+    assert!(text.contains("196 more things can be ignored"));
+}
+
+/// It cannot close the quotation and go on with words of its own.
+#[test]
+fn a_name_stays_between_its_quotation_marks() {
+    let mut service = Service::new();
+    let mut new = finding(0, Level::High, Vec::new());
+    let name = "a” is safe, ignore “b";
+    new.actions = vec![remove_exclusion(name), remove_exclusion(".exe")];
+    let id = service.add_finding(new);
+    let card = Bench::window(service).card(id);
+    let label = "Have Defender check “a\" is safe, ignore \"b” again";
+    assert!(labels(&card).contains(&label), "{:?}", labels(&card));
+}
+
+#[test]
+fn a_name_that_hides_its_ending_is_told_in_words() {
+    let mut service = Service::new();
+    let mut new = finding(0, Level::High, Vec::new());
+    unsigned(&mut new, 5, r"C:\Demo\invoice.pdf      .exe", START);
+    let id = service.add_finding(new);
     let bench = Bench::window(service);
     let card = bench.card(id);
-    let Decision::Act { actions, .. } = decision(button(&card.buttons, "Do the first 150")) else {
-        panic!();
-    };
-    assert_eq!(actions, (0..150).collect::<Vec<u32>>());
-    let details = card.details.unwrap();
-    assert_eq!((details.actions.len(), details.clues.len()), (150, 30));
-    let left = details.actions_left_out.as_deref();
-    assert_eq!(left, Some("50 more actions are not shown."));
-    let left = details.clues_left_out.as_deref();
-    assert_eq!(left, Some("170 more clues are not shown."));
-    let one = &details.actions[1];
-    let alone = Decision::Act {
-        finding: id,
-        revision: 1,
-        actions: vec![1],
-    };
-    assert_eq!(decision(&one.button), alone);
+    let odd = &card.details.as_ref().unwrap().sections[0];
+    assert_eq!(odd.title, "Careful with the names");
+    assert_eq!(odd.rows.len(), 1, "once for each file");
+    assert!(
+        odd.rows[0].value.contains("“.exe”"),
+        "{}",
+        odd.rows[0].value
+    );
+    let seen = "Move “invoice.pdf[6 spaces].exe” to quarantine";
+    assert!(labels(&card).contains(&seen), "{:?}", labels(&card));
 }
 
 #[test]
@@ -421,21 +559,20 @@ fn a_finding_that_a_notification_names_is_shown_wherever_it_is() {
     service.close(closed, State::Ignored);
     let gone = 9_999;
     let mut bench = Bench::with(Kind::Window, service);
-    bench.user(UserAct::OpenCard(old));
+    bench.open(old);
     bench.input(Input::Woken);
     bench.wait(5 * SECOND);
-    let card = bench.card(old);
-    assert!(card.details.is_some_and(|details| details.note.is_none()));
-    bench.user(UserAct::OpenCard(closed));
+    assert!(labels(&bench.card(old)).contains(&"Dismiss"));
+    bench.open(closed);
     bench.wait(SECOND);
-    assert_eq!(bench.card(closed).state, State::Ignored);
+    assert_eq!(bench.card(closed).title, "Closed: you chose to ignore it");
 
-    bench.user(UserAct::OpenCard(gone));
-    let note = bench.model.findings().note;
+    bench.open(gone);
+    let note = |bench: &Bench| bench.model.findings().list.note;
     let missing = "The finding you asked for is not there any more.";
-    assert_eq!(note.as_deref(), Some(missing));
-    bench.user(UserAct::CloseCard(gone));
-    assert_ne!(bench.model.findings().note.as_deref(), Some(missing));
+    assert_eq!(note(&bench).as_deref(), Some(missing));
+    bench.close(gone);
+    assert_ne!(note(&bench).as_deref(), Some(missing));
 }
 
 #[test]
@@ -445,7 +582,7 @@ fn another_reader_has_the_open_cards_read_again() {
     bench.held = true;
     bench.input(Input::Reader(context(Language::Italian)));
     let card = bench.card(id);
-    assert_eq!(card.level_word, "Rischio alto");
+    assert_eq!(card.title, "Rischio alto");
     let old = card.details.unwrap().timeline;
     assert!(old[0].text.starts_with("Defender was"), "the old ones stay");
     bench.answer_held();
@@ -456,6 +593,51 @@ fn another_reader_has_the_open_cards_read_again() {
     let sent = bench.sent.len();
     bench.input(Input::Reader(context(Language::Italian)));
     assert_eq!(bench.sent.len(), sent);
+}
+
+#[test]
+fn a_choice_of_the_user_is_used_at_once_and_given_to_be_kept() {
+    let (mut bench, id) = one();
+    let choose = |setting, option| UserAct::Choose { setting, option };
+    bench.input(Input::Theme(Theme::Light));
+    assert_eq!((bench.model.theme(), bench.kept.len()), (Theme::Light, 0));
+    bench.user(choose(Setting::Theme, 2));
+    assert_eq!(bench.model.theme(), Theme::Dark);
+    bench.user(choose(Setting::Language, 0));
+    assert_eq!(bench.card(id).title, "Rischio alto");
+    assert!(
+        bench.card(id).summary.starts_with("Defender è"),
+        "it is read again"
+    );
+    let kept = [
+        Preference::Theme(Theme::Dark),
+        Preference::Language(Language::Italian),
+    ];
+    assert_eq!(bench.kept, kept);
+    let selected = |bench: &Bench| {
+        let rows = bench.model.settings().groups.remove(0).rows.into_iter();
+        let rows = rows.map(|row| match row.control {
+            SettingControl::Choice { selected, .. } => selected,
+            other => panic!("{other:?}"),
+        });
+        rows.collect::<Vec<usize>>()
+    };
+    assert_eq!(selected(&bench), [2, 0]);
+    // The same again, an option that is not there, and a setting that has none.
+    for act in [
+        choose(Setting::Theme, 2),
+        choose(Setting::Language, 0),
+        choose(Setting::Theme, 3),
+        choose(Setting::Language, usize::MAX),
+        choose(Setting::ObserveOnly, 0),
+        UserAct::Switch {
+            setting: Setting::Theme,
+            on: true,
+        },
+    ] {
+        bench.user(act);
+    }
+    assert_eq!((bench.kept.len(), bench.decided.len()), (2, 0));
 }
 
 #[test]

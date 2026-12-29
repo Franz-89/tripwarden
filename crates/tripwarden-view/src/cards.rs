@@ -5,108 +5,127 @@ use tripwarden_explain::{Context, when};
 use tripwarden_protocol::{IgnoreTarget, State};
 
 use crate::decision::Decision;
-use crate::detail::{Card, Read, ReadClue, Trouble, left_out};
-use crate::findings::{Findings, Group, Row};
-use crate::input::{List, UserAct};
-use crate::lists::more;
-use crate::rights::Rights;
+use crate::detail::{Card, Read, Trouble, row as line};
+use crate::findings::{Findings, Group, Open, Row};
+use crate::lists::{Off, has_no_room, more};
+use crate::offers::{Choice, Offer, Rights, buttons, number};
 use crate::rows::from_rules;
-use crate::views::{ActionView, Button, CardView, ClueView, DetailsView, FindingsView, GroupView};
+use crate::status::{number as thousands, or_more};
+use crate::views::{
+    ButtonKind, ButtonView, CardView, DetailsView, GroupView, ListView, Mark, SectionView, Tone,
+};
 use crate::window_texts::{Texts, texts};
-use crate::words::fill;
 
 pub(crate) struct Drawing<'a> {
     pub findings: &'a Findings,
     pub rights: Rights,
     pub context: &'a Context,
-    /// Leaves out every other card.
-    pub only: Option<u64>,
+    /// What the service counts.
+    pub open: Option<Open>,
+    pub which: Which,
 }
 
-fn button(text: &str, act: UserAct) -> Button {
-    Button {
-        text: text.to_owned(),
-        press: Ok(act),
-    }
+/// The cards to draw.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Which {
+    All,
+    One(u64),
+    None,
+}
+
+/// The parts of the page under the state of the service.
+pub(crate) struct Lists {
+    pub list: ListView,
+    pub informative: Option<GroupView>,
+    pub closed: Option<GroupView>,
 }
 
 impl Drawing<'_> {
-    pub fn view(&self) -> FindingsView {
+    pub fn view(&self) -> Lists {
         let t = texts(self.rights.language);
         let findings = self.findings;
-        FindingsView {
-            loading: findings.is_loading(),
-            note: self.note(t),
-            main: self.cards(Group::Main),
-            information: self.group_view(Group::Information),
-            closed: self.group_view(Group::Closed),
-            more: more(
-                self.rights,
-                findings.has_more() && !findings.is_loading(),
-                findings.is_loading_more(),
-                findings.len(),
-                List::Findings,
-            ),
+        // What the service counts and is not here is further down.
+        let here = findings.to_look_at();
+        let missing = self
+            .open
+            .is_some_and(|open| here < open.high.saturating_add(open.review));
+        let mut list = self.list(Group::Main, missing);
+        list.note = self.note(t).or(list.note);
+        Lists {
+            list,
+            informative: self.group(Group::Information, &t.findings.information),
+            closed: self.group(Group::Closed, &t.findings.closed),
+        }
+    }
+
+    fn list(&self, group: Group, goes_on: bool) -> ListView {
+        let findings = self.findings;
+        let goes_on = goes_on && findings.is_read() && findings.has_more();
+        let kept = findings.len();
+        let rest = &texts(self.rights.language).lists.rest;
+        ListView {
+            note: has_no_room(goes_on, kept).then(|| rest.clone()),
+            cards: self.cards(group),
+            more: more(self.rights, goes_on, findings.is_loading_more(), kept),
         }
     }
 
     fn note(&self, t: &Texts) -> Option<String> {
-        let t = &t.findings;
         // A card that was asked for and has no row to be drawn in.
         let lone = self.findings.cards.iter().rev().find_map(|card| {
             let trouble = card
                 .trouble
                 .filter(|_| self.findings.row(card.id).is_none())?;
             Some(match trouble {
-                Trouble::Gone => &t.missing,
-                Trouble::TooLarge | Trouble::Failed => &t.unread,
+                Trouble::Gone => &t.findings.missing,
+                Trouble::TooLarge | Trouble::Failed => &t.findings.unread,
             })
         });
         let text = if self.findings.pause.is_failing() {
-            &t.failed
+            &t.findings.failed
         } else if let Some(lone) = lone {
             lone
         } else if self.findings.is_loading() {
-            &t.loading
-        } else if self.findings.group(Group::Main).is_empty() && !self.findings.has_more() {
-            &t.none
+            if self.rights.up {
+                &t.lists.loading
+            } else {
+                &t.lists.away
+            }
+        } else if self.findings.group(Group::Main).is_empty() {
+            &t.findings.none
         } else {
             return None;
         };
         Some(text.clone())
     }
 
-    fn group_view(&self, group: Group) -> GroupView {
-        let f = &texts(self.rights.language).findings;
-        let shown = self.shows(group);
+    fn group(&self, group: Group, title: &str) -> Option<GroupView> {
         let count = self.findings.group(group).len();
-        // While something is not kept, there may be more of them.
-        let all = !self.findings.has_more();
-        let title = match (group, all) {
-            (Group::Closed, true) => &f.closed,
-            (Group::Closed, false) => &f.closed_more,
-            (_, true) => &f.information,
-            (_, false) => &f.information_more,
+        let shown = self.findings.shows(group);
+        let is_known = match group {
+            Group::Closed => count > 0 || shown,
+            // Also when there are none, once that is known.
+            _ => count > 0 || !self.findings.is_loading(),
         };
-        GroupView {
-            title: fill(title, &[("count", &count.to_string())]),
-            count,
-            shown,
-            cards: if shown { self.cards(group) } else { Vec::new() },
-        }
-    }
-
-    fn shows(&self, group: Group) -> bool {
-        match group {
-            Group::Main => true,
-            Group::Information => self.findings.shows_information,
-            Group::Closed => self.findings.shows_closed,
-        }
+        is_known.then(|| GroupView {
+            title: title.to_owned(),
+            count: if self.findings.has_more() {
+                // While something is not kept, there may be more of them.
+                or_more(count, self.rights.language)
+            } else {
+                thousands(count, self.rights.language)
+            },
+            open: shown.then(|| self.list(group, true)),
+        })
     }
 
     fn cards(&self, group: Group) -> Vec<CardView> {
         let ids = self.findings.group(group).iter();
-        let ids = ids.filter(|&&id| self.only.is_none_or(|only| only == id));
+        let ids = ids.filter(|&&id| match self.which {
+            Which::All => true,
+            Which::One(only) => only == id,
+            Which::None => false,
+        });
         ids.filter_map(|&id| self.card(id)).collect()
     }
 
@@ -115,9 +134,9 @@ impl Drawing<'_> {
         let card = self.findings.card(id);
         let read = card.and_then(|card| card.read.as_ref());
         let t = texts(self.rights.language);
-        let (title, summary) = from_rules(&row.rules, t);
         let c = &t.card;
-        let state_word = match row.state {
+        let (_, summary) = from_rules(&row.rules, t);
+        let closed = match row.state {
             State::Open => None,
             State::Resolved => Some(&c.resolved),
             State::Ignored => Some(&c.ignored),
@@ -127,84 +146,89 @@ impl Drawing<'_> {
         };
         Some(CardView {
             id,
-            revision: row.revision,
-            level: row.level,
-            level_word: level_word(row.level, t).to_owned(),
-            state: row.state,
-            state_word: state_word.cloned(),
-            title,
+            // The colour of a level is for what still waits for the user.
+            mark: Some(match closed {
+                None => Mark::Level(row.level),
+                Some(_) => Mark::Tone(Tone::Off),
+            }),
+            title: closed.map_or_else(|| level_word(row.level, t).to_owned(), String::clone),
             when: when(row.at, self.context),
+            path: None,
             summary: read.map_or(summary, |read| read.summary.clone()),
+            buttons: buttons(self.offers(row, card)),
             details: card.map(|card| self.details(row, card)),
-            buttons: self.buttons(row, card),
         })
     }
 
-    fn buttons(&self, row: &Row, card: Option<&Card>) -> Vec<Button> {
-        let t = &texts(self.rights.language).card;
-        let finding = row.id;
+    /// What the button with this number on the card of a finding does, if it is there; `Err` when
+    /// it is there and off.
+    pub fn choice(&self, id: u64, button: u32) -> Option<Result<Choice, Off>> {
+        let offers = self.offers(self.findings.row(id)?, self.findings.card(id));
+        let offer = offers.into_iter().find(|one| one.button.id == button)?;
+        Some(if offer.button.off.is_none() {
+            Ok(offer.choice)
+        } else {
+            Err(Off)
+        })
+    }
+
+    fn offers(&self, row: &Row, card: Option<&Card>) -> Vec<Offer> {
+        let details = Offer::details(card.is_some(), self.rights.language);
         let Some(card) = card else {
-            return vec![button(&t.details, UserAct::OpenCard(finding))];
+            // Nothing more is known of it.
+            return vec![details];
         };
-        let mut buttons = Vec::new();
+        let t = texts(self.rights.language);
+        let mut offers = Vec::new();
         let read = card.read.as_ref().filter(|_| row.state == State::Open);
-        if let Some(read) = read
-            && let [first, others @ ..] = &*read.actions
+        if let Some(together) = read.and_then(|read| read.together.as_ref().map(|all| (read, all)))
         {
-            let count = read.actions.len();
-            let text = if others.is_empty() {
-                first.verb.to_owned()
-            } else {
-                let all: &str = if read.actions_left_out == 0 {
-                    &t.act_all
-                } else {
-                    &t.act_first
-                };
-                fill(all, &[("count", &count.to_string())])
-            };
-            let actions = read.actions.iter().map(|action| action.position);
-            buttons.push(self.act(finding, read, text, actions.collect()));
+            let (read, all) = together;
+            let act = act(row.id, read, (0..all.count).collect());
+            let mut offer = self.rights.offer(number::ACT_ALL, &*all.label, act);
+            offer.button.kind = ButtonKind::Main;
+            offers.push(offer);
         }
-        buttons.push(button(&t.close, UserAct::CloseCard(finding)));
+        offers.push(details);
         if let Some(read) = read {
-            let revision = read.revision;
-            let dismiss = Decision::Dismiss { finding, revision };
-            buttons.push(self.rights.button(&*t.dismiss, dismiss));
-            if let [only] = &*read.clues
-                && read.clues_left_out == 0
-            {
-                buttons.extend(self.ignore(finding, read, only));
-            }
-        }
-        buttons
-    }
-
-    fn act(&self, finding: u64, read: &Read, text: String, actions: Vec<u32>) -> Button {
-        // The positions are those of the version that was read, also if there is a later one.
-        let act = Decision::Act {
-            finding,
-            revision: read.revision,
-            actions,
-        };
-        self.rights.button(text, act)
-    }
-
-    fn ignore(&self, finding: u64, read: &Read, clue: &ReadClue) -> Vec<Button> {
-        let t = &texts(self.rights.language).card;
-        let targets = clue.targets.iter().map(|&target| {
-            let text = match target {
-                IgnoreTarget::Item => &t.ignore,
-                IgnoreTarget::Folder => &t.ignore_folder,
-            };
-            let ignore = Decision::Ignore {
-                finding,
+            offers.extend(read.alone.iter().map(|one| {
+                let act = act(row.id, read, vec![one.position]);
+                self.rights.offer(one.number, &*one.label, act)
+            }));
+            offers.extend(read.ignorable.iter().map(|one| {
+                let id = one.number.unwrap_or(match one.target {
+                    IgnoreTarget::Item => number::IGNORE,
+                    IgnoreTarget::Folder => number::IGNORE_FOLDER,
+                });
+                let ignore = Decision::Ignore {
+                    finding: row.id,
+                    revision: read.revision,
+                    clue: one.clue,
+                    target: one.target,
+                };
+                self.rights.offer(id, &*one.label, ignore)
+            }));
+            let dismiss = Decision::Dismiss {
+                finding: row.id,
                 revision: read.revision,
-                clue: clue.position,
-                target,
             };
-            self.rights.button(&**text, ignore)
-        });
-        targets.collect()
+            let dismiss = self
+                .rights
+                .offer(number::DISMISS, &*t.card.dismiss, dismiss);
+            offers.push(dismiss);
+        }
+        if card.trouble.is_some() {
+            offers.push(Offer {
+                button: ButtonView {
+                    id: number::TRY_AGAIN,
+                    kind: ButtonKind::Plain,
+                    label: t.card.again.clone(),
+                    off: (!self.rights.up).then(|| t.off.away.clone()),
+                },
+                choice: Choice::TryAgain,
+            });
+        }
+        offers
     }
 
     fn details(&self, row: &Row, card: &Card) -> DetailsView {
@@ -217,50 +241,35 @@ impl Drawing<'_> {
             (Some(Trouble::TooLarge), _) => Some(&t.too_large),
             (Some(Trouble::Gone), _) => Some(&t.gone),
         };
-        let again = card.trouble.map(|_| {
-            let press = if self.rights.up {
-                Ok(UserAct::OpenCard(card.id))
-            } else {
-                Err(texts(self.rights.language).off.away.clone())
-            };
-            Button {
-                text: t.again.clone(),
-                press,
-            }
-        });
-        let mut view = DetailsView {
-            note: note.cloned(),
-            again,
-            timeline: Vec::new(),
-            actions: Vec::new(),
-            clues: Vec::new(),
-            actions_left_out: None,
-            clues_left_out: None,
-            technical: Vec::new(),
-        };
-        let Some(read) = &card.read else {
-            return view;
-        };
-        view.timeline.clone_from(&read.timeline);
-        view.technical.clone_from(&read.technical);
-        if row.state != State::Open {
-            return view;
+        let mut sections: Vec<SectionView> = note
+            .map(|note| SectionView {
+                title: t.details.clone(),
+                rows: vec![line("", &**note)],
+            })
+            .into_iter()
+            .collect();
+        let mut timeline = Vec::new();
+        if let Some(read) = &card.read {
+            timeline.clone_from(&read.timeline);
+            let possible = read.possible.as_ref().filter(|_| row.state == State::Open);
+            sections.extend(read.careful.clone());
+            sections.extend(possible.cloned());
+            sections.extend(read.sections.iter().cloned());
         }
-        let actions = read.actions.iter().map(|action| ActionView {
-            text: action.text.clone(),
-            button: self.act(card.id, read, action.verb.to_owned(), vec![action.position]),
-        });
-        view.actions = actions.collect();
-        view.actions_left_out = left_out(read.actions_left_out, &t.actions_left_out);
-        if read.clues.len() > 1 {
-            let clues = read.clues.iter().map(|clue| ClueView {
-                text: clue.text.clone(),
-                buttons: self.ignore(card.id, read, clue),
-            });
-            view.clues = clues.collect();
-            view.clues_left_out = left_out(read.clues_left_out, &t.clues_left_out);
+        DetailsView {
+            timeline_title: t.timeline.clone(),
+            timeline,
+            sections,
         }
-        view
+    }
+}
+
+/// The positions are those of the version that was read, also if there is a later one.
+fn act(finding: u64, read: &Read, actions: Vec<u32>) -> Decision {
+    Decision::Act {
+        finding,
+        revision: read.revision,
+        actions,
     }
 }
 

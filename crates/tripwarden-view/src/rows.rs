@@ -1,46 +1,358 @@
-//! The rows of the history, of the quarantine and of what is ignored, kept as texts.
+//! The cards of the history, of the quarantine and of what is ignored, kept as texts.
 //!
 //! The names of files are the real ones here: the user looks for one of them.
 
-use tripwarden_core::{Action, ExclusionKind, IgnoreScope, RuleId, Timestamp, WinPath};
+use tripwarden_core::{Action, IgnoreScope, RuleId, Timestamp, WinPath};
 use tripwarden_explain::{Context, Language, when};
 use tripwarden_protocol::{Failure, IgnoredItem, Outcome, QuarantinedItem, Run, Step};
 
 use crate::decision::Decision;
-use crate::detail::left_out;
-use crate::rights::Rights;
+use crate::detail::{left_out, row, scope_name, telling};
+use crate::lines::Style;
+use crate::names::path_text;
+use crate::offers::{MOST_ALONE, Offer, Rights, buttons, number};
 use crate::show;
-use crate::views::{IgnoredView, ItemView, RunView, StepView};
-use crate::window_texts::{Rule, Texts, texts};
+use crate::views::{CardView, DetailsView, Mark, MomentView, RowView, SectionView, Tone};
+use crate::window_texts::{History, Rule, Texts, texts};
 use crate::words::{Marks, fill, words};
 
-const NAME_CHARS: usize = 100;
-/// The longest path of Windows is far longer; the middle of one that is enormous is cut.
-const PATH_CHARS: usize = 400;
-/// Steps shown of one run, the first ones.
-const MAX_STEPS: usize = Decision::MAX_POSITIONS;
+const NAME_CHARS: usize = 60;
+/// Among the details, the middle of a value that is enormous is cut.
+const VALUE_CHARS: usize = 400;
+/// No path of Windows is longer: that of a card is whole.
+const PATH_CHARS: usize = 33_000;
+/// Steps told of one run, the first ones.
+const TOLD: usize = 50;
+/// Files described of one run.
+const FILES: usize = 10;
 
+/// A row of one of the lists, drawn as a card.
+pub(crate) trait Entry: Clone {
+    /// The number that the service knows it by.
+    fn id(&self) -> u64;
+
+    fn offers(&self, rights: Rights, open: bool) -> Vec<Offer>;
+
+    fn card(&self, rights: Rights, context: &Context, open: bool) -> CardView;
+}
+
+fn marks(language: Language) -> &'static Marks {
+    &words(language).marks
+}
+
+/// A name from the PC between the quotation marks of a sentence, which it cannot close.
+pub(crate) fn quoted(name: &str, language: Language) -> String {
+    show::name(name, NAME_CHARS, marks(language)).replace(['“', '”'], "\"")
+}
+
+/// The name of a file, or the whole path when it has none.
+fn file_name(path: &WinPath) -> &str {
+    path.file_name().unwrap_or(&path.text)
+}
+
+fn details(
+    open: bool,
+    timeline: &[MomentView],
+    sections: &[SectionView],
+    language: Language,
+) -> Option<DetailsView> {
+    open.then(|| DetailsView {
+        timeline_title: texts(language).card.timeline.clone(),
+        timeline: timeline.to_vec(),
+        sections: sections.to_vec(),
+    })
+}
+
+fn plural(count: usize) -> u64 {
+    u64::try_from(count).unwrap_or(u64::MAX)
+}
+
+// The history.
+
+/// The actions run together on a finding.
 #[derive(Debug, Clone)]
 pub(crate) struct RunRow {
     run: u64,
-    finding: u64,
     at: Timestamp,
-    /// Of all the steps, also those left out.
-    count: usize,
-    steps: Vec<StepRow>,
-    /// The positions of the first that can be undone, as many as fit in one decision, and how
-    /// many can be in all. They may be steps left out above.
+    tone: Tone,
+    title: String,
+    summary: String,
+    timeline: Vec<MomentView>,
+    sections: Vec<SectionView>,
+    /// The positions of the first steps that can be undone, as many as fit in one decision.
     undoable: Vec<u32>,
-    can_undo: usize,
+    undo_all: String,
+    /// Each step alone, when there are a few.
+    alone: Vec<(u32, String)>,
+    /// Why nothing can be undone, when nothing can.
+    never: Option<&'static str>,
 }
 
-#[derive(Debug, Clone)]
-struct StepRow {
-    position: u32,
-    text: String,
-    outcome: String,
-    can_undo: bool,
+/// How a step stands.
+#[derive(Clone, Copy, PartialEq)]
+enum Stands {
+    Done,
+    Failed,
+    Open,
 }
+
+fn stands(step: &Step) -> Stands {
+    match step.outcome {
+        None => Stands::Open,
+        Some(Outcome::Done | Outcome::AlreadyGone | Outcome::Failed(Failure::AlreadyGone)) => {
+            Stands::Done
+        }
+        Some(Outcome::Failed(_)) => Stands::Failed,
+    }
+}
+
+impl RunRow {
+    pub fn new(run: &Run, language: Language) -> Self {
+        let t = &texts(language).history;
+        let steps = &run.steps;
+        let can_undo = |step: &Step| step.can_undo && !step.undone;
+        let undoable = steps.iter().zip(0..).filter(|(step, _)| can_undo(step));
+        let undoable: Vec<(&Step, u32)> = undoable.collect();
+        let (tone, summary) = sum_up(steps, t);
+        let main = steps.iter().min_by_key(|step| telling(&step.action));
+        let mut timeline: Vec<MomentView> = steps
+            .iter()
+            .take(TOLD)
+            .map(|step| MomentView {
+                time: String::new(),
+                text: told(step, t, language),
+            })
+            .collect();
+        let left = left_out(steps.len() - timeline.len(), &t.left_out);
+        timeline.extend(left.map(|text| MomentView {
+            time: String::new(),
+            text,
+        }));
+        let most = undoable.len().min(Decision::MAX_POSITIONS);
+        let few = (2..=MOST_ALONE).contains(&undoable.len());
+        let alone = undoable.iter().filter(|_| few).map(|(step, position)| {
+            let name = quoted(&target(&step.action), language);
+            (*position, fill(&t.undo_one, &[("name", &name)]))
+        });
+        Self {
+            run: run.run,
+            at: run.at,
+            tone,
+            title: main.map_or_else(|| t.off_nothing.clone(), |step| title(step, t, language)),
+            summary,
+            timeline,
+            sections: described(run, language),
+            alone: alone.collect(),
+            undo_all: if undoable.len() > most {
+                fill(&t.undo_first, &[("count", &most.to_string())])
+            } else {
+                t.undo.clone()
+            },
+            never: undoable.is_empty().then(|| never(steps, t)),
+            undoable: undoable[..most].iter().map(|&(_, at)| at).collect(),
+        }
+    }
+}
+
+/// How a run went, all together.
+fn sum_up(steps: &[Step], t: &History) -> (Tone, String) {
+    let count = |wanted: fn(&Step) -> bool| steps.iter().filter(|step| wanted(step)).count();
+    let done = count(|step| stands(step) == Stands::Done);
+    let undone = count(|step| step.undone);
+    let part = |text: &str, part: usize, whole: usize| {
+        let values = [("done", &*part.to_string()), ("count", &whole.to_string())];
+        fill(text, &values)
+    };
+    if steps.is_empty() {
+        return (Tone::Off, t.off_nothing.clone());
+    }
+    if undone > 0 {
+        return if undone >= done {
+            (Tone::Off, t.all_undone.clone())
+        } else {
+            (Tone::Attention, part(&t.partly_undone, undone, done))
+        };
+    }
+    if done == steps.len() {
+        return (Tone::Good, t.all_done.clone());
+    }
+    if count(|step| stands(step) == Stands::Open) > 0 {
+        return (Tone::Attention, t.not_known.clone());
+    }
+    if done > 0 {
+        return (Tone::Attention, part(&t.partly_done, done, steps.len()));
+    }
+    let why = steps.iter().map(|step| why(step, t)).next();
+    let why = why.unwrap_or_default();
+    (Tone::Bad, fill(&t.none_done, &[("why", &why)]))
+}
+
+/// Why nothing of a run can be put back.
+fn never(steps: &[Step], t: &'static History) -> &'static str {
+    let changed = steps
+        .iter()
+        .filter(|step| step.outcome == Some(Outcome::Done));
+    let changed: Vec<&Step> = changed.collect();
+    if changed.iter().any(|step| step.undone) {
+        &t.off_undone
+    } else if changed.is_empty() && steps.iter().all(|step| step.outcome.is_some()) {
+        &t.off_nothing
+    } else if !changed.is_empty()
+        && changed
+            .iter()
+            .all(|step| matches!(step.action, Action::TerminateProcess(_)))
+    {
+        &t.off_closed
+    } else {
+        &t.off_never
+    }
+}
+
+/// What an action was about.
+fn target(action: &Action) -> String {
+    match action {
+        Action::TerminateProcess(process) => process.pid.to_string(),
+        Action::Quarantine { path, .. } => file_name(path).to_owned(),
+        Action::RemoveAutostart(entry) => entry.name.clone(),
+        Action::RemoveExclusion { value, .. } => value.clone(),
+        Action::EnableDefender => "Microsoft Defender".to_owned(),
+    }
+}
+
+/// What a step did, did not do or is doing.
+fn title(step: &Step, t: &History, language: Language) -> String {
+    let texts = match step.action {
+        Action::TerminateProcess(_) => (&t.terminate_done, &t.terminate_failed, &t.terminate_open),
+        Action::Quarantine { .. } => (&t.quarantine_done, &t.quarantine_failed, &t.quarantine_open),
+        Action::RemoveAutostart(_) => (
+            &t.remove_autostart_done,
+            &t.remove_autostart_failed,
+            &t.remove_autostart_open,
+        ),
+        Action::RemoveExclusion { .. } => (
+            &t.remove_exclusion_done,
+            &t.remove_exclusion_failed,
+            &t.remove_exclusion_open,
+        ),
+        Action::EnableDefender => (
+            &t.enable_defender_done,
+            &t.enable_defender_failed,
+            &t.enable_defender_open,
+        ),
+    };
+    let text = match stands(step) {
+        Stands::Done => texts.0,
+        Stands::Failed => texts.1,
+        Stands::Open => texts.2,
+    };
+    let name = quoted(&target(&step.action), language);
+    fill(text, &[("name", &name), ("pid", &name)])
+}
+
+fn told(step: &Step, t: &History, language: Language) -> String {
+    let what = title(step, t, language);
+    let how = if step.undone {
+        t.undone.clone()
+    } else if step.outcome == Some(Outcome::Done) {
+        return fill(&t.told_done, &[("what", &what)]);
+    } else {
+        why(step, t)
+    };
+    fill(&t.told, &[("what", &what), ("how", &how)])
+}
+
+/// Why a step ended as it did.
+fn why(step: &Step, t: &History) -> String {
+    let text = match step.outcome {
+        None => &t.running,
+        Some(Outcome::Done) => return String::new(),
+        Some(Outcome::AlreadyGone) => &t.already_gone,
+        Some(Outcome::Failed(failure)) => match failure {
+            Failure::AlreadyGone => &t.already_gone,
+            Failure::Changed => &t.changed,
+            Failure::Refused => &t.refused,
+            Failure::Redirected => &t.redirected,
+            Failure::Managed => &t.managed,
+            Failure::NotAllowed => &t.not_allowed,
+            Failure::Other(number) => return fill(&t.other, &[("number", &number.to_string())]),
+        },
+    };
+    text.clone()
+}
+
+/// The files of a run, and the finding it was for.
+fn described(run: &Run, language: Language) -> Vec<SectionView> {
+    let t = &texts(language).quarantine;
+    let files = run.steps.iter().filter_map(|step| match &step.action {
+        Action::Quarantine { path, sha256 } => Some((path, sha256)),
+        _ => None,
+    });
+    let files = files
+        .take(FILES)
+        .enumerate()
+        .map(|(index, (path, sha256))| {
+            let mut rows = file_rows(path, language);
+            rows.push(row(&t.sha256, sha256.to_string()));
+            if index == 0 {
+                rows.push(row(&t.finding, run.finding.to_string()));
+            }
+            SectionView {
+                title: t.file.clone(),
+                rows,
+            }
+        });
+    files.collect()
+}
+
+/// A path among the details, and what is odd in it.
+fn file_rows(path: &WinPath, language: Language) -> Vec<RowView> {
+    let shown = path_text(path, VALUE_CHARS, language);
+    let mut rows = vec![row(&texts(language).quarantine.path, shown.text)];
+    rows.extend(shown.warning.map(|warning| row("", warning)));
+    rows
+}
+
+impl Entry for RunRow {
+    fn id(&self) -> u64 {
+        self.run
+    }
+
+    fn offers(&self, rights: Rights, open: bool) -> Vec<Offer> {
+        let undo = |steps: Vec<u32>| Decision::Undo {
+            run: self.run,
+            steps,
+        };
+        let mut all = rights.offer(number::UNDO, &*self.undo_all, undo(self.undoable.clone()));
+        if let Some(why) = self.never {
+            all.button.off = Some(why.to_owned());
+        }
+        let mut offers = vec![all, Offer::details(open, rights.language)];
+        if open {
+            let alone = self.alone.iter().map(|(position, label)| {
+                // The steps of a run never change place: the position is theirs for good.
+                let id = number::FIRST_OWN.saturating_add(*position);
+                rights.offer(id, &**label, undo(vec![*position]))
+            });
+            offers.extend(alone);
+        }
+        offers
+    }
+
+    fn card(&self, rights: Rights, context: &Context, open: bool) -> CardView {
+        CardView {
+            id: self.run,
+            mark: Some(Mark::Tone(self.tone)),
+            title: self.title.clone(),
+            when: when(self.at, context),
+            path: None,
+            summary: self.summary.clone(),
+            buttons: buttons(self.offers(rights, open)),
+            details: details(open, &self.timeline, &self.sections, rights.language),
+        }
+    }
+}
+
+// The quarantine.
 
 #[derive(Debug, Clone)]
 pub(crate) struct ItemRow {
@@ -48,192 +360,62 @@ pub(crate) struct ItemRow {
     name: String,
     path: String,
     at: Timestamp,
-    size: String,
-    finding: u64,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct IgnoredRow {
-    item: u64,
-    what: &'static str,
-    which: String,
-    rule: &'static str,
-    at: Timestamp,
-}
-
-/// The words that a row is made of.
-#[derive(Clone, Copy)]
-struct Say {
-    t: &'static Texts,
-    marks: &'static Marks,
-}
-
-impl Say {
-    fn new(language: Language) -> Self {
-        Self {
-            t: texts(language),
-            marks: &words(language).marks,
-        }
-    }
-
-    fn text(self, text: &str, max: usize) -> String {
-        show::name(text, max, self.marks)
-    }
-}
-
-fn path(path: &WinPath, say: Say) -> String {
-    let t = say.t;
-    let shown = say.text(&path.text, PATH_CHARS);
-    if path.lossy {
-        fill(&t.quarantine.altered, &[("path", &shown)])
-    } else {
-        shown
-    }
-}
-
-/// The name of the file, or the whole path when it has none.
-fn name(path: &WinPath, say: Say) -> String {
-    say.text(path.file_name().unwrap_or(&path.text), NAME_CHARS)
-}
-
-fn count(number: usize) -> u64 {
-    u64::try_from(number).unwrap_or(u64::MAX)
-}
-
-impl RunRow {
-    pub fn new(run: &Run, language: Language) -> Self {
-        let say = Say::new(language);
-        let t = say.t;
-        let can_undo = |step: &Step| step.can_undo && !step.undone;
-        let steps = run.steps.iter().zip(0..).take(MAX_STEPS);
-        let undoable = run.steps.iter().zip(0..).filter(|(step, _)| can_undo(step));
-        let undoable = undoable.map(|(_, position)| position);
-        Self {
-            can_undo: run.steps.iter().filter(|step| can_undo(step)).count(),
-            undoable: undoable.take(Decision::MAX_POSITIONS).collect(),
-            run: run.run,
-            finding: run.finding,
-            at: run.at,
-            count: run.steps.len(),
-            steps: steps
-                .map(|(step, position)| StepRow {
-                    position,
-                    text: action(&step.action, say),
-                    outcome: outcome(step, t),
-                    can_undo: can_undo(step),
-                })
-                .collect(),
-        }
-    }
-
-    pub fn view(&self, rights: Rights, context: &Context) -> RunView {
-        let t = &texts(rights.language).history;
-        let undo = |steps: Vec<u32>| Decision::Undo {
-            run: self.run,
-            steps,
-        };
-        let number = self.undoable.len().to_string();
-        let all = if self.can_undo > self.undoable.len() {
-            &t.undo_first
-        } else {
-            &t.undo_all
-        };
-        // A single one has its button beside it, unless it is among those left out.
-        let shown = self.steps.iter().filter(|step| step.can_undo).count();
-        let title = t.title.of(count(self.count));
-        RunView {
-            run: self.run,
-            finding: self.finding,
-            title: fill(&title, &[("finding", &self.finding.to_string())]),
-            when: when(self.at, context),
-            steps: self
-                .steps
-                .iter()
-                .map(|step| StepView {
-                    text: step.text.clone(),
-                    outcome: step.outcome.clone(),
-                    undo: step
-                        .can_undo
-                        .then(|| rights.button(&*t.undo, undo(vec![step.position]))),
-                })
-                .collect(),
-            left_out: left_out(self.count - self.steps.len(), &t.left_out),
-            undo: (self.can_undo > 1 || self.can_undo > shown).then(|| {
-                let text = fill(all, &[("count", &number)]);
-                rights.button(text, undo(self.undoable.clone()))
-            }),
-        }
-    }
-}
-
-fn action(action: &Action, say: Say) -> String {
-    let h = &say.t.history;
-    match action {
-        Action::TerminateProcess(process) => {
-            fill(&h.terminate, &[("pid", &process.pid.to_string())])
-        }
-        Action::Quarantine { path: file, .. } => fill(&h.quarantine, &[("path", &path(file, say))]),
-        Action::RemoveAutostart(entry) => fill(
-            &h.remove_autostart,
-            &[("name", &say.text(&entry.name, NAME_CHARS))],
-        ),
-        Action::RemoveExclusion { value, .. } => fill(
-            &h.remove_exclusion,
-            &[("value", &say.text(value, PATH_CHARS))],
-        ),
-        Action::EnableDefender => h.enable_defender.clone(),
-    }
-}
-
-fn outcome(step: &Step, t: &Texts) -> String {
-    let h = &t.history;
-    if step.undone {
-        return h.undone.clone();
-    }
-    let text = match step.outcome {
-        None => &h.running,
-        Some(Outcome::Done) => &h.done,
-        Some(Outcome::AlreadyGone | Outcome::Failed(Failure::AlreadyGone)) => &h.already_gone,
-        Some(Outcome::Failed(failure)) => match failure {
-            Failure::AlreadyGone => &h.already_gone,
-            Failure::Changed => &h.changed,
-            Failure::Refused => &h.refused,
-            Failure::Redirected => &h.redirected,
-            Failure::Managed => &h.managed,
-            Failure::NotAllowed => &h.not_allowed,
-            Failure::Other(number) => return fill(&h.other, &[("number", &number.to_string())]),
-        },
-    };
-    text.clone()
+    summary: String,
+    sections: Vec<SectionView>,
 }
 
 impl ItemRow {
     pub fn new(item: &QuarantinedItem, language: Language) -> Self {
-        let say = Say::new(language);
-        let t = say.t;
+        let all = texts(language);
+        let t = &all.quarantine;
+        let path = path_text(&item.path, PATH_CHARS, language);
+        let size = size(item.size, all);
+        let finding = item.finding.to_string();
+        let summary = fill(&t.summary, &[("finding", &finding), ("size", &size)]);
         Self {
             item: item.item,
-            name: name(&item.path, say),
-            path: path(&item.path, say),
+            name: show::name(file_name(&item.path), NAME_CHARS, marks(language)),
+            path: path.text,
             at: item.at,
-            size: size(item.size, t),
-            finding: item.finding,
+            // What is odd in the name counts more, where the user reads before pressing.
+            summary: path.warning.unwrap_or(summary),
+            sections: vec![SectionView {
+                title: t.file.clone(),
+                rows: vec![
+                    row(&t.size, size),
+                    row(&t.sha256, item.sha256.to_string()),
+                    row(&t.finding, finding),
+                ],
+            }],
         }
     }
+}
 
-    pub fn view(&self, rights: Rights, context: &Context) -> ItemView {
+impl Entry for ItemRow {
+    fn id(&self) -> u64 {
+        self.item
+    }
+
+    fn offers(&self, rights: Rights, open: bool) -> Vec<Offer> {
         let t = &texts(rights.language).quarantine;
         let item = self.item;
-        ItemView {
-            item,
-            name: self.name.clone(),
-            path: self.path.clone(),
+        vec![
+            rights.offer(number::RESTORE, &*t.restore, Decision::Restore { item }),
+            rights.offer(number::DELETE, &*t.delete, Decision::Delete { item }),
+            Offer::details(open, rights.language),
+        ]
+    }
+
+    fn card(&self, rights: Rights, context: &Context, open: bool) -> CardView {
+        CardView {
+            id: self.item,
+            mark: None,
+            title: self.name.clone(),
             when: when(self.at, context),
-            size: self.size.clone(),
-            finding: self.finding,
-            finding_text: fill(&t.finding, &[("finding", &self.finding.to_string())]),
-            restore: rights.button(&*t.restore, Decision::Restore { item }),
-            delete: rights.button(&*t.delete, Decision::Delete { item }),
+            path: Some(self.path.clone()),
+            summary: self.summary.clone(),
+            buttons: buttons(self.offers(rights, open)),
+            details: details(open, &[], &self.sections, rights.language),
         }
     }
 }
@@ -254,51 +436,88 @@ fn size(bytes: u64, t: &Texts) -> String {
     format!("{}{mark}{} {}", tenths / 10, tenths % 10, UNITS[unit])
 }
 
+// What is ignored.
+
+#[derive(Debug, Clone)]
+pub(crate) struct IgnoredRow {
+    item: u64,
+    title: String,
+    path: Option<String>,
+    summary: String,
+    at: Timestamp,
+    sections: Vec<SectionView>,
+}
+
 impl IgnoredRow {
     pub fn new(item: &IgnoredItem, language: Language) -> Self {
-        let say = Say::new(language);
-        let t = say.t;
-        let i = &t.ignored;
-        let (what, which) = match &item.entry.scope {
-            IgnoreScope::File { path: file, .. } => (&i.file, path(file, say)),
-            IgnoreScope::Folder(folder) => (&i.folder, path(folder, say)),
-            IgnoreScope::Autostart(entry) => (&i.autostart, say.text(&entry.name, PATH_CHARS)),
-            IgnoreScope::Exclusion { kind, value } => {
-                let what = match kind {
-                    ExclusionKind::Path => &i.exclusion_path,
-                    ExclusionKind::Extension => &i.exclusion_extension,
-                    ExclusionKind::Process => &i.exclusion_process,
-                };
-                (what, say.text(value, PATH_CHARS))
+        let all = texts(language);
+        let t = &all.ignored;
+        let scope = &item.entry.scope;
+        let (title, more, path) = match scope {
+            IgnoreScope::File { path, .. } => (&t.file, &t.file_more, Some(path)),
+            IgnoreScope::Folder(path) => (&t.folder, &t.folder_more, Some(path)),
+            IgnoreScope::Autostart(_) => (&t.autostart, &t.autostart_more, None),
+            IgnoreScope::Exclusion { .. } => (&t.exclusion, &t.exclusion_more, None),
+            IgnoreScope::Extension(_) => (&t.extension, &t.extension_more, None),
+            IgnoreScope::Proxy(_) => (&t.proxy, &t.proxy_more, None),
+            IgnoreScope::Hosts(_) => (&t.hosts, &t.hosts_more, None),
+            IgnoreScope::Shortcut(shortcut) => {
+                (&t.shortcut, &t.shortcut_more, Some(&shortcut.path))
             }
-            IgnoreScope::Extension(extension) => {
-                (&i.extension, say.text(&extension.id, PATH_CHARS))
-            }
-            IgnoreScope::Proxy(proxy) => (&i.proxy, say.text(&proxy.value, PATH_CHARS)),
-            IgnoreScope::Hosts(line) => {
-                let line = format!("{} {}", line.address, line.host);
-                (&i.hosts, say.text(&line, PATH_CHARS))
-            }
-            IgnoreScope::Shortcut(shortcut) => (&i.shortcut, path(&shortcut.path, say)),
         };
+        let path = path.map(|path| path_text(path, PATH_CHARS, language));
+        let (path, warning) = match path {
+            Some(path) => (Some(path.text), path.warning),
+            None => (None, None),
+        };
+        let about = fill(&t.about, &[("rule", &rule(item.entry.rule, all).title)]);
+        let words = words(language);
+        let cut = |text: &str| show::name(text, VALUE_CHARS, &words.marks);
+        let told = Style::new(&words.lines, &cut, &cut, &cut).scope(scope);
+        let name = quoted(scope_name(scope), language);
+        let summary = format!("{more} {about}");
         Self {
             item: item.item,
-            what,
-            which,
-            rule: &rule(item.entry.rule, t).title,
+            title: fill(title, &[("name", &name)]),
+            path,
+            summary: warning.unwrap_or(summary),
             at: item.added,
+            sections: vec![SectionView {
+                title: t.what.clone(),
+                rows: told
+                    .lines
+                    .into_iter()
+                    .map(|line| row(&line.label, line.value))
+                    .collect(),
+            }],
         }
     }
+}
 
-    pub fn view(&self, rights: Rights, context: &Context) -> IgnoredView {
-        let t = &texts(rights.language).ignored;
-        IgnoredView {
-            item: self.item,
-            what: self.what.to_owned(),
-            which: self.which.clone(),
-            rule: self.rule.to_owned(),
+impl Entry for IgnoredRow {
+    fn id(&self) -> u64 {
+        self.item
+    }
+
+    fn offers(&self, rights: Rights, open: bool) -> Vec<Offer> {
+        let remove = &*texts(rights.language).ignored.remove;
+        let unignore = Decision::Unignore { item: self.item };
+        vec![
+            rights.offer(number::UNIGNORE, remove, unignore),
+            Offer::details(open, rights.language),
+        ]
+    }
+
+    fn card(&self, rights: Rights, context: &Context, open: bool) -> CardView {
+        CardView {
+            id: self.item,
+            mark: None,
+            title: self.title.clone(),
             when: when(self.at, context),
-            remove: rights.button(&*t.remove, Decision::Unignore { item: self.item }),
+            path: self.path.clone(),
+            summary: self.summary.clone(),
+            buttons: buttons(self.offers(rights, open)),
+            details: details(open, &[], &self.sections, rights.language),
         }
     }
 }
@@ -372,7 +591,7 @@ pub(crate) fn from_rules(rules: &[RuleId], t: &Texts) -> (String, String) {
     let mut sentences: Vec<String> = told.map(|&told| rule(told, t).text.clone()).collect();
     let left = rules.len().saturating_sub(REASONS);
     if left > 0 {
-        sentences.push(t.card.more_reasons.of(count(left)));
+        sentences.push(t.card.more_reasons.of(plural(left)));
     }
     (title, sentences.join(" "))
 }

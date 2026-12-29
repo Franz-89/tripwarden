@@ -18,7 +18,7 @@ pub(crate) const PAGE: usize = 100;
 /// Pages read one after the other in search of the open findings.
 const MAX_PAGES: u32 = 100;
 /// Cards open at once.
-const MAX_OPEN: usize = 20;
+pub(crate) const MAX_OPEN: usize = 20;
 
 /// One finding of the list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,6 +75,11 @@ impl Row {
         self.state == State::Open && self.level == Level::High
     }
 
+    /// Open, and more than information.
+    fn waits(&self) -> bool {
+        Group::of(self.state, self.level) == Group::Main
+    }
+
     /// In the order in which rows are given up: closed, information, to check, high; in each
     /// those not heard of lately, then the one that has not changed for longest.
     fn worth(&self) -> Worth {
@@ -103,6 +108,7 @@ pub(crate) struct Findings {
     closed: Vec<u64>,
     /// Every row by [`Row::worth`].
     by_worth: BTreeSet<Worth>,
+    to_look_at: usize,
     /// The open cards, the one opened first at the front.
     pub cards: VecDeque<Card>,
     /// Every finding of the service with this revision or a later one is kept. `None` when all
@@ -122,6 +128,8 @@ pub(crate) struct Findings {
     sorts_later: bool,
     pub shows_information: bool,
     pub shows_closed: bool,
+    /// What the user asked for more of, and how many there were.
+    aim: Option<(Group, usize)>,
 }
 
 impl Findings {
@@ -153,7 +161,7 @@ impl Findings {
         }
     }
 
-    fn shows(&self, group: Group) -> bool {
+    pub fn shows(&self, group: Group) -> bool {
         match group {
             Group::Main => true,
             Group::Information => self.shows_information,
@@ -174,6 +182,17 @@ impl Findings {
         self.rows.is_empty()
     }
 
+    /// The list was read to the end of what is wanted, on this connection.
+    pub fn is_read(&self) -> bool {
+        !self.unread
+    }
+
+    /// How many of those kept are open and to be looked at. Counted as they come and go: it is
+    /// asked for with every news.
+    pub fn to_look_at(&self) -> usize {
+        self.to_look_at
+    }
+
     /// The user asked for more and it is being read.
     pub fn is_loading_more(&self) -> bool {
         self.settled && !self.unread && self.pages.is_some()
@@ -191,16 +210,29 @@ impl Findings {
     // Rows.
 
     fn insert(&mut self, row: Row) {
-        if let Some(old) = self.rows.get(&row.id) {
+        self.by_worth.insert(row.worth());
+        self.to_look_at += usize::from(row.waits());
+        if let Some(old) = self.rows.insert(row.id, row) {
+            self.forget(&old);
+        }
+    }
+
+    /// Takes a row that is not kept any more out of what is counted.
+    fn forget(&mut self, old: &Row) {
+        // The row that took its place may be worth as much.
+        if self
+            .rows
+            .get(&old.id)
+            .is_none_or(|row| row.worth() != old.worth())
+        {
             self.by_worth.remove(&old.worth());
         }
-        self.by_worth.insert(row.worth());
-        self.rows.insert(row.id, row);
+        self.to_look_at -= usize::from(old.waits());
     }
 
     fn remove(&mut self, id: u64) {
         if let Some(row) = self.rows.remove(&id) {
-            self.by_worth.remove(&row.worth());
+            self.forget(&row);
             self.group_mut(row.group).retain(|&other| other != id);
         }
     }
@@ -335,11 +367,15 @@ impl Findings {
 
     // Cards.
 
-    /// Opens a card, also of a finding that is not in the list. Asked again for one whose
-    /// details could not be read, it has them read again.
-    pub fn open(&mut self, id: u64) {
+    pub fn try_again(&mut self, id: u64) {
         if let Some(card) = self.cards.iter_mut().find(|card| card.id == id) {
             card.try_again();
+        }
+    }
+
+    /// Opens a card, also of a finding that is not in the list.
+    pub fn open(&mut self, id: u64) {
+        if self.card(id).is_some() {
             return;
         }
         if self.cards.len() >= MAX_OPEN
@@ -385,6 +421,7 @@ impl Findings {
         }
         self.unread = true;
         self.pages = None;
+        self.aim = None;
         self.gap = Some(u64::MAX);
         self.pause = Pause::default();
         self.wanted = self.wanted.max(self.rows.len()).min(MOST);
@@ -395,12 +432,14 @@ impl Findings {
         self.pages = None;
     }
 
-    pub fn load_more(&mut self) {
+    /// More of a group. The service has one list: it is read until there is one more of these.
+    pub fn load_more(&mut self, group: Group) {
         if self.unread || self.pages.is_some() || self.gap.is_none() || self.rows.len() >= MOST {
             return;
         }
         self.wanted = (self.rows.len() + PAGE).min(MOST);
         self.pages = Some(Pages::from(self.gap));
+        self.aim = Some((group, self.group(group).len()));
     }
 
     /// The cursor of the next page to read, if one is needed.
@@ -452,13 +491,18 @@ impl Findings {
         // One that is not there yet has not changed for longer: it would be given up at once.
         let full = high + review >= self.wanted.max(KEPT);
         let found = high >= open.high && (review >= open.review || full);
-        if found && seen().count() >= self.wanted || pages.read() >= MAX_PAGES {
+        let aimed = self
+            .aim
+            .is_none_or(|(group, before)| self.group(group).len() > before);
+        let enough = found && aimed && seen().count() >= self.wanted;
+        if enough || pages.read() >= MAX_PAGES {
             self.end_reading();
         }
     }
 
     fn end_reading(&mut self) {
         self.pages = None;
+        self.aim = None;
         if !std::mem::take(&mut self.unread) {
             return;
         }

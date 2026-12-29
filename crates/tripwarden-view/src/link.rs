@@ -5,7 +5,8 @@ use std::collections::VecDeque;
 use tripwarden_core::Timestamp;
 
 use crate::clock::{Soonest, Timer, wait_after};
-use crate::input::{List, Lost};
+use crate::input::Lost;
+use crate::views::List;
 
 /// A connection that held for this long is a good one: after it the waits start again from the
 /// first. A service that accepts and drops would otherwise be asked every second.

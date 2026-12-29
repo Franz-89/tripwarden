@@ -7,7 +7,7 @@ use tripwarden_core::{
     Action, AutostartEntry, AutostartKind, Change, Clue, ExclusionKind, FileFacts, Finding, Level,
     ProcessKey, Program, RuleId, Sha256, Signature, Subject, Timestamp, Weight, WinPath,
 };
-use tripwarden_explain::{Context, Explanation, Language, clue_sentences, explain, when};
+use tripwarden_explain::{Context, Explanation, Language, explain, when};
 
 /// 2026-12-27 00:00:00 UTC.
 const DAY: i64 = 20_814 * 86_400_000;
@@ -440,21 +440,6 @@ fn the_design_example() {
             ),
         ]
     );
-}
-
-#[test]
-fn each_clue_has_its_sentence_by_position() {
-    let mut finding = design_example();
-    finding.clues.reverse();
-    let context = context(Language::English);
-    let sentences = clue_sentences(&finding, &context);
-    assert_eq!(sentences.len(), finding.clues.len());
-    // Alone, each clue is told with the same words.
-    for (clue, sentence) in finding.clues.iter().zip(&sentences) {
-        let mut alone = finding.clone();
-        alone.clues = vec![clue.clone()];
-        assert_eq!(*sentence, explain(&alone, &context).timeline[0].text);
-    }
 }
 
 #[test]

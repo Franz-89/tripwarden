@@ -2,23 +2,26 @@
 
 use tripwarden_core::Timestamp;
 use tripwarden_explain::Context;
-use tripwarden_protocol::{ErrorCode, News, Page, PageLimit, Request, Response, State, Status};
+use tripwarden_protocol::{
+    ErrorCode, News, Page as Part, PageLimit, Request, Response, State, Status,
+};
 
 use crate::alerts::Alerts;
-use crate::cards::Drawing;
+use crate::cards::{Drawing, Which};
 use crate::check::{Check, Wish};
 use crate::clock::{Pause, Soonest, day, midnight};
-use crate::decision::Decision;
 use crate::detail::{Trouble, summary};
 use crate::findings::{Findings, Group, Open};
-use crate::input::{Effect, Failed, Input, Kind, List, Tab, UserAct};
+use crate::input::{Effect, Failed, Input, Kind, Preference, UserAct};
 use crate::link::{Ask, Link};
-use crate::lists::Listing;
-use crate::rights::Rights;
+use crate::lists::{Listing, Off};
+use crate::offers::{Choice, Numbers, Rights};
 use crate::rows::{IgnoredRow, ItemRow, RunRow};
-use crate::status;
+use crate::settings::{change, header, language_at, theme_at};
+use crate::status::{self, Informative};
 use crate::views::{
-    FindingsView, IgnoredView, ItemView, Labels, ListView, RunView, SettingsView, StatusView,
+    FindingsView, Labels, List, ListView, Page, PageView, ScreenView, Setting, SettingsView,
+    StatusView, Theme,
 };
 use crate::window_texts::texts;
 
@@ -54,7 +57,9 @@ pub struct Model {
     /// The time asked for with the last [`Effect::WakeAt`], until it comes.
     alarm: Option<Timestamp>,
     decisions: bool,
-    tab: Tab,
+    /// The page that the user looks at.
+    page: Page,
+    theme: Theme,
 
     unsubscribed: bool,
     /// Asking for the news failed: what happened until it works is not known.
@@ -69,6 +74,7 @@ pub struct Model {
 
     check: Check,
     findings: Findings,
+    numbers: Numbers,
     reading_details: Pause,
     history: Listing<RunRow>,
     quarantine: Listing<ItemRow>,
@@ -79,22 +85,11 @@ pub struct Model {
 /// What is shown, to tell whether an input changed it.
 #[derive(PartialEq)]
 struct Shown {
-    status: StatusView,
+    findings: FindingsView,
     settings: SettingsView,
-    labels: Labels,
-    findings: Option<FindingsView>,
-    lists: Option<Lists>,
-}
-
-type Lists = (ListView<RunView>, ListView<ItemView>, ListView<IgnoredView>);
-
-/// How much of what is shown an input can change.
-#[derive(Clone, Copy)]
-enum Reach {
-    Everything,
-    /// The state and one card.
-    Finding(u64),
-    State,
+    footer: String,
+    /// Only the news leave these as they are.
+    lists: Option<[ListView; 3]>,
 }
 
 fn is_busy(answer: &Result<Response, Failed>) -> bool {
@@ -110,7 +105,8 @@ impl Model {
             link: Link::new(),
             alarm: None,
             decisions: true,
-            tab: Tab::Findings,
+            page: Page::Findings,
+            theme: Theme::default(),
             unsubscribed: true,
             missed_news: false,
             subscribing: Pause::default(),
@@ -121,10 +117,11 @@ impl Model {
             last_check_unread: true,
             check: Check::new(kind),
             findings: Findings::new(),
+            numbers: Numbers::new(),
             reading_details: Pause::default(),
-            history: Listing::new(List::History),
-            quarantine: Listing::new(List::Quarantine),
-            ignored: Listing::new(List::Ignored),
+            history: Listing::new(),
+            quarantine: Listing::new(),
+            ignored: Listing::new(),
             alerts: Alerts::new(),
         }
     }
@@ -137,9 +134,9 @@ impl Model {
         // The news can come by the thousands, and building every view for each would cost more
         // than what they tell. A new day changes how every time is told.
         let reach = match &input {
-            Input::News(News::Finding(summary)) if same_day => Reach::Finding(summary.id),
-            Input::News(_) if same_day => Reach::State,
-            _ => Reach::Everything,
+            Input::News(News::Finding(summary)) if same_day => Which::One(summary.id),
+            Input::News(_) if same_day => Which::None,
+            _ => Which::All,
         };
         let before = self.shown(reach);
         self.context.now = now;
@@ -162,17 +159,40 @@ impl Model {
             Input::News(news) => self.news(news),
             Input::User(act) => effects.extend(self.user(act)),
             Input::Reader(context) => self.reader(context),
+            Input::Theme(theme) => self.theme = theme,
             Input::Decisions { possible } => self.decisions = possible,
             Input::DecisionOver => self.read_lists_again(),
         }
         self.go_on(&mut effects);
-        if before != self.shown(reach) {
+        // Asked for already by a press on a button that is gone; it comes last.
+        let asked = effects.contains(&Effect::Redraw);
+        effects.retain(|effect| *effect != Effect::Redraw);
+        if asked || before != self.shown(reach) {
             effects.push(Effect::Redraw);
         }
         effects
     }
 
     // Views.
+
+    /// Everything around and in a page. The icon has only the state.
+    pub fn screen(&self, page: Page) -> ScreenView {
+        let t = texts(self.context.language);
+        ScreenView {
+            tabs: status::tabs(self.known_status(), self.context.language),
+            page: match page {
+                Page::Findings => PageView::Findings(self.findings()),
+                Page::History => PageView::History(self.history()),
+                Page::Quarantine => PageView::Quarantine(self.quarantine()),
+                Page::Settings => PageView::Settings(self.settings()),
+                Page::Ignored => {
+                    let header = header(&t.settings.ignored, self.context.language);
+                    PageView::Ignored(header, self.ignored())
+                }
+            },
+            footer: self.footer(),
+        }
+    }
 
     pub fn status(&self) -> StatusView {
         status::view(
@@ -184,62 +204,74 @@ impl Model {
     }
 
     pub fn findings(&self) -> FindingsView {
-        self.draw(None)
+        self.findings_with(Which::All)
     }
 
-    pub fn history(&self) -> ListView<RunView> {
+    pub fn history(&self) -> ListView {
         let none = &texts(self.context.language).lists.no_history;
-        let rights = self.rights();
-        let show = |row: &RunRow| row.view(rights, &self.context);
-        self.history.view(rights, none, show)
+        self.history.view(self.rights(), &self.context, none)
     }
 
-    pub fn quarantine(&self) -> ListView<ItemView> {
+    pub fn quarantine(&self) -> ListView {
         let none = &texts(self.context.language).lists.no_quarantine;
-        let rights = self.rights();
-        let show = |row: &ItemRow| row.view(rights, &self.context);
-        self.quarantine.view(rights, none, show)
+        self.quarantine.view(self.rights(), &self.context, none)
     }
 
-    pub fn ignored(&self) -> ListView<IgnoredView> {
+    pub fn ignored(&self) -> ListView {
         let none = &texts(self.context.language).lists.no_ignored;
-        let rights = self.rights();
-        let show = |row: &IgnoredRow| row.view(rights, &self.context);
-        self.ignored.view(rights, none, show)
+        self.ignored.view(self.rights(), &self.context, none)
     }
 
     pub fn settings(&self) -> SettingsView {
         let settings = self.status.as_ref().map(|status| status.settings);
-        status::settings(settings, self.rights())
+        crate::settings::view(settings, self.theme, self.rights())
     }
 
-    /// The fixed words of the window and of the menu of the icon.
+    /// The words that no page has: the menu of the icon, the frame of the window.
     pub fn labels(&self) -> Labels {
-        status::labels(self.known_status(), &self.context)
+        status::labels(self.context.language)
     }
 
-    fn draw(&self, only: Option<u64>) -> FindingsView {
-        let drawing = Drawing {
+    pub fn theme(&self) -> Theme {
+        self.theme
+    }
+
+    fn footer(&self) -> String {
+        let group = Group::Information;
+        let informative = self.findings.is_read().then(|| Informative {
+            count: self.findings.group(group).len(),
+            all: !self.findings.has_more(),
+        });
+        status::footer(self.known_status(), informative, self.context.language)
+    }
+
+    fn drawing(&self, which: Which) -> Drawing<'_> {
+        Drawing {
             findings: &self.findings,
             rights: self.rights(),
             context: &self.context,
-            only,
-        };
-        drawing.view()
+            open: self.open(),
+            which,
+        }
     }
 
-    fn shown(&self, reach: Reach) -> Shown {
-        Shown {
+    fn findings_with(&self, which: Which) -> FindingsView {
+        let lists = self.drawing(which).view();
+        FindingsView {
             status: self.status(),
+            list: lists.list,
+            informative: lists.informative,
+            closed: lists.closed,
+        }
+    }
+
+    fn shown(&self, reach: Which) -> Shown {
+        Shown {
+            findings: self.findings_with(reach),
             settings: self.settings(),
-            labels: self.labels(),
-            findings: match reach {
-                Reach::Everything => Some(self.findings()),
-                Reach::Finding(id) => Some(self.draw(Some(id))),
-                Reach::State => None,
-            },
-            lists: matches!(reach, Reach::Everything)
-                .then(|| (self.history(), self.quarantine(), self.ignored())),
+            footer: self.footer(),
+            lists: matches!(reach, Which::All)
+                .then(|| [self.history(), self.quarantine(), self.ignored()]),
         }
     }
 
@@ -355,7 +387,7 @@ impl Model {
             (Ask::StopCheck, answer) => {
                 self.check.answered(Wish::Stop, answer.ok().as_ref(), now);
             }
-            (Ask::Findings, Ok(Response::Findings(Page { items, next }))) => match self.kind {
+            (Ask::Findings, Ok(Response::Findings(Part { items, next }))) => match self.kind {
                 Kind::Tray => {
                     self.alerts.pause = Pause::default();
                     self.alerts.page(&items, next);
@@ -370,15 +402,15 @@ impl Model {
                 Kind::Window => hold(&mut self.findings.pause),
             },
             (Ask::Detail { id, known }, answer) => self.detail(id, known, answer),
-            (Ask::List(List::History), Ok(Response::History(Page { items, next }))) => {
+            (Ask::List(List::History), Ok(Response::History(Part { items, next }))) => {
                 let rows = items.iter().map(|run| RunRow::new(run, language));
                 self.history.page(rows, next);
             }
-            (Ask::List(List::Quarantine), Ok(Response::QuarantineList(Page { items, next }))) => {
+            (Ask::List(List::Quarantine), Ok(Response::QuarantineList(Part { items, next }))) => {
                 let rows = items.iter().map(|item| ItemRow::new(item, language));
                 self.quarantine.page(rows, next);
             }
-            (Ask::List(List::Ignored), Ok(Response::IgnoredItems(Page { items, next }))) => {
+            (Ask::List(List::Ignored), Ok(Response::IgnoredItems(Part { items, next }))) => {
                 let rows = items.iter().map(|item| IgnoredRow::new(item, language));
                 self.ignored.page(rows, next);
             }
@@ -387,7 +419,7 @@ impl Model {
             (Ask::List(List::History), _) => self.history.failed(now, busy),
             (Ask::List(List::Quarantine), _) => self.quarantine.failed(now, busy),
             (Ask::List(List::Ignored), _) => self.ignored.failed(now, busy),
-            (Ask::List(List::Findings), _) => {}
+            (Ask::List(List::Findings | List::Informative | List::Closed), _) => {}
         }
     }
 
@@ -417,7 +449,9 @@ impl Model {
             return;
         };
         match answer {
-            Ok(Response::Finding(view)) => card.answered(known, &view, &self.context),
+            Ok(Response::Finding(view)) => {
+                card.answered(known, &view, &self.context, &mut self.numbers)
+            }
             Ok(Response::Error(ErrorCode::NotFound)) => card.failed(known, Trouble::Gone),
             Ok(Response::Error(ErrorCode::TooLarge)) => card.failed(known, Trouble::TooLarge),
             _ => card.failed(known, Trouble::Failed),
@@ -476,81 +510,134 @@ impl Model {
                     self.check.stop();
                 }
             }
-            UserAct::Decide(decision) => {
-                return self
-                    .may_decide(&decision)
-                    .then_some(Effect::Decide(decision));
-            }
             // The icon has no pages.
             _ if self.kind == Kind::Tray => {}
-            UserAct::Show(tab) => self.show(tab),
-            UserAct::OpenCard(id) => self.findings.open(id),
-            UserAct::CloseCard(id) => self.findings.close(id),
-            UserAct::ShowInformation(shown) => {
-                self.findings.show_group(Group::Information, shown);
-            }
-            UserAct::ShowClosed(shown) => self.findings.show_group(Group::Closed, shown),
+            UserAct::Show(page) => self.show(page),
+            UserAct::Card { page, card, open } => self.open_card(page, card, open),
+            UserAct::Group { open } => self.findings.show_group(Group::Information, open),
+            UserAct::Closed { open } => self.findings.show_group(Group::Closed, open),
             UserAct::LoadMore(list) => {
                 if self.link.is_up() {
                     match list {
-                        List::Findings => self.findings.load_more(),
+                        List::Findings => self.findings.load_more(Group::Main),
+                        List::Informative => self.findings.load_more(Group::Information),
+                        List::Closed => self.findings.load_more(Group::Closed),
                         List::History => self.history.load_more(),
                         List::Quarantine => self.quarantine.load_more(),
                         List::Ignored => self.ignored.load_more(),
                     }
                 }
             }
+            UserAct::Press { page, card, button } => return self.press(page, card, button),
+            UserAct::Choose { setting, option } => return self.choose(setting, option),
+            UserAct::Switch { setting, on } => {
+                // The switch goes on showing what the service says: it changes when that does.
+                let change = change(setting, on)?;
+                let is_on = self.rights().why_not(&change).is_none();
+                return is_on.then_some(Effect::Decide(change));
+            }
         }
         None
     }
 
-    /// The button may have been drawn before something changed. A later version of the finding
-    /// does not stop it: whoever confirms is told.
-    fn may_decide(&self, decision: &Decision) -> bool {
-        let open = match *decision {
-            Decision::Act { finding, .. }
-            | Decision::Dismiss { finding, .. }
-            | Decision::Ignore { finding, .. } => {
-                let row = self.findings.row(finding);
-                row.is_some_and(|row| row.state == State::Open)
-            }
-            Decision::Unignore { .. }
-            | Decision::Undo { .. }
-            | Decision::Restore { .. }
-            | Decision::Delete { .. }
-            | Decision::Set(_) => true,
-        };
-        open && self.rights().why_not(decision).is_none()
+    fn open_card(&mut self, page: Page, card: u64, open: bool) {
+        match page {
+            Page::Findings if open => self.findings.open(card),
+            Page::Findings => self.findings.close(card),
+            Page::History => self.history.open(card, open),
+            Page::Quarantine => self.quarantine.open(card, open),
+            Page::Ignored => self.ignored.open(card, open),
+            Page::Settings => {}
+        }
     }
 
-    fn show(&mut self, tab: Tab) {
-        if tab != self.tab {
-            match self.shown_list() {
-                Some(List::History) => self.history.leave(),
-                Some(List::Quarantine) => self.quarantine.leave(),
-                Some(List::Ignored) => self.ignored.leave(),
-                Some(List::Findings) | None => {}
+    /// The button may have been drawn before something changed. Its number says which choice it
+    /// was: when it is not there any more, the page is drawn again and nothing else happens.
+    fn press(&mut self, page: Page, card: u64, button: u32) -> Option<Effect> {
+        let rights = self.rights();
+        let choice = match page {
+            Page::Findings => self.drawing(Which::None).choice(card, button),
+            Page::History => self.history.choice(card, button, rights),
+            Page::Quarantine => self.quarantine.choice(card, button, rights),
+            Page::Ignored => self.ignored.choice(card, button, rights),
+            Page::Settings => None,
+        };
+        match choice {
+            None => Some(Effect::Redraw),
+            Some(Err(Off)) => None,
+            Some(Ok(Choice::Decide(decision))) => Some(Effect::Decide(decision)),
+            Some(Ok(Choice::TryAgain)) => {
+                self.findings.try_again(card);
+                None
             }
-            if tab == Tab::Findings {
+            Some(Ok(Choice::Details)) => {
+                let is_open = match page {
+                    Page::Findings => self.findings.card(card).is_some(),
+                    Page::History => self.history.is_open(card),
+                    Page::Quarantine => self.quarantine.is_open(card),
+                    Page::Ignored => self.ignored.is_open(card),
+                    Page::Settings => false,
+                };
+                self.open_card(page, card, !is_open);
+                None
+            }
+        }
+    }
+
+    fn choose(&mut self, setting: Setting, option: usize) -> Option<Effect> {
+        let preference = match setting {
+            Setting::Theme => {
+                let theme = theme_at(option).filter(|&theme| theme != self.theme)?;
+                self.theme = theme;
+                Preference::Theme(theme)
+            }
+            Setting::Language => {
+                let language = language_at(option)?;
+                if language == self.context.language {
+                    return None;
+                }
+                self.reader(Context {
+                    language,
+                    ..self.context.clone()
+                });
+                Preference::Language(language)
+            }
+            Setting::ObserveOnly
+            | Setting::YaraRules
+            | Setting::HashLists
+            | Setting::ScriptLogging => return None,
+        };
+        Some(Effect::Prefer(preference))
+    }
+
+    fn show(&mut self, page: Page) {
+        if page != self.page {
+            match self.page {
+                Page::History => self.history.leave(),
+                Page::Quarantine => self.quarantine.leave(),
+                Page::Ignored => self.ignored.leave(),
+                Page::Findings | Page::Settings => {}
+            }
+            if page == Page::Findings {
                 self.findings.show();
             }
-            self.tab = tab;
+            self.page = page;
         }
-        match self.shown_list() {
-            Some(List::History) => self.history.read_again(),
-            Some(List::Quarantine) => self.quarantine.read_again(),
-            Some(List::Ignored) => self.ignored.read_again(),
-            Some(List::Findings) | None => {}
+        match page {
+            Page::History => self.history.read_again(),
+            Page::Quarantine => self.quarantine.read_again(),
+            Page::Ignored => self.ignored.read_again(),
+            Page::Findings | Page::Settings => {}
         }
     }
 
     /// The list whose page is shown; that of the findings goes by itself.
     fn shown_list(&self) -> Option<List> {
-        match self.tab {
-            Tab::History => Some(List::History),
-            Tab::Quarantine => Some(List::Quarantine),
-            Tab::Ignored => Some(List::Ignored),
-            Tab::Findings | Tab::Settings => None,
+        match self.page {
+            Page::History => Some(List::History),
+            Page::Quarantine => Some(List::Quarantine),
+            Page::Ignored => Some(List::Ignored),
+            Page::Findings | Page::Settings => None,
         }
     }
 
@@ -644,7 +731,7 @@ impl Model {
                     let cursor = self.alerts.next_page(open);
                     cursor.filter(|_| self.alerts.pause.is_over(now, soonest))
                 }
-                Kind::Window if self.tab == Tab::Findings => {
+                Kind::Window if self.page == Page::Findings => {
                     let cursor = self.findings.next_page(open);
                     cursor.filter(|_| self.findings.pause.is_over(now, soonest))
                 }
@@ -680,7 +767,7 @@ impl Model {
                     let cursor = self.ignored.next_page(now, soonest);
                     cursor.map(|cursor| Request::IgnoredItems { cursor, limit })
                 }
-                List::Findings => None,
+                List::Findings | List::Informative | List::Closed => None,
             };
             if let Some(request) = request {
                 return Some((Ask::List(list), request));
@@ -695,7 +782,7 @@ impl Model {
         if self.kind == Kind::Tray {
             return self.alerts.wanted().map(|id| (id, 0));
         }
-        if self.tab != Tab::Findings {
+        if self.page != Page::Findings {
             return None;
         }
         let known = |id| self.findings.row(id).map_or(0, |row| row.revision);

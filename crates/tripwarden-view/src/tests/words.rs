@@ -59,11 +59,22 @@ pub fn shown(
     let mut screens = vec![screen(&window.model)];
     window.input(Input::Woken);
     for id in 1..=3 {
-        window.user(UserAct::OpenCard(id));
+        window.open(id);
         screens.push(screen(&window.model));
     }
-    for tab in [Tab::History, Tab::Quarantine, Tab::Ignored, Tab::Settings] {
+    for tab in PAGES {
         window.show(tab);
+        let cards: Vec<u64> = window
+            .model
+            .screen(tab)
+            .page
+            .cards()
+            .map(|card| card.id)
+            .collect();
+        for card in cards {
+            window.open_on(tab, card, true);
+            screens.push(screen(&window.model));
+        }
         screens.push(screen(&window.model));
     }
     window.drop(Lost::Stopped);
@@ -79,21 +90,24 @@ fn every_kind_of_thing_ignored_and_every_page_is_among_what_is_looked_at() {
     let run = crate::decision_tests::run();
     let item = crate::decision_tests::held();
     let (screens, alerts) = shown(Language::English, &finding, &run, &item);
-    let last = &screens[screens.len() - 2];
-    let mut kinds: Vec<&str> = last.ignored.rows.iter().map(|row| &*row.what).collect();
+    let last = &screens[screens.len() - 2].pages;
+    let cards: Vec<Vec<&CardView>> = last
+        .iter()
+        .map(|page| page.page.cards().collect())
+        .collect();
+    let [findings, history, quarantine, _, ignored] = &cards[..] else {
+        panic!();
+    };
+    // By the words before the name.
+    let kinds = ignored
+        .iter()
+        .map(|card| card.title.split('“').next().unwrap());
+    let mut kinds: Vec<&str> = kinds.collect();
     kinds.sort_unstable();
     kinds.dedup();
     assert!(kinds.len() >= 8, "{kinds:?}");
-    assert!(!last.history.rows.is_empty() && !last.quarantine.rows.is_empty());
-    assert_eq!(last.findings.main.len(), 2);
-    assert!(
-        !last.findings.main[0]
-            .details
-            .as_ref()
-            .unwrap()
-            .timeline
-            .is_empty()
-    );
+    assert_eq!((findings.len(), history.len(), quarantine.len()), (3, 1, 1));
+    assert!(findings.iter().any(|card| card.buttons.len() > 4));
     assert_eq!(alerts.len(), 3);
 }
 
@@ -103,10 +117,11 @@ fn a_setting_has_one_name() {
     use tripwarden_protocol::{Setting, Settings};
     for language in [Language::Italian, Language::English] {
         let words = &crate::words::words(language).settings;
-        let settings = Model::new(Kind::Window, context(language))
+        let groups = Model::new(Kind::Window, context(language))
             .settings()
-            .settings;
-        let names: Vec<String> = settings.into_iter().map(|setting| setting.name).collect();
+            .groups;
+        let rows = groups[1].rows.iter();
+        let names: Vec<String> = rows.map(|row| row.title.clone()).collect();
         assert_eq!(names[0], words.observe_only);
         assert_eq!(names[3], words.script_logging);
         let fresh = crate::Fresh::Settings(Settings {
@@ -118,6 +133,6 @@ fn a_setting_has_one_name() {
         let decision = Decision::Set(Setting::HashLists(true));
         let asked = crate::confirmation(&decision, &fresh, language);
         let all = serde_json::to_string(&asked).unwrap();
-        assert!(all.contains(&names[2]), "{all}");
+        assert!(all.contains(&names[1]), "{all}");
     }
 }

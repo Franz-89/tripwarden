@@ -1,26 +1,26 @@
 {
   "status": {
-    "connecting": "Looking for Tripwarden…",
-    "stopped": "Tripwarden is not running",
-    "stopped_more": "Nothing is being watched now. It starts again with Windows, or from the Windows services.",
+    "connecting": "Looking for the service…",
+    "stopped": "The service is stopped",
+    "stopped_more": "Tripwarden is not watching anything now. It starts again with Windows, or from the Windows services.",
     "name_taken": "Another program is taking the place of Tripwarden",
     "name_taken_more": "Do not trust what it says. Start Windows again and, if this comes back, have the PC looked at.",
     "other_version": "Tripwarden has another version",
     "other_version_more": "This window and the service do not understand each other. Close this window and open it again.",
-    "dropped": "The connection to Tripwarden was lost",
+    "dropped": "The connection to the service was lost",
     "dropped_more": "Trying again. What is shown may be old.",
     "not_protecting": "Tripwarden is not watching this PC",
     "high": {
-      "one": "1 high risk to look at",
-      "many": "{count} high risks to look at"
+      "one": "There is a high risk to look at",
+      "many": "There are {count} high risks to look at"
     },
     "review": {
-      "one": "1 finding worth checking",
-      "many": "{count} findings worth checking"
+      "one": "There is something to look at",
+      "many": "There are {count} things to look at"
     },
     "partly": "Tripwarden works only in part",
     "events_missed": "Tripwarden missed something",
-    "working": "Tripwarden is watching",
+    "working": "Everything works",
     "collector": "What happens on the PC is not being read.",
     "analyzer": "New files are not being examined.",
     "hash_lists": "The lists of known malware are not being used.",
@@ -30,19 +30,44 @@
       "one": "1 event came too fast to be examined. A check can make up for it.",
       "many": "{count} events came too fast to be examined. A check can make up for them."
     },
-    "observe_only": "Only watching: Tripwarden tells you and touches nothing."
+    "observe_only": "Only watching: Tripwarden tells you and touches nothing.",
+    "checking": "Checking the whole PC: the programs that are open and those that start by themselves."
+  },
+  "footer": {
+    "away": "Not connected to the service",
+    "nothing": "nothing to look at",
+    "high": {
+      "one": "1 high risk",
+      "many": "{count} high risks"
+    },
+    "review": {
+      "one": "1 worth checking",
+      "many": "{count} worth checking"
+    },
+    "information": {
+      "one": "1 for information",
+      "many": "{count} for information"
+    },
+    "information_more": "{count} or more for information",
+    "no_events": "no event lost",
+    "events": {
+      "one": "1 event lost",
+      "many": "{count} events lost"
+    },
+    "thousands": ","
   },
   "check": {
     "start": "Check now",
     "starting": "Starting…",
-    "running": "Checking: {done} of {total}",
+    "running": "{done} of {total}",
     "running_unknown": "Checking…",
     "stop": "Stop",
     "stopping": "Stopping…",
     "others": "Somebody else asked for this check: only they or an administrator can stop it.",
     "wait": "Again in {time}",
     "wait_some": "Again in a few minutes",
-    "wait_why": "A check was asked for a short time ago.",
+    "away": "The check is available when the service is there again.",
+    "soon": "The check will be available in a moment.",
     "failed": "The check could not begin. You can try again.",
     "stop_failed": "The check could not be stopped. You can try again.",
     "last_complete": "The last check went through to the end.",
@@ -60,25 +85,24 @@
     }
   },
   "findings": {
-    "loading": "Reading the findings…",
-    "none": "Nothing to look at now. Tripwarden cannot see everything: keep your backups and updates going.",
+    "none": "No findings to look at. Tripwarden cannot see everything: this does not promise that the PC is clean.",
     "failed": "The findings could not be read. Trying again soon.",
     "missing": "The finding you asked for is not there any more.",
     "unread": "The finding you asked for could not be read. You can try again.",
-    "information": "For your information: {count}",
-    "information_more": "For your information: {count} or more",
-    "closed": "Closed: {count}",
-    "closed_more": "Closed: {count} or more"
+    "information": "For your information",
+    "closed": "Closed",
+    "or_more": "{count} or more"
   },
   "lists": {
-    "more": "Load more",
-    "loading_more": "Loading…",
+    "more": "Show more",
+    "loading_more": "Reading…",
     "rest": "There is more. The rest can be listed from the terminal, with the tripwarden command.",
     "loading": "Reading…",
+    "away": "The list is shown when the service is there again.",
     "failed": "This list could not be read. Trying again soon.",
-    "no_history": "Nothing has been done on this PC.",
-    "no_quarantine": "There are no files in quarantine.",
-    "no_ignored": "Nothing is being ignored."
+    "no_history": "Tripwarden has not done anything yet.",
+    "no_quarantine": "The quarantine is empty.",
+    "no_ignored": "You are not ignoring anything."
   },
   "card": {
     "high": "High risk",
@@ -95,36 +119,50 @@
       "many": "And {count} more reasons."
     },
     "details": "Details",
-    "close": "Close details",
+    "hide": "Hide details",
+    "timeline": "What happened",
     "reading": "Reading the details…",
     "too_large": "The details of this finding are too long to be shown.",
     "gone": "Tripwarden no longer has the details of this finding.",
     "failed": "The details could not be read.",
     "old": "The details could not be read again: these may be old.",
     "again": "Try again",
-    "act_all": "Do all {count}",
+    "careful": "Careful with the names",
+    "possible": "What can be done",
+    "act_many": "Do all {count}",
     "act_first": "Do the first {count}",
+    "act_two": "{first} and {second}",
+    "act_more": "{first}, {second} and more",
     "terminate": "Close the program",
+    "terminate_one": "Close “{name}”",
+    "terminate_unknown": "Close program number {pid}",
     "quarantine": "Move to quarantine",
+    "quarantine_one": "Move “{name}” to quarantine",
     "remove_autostart": "Remove the automatic start",
+    "remove_autostart_one": "Remove the automatic start “{name}”",
     "remove_exclusion": "Have Defender check it again",
+    "remove_exclusion_one": "Have Defender check “{name}” again",
     "enable_defender": "Turn Defender back on",
     "dismiss": "Dismiss",
     "ignore": "Ignore",
+    "ignore_one": "Ignore “{name}”",
     "ignore_folder": "Ignore the whole folder",
+    "ignore_folder_one": "Ignore the folder “{name}”",
+    "told_apart": "{label} ({tag})",
+    "others": "More",
     "actions_left_out": {
       "one": "1 more action is not shown.",
       "many": "{count} more actions are not shown."
     },
     "clues_left_out": {
-      "one": "1 more clue is not shown.",
-      "many": "{count} more clues are not shown."
+      "one": "1 more thing can be ignored, from the terminal.",
+      "many": "{count} more things can be ignored, from the terminal."
     }
   },
   "off": {
-    "away": "Tripwarden does not answer now.",
+    "away": "It can be done when the service is there again.",
     "not_allowed": "Decisions work only once Tripwarden is installed: this copy could be changed by other programs.",
-    "observe_only": "Tripwarden is only watching. You can change this in the settings.",
+    "observe_only": "While only watching the actions are off. You can change this in the settings.",
     "store": "Tripwarden cannot save on the disk now: make some room first."
   },
   "alerts": {
@@ -137,108 +175,145 @@
   "rules": {
     "defender_weakened": {
       "title": "Defender was weakened",
-      "text": "Microsoft Defender is off, or was told to skip a large part of the PC."
+      "text": "Microsoft Defender is off, or was told to skip a large part of the PC.",
+      "tag": "Defender weakened"
     },
     "defender_narrow_exclusion": {
       "title": "Defender skips something",
-      "text": "Microsoft Defender is set to skip a file, a folder or a program."
+      "text": "Microsoft Defender is set to skip a file, a folder or a program.",
+      "tag": "Defender skips it"
     },
     "known_malware": {
       "title": "Known malware",
-      "text": "A file is recognised as malware."
+      "text": "A file is recognised as malware.",
+      "tag": "known malware"
     },
     "system_name_imitation": {
       "title": "A program posing as part of Windows",
-      "text": "A program has the name of a Windows program but is not where Windows keeps it."
+      "text": "A program has the name of a Windows program but is not where Windows keeps it.",
+      "tag": "Windows name"
     },
     "document_spawns_interpreter": {
       "title": "A document program ran commands",
-      "text": "A program for opening documents started one that can run commands."
+      "text": "A program for opening documents started one that can run commands.",
+      "tag": "from a document"
     },
     "autostart_hidden_interpreter": {
       "title": "A hidden command starts by itself",
-      "text": "Something is set to start by itself and runs a command that is hidden or comes from the internet."
+      "text": "Something is set to start by itself and runs a command that is hidden or comes from the internet.",
+      "tag": "hidden command"
     },
     "abused_windows_tool": {
       "title": "A Windows tool may be misused",
-      "text": "A program that is not signed started a Windows tool that malware often misuses."
+      "text": "A program that is not signed started a Windows tool that malware often misuses.",
+      "tag": "Windows tool"
     },
     "autostart_unsigned": {
       "title": "An unsigned program starts by itself",
-      "text": "A program that is not signed is set to start by itself."
+      "text": "A program that is not signed is set to start by itself.",
+      "tag": "not signed"
     },
     "suspicious_powershell": {
       "title": "A suspicious command",
-      "text": "A PowerShell command hides itself, is hard to read, or downloads and runs something."
+      "text": "A PowerShell command hides itself, is hard to read, or downloads and runs something.",
+      "tag": "PowerShell"
     },
     "yara_match": {
       "title": "A file looks suspicious",
-      "text": "The content of a file matches a rule that describes suspicious programs."
+      "text": "The content of a file matches a rule that describes suspicious programs.",
+      "tag": "YARA rule"
     },
     "unsigned_unusual_folder": {
       "title": "A program started from an unusual folder",
-      "text": "A program that is not signed started from a folder that programs do not usually start from."
+      "text": "A program that is not signed started from a folder that programs do not usually start from.",
+      "tag": "unusual folder"
     },
     "recurring_detection": {
       "title": "The same threat keeps coming back",
-      "text": "Defender found the same threat at least three times in 30 days."
+      "text": "Defender found the same threat at least three times in 30 days.",
+      "tag": "keeps coming back"
     },
     "findings_flood": {
       "title": "Too many findings at once",
-      "text": "So many findings came that some lost their place. It may be on purpose, to hide a real threat."
+      "text": "So many findings came that some lost their place. It may be on purpose, to hide a real threat.",
+      "tag": "too many findings"
     },
     "unexamined_program": {
       "title": "A program could not be checked",
-      "text": "A program is too large or cannot be read, so it is not known whether it is signed."
+      "text": "A program is too large or cannot be read, so it is not known whether it is signed.",
+      "tag": "not checked"
     },
     "outside_extension": {
       "title": "A browser extension came from outside",
-      "text": "A browser extension was not added from inside the browser. It can read and change the pages you visit."
+      "text": "A browser extension was not added from inside the browser. It can read and change the pages you visit.",
+      "tag": "extension"
     },
     "unsigned_proxy": {
       "title": "The browser goes through a program",
-      "text": "The browser goes through a program on this PC with no valid signature, which can see what you do online."
+      "text": "The browser goes through a program on this PC with no valid signature, which can see what you do online.",
+      "tag": "proxy"
     },
     "hosts_redirect": {
       "title": "A site name leads elsewhere",
-      "text": "A Windows file makes the name of a site lead to another place, or nowhere."
+      "text": "A Windows file makes the name of a site lead to another place, or nowhere.",
+      "tag": "site name"
     },
     "browser_shortcut": {
       "title": "A browser shortcut was altered",
-      "text": "A shortcut opens the browser with a dangerous option, or together with an address."
+      "text": "A shortcut opens the browser with a dangerous option, or together with an address.",
+      "tag": "shortcut"
     },
     "unread_hosts": {
       "title": "A Windows file cannot be checked",
-      "text": "The hosts file, which decides where site names lead, could not be read."
+      "text": "The hosts file, which decides where site names lead, could not be read.",
+      "tag": "hosts file"
     },
     "unread_folder": {
       "title": "A folder cannot be checked",
-      "text": "A folder that can start programs could not be read to its end."
+      "text": "A folder that can start programs could not be read to its end.",
+      "tag": "folder not read"
     }
   },
   "history": {
-    "title": {
-      "one": "1 action for finding {finding}",
-      "many": "{count} actions for finding {finding}"
-    },
-    "terminate": "Close the program with process number {pid}",
-    "quarantine": "Move to quarantine: {path}",
-    "remove_autostart": "Remove the automatic start: {name}",
-    "remove_exclusion": "Have Defender check again: {value}",
-    "enable_defender": "Turn Microsoft Defender on",
-    "running": "under way, or stopped halfway: how it ended is not known",
-    "done": "done",
+    "terminate_done": "Closed program number {pid}",
+    "terminate_failed": "Program number {pid} was not closed",
+    "terminate_open": "Closing program number {pid}",
+    "quarantine_done": "Moved to quarantine “{name}”",
+    "quarantine_failed": "“{name}” was not moved to quarantine",
+    "quarantine_open": "Moving “{name}” to quarantine",
+    "remove_autostart_done": "Removed the automatic start “{name}”",
+    "remove_autostart_failed": "The automatic start “{name}” was not removed",
+    "remove_autostart_open": "Removing the automatic start “{name}”",
+    "remove_exclusion_done": "Removed the Defender exclusion “{name}”",
+    "remove_exclusion_failed": "The Defender exclusion “{name}” was not removed",
+    "remove_exclusion_open": "Removing the Defender exclusion “{name}”",
+    "enable_defender_done": "Microsoft Defender turned back on",
+    "enable_defender_failed": "Microsoft Defender was not turned back on",
+    "enable_defender_open": "Turning Microsoft Defender back on",
+    "all_done": "Done.",
+    "partly_done": "Done only in part: {done} of {count}. The details say what is missing.",
+    "none_done": "It did not work: {why}.",
+    "not_known": "It is not known how this ended: it is under way, or it was stopped halfway.",
+    "all_undone": "Everything is as it was before.",
+    "partly_undone": "Only a part of it is as it was before: {done} of {count}.",
+    "running": "it is not known how it ended",
     "already_gone": "there was nothing left to do",
-    "changed": "not done: it had changed in the meantime",
-    "refused": "not done: Windows refused",
-    "redirected": "not done: a link leads elsewhere",
-    "managed": "not done: an organisation manages this",
-    "not_allowed": "not done: it is not allowed",
-    "other": "not done: Windows error {number}",
-    "undone": "undone",
-    "undo": "Undo",
-    "undo_first": "Undo the first {count}",
-    "undo_all": "Undo all {count}",
+    "changed": "it had changed in the meantime",
+    "refused": "Windows refused",
+    "redirected": "a link leads elsewhere",
+    "managed": "an organisation manages this PC",
+    "not_allowed": "it is not allowed",
+    "other": "Windows error {number}",
+    "undone": "put back as it was",
+    "told": "{what}: {how}.",
+    "told_done": "{what}.",
+    "undo": "Put back as it was",
+    "undo_first": "Put back the first {count} as they were",
+    "undo_one": "Put “{name}” back as it was",
+    "off_undone": "It has already been put back as it was.",
+    "off_nothing": "Nothing was changed.",
+    "off_closed": "Windows cannot open again a program that was closed.",
+    "off_never": "This cannot be put back as it was.",
     "left_out": {
       "one": "1 more action is not shown.",
       "many": "{count} more actions are not shown."
@@ -250,55 +325,73 @@
       "many": "{count} bytes"
     },
     "decimal_mark": ".",
-    "finding": "From finding {finding}",
-    "altered": "{path} (has characters that cannot be read)",
-    "restore": "Put back",
-    "delete": "Delete for good"
+    "summary": "From finding {finding}. {size}",
+    "file": "File",
+    "path": "Path",
+    "finding": "Finding",
+    "size": "Size",
+    "sha256": "SHA-256 fingerprint",
+    "restore": "Restore",
+    "delete": "Delete"
   },
   "ignored": {
-    "file": "This file, as long as its content stays the same",
-    "folder": "Everything in this folder, except strong clues",
-    "autostart": "This automatic start",
-    "exclusion_path": "This file or folder that Defender skips",
-    "exclusion_extension": "This kind of file that Defender skips",
-    "exclusion_process": "This program that Defender skips",
-    "extension": "This browser extension",
-    "proxy": "This proxy setting",
-    "hosts": "This line of the hosts file",
-    "shortcut": "This browser shortcut",
+    "file": "The file “{name}”",
+    "file_more": "Known by its fingerprint: if the file changes, Tripwarden warns you again.",
+    "folder": "The folder “{name}”",
+    "folder_more": "Everything in it, except what is strongly suspicious.",
+    "autostart": "The automatic start “{name}”",
+    "autostart_more": "As long as it starts the same command.",
+    "exclusion": "The Defender exclusion “{name}”",
+    "exclusion_more": "Only this one.",
+    "extension": "The browser extension “{name}”",
+    "extension_more": "As long as it comes from the same place.",
+    "proxy": "The proxy setting “{name}”",
+    "proxy_more": "As long as the same program serves it.",
+    "hosts": "The hosts line for “{name}”",
+    "hosts_more": "As long as it leads to the same address.",
+    "shortcut": "The browser shortcut “{name}”",
+    "shortcut_more": "As long as it opens the same thing.",
+    "about": "It is about: {rule}.",
+    "what": "What is ignored",
     "remove": "Stop ignoring"
   },
   "settings": {
-    "observe_only_more": "Tripwarden tells you what it finds and does nothing else. While this is on, no action can be run.",
-    "yara_rules_more": "Compares files with descriptions of suspicious programs. It finds more, and can be wrong more often.",
-    "hash_lists_more": "Compares the fingerprint of files with lists of known malware kept on this PC.",
-    "full_script_logging_more": "Windows writes down the text of every PowerShell script, not only of the suspicious ones. That text can hold private data. This version keeps the choice but does not apply it yet.",
-    "turn_on": "Turn on",
-    "turn_off": "Turn off",
-    "limits_title": "What Tripwarden cannot do",
-    "limit_late": "It reacts within a few seconds: a harmful program can act before the warning.",
-    "limit_administrator": "Malware with administrator rights can stop it, and the Windows prompt for those rights can sometimes be got around.",
-    "limit_backup": "It does not take the place of backups and updates."
-  },
-  "labels": {
-    "app": "Tripwarden",
-    "findings": "Findings",
-    "history": "History",
-    "quarantine": "Quarantine",
-    "ignored": "Ignored",
-    "settings": "Settings",
+    "title": "Settings",
+    "back": "Back",
+    "look": "Appearance",
     "theme": "Theme",
-    "theme_system": "Same as Windows",
+    "theme_more": "System follows the look chosen in Windows.",
+    "theme_system": "System",
     "theme_light": "Light",
     "theme_dark": "Dark",
     "language": "Language",
+    "language_more": "For the window and for the notifications.",
     "italian": "Italiano",
     "english": "English",
-    "timeline": "What happened",
-    "clues": "What can be ignored",
-    "actions": "What can be done",
-    "technical": "Technical details",
+    "protection": "Protection",
+    "observe_only_more": "Tripwarden tells you and touches nothing: the buttons that act are off.",
+    "yara_rules_more": "Looks inside files for the signs of known families of malware.",
+    "hash_lists_more": "Compares the fingerprint of files with the lists kept here; no file leaves the PC.",
+    "script_logging_more": "Windows writes down the text of every PowerShell script, which may hold passwords. This version keeps the choice but does not apply it yet.",
+    "ignored": "Ignored items",
+    "ignored_more": "What you asked not to be told about again.",
+    "show": "Show",
+    "limits": "What Tripwarden cannot do",
+    "limit_late": "It reacts within a few seconds: a harmful program can act before the warning.",
+    "limit_administrator": "Malware with administrator rights can stop it, and the Windows prompt for those rights can sometimes be got around.",
+    "limit_backup": "It does not take the place of backups and updates.",
+    "about": "About",
+    "about_more": "Tripwarden {version}. It works beside Microsoft Defender and does not take its place."
+  },
+  "tabs": {
+    "findings": "Findings",
+    "history": "History",
+    "quarantine": "Quarantine"
+  },
+  "labels": {
+    "app": "Tripwarden",
     "open": "Open Tripwarden",
+    "settings": "Settings",
     "quit": "Close this icon",
     "close": "Close",
     "minimize": "Minimise",
