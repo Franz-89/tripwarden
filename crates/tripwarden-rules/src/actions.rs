@@ -40,10 +40,13 @@ impl RulesEngine {
             }
             let known = is_known_malware(clues, &Subject::Process(program.process))
                 && signature(facts) != Some(&Signature::Microsoft);
-            let unwanted = known || is_unsigned(facts);
-            if unwanted {
+            if known || is_unsigned(facts) {
                 quarantine.extend(self.quarantine(facts, clues));
             }
+            // Also when what it started from is gone or another file by now.
+            let unwanted = known
+                || is_unsigned(facts)
+                || facts.is_some_and(|facts| self.started_hidden(facts, clues));
             let name = program_name(image);
             let critical = |path: &WinPath| {
                 is_critical_process(program_name(path))
@@ -121,6 +124,9 @@ impl RulesEngine {
     /// take away a file that whoever made the link could not touch.
     fn quarantine(&self, facts: Option<&FileFacts>, clues: &[Clue]) -> Option<Action> {
         let facts = facts?;
+        if !self.may_be_there(facts) {
+            return None;
+        }
         if facts.real_path.is_some() && !self.is_bad_inside(facts, clues) {
             return None;
         }
@@ -154,7 +160,7 @@ impl RulesEngine {
     /// that is what was read before, and the facts say so.
     pub(crate) fn show_last_read(&self, facts: &mut FileFacts, clues: &[Clue]) {
         let shown = self.last_read(facts, clues);
-        if shown != facts {
+        if shown != facts && self.may_be_there(shown) {
             *facts = shown.clone();
         }
         let now = self.facts_of(&facts.path);
@@ -166,20 +172,31 @@ impl RulesEngine {
         }
     }
 
+    /// Whether a program was started from a file that nobody could read, where the finding says
+    /// that something bad was.
+    fn started_hidden(&self, facts: &FileFacts, clues: &[Clue]) -> bool {
+        facts.sha256.is_none()
+            && facts.unexamined.is_some()
+            && self.is_about_content(&facts.path, clues)
+    }
+
     /// Whether a clue of the finding is about what is in this file, and something was found in
     /// this very content: the link may have led to another file then.
     fn is_bad_inside(&self, facts: &FileFacts, clues: &[Clue]) -> bool {
-        self.was_found_bad(facts)
-            && clues.iter().any(|clue| {
-                matches!(clue.rule, RuleId::KnownMalware | RuleId::YaraMatch)
-                    && match &clue.subject {
-                        Subject::File(path) => *path == facts.path,
-                        Subject::Process(key) => self
-                            .program_file(*key)
-                            .is_some_and(|(image, _)| *image == facts.path),
-                        _ => false,
-                    }
-            })
+        self.was_found_bad(facts) && self.is_about_content(&facts.path, clues)
+    }
+
+    fn is_about_content(&self, file: &WinPath, clues: &[Clue]) -> bool {
+        clues.iter().any(|clue| {
+            matches!(clue.rule, RuleId::KnownMalware | RuleId::YaraMatch)
+                && match &clue.subject {
+                    Subject::File(path) => path == file,
+                    Subject::Process(key) => self
+                        .program_file(*key)
+                        .is_some_and(|(image, _)| image == file),
+                    _ => false,
+                }
+        })
     }
 
     /// Whether the user asked not to be told about this clue.

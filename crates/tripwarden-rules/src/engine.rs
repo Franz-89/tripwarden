@@ -2604,6 +2604,17 @@ impl RulesEngine {
         bad.is_some_and(|bad| facts.sha256 == Some(bad.content))
     }
 
+    /// Whether the file may still be where these facts found it, with that content. Behind a link
+    /// it may whatever is seen there now: whoever made the link can take it away, or lead it
+    /// elsewhere, and the file stays where it is.
+    pub(crate) fn may_be_there(&self, facts: &FileFacts) -> bool {
+        let Some(now) = self.facts_of(&facts.path) else {
+            return true;
+        };
+        let moved = facts.real_path.is_some() && facts.real_path != now.real_path;
+        moved || !is_gone(now) && (now.sha256.is_none() || now.sha256 == facts.sha256)
+    }
+
     /// What was last read of a file that is there and cannot be read any more, when something bad
     /// was found in it once. What is done to the file checks the content anyway.
     pub(crate) fn before_it_was_hidden(&self, facts: &FileFacts) -> Option<&FileFacts> {
@@ -2928,6 +2939,25 @@ fn named_file(clue: &Clue) -> Option<&WinPath> {
 
 pub(crate) fn signature(facts: Option<&FileFacts>) -> Option<&Signature> {
     facts?.signature.as_ref()
+}
+
+/// A file that was looked for and is not there: nothing at all is known of it.
+pub(crate) fn is_gone(facts: &FileFacts) -> bool {
+    let FileFacts {
+        path: _,
+        real_path,
+        sha256,
+        signature,
+        from_internet,
+        hidden,
+        unexamined,
+    } = facts;
+    real_path.is_none()
+        && sha256.is_none()
+        && signature.is_none()
+        && from_internet.is_none()
+        && hidden.is_none()
+        && unexamined.is_none()
 }
 
 /// A file that is there and whose signature could not be read.
