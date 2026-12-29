@@ -16,6 +16,7 @@ use crate::findings::{Known, is_closed};
 use crate::history::{self, Past};
 use crate::jobs::Reply;
 use crate::requests::{code, unfit};
+use crate::versions::Decision;
 
 /// What an administrator asked for, while it is carried out one job at a time.
 pub(crate) struct Work {
@@ -230,17 +231,20 @@ impl Core {
         if self.settings.observe_only {
             return Err(ErrorCode::ObserveOnly);
         }
-        let stored = self
-            .archive
-            .finding(id)
-            .map_err(|error| code(&error))?
-            .ok_or(ErrorCode::NotFound)?;
-        let asked = chosen.iter().filter_map(|&position| {
-            let position = usize::try_from(position).ok()?;
-            stored.finding.actions.get(position)
-        });
-        if !self.findings.still_holds(&stored, revision, asked) {
+        let last = |core: &Self| {
+            let stored = core.archive.finding(id).map_err(|error| code(&error))?;
+            stored.ok_or(ErrorCode::NotFound)
+        };
+        let mut stored = last(self)?;
+        let decision = Decision::Run(chosen);
+        if !self.findings.still_holds(&stored, revision, decision) {
             return Err(ErrorCode::Changed);
+        }
+        // The process to end is the one that runs now, when it is another run of the same.
+        let waiting = self.pace.waiting(id);
+        if waiting.is_some_and(|waiting| self.findings.runs_the_same(waiting)) {
+            self.accept_held(id, now, out);
+            stored = last(self)?;
         }
         let finding = stored.finding;
         let state = self.findings.state(id).unwrap_or(stored.entry.state);

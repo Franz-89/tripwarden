@@ -164,6 +164,23 @@ comes after; also when the command ends. At most 20,000 wait: the first ones sta
 When standard output is closed, or cannot be written, it ends at the next line it tries to
 write. It ends with 7 when some list it asked for was cut and nothing else tells how it ended.
 
+### Which revision still holds
+
+`dismiss`, `act` and `ignore` with `--yes --revision <n>` are about what was shown at that
+revision. The number can be an older one when what there was to read is the same: a program that
+starts again and again gives its finding a new revision all the time. The service decides, and
+answers `changed` when it is not sure.
+
+- The same: other times, and another run of the same program, when its file, the content, the
+  command line, and what started it are known and equal. More runs of it, or fewer, make no
+  difference to `dismiss`.
+- For `act` the actions must be the same, one by one and in the same order, because they are
+  chosen by number. What is ended is the process that runs now, not the one that was shown.
+- For `ignore` the number must mean the same clue.
+- Anything else is a change: a new clue, command line, content, file, entry or action, a proxy
+  that nobody was warned about, a finding that was closed or opened since.
+- Only the last few versions are remembered, and none after the service starts again.
+
 ### Files behind a link
 
 In `show --json`, the `facts` of a file have a `real_path` when a folder on the way is a link to

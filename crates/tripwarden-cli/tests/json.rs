@@ -348,10 +348,29 @@ fn another_revision_or_a_closed_finding_changes_nothing() {
         "act 7 --all --yes --revision 2",
         "ignore 7 1 --yes --revision 2",
     ] {
-        let fake = Fake::answering([shown()]);
+        // The service knows whether that revision said the same, and is asked with it.
+        let fake = Fake::answering([shown(), Response::Error(ErrorCode::Changed)]);
         let (out, exit) = ran(&format!("{line} --json"), &fake);
         assert_eq!(document(&out)["error"]["code"], "changed", "{line}");
         assert_eq!(exit, Exit::Refused);
+        let asked = fake.asked();
+        assert_eq!(asked[0], Request::Finding { id: 7 });
+        let named = match asked[1] {
+            Request::Dismiss { revision, .. }
+            | Request::RunActions { revision, .. }
+            | Request::AddIgnored { revision, .. } => revision,
+            ref other => panic!("{other:?}"),
+        };
+        assert_eq!((named, asked.len()), (2, 2), "{line}");
+    }
+    // What is not there any more was there then.
+    for line in [
+        "act 7 9 --yes --revision 2",
+        "ignore 7 9 --yes --revision 2",
+    ] {
+        let fake = Fake::answering([shown()]);
+        let (out, _) = ran(&format!("{line} --json"), &fake);
+        assert_eq!(document(&out)["error"]["code"], "changed", "{line}");
         assert_eq!(fake.asked(), [Request::Finding { id: 7 }]);
     }
     let mut closed = view();

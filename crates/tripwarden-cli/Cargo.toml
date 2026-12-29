@@ -12,5 +12,11 @@ serde_json.workspace = true
 tripwarden-core.workspace = true
 tripwarden-protocol = { path = "../tripwarden-protocol" }
 
+[dev-dependencies]
+tempfile = "3"
+tripwarden-actions = { path = "../tripwarden-actions" }
+tripwarden-rules = { path = "../tripwarden-rules" }
+tripwarden-service = { path = "../tripwarden-service" }
+
 [lints]
 workspace = true

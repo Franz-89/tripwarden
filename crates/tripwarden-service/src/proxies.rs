@@ -19,39 +19,11 @@ use crate::findings::Findings;
 /// if it had never gone; a warning too many does no harm for so long.
 const KEPT_FOR: i64 = 60_000;
 
-/// The latest versions of a finding, which differ only by its proxies.
-#[derive(Clone, Default)]
-pub(crate) struct Versions {
-    /// The first of them; zero, which is no revision, when there are none.
-    first: u64,
-    /// The programs whose proxies it warns about, as [`path_digest`], and since which version.
-    warned: Vec<(NonZeroU64, u64)>,
-}
-
 /// Warnings about proxies that are gone, still in the finding.
 pub(crate) struct Fading {
     since: Timer,
     /// The programs that still serve one.
     left: HashSet<NonZeroU64>,
-}
-
-impl Versions {
-    /// With one more version.
-    pub fn next(self, revision: u64, finding: &Finding) -> Self {
-        let since = |program| {
-            let known = self.warned.iter().find(|(known, _)| *known == program);
-            known.map_or(revision, |&(_, since)| since)
-        };
-        let programs = finding.proxy_programs.iter().map(path_digest);
-        Self {
-            first: if self.first == 0 {
-                revision
-            } else {
-                self.first
-            },
-            warned: programs.map(|program| (program, since(program))).collect(),
-        }
-    }
 }
 
 /// A digest of a finding without what a proxy that goes on or off changes in it. The clue about
@@ -131,32 +103,6 @@ impl Findings {
         let warned = self.versions(finding.id).map_or(&[][..], |v| &v.warned);
         let mut programs = finding.proxy_programs.iter().map(path_digest);
         programs.all(|program| warned.iter().any(|&(known, _)| known == program))
-    }
-
-    /// Whether what the user asks for, having seen the version `seen`, holds for the finding as
-    /// it is now: it does when nothing but proxies went on or off since, unless one of the
-    /// actions `chosen` now leaves without its program a proxy that version did not warn about.
-    pub fn still_holds<'a>(
-        &self,
-        stored: &'a StoredFinding,
-        seen: u64,
-        mut chosen: impl Iterator<Item = &'a Action>,
-    ) -> bool {
-        let StoredFinding { entry, finding } = stored;
-        if seen == entry.revision {
-            return true;
-        }
-        let Some(versions) = self.versions(entry.id) else {
-            return false;
-        };
-        let is_untold = |program: &WinPath| {
-            let program = path_digest(program);
-            let mut warned = versions.warned.iter();
-            warned.any(|&(known, since)| known == program && since > seen)
-        };
-        versions.first != 0
-            && (versions.first..entry.revision).contains(&seen)
-            && !chosen.any(|action| finding.program_of(action).is_some_and(is_untold))
     }
 }
 

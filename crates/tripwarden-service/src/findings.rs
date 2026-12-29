@@ -13,7 +13,8 @@ use crate::core::{Core, Output};
 use crate::facts::{self, Fact};
 use crate::flood::{FLOOD, Flood};
 use crate::ignore;
-use crate::proxies::{Fading, Versions, without_proxies};
+use crate::proxies::{Fading, without_proxies};
+use crate::versions::Versions;
 
 /// Findings that may be remembered beyond those the store can hold, before looking for the ones
 /// it has removed.
@@ -36,7 +37,7 @@ pub(crate) struct Known {
     content: u64,
     /// The same without its proxies: see [`without_proxies`].
     steady: u64,
-    versions: Versions,
+    pub versions: Versions,
     /// What its clues say, sorted.
     facts: Vec<Fact>,
     /// What the user knew already from findings of earlier runs, when it was raised.
@@ -48,7 +49,7 @@ pub(crate) struct Known {
     /// The highest level the user was told about, or knows from an earlier run.
     told: Level,
     /// Findings of earlier runs it takes the place of.
-    replaces: Vec<u64>,
+    pub replaces: Vec<u64>,
     /// Set when it is only about the proxies of one user, which it says without naming them.
     proxies_of: Option<u64>,
 }
@@ -82,7 +83,7 @@ impl Known {
 
 #[derive(Default)]
 pub(crate) struct Findings {
-    known: BTreeMap<u64, Known>,
+    pub(crate) known: BTreeMap<u64, Known>,
     /// The findings of earlier runs, and those dismissed, by each of their pairs.
     earlier: HashMap<u64, Vec<u64>>,
     /// The findings that became part of another, and of which.
@@ -393,10 +394,12 @@ impl Core {
         }
         // A proxy that goes on or off is no change of what was found.
         let steady = without_proxies(&finding);
-        let same = self.findings.known.get(&id);
-        let same = same.filter(|known| known.steady == steady && known.state == state);
-        let changed = same.map_or(now, |known| known.changed);
-        let versions = same.map(|known| known.versions.clone());
+        let stays = self.findings.known.get(&id);
+        let stays = stays.filter(|known| known.state == state);
+        let changed = stays
+            .filter(|known| known.steady == steady)
+            .map_or(now, |known| known.changed);
+        let versions = stays.map(|known| known.versions.clone());
         self.findings.known.insert(
             id,
             Known {

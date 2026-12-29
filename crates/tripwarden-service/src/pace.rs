@@ -122,11 +122,10 @@ impl Pace {
     /// Whether the version of this finding that waits names a process that `seen` does not, with
     /// a command line that is not there either.
     pub fn hides_a_line(&self, id: u64, seen: &Finding) -> bool {
-        let held = self.recent.get(&id).and_then(|recent| recent.held.as_ref());
-        held.is_some_and(|held| {
+        self.waiting(id).is_some_and(|waiting| {
             let known: HashSet<_> = named(seen).map(|program| program.process).collect();
             let lines: HashSet<u64> = named(seen).map(line).collect();
-            named(&held.finding)
+            named(waiting)
                 .any(|program| !known.contains(&program.process) && !lines.contains(&line(program)))
         })
     }
@@ -149,6 +148,11 @@ impl Pace {
             bytes,
             order,
         });
+    }
+
+    /// The version that waits, if any.
+    pub fn waiting(&self, id: u64) -> Option<&Finding> {
+        Some(&self.recent.get(&id)?.held.as_ref()?.finding)
     }
 
     /// Takes the version that waits, if any.

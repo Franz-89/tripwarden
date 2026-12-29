@@ -13,6 +13,7 @@ use crate::core::{Core, Output, to_store};
 use crate::findings::{is_closed, shown, summary};
 use crate::ignore;
 use crate::jobs::Reply;
+use crate::versions::Decision;
 
 impl Core {
     /// Answers a request, at once unless something must be done on the PC first: then the answer
@@ -221,7 +222,8 @@ impl Core {
             .finding(id)
             .map_err(|error| code(&error))?
             .ok_or(ErrorCode::NotFound)?;
-        if !self.findings.still_holds(&stored, revision, [].iter()) {
+        let decision = Decision::Ignore(clue);
+        if !self.findings.still_holds(&stored, revision, decision) {
             return Err(ErrorCode::Changed);
         }
         let finding = stored.finding;
@@ -258,7 +260,8 @@ impl Core {
             .finding(id)
             .map_err(|error| code(&error))?
             .ok_or(ErrorCode::NotFound)?;
-        if !self.findings.still_holds(&stored, revision, [].iter()) {
+        let decision = Decision::Dismiss;
+        if !self.findings.still_holds(&stored, revision, decision) {
             return Err(ErrorCode::Changed);
         }
         let state = self.findings.state(id).unwrap_or(stored.entry.state);
