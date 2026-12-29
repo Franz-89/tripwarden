@@ -1014,6 +1014,8 @@ impl RulesEngine {
         {
             record.analysis = None;
         }
+        let content = |facts: &FileFacts| (facts.sha256, facts.unexamined);
+        let same_content = record.facts.as_deref().map(content) == Some(content(facts));
         let facts = &Arc::new(facts.clone());
         record.facts = Some(Arc::clone(facts));
         if let Some(bad) = &mut record.bad
@@ -1040,6 +1042,14 @@ impl RulesEngine {
                 self.evaluate_watched(key);
                 self.weigh_children(key);
                 changed.extend(self.findings_of(key));
+            }
+        }
+        // What ran stays what it was, but whether the file can still be read or taken away is
+        // told too. They are reported again only if that makes a difference.
+        if !same_content {
+            for key in self.by_image.get(path).into_iter().flatten() {
+                let findings: Vec<u64> = self.findings_of(*key).collect();
+                self.dirty.extend(findings);
             }
         }
         // Once each, however many processes of the file a finding has.

@@ -150,10 +150,19 @@ impl RulesEngine {
             .unwrap_or(facts)
     }
 
+    /// Makes what a finding shows of a file what its actions go by: when the file cannot be read,
+    /// that is what was read before, and the facts say so.
     pub(crate) fn show_last_read(&self, facts: &mut FileFacts, clues: &[Clue]) {
         let shown = self.last_read(facts, clues);
         if shown != facts {
             *facts = shown.clone();
+        }
+        let now = self.facts_of(&facts.path);
+        if facts.sha256.is_some()
+            && facts.signature.is_some()
+            && let Some(now) = now.filter(|now| now.sha256.is_none())
+        {
+            facts.unexamined = now.unexamined;
         }
     }
 

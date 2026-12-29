@@ -173,6 +173,17 @@ impl Finding {
         }
     }
 
+    /// Why the file of a quarantine cannot be read now, when the action goes by what was read of
+    /// it before.
+    pub fn unreadable_now(&self, action: &Action) -> Option<Unexamined> {
+        let Action::Quarantine { path, sha256 } = action else {
+            return None;
+        };
+        self.facts()
+            .filter(|facts| facts.on_disk() == path && facts.sha256.as_ref() == Some(sha256))
+            .find_map(FileFacts::unreadable_now)
+    }
+
     /// Whether carrying out the action leaves the browser with a proxy nobody serves, so that it
     /// no longer reaches the internet until the setting is removed by hand. Removing an autostart
     /// entry does so only from the next start of Windows.
@@ -191,6 +202,44 @@ pub trait Engine {
 mod tests {
     use super::*;
     use crate::event::AutostartKind;
+
+    #[test]
+    fn a_quarantine_is_unreadable_only_by_the_facts_it_goes_by() {
+        use crate::file::{Sha256, Signature};
+        let facts = |path: &str, content, unexamined| FileFacts {
+            path: WinPath::new(path),
+            real_path: None,
+            sha256: Some(Sha256([content; 32])),
+            signature: Some(Signature::Unsigned),
+            from_internet: None,
+            hidden: None,
+            unexamined,
+        };
+        let held = Some(Unexamined::Held);
+        let (here, there) = (r"C:\a\x.exe", r"C:\b\x.exe");
+        let finding = Finding {
+            id: 1,
+            level: Level::High,
+            clues: Vec::new(),
+            programs: Vec::new(),
+            files: vec![
+                facts(here, 1, None),
+                facts(here, 2, held),
+                facts(there, 1, held),
+            ],
+            actions: Vec::new(),
+            proxy_programs: Vec::new(),
+            supersedes: Vec::new(),
+        };
+        for (path, content, why) in [(here, 1, None), (here, 2, held), (there, 1, held)] {
+            let action = Action::Quarantine {
+                path: WinPath::new(path),
+                sha256: Sha256([content; 32]),
+            };
+            assert_eq!(finding.unreadable_now(&action), why, "{path} {content}");
+        }
+        assert_eq!(finding.unreadable_now(&Action::EnableDefender), None);
+    }
 
     #[test]
     fn levels_are_ordered_and_rule_ids_use_kebab_case() {

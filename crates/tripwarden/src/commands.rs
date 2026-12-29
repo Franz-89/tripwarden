@@ -452,13 +452,19 @@ fn facts(facts: Option<&FileFacts>) -> Vec<String> {
         Some(Signature::Unsigned) => "not signed".to_owned(),
         None => unknown(),
     };
-    let unexamined = facts.and_then(|facts| facts.unexamined).map(|why| {
+    let unexamined = facts.and_then(|facts| Some((facts, facts.unexamined?)));
+    let unexamined = unexamined.map(|(facts, why)| {
         let why = match why {
             Unexamined::TooLarge => "it is too large",
             Unexamined::Held => "another program kept it open",
             Unexamined::Unreadable => "it could not be read",
         };
-        format!("not examined: {why}")
+        match facts.unreadable_now() {
+            Some(_) => {
+                format!("cannot be read now ({why}): what is said of it is from the last reading")
+            }
+            None => format!("not examined: {why}"),
+        }
     });
     let mut lines = vec![
         format!(
@@ -618,6 +624,11 @@ fn action_lines(action: &Action, finding: Option<&Finding>) -> Vec<String> {
             let mut target = vec![format!("file: {}", path(file))];
             target.extend(seen_as(finding, file).map(|link| format!("seen as {}", path(link))));
             target.push(format!("sha256: {sha256}"));
+            if finding.is_some_and(|finding| finding.unreadable_now(action).is_some()) {
+                let still =
+                    "the file cannot be read now: it is moved only if this is still its content";
+                target.push(still.to_owned());
+            }
             ("move the file to quarantine".to_owned(), target)
         }
         Action::RemoveAutostart(entry) => {
@@ -1555,6 +1566,41 @@ mod tests {
         let mut service = fake([behind(), status(false)]);
         let (_, asked) = ran_with(&mut service, &["act", "3", "1"], "no\n", true);
         assert!(asked.contains(&format!("seen as {link}")), "{asked}");
+    }
+
+    #[test]
+    fn what_was_read_before_is_not_told_as_if_it_were_now() {
+        let hidden = |unexamined| {
+            let Response::Finding(mut view) = view(7, Vec::new()) else {
+                panic!("a finding");
+            };
+            let facts = view.finding.programs[0].facts.as_mut().unwrap();
+            facts.sha256 = Some(Sha256([0xab; 32]));
+            facts.signature = Some(Signature::Unsigned);
+            facts.unexamined = unexamined;
+            let path = facts.on_disk().clone();
+            view.finding.actions = vec![Action::Quarantine {
+                path,
+                sha256: Sha256([0xab; 32]),
+            }];
+            Response::Finding(view)
+        };
+        let of_the_file = "cannot be read now (another program kept it open)";
+        let of_the_action = "cannot be read now: it is moved only if";
+        let held = Some(Unexamined::Held);
+        let mut service = fake([hidden(held)]);
+        let (_, shown) = ran_with(&mut service, &["show", "3"], "", true);
+        assert!(shown.contains(of_the_file), "{shown}");
+        assert!(shown.contains(of_the_action), "{shown}");
+        assert!(!shown.contains("not examined"), "{shown}");
+        // Next to what the user is asked about.
+        let mut service = fake([hidden(held), status(false)]);
+        let (_, asked) = ran_with(&mut service, &["act", "3", "1"], "no\n", true);
+        assert!(asked.contains(of_the_action), "{asked}");
+
+        let mut service = fake([hidden(None)]);
+        let (_, shown) = ran_with(&mut service, &["show", "3"], "", true);
+        assert!(!shown.contains("cannot be read now"), "{shown}");
     }
 
     #[test]

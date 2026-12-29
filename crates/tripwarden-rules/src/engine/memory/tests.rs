@@ -668,3 +668,118 @@ fn only_what_was_found_bad_and_is_still_there_is_put_in_quarantine_unread() {
     hidden.reads(None, None);
     assert!(hidden.quarantines().is_empty());
 }
+
+/// What the finding shows of the file, for each program that runs it and by itself.
+fn shown(hidden: &Hidden) -> Vec<FileFacts> {
+    let engine = &hidden.bench.engine;
+    let id = *engine.groups.keys().next().expect("a finding");
+    let finding = engine.finding(id).expect("open");
+    finding
+        .facts()
+        .filter(|facts| facts.path == WinPath::new(SUSPECT))
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn what_was_read_before_is_told_from_what_is_read_now() {
+    use tripwarden_core::Unexamined;
+    let read_before = |facts: &FileFacts| {
+        (facts.sha256, facts.unexamined, facts.unreadable_now())
+            == (
+                Some(Sha256([1; 32])),
+                Some(Unexamined::Held),
+                Some(Unexamined::Held),
+            )
+    };
+    for link in [false, true] {
+        for (before, after) in [(false, false), (true, false), (false, true), (true, true)] {
+            let case = format!("{link} {before} {after}");
+            let mut hidden = Hidden::new(link);
+            if before {
+                hidden.bench.start(1, None, SUSPECT, "");
+            }
+            hidden.found_bad(false);
+            assert!(
+                shown(&hidden)
+                    .iter()
+                    .all(|facts| facts.unexamined.is_none())
+            );
+            hidden.bench.at += 5 * 60_000;
+            let told = hidden.reads(None, None);
+            assert!(told.is_some(), "{case}");
+            if after {
+                hidden.bench.start(2, None, SUSPECT, "");
+            }
+            let facts = shown(&hidden);
+            assert!(
+                !facts.is_empty() && facts.iter().all(read_before),
+                "{case}: {facts:?}"
+            );
+            // The same again is nothing new.
+            assert!(hidden.reads(None, None).is_none(), "{case}");
+            // It can be read again.
+            hidden.reads(Some(1), Some(Signature::Unsigned));
+            let facts = shown(&hidden);
+            let first = &facts[0];
+            assert_eq!(
+                (first.sha256, first.unexamined),
+                (Some(Sha256([1; 32])), None),
+                "{case}"
+            );
+            hidden.bench.counted_right();
+        }
+    }
+}
+
+#[test]
+fn a_finding_about_a_program_is_told_what_becomes_of_its_file() {
+    use tripwarden_core::Unexamined;
+    const FALSE: &str = r"C:\Users\u\AppData\Local\Temp\a\svchost.exe";
+    let read = |content: Option<u8>, unexamined| {
+        let mut read = facts(FALSE);
+        if let EventKind::FileFacts { facts } = &mut read {
+            facts.sha256 = content.map(|content| Sha256([content; 32]));
+            facts.signature = content.map(|_| Signature::Unsigned);
+            facts.unexamined = unexamined;
+        }
+        read
+    };
+    let offered = |finding: &Finding| {
+        let actions = finding.actions.iter();
+        actions
+            .map(|action| matches!(action, tripwarden_core::Action::Quarantine { .. }))
+            .collect::<Vec<_>>()
+    };
+    let mut bench = Bench::new();
+    bench.send(read(Some(1), None));
+    bench.start(1, None, FALSE, "");
+    let id = *bench.engine.groups.keys().next().expect("a finding");
+    let finding = bench.engine.finding(id).expect("open");
+    assert!(
+        finding
+            .clues
+            .iter()
+            .all(|clue| matches!(clue.subject, Subject::Process(_)))
+    );
+    assert_eq!(offered(&finding), [false, true]);
+
+    bench.at += 5 * 60_000;
+    let hidden = bench.send(read(None, Some(Unexamined::Held))).pop();
+    let hidden = hidden.expect("told that it cannot be read");
+    assert!(
+        hidden
+            .facts()
+            .all(|facts| facts.unreadable_now() == Some(Unexamined::Held))
+    );
+    assert_eq!(offered(&hidden), [false, true]);
+
+    // It is read again, all but its signature: what is shown is not only from before.
+    let mut half = read(Some(1), Some(Unexamined::Unreadable));
+    if let EventKind::FileFacts { facts } = &mut half {
+        facts.signature = None;
+    }
+    let half = bench.send(half).pop().expect("told that it is read");
+    assert!(half.facts().all(|facts| facts.unreadable_now().is_none()));
+    bench.counted_right();
+}

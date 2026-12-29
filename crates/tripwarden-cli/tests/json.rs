@@ -805,6 +805,40 @@ fn an_action_on_a_proxy_program_says_that_the_browser_stops() {
 }
 
 #[test]
+fn what_was_read_before_says_that_the_file_cannot_be_read_now() {
+    use tripwarden_core::{Sha256, Signature, Unexamined};
+    let said = |unexamined| {
+        let mut view = view();
+        let facts = view.finding.programs[0].facts.as_mut().expect("known");
+        facts.sha256 = Some(Sha256([7; 32]));
+        facts.signature = Some(Signature::Unsigned);
+        facts.unexamined = unexamined;
+        let path = facts.on_disk().clone();
+        view.finding.actions = vec![Action::Quarantine {
+            path,
+            sha256: Sha256([7; 32]),
+        }];
+        let shown = Response::Finding(Box::new(view));
+        document(&ran("show 7 --json", &Fake::answering([shown])).0)["data"].clone()
+    };
+    let data = said(Some(Unexamined::Held));
+    assert_eq!(data["actions"][0]["not_examined"], "held");
+    let text = data.to_string();
+    // Of the file and of the action, each next to the content.
+    assert_eq!(
+        text.matches(r#""not_examined":"held""#).count(),
+        2,
+        "{text}"
+    );
+    assert_eq!(
+        text.matches(&Sha256([7; 32]).to_string()).count(),
+        2,
+        "{text}"
+    );
+    assert_eq!(said(None)["actions"][0].get("not_examined"), None);
+}
+
+#[test]
 fn every_list_that_is_cut_ends_saying_so() {
     let run = Run {
         run: 4,
