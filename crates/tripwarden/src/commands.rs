@@ -9,16 +9,15 @@ use tripwarden_cli::{
     failure_words, sentence, shown,
 };
 use tripwarden_core::{
-    Action, AutostartEntry, AutostartKind, BrowserExtension, BrowserShortcut, Change, Clue,
-    ExclusionKind, FileFacts, Finding, HostsEntry, IgnoreScope, Level, ProcessKey, Program,
-    ProxySetting, RuleId, Sha256, Signature, Subject, Timestamp, Unexamined, UserScope, Weight,
-    WinPath,
+    Action, Change, Clue, FileFacts, Finding, IgnoreScope, Level, ProcessKey, Program, Signature,
+    Subject, Timestamp, Unexamined, Weight, WinPath,
 };
 use tripwarden_explain::{Context, Language, explain};
 use tripwarden_protocol::{
     ErrorCode, Failure as StepFailure, FindingView, IgnoreTarget, IgnoredItem, Outcome, Page,
     PageLimit, QuarantinedItem, Request, Response, Run, Setting, State, Step, UndoResult,
 };
+use tripwarden_view::lines::{Style, scope, text};
 
 use crate::client;
 
@@ -368,13 +367,13 @@ fn write_clue(
                 .map_or_else(|| "program unknown".to_owned(), path)
         )],
         Subject::File(file) => vec![format!("about the file: {}", path(file))],
-        Subject::Exclusion { kind, value } => vec![exclusion(*kind, value)],
-        Subject::Autostart(entry) => autostart(entry),
+        Subject::Exclusion { kind, value } => text(style().exclusion(*kind, value)),
+        Subject::Autostart(entry) => text(style().autostart(entry)),
         Subject::Defender => vec!["about: Microsoft Defender".to_owned()],
-        Subject::Extension(found) => extension(found),
-        Subject::Proxy(found) => proxy(found),
-        Subject::Hosts(line) => vec![hosts(line)],
-        Subject::Shortcut(found) => shortcut(found),
+        Subject::Extension(found) => text(style().extension(found)),
+        Subject::Proxy(found) => text(style().proxy(found)),
+        Subject::Hosts(line) => text(style().hosts(line)),
+        Subject::Shortcut(found) => text(style().shortcut(found)),
         Subject::HostsUnread(_) => vec!["about: the hosts file, not read".to_owned()],
         Subject::FolderUnread { location, .. } => {
             vec![format!(
@@ -478,175 +477,25 @@ fn facts(facts: Option<&FileFacts>) -> Vec<String> {
     lines
 }
 
-fn path(path: &WinPath) -> String {
-    let mut text = shown(&path.text, NAME_CHARS);
-    if path.lossy {
-        text.push_str(" (the name could not be read exactly)");
-    }
-    text
-}
-
-fn exclusion(kind: ExclusionKind, value: &str) -> String {
-    let kind = match kind {
-        ExclusionKind::Path => "path",
-        ExclusionKind::Extension => "extension",
-        ExclusionKind::Process => "process",
-    };
-    format!("excluded {kind}: {}", shown(value, NAME_CHARS))
-}
-
-fn autostart(entry: &AutostartEntry) -> Vec<String> {
-    let kind = match entry.kind {
-        AutostartKind::RunKey => "Run key",
-        AutostartKind::StartupFolder => "Startup folder",
-        AutostartKind::ScheduledTask => "scheduled task",
-        AutostartKind::Service => "service",
-        AutostartKind::WmiSubscription => "WMI subscription",
-        AutostartKind::Winlogon => "Winlogon",
-    };
-    vec![
-        format!("entry: {}", shown(&entry.name, NAME_CHARS)),
-        format!("place: {kind}, {}", shown(&entry.location, NAME_CHARS)),
-        format!("command: {}", shown(&entry.command, COMMAND_CHARS)),
-        format!(
-            "starts: {}",
-            entry
-                .target
-                .as_ref()
-                .map_or_else(|| "unknown".to_owned(), path)
-        ),
-    ]
-}
-
-fn extension(extension: &BrowserExtension) -> Vec<String> {
-    vec![
-        format!(
-            "browser extension ({:?}, installed by {:?}): {}",
-            extension.browser,
-            extension.source,
-            shown(&extension.id, NAME_CHARS)
-        ),
-        whom(&extension.scope),
-    ]
-}
-
-fn proxy(proxy: &ProxySetting) -> Vec<String> {
-    let program = proxy.local_program.as_ref();
-    vec![
-        format!(
-            "proxy ({:?}): {}",
-            proxy.kind,
-            shown(&proxy.value, COMMAND_CHARS)
-        ),
-        program.map_or_else(
-            || "served by: no program on this PC".to_owned(),
-            |program| format!("served by: {}", path(program)),
-        ),
-        whom(&proxy.scope),
-    ]
-}
-
-/// The user is named here, where the technical details are.
-fn whom(scope: &UserScope) -> String {
-    match scope {
-        UserScope::Machine => "for: the whole PC".to_owned(),
-        UserScope::User(id) => format!("for: one user, {}", shown(id, NAME_CHARS)),
-    }
-}
-
-fn hosts(line: &HostsEntry) -> String {
-    format!(
-        "hosts file: {} is sent to {}",
-        shown(&line.host, NAME_CHARS),
-        shown(&line.address, NAME_CHARS)
-    )
-}
-
-fn shortcut(shortcut: &BrowserShortcut) -> Vec<String> {
-    vec![
-        format!("shortcut: {}", path(&shortcut.path)),
-        format!("program started: {}", path(&shortcut.target)),
-        format!("arguments: {}", shown(&shortcut.arguments, COMMAND_CHARS)),
-        whom(&shortcut.scope),
-    ]
-}
-
-/// The paths by which the finding saw the file that is at `real`, through a link.
-fn seen_as<'a>(
-    finding: Option<&'a Finding>,
-    real: &'a WinPath,
-) -> impl Iterator<Item = &'a WinPath> {
-    let files = finding.into_iter().flat_map(|finding| {
-        let run = finding.programs.iter();
-        let run = run.filter_map(|program| program.facts.as_ref());
-        finding.files.iter().chain(run)
-    });
-    let mut told = Vec::new();
-    files.filter_map(move |facts| {
-        let at = facts.real_path.as_deref()?;
-        let new = at == real && !told.contains(&&facts.path);
-        new.then(|| {
-            told.push(&facts.path);
-            &facts.path
-        })
+/// The words of the terminal, and how it shows what comes from the PC.
+fn style() -> Style<'static> {
+    Style::terminal(&|text| shown(text, NAME_CHARS), &|text| {
+        shown(text, COMMAND_CHARS)
     })
+}
+
+fn path(path: &WinPath) -> String {
+    style().path(path)
 }
 
 /// What an action does, then its target, one value on a line.
 fn action_lines(action: &Action, finding: Option<&Finding>) -> Vec<String> {
-    let (what, mut target) = match action {
-        Action::TerminateProcess(key) => {
-            let what = format!(
-                "end the running process {}, started {}",
-                key.pid,
-                key.started.utc_text()
-            );
-            let found = finding.and_then(|finding| program(finding, *key));
-            let image = found.and_then(|program| program.image.as_ref());
-            let command = found.and_then(|program| {
-                let line = program.command_line.as_deref()?;
-                Some(command_lines(line, program.command_omitted))
-            });
-            let target = image
-                .map(|image| format!("path: {}", path(image)))
-                .into_iter()
-                .chain(command.into_iter().flatten())
-                .collect();
-            (what, target)
-        }
-        Action::Quarantine { path: file, sha256 } => {
-            let mut target = vec![format!("file: {}", path(file))];
-            target.extend(seen_as(finding, file).map(|link| format!("seen as {}", path(link))));
-            target.push(format!("sha256: {sha256}"));
-            ("move the file to quarantine".to_owned(), target)
-        }
-        Action::RemoveAutostart(entry) => {
-            ("remove the autostart entry".to_owned(), autostart(entry))
-        }
-        Action::RemoveExclusion { kind, value } => (
-            "remove the Defender exclusion".to_owned(),
-            vec![exclusion(*kind, value)],
-        ),
-        Action::EnableDefender => (
-            "turn the protection of Microsoft Defender on".to_owned(),
-            Vec::new(),
-        ),
-    };
-    let mut lines = vec![what];
-    lines.append(&mut target);
-    if finding.is_some_and(|finding| finding.breaks_proxy(action)) {
-        // Without its autostart the program goes on until Windows starts again.
-        let when = match action {
-            Action::RemoveAutostart(_) => {
-                "from the next start of Windows the browser will not reach the internet, until"
-            }
-            _ => "the browser will not reach the internet until",
-        };
-        lines.push(format!(
-            "{when} you remove the proxy setting by hand: Settings > Network & internet > Proxy"
-        ));
-    }
-    lines
+    style().action(action, finding).into_text()
+}
+
+/// What an ignored thing is, then its values, one on a line.
+fn scope_lines(scope: &IgnoreScope) -> Vec<String> {
+    style().scope(scope).into_text()
 }
 
 fn write_lines(lines: &[String], out: &mut impl Write) -> Result<(), Failure> {
@@ -1096,110 +945,6 @@ fn delete(
 
 // Ignoring.
 
-/// What the service ignores for a clue, as `entry` in its `ignore.rs` decides it; `None` when
-/// that is not allowed.
-fn scope(finding: &Finding, clue: &Clue, folder: bool) -> Option<IgnoreScope> {
-    match &clue.subject {
-        Subject::Autostart(entry) if !folder => return Some(IgnoreScope::Autostart(entry.clone())),
-        Subject::Exclusion { kind, value } if !folder => {
-            return Some(IgnoreScope::Exclusion {
-                kind: *kind,
-                value: value.clone(),
-            });
-        }
-        Subject::Extension(found) if !folder => return Some(IgnoreScope::Extension(found.clone())),
-        Subject::Proxy(found) if !folder => return Some(IgnoreScope::Proxy(found.clone())),
-        Subject::Hosts(line) if !folder => return Some(IgnoreScope::Hosts(line.clone())),
-        Subject::Shortcut(found) if !folder => return Some(IgnoreScope::Shortcut(found.clone())),
-        _ => {}
-    }
-    let (file, sha256) = responsible_file(finding, clue)?;
-    if !folder {
-        return Some(IgnoreScope::File {
-            path: file.clone(),
-            sha256: sha256?,
-        });
-    }
-    let parent_step = file.text.split(['\\', '/']).any(|part| part == "..");
-    if clue.weight == Weight::Strong || file.lossy || parent_step {
-        return None;
-    }
-    let (parent, _) = file.text.rsplit_once(['\\', '/'])?;
-    let parent = WinPath::new(parent);
-    // The root of a disk or of a share has no name.
-    parent.file_name()?;
-    Some(IgnoreScope::Folder(parent))
-}
-
-/// The file that answers for a clue: that of the program, or of the one that started it when the
-/// clue is about how a tool of Windows is used.
-fn responsible_file<'a>(
-    finding: &'a Finding,
-    clue: &'a Clue,
-) -> Option<(&'a WinPath, Option<Sha256>)> {
-    let by_starter = match clue.rule {
-        RuleId::UnsignedUnusualFolder
-        | RuleId::YaraMatch
-        | RuleId::SystemNameImitation
-        | RuleId::KnownMalware
-        | RuleId::UnexaminedProgram => false,
-        RuleId::AbusedWindowsTool
-        | RuleId::SuspiciousPowershell
-        | RuleId::DocumentSpawnsInterpreter => true,
-        RuleId::AutostartUnsigned
-        | RuleId::AutostartHiddenInterpreter
-        | RuleId::DefenderNarrowExclusion
-        | RuleId::DefenderWeakened
-        | RuleId::RecurringDetection
-        | RuleId::FindingsFlood
-        | RuleId::OutsideExtension
-        | RuleId::UnsignedProxy
-        | RuleId::HostsRedirect
-        | RuleId::BrowserShortcut
-        | RuleId::UnreadHosts
-        | RuleId::UnreadFolder => return None,
-    };
-    match &clue.subject {
-        Subject::Process(key) => {
-            let mut found = program(finding, *key)?;
-            if by_starter {
-                found = program(finding, found.parent?)?;
-            }
-            let content = found.facts.as_ref().and_then(|facts| facts.sha256);
-            Some((found.image.as_ref()?, content))
-        }
-        Subject::File(file) if !by_starter => {
-            let facts = finding.files.iter().find(|facts| facts.path == *file);
-            Some((file, facts.and_then(|facts| facts.sha256)))
-        }
-        _ => None,
-    }
-}
-
-fn scope_lines(scope: &IgnoreScope) -> Vec<String> {
-    let (what, mut target) = match scope {
-        IgnoreScope::File { path: file, sha256 } => (
-            "the file, while its content stays the same",
-            vec![format!("file: {}", path(file)), format!("sha256: {sha256}")],
-        ),
-        IgnoreScope::Folder(folder) => (
-            "everything in the folder and below it, unless the clue is strong",
-            vec![format!("folder: {}", path(folder))],
-        ),
-        IgnoreScope::Autostart(entry) => ("this autostart entry, as it is", autostart(entry)),
-        IgnoreScope::Exclusion { kind, value } => {
-            ("this Defender exclusion", vec![exclusion(*kind, value)])
-        }
-        IgnoreScope::Extension(found) => ("this browser extension", extension(found)),
-        IgnoreScope::Proxy(found) => ("this proxy setting", proxy(found)),
-        IgnoreScope::Hosts(line) => ("this line of the hosts file", vec![hosts(line)]),
-        IgnoreScope::Shortcut(found) => ("this shortcut, as it is", shortcut(found)),
-    };
-    let mut lines = vec![what.to_owned()];
-    lines.append(&mut target);
-    lines
-}
-
 fn ignore(
     client: &mut impl Link,
     finding: u64,
@@ -1311,7 +1056,10 @@ mod tests {
 
     use super::*;
     use crate::client::tests::Fake;
-    use tripwarden_core::ProxyKind;
+    use tripwarden_core::{
+        BrowserExtension, BrowserShortcut, HostsEntry, ProxyKind, ProxySetting, RuleId, Sha256,
+        UserScope,
+    };
 
     const EVIL: &str = "C:\\Users\\user\\Downloads\\a\u{202e}fdp.exe\nfinding 9\u{1b}[2J";
 
