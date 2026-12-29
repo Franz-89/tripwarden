@@ -611,3 +611,66 @@ fn an_action_that_is_no_longer_offered_is_a_change() {
         assert!(service.refuses(&command(name, &shown)), "{name}");
     }
 }
+
+#[test]
+fn findings_that_others_change_and_show_take_nothing_from_this_one() {
+    let service = Service::infected();
+    let shown = service.show();
+    let entry = |number: u32| {
+        let target = format!(r"C:\Users\user\AppData\Roaming\{number}\other.exe");
+        let mut entry = autostart(&format!("Other{number}"));
+        if let EventKind::Autostart { entry, .. } = &mut entry {
+            entry.command.clone_from(&target);
+            entry.target = Some(WinPath::new(target));
+        }
+        entry
+    };
+    for number in 0..300 {
+        service.see(entry(number));
+        if let EventKind::Autostart { entry, .. } = entry(number) {
+            let mut read = facts(3);
+            if let EventKind::FileFacts { facts } = &mut read {
+                facts.path = entry.target.unwrap();
+            }
+            service.see(read);
+        }
+    }
+    let listed = service.ran("findings").0;
+    let ids: Vec<u64> = listed["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["id"].as_u64().unwrap())
+        .collect();
+    assert!(ids.len() > 200, "{}", ids.len());
+    for _ in 0..20 {
+        for id in &ids {
+            service.0.borrow_mut().ask(&Request::Finding { id: *id });
+        }
+    }
+    service.restart(LINE);
+    assert!(!service.refuses(&command("act", &shown)));
+}
+
+#[test]
+fn a_revision_that_was_only_listed_is_not_one_that_was_read() {
+    let service = Service::infected();
+    let listed = service.ran("findings").0;
+    let revision = listed["data"]["items"][0]["revision"].as_u64().unwrap();
+    service.restart(LINE);
+    let line = format!("dismiss 1 --yes --revision {revision}");
+    assert!(service.refuses(&line));
+}
+
+#[test]
+fn what_was_shown_of_a_finding_closed_since_is_forgotten() {
+    let service = Service::infected();
+    let shown = service.show();
+    let line = command("dismiss", &shown);
+    assert!(!service.refuses(&line));
+    // The same program starts again, and the finding is open again.
+    service.restart(LINE);
+    service.rest(61_000);
+    assert_eq!(service.show()["state"], "open");
+    assert!(service.refuses(&line));
+}

@@ -86,7 +86,7 @@ mod places;
 mod proxies;
 mod requests;
 mod scan;
-mod versions;
+mod shown;
 
 pub use core::{CheckProgress, Core, CoreConfig, OpenError, Output, Reading};
 pub use jobs::{Job, JobResult, Reply};

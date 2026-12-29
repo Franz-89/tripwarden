@@ -14,8 +14,7 @@ use crate::digest::{digest, hasher};
 use crate::facts::{self, Fact};
 use crate::flood::{FLOOD, Flood};
 use crate::ignore;
-use crate::proxies::{Fading, without_proxies};
-use crate::versions::Versions;
+use crate::proxies::{Fading, Versions, without_proxies};
 
 /// Findings that may be remembered beyond those the store can hold, before looking for the ones
 /// it has removed.
@@ -38,7 +37,7 @@ pub(crate) struct Known {
     content: u64,
     /// The same without its proxies: see [`without_proxies`].
     steady: u64,
-    pub versions: Versions,
+    versions: Versions,
     /// What its clues say, sorted.
     facts: Vec<Fact>,
     /// What the user knew already from findings of earlier runs, when it was raised.
@@ -397,12 +396,13 @@ impl Core {
         }
         // A proxy that goes on or off is no change of what was found.
         let steady = without_proxies(&finding);
-        let stays = self.findings.known.get(&id);
-        let stays = stays.filter(|known| known.state == state);
-        let changed = stays
-            .filter(|known| known.steady == steady)
-            .map_or(now, |known| known.changed);
-        let versions = stays.map(|known| known.versions.clone());
+        let last = self.findings.known.get(&id);
+        if last.is_some_and(|known| known.state != state) {
+            self.shown.forget(id);
+        }
+        let same = last.filter(|known| known.steady == steady && known.state == state);
+        let changed = same.map_or(now, |known| known.changed);
+        let versions = same.map(|known| known.versions.clone());
         self.findings.known.insert(
             id,
             Known {
@@ -722,6 +722,7 @@ impl Core {
                 continue;
             }
             self.findings.known.remove(&entry.id);
+            self.shown.forget(entry.id);
             if entry.state == State::Open {
                 let summary = summary(&finding, entry.revision, State::SetAside);
                 out.push(Output::News(News::Finding(summary)));
@@ -759,6 +760,7 @@ impl Core {
             known.changed = now;
             known.versions = Versions::default();
         }
+        self.shown.forget(id);
         if is_closed(state) {
             self.notifier.forget(id);
             if id == FLOOD {
@@ -781,6 +783,7 @@ impl Core {
             return;
         }
         known.state = State::Superseded;
+        self.shown.forget(id);
         self.notifier.forget(id);
         self.tell_of(id, out);
         self.archive.drop_unsaved(id);
@@ -831,6 +834,7 @@ impl Core {
             }
             let known = &self.findings.known;
             self.analyses.retain(|id| known.contains_key(&id));
+            self.shown.retain(|id| known.contains_key(&id));
             return;
         };
         let kept: BTreeSet<u64> = store
@@ -844,6 +848,7 @@ impl Core {
             .retain(|id, _| kept.contains(id) || archive.is_unsaved(*id));
         let known = &self.findings.known;
         self.analyses.retain(|id| known.contains_key(&id));
+        self.shown.retain(|id| known.contains_key(&id));
         self.findings.earlier.retain(|_, ids| {
             ids.retain(|id| known.contains_key(id));
             !ids.is_empty()

@@ -16,7 +16,7 @@ use crate::findings::{Known, is_closed};
 use crate::history::{self, Past};
 use crate::jobs::Reply;
 use crate::requests::{code, unfit};
-use crate::versions::Decision;
+use crate::shown::Decision;
 
 /// What an administrator asked for, while it is carried out one job at a time.
 pub(crate) struct Work {
@@ -237,12 +237,12 @@ impl Core {
         };
         let mut stored = last(self)?;
         let decision = Decision::Run(chosen);
-        if !self.findings.still_holds(&stored, revision, decision) {
+        if !self.still_holds(&stored, revision, decision) {
             return Err(ErrorCode::Changed);
         }
         // The process to end is the one that runs now, when it is another run of the same.
         let waiting = self.pace.waiting(id);
-        if waiting.is_some_and(|waiting| self.findings.runs_the_same(waiting)) {
+        if waiting.is_some_and(|waiting| self.runs_the_same(waiting, &stored.finding)) {
             self.accept_held(id, now, out);
             stored = last(self)?;
         }
