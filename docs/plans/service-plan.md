@@ -107,7 +107,7 @@ Limiti noti: un file con più nomi (collegamenti fisici) non va in quarantena; c
 
 [Progetto](../superpowers/specs/2026-12-29-tripwarden-ui-design.md). Il modello portabile lo scrive il Mac ([settimo giro](../handoff/seventh-round.md)).
 
-- [ ] Crate `tripwarden-ui` con le basi grafiche di RustTaskManager e una schermata disegnata in memoria con dati inventati. Mostrare le immagini all'utente.
+- [x] Crate `tripwarden-ui` con le basi grafiche di RustTaskManager e una schermata disegnata in memoria con dati inventati. Mostrare le immagini all'utente.
 - [ ] Finestra vera: barra in alto, schede, segnalazioni con altezza variabile, scorrimento, tastiera, tema, DPI.
 - [ ] Unire `tripwarden-view` e collegare la finestra al servizio, con riconnessione.
 - [ ] Icona vicino all'orologio, notifiche, una sola finestra per sessione.

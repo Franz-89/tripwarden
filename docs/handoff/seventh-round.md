@@ -48,7 +48,7 @@ I nomi dei campi delle viste sono tuoi; i vincoli no:
 
 - **Testo già pulito e nella lingua scelta** in ogni `String`. Rendere pubblica la pulizia di `tripwarden-explain`; nessun testo grezzo del protocollo arriva alla finestra. Un test lo prova con caratteri di controllo, invisibili e che invertono il testo in **ogni** campo.
 - `StatusView`: tono (bene, attenzione, male, spento), titolo, righe di spiegazione (parti ferme, eventi persi, sola osservazione), stato di `Controlla ora` (pronto, in corso con avanzamento, di un altro, aspetta N secondi, non disponibile e perché).
-- `FindingsView`: alte e da rivedere aperte, le informative in un gruppo con il numero, le chiuse a parte. Ogni scheda: id, versione, livello, titolo, quando, riassunto, dettagli se aperta, pulsanti con testo e, se spenti, il motivo.
+- `FindingsView`: alte e da controllare aperte, le informative in un gruppo con il numero, le chiuse a parte. Ogni scheda: id, versione, livello, titolo, quando, riassunto, dettagli se aperta, pulsanti con testo e, se spenti, il motivo.
 - Una scheda aperta resta aperta quando la segnalazione cambia; l'ordine non salta sotto il mouse: una novità non sposta le schede già mostrate, un nuovo rischio alto va in cima.
 - **Nessuna richiesta inutile:** le novità aggiornano ciò che c'è; i dettagli si leggono solo per una scheda aperta o per un avviso; gli elenchi a pagine, al massimo una richiesta in volo per elenco. Il servizio concede 20 richieste al secondo e scollega chi ha più di 64 novità non lette.
 - **Riconnessione** con attese da 1 a 30 s, poi tutto riletto, perché le novità non si ripetono.
