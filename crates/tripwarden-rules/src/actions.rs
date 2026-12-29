@@ -2,7 +2,7 @@
 
 use tripwarden_core::{
     Action, AutostartEntry, BrowserExtension, Clue, FileFacts, IgnoreScope, Level, Program, RuleId,
-    Signature, Subject, Weight, WinPath,
+    Signature, Subject, Unexamined, Weight, WinPath,
 };
 
 use crate::definitions::{
@@ -163,11 +163,13 @@ impl RulesEngine {
         if shown != facts && self.may_be_there(shown) {
             *facts = shown.clone();
         }
+        if facts.sha256.is_none() || facts.signature.is_none() {
+            return;
+        }
         let now = self.facts_of(&facts.path);
-        if facts.sha256.is_some()
-            && facts.signature.is_some()
-            && let Some(now) = now.filter(|now| now.sha256.is_none())
-        {
+        if self.is_missing(&facts.path) {
+            facts.unexamined = Some(Unexamined::Unreadable);
+        } else if let Some(now) = now.filter(|now| now.sha256.is_none()) {
             facts.unexamined = now.unexamined;
         }
     }

@@ -121,7 +121,8 @@ pub struct FileFacts {
     /// field unknown and nothing here.
     ///
     /// With both a content and a signature, which only the facts shown by a finding have, those
-    /// were read before and the file cannot be read now: see
+    /// were read before and the file cannot be read now, or was not found while its program runs
+    /// and may put it back: see
     /// [`unreadable_now`](Self::unreadable_now). With a content alone the signature could not be
     /// told.
     #[serde(default, skip_serializing_if = "Option::is_none")]

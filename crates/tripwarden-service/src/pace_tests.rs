@@ -758,3 +758,45 @@ fn a_setting_that_comes_back_opens_its_finding_at_once() {
     see(&mut core, at(12), exclusion(Change::Added, r"C:\"));
     assert_eq!(core.findings.state(1), Some(State::Open));
 }
+
+#[test]
+fn a_file_put_away_and_back_over_and_over_is_not_written_each_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    for kind in unsigned(1, "tool.exe", 1) {
+        see(&mut core, at(1), kind);
+    }
+    let analysis = tripwarden_core::FileAnalysis {
+        path: WinPath::new(TOOL),
+        sha256: Some(Sha256([1; 32])),
+        outcome: tripwarden_core::AnalysisOutcome::Completed { yara: Vec::new() },
+        known: Some(tripwarden_core::KnownMalware {
+            name: None,
+            source: tripwarden_core::MalwareSource::HashList,
+        }),
+    };
+    see(&mut core, at(3), EventKind::FileAnalysis { analysis });
+    let quarantine = |core: &Core| {
+        let (_, finding) = finding(core, 1);
+        let actions = finding.actions.iter();
+        let quarantine = actions.filter(|action| matches!(action, Action::Quarantine { .. }));
+        quarantine.count()
+    };
+    assert_eq!(quarantine(&core), 1);
+    let (mut written, mut last) = (0, finding(&core, 1).0);
+    for second in 10..610 {
+        let mut facts = facts(TOOL);
+        if second % 2 == 0 {
+            facts.sha256 = None;
+            facts.signature = None;
+        }
+        see(&mut core, at(second), EventKind::FileFacts { facts });
+        core.tick(at(second));
+        let now = finding(&core, 1).0;
+        written += u32::from(now != last);
+        last = now;
+        assert_eq!(quarantine(&core), 1, "{second}");
+    }
+    // Two a minute at most: the one that waited, and the next when that was as the saved one.
+    assert!((2..=21).contains(&written), "{written}");
+}
