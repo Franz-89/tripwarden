@@ -41,7 +41,11 @@ mod redact;
 mod request;
 mod texts;
 
-pub use explain::{ActionText, Context, Explanation, Language, Line, Moment, Section, explain};
+pub use clean::clean;
+pub use explain::{
+    ActionText, Context, Explanation, Language, Line, Moment, Section, clue_sentences, explain,
+    when,
+};
 pub use request::{
     AiCommand, AiProgram, Opinion, command, read_opinion, request_text, version_is_enough,
 };

@@ -81,28 +81,45 @@ pub struct ActionText {
     pub text: String,
 }
 
+/// What each clue of `finding` says, in the order of [`Finding::clues`], without personal data. The
+/// timeline of [`explain`] follows time instead, and tells what is repeated once.
+pub fn clue_sentences(finding: &Finding, context: &Context) -> Vec<String> {
+    let writer = Writer::new(finding, context);
+    let clues = finding.clues.iter();
+    clues.map(|clue| sentence(&writer.clause(clue))).collect()
+}
+
+/// When something happened, in the words that [`explain`] uses.
+pub fn when(at: Timestamp, context: &Context) -> String {
+    let texts = texts(context.language);
+    let offset = context.utc_offset_minutes;
+    let (day, ms) = local(at, offset);
+    let (today, _) = local(context.now, offset);
+    let time = format!("{:02}:{:02}", ms / 3_600_000, ms / 60_000 % 60);
+    match today - day {
+        0 => fill(&texts.time.today, &[("time", &time)]),
+        1 => fill(&texts.time.yesterday, &[("time", &time)]),
+        _ => date(texts, day, &time),
+    }
+}
+
+fn date(texts: &Texts, days: i64, time: &str) -> String {
+    let (year, month, day) = civil_date(days);
+    fill(
+        &texts.time.date,
+        &[
+            ("day", &format!("{day:02}")),
+            ("month", &format!("{month:02}")),
+            ("year", &year.to_string()),
+            ("time", time),
+        ],
+    )
+}
+
 /// Explains `finding` without personal data.
 pub fn explain(finding: &Finding, context: &Context) -> Explanation {
-    let texts = texts(context.language);
-    let p = &texts.placeholders;
-    let redactor = Redactor::new(
-        &context.user_name,
-        &context.computer_name,
-        Placeholders {
-            user: p.user.clone(),
-            computer: p.computer.clone(),
-            email: p.email.clone(),
-            address: p.address.clone(),
-            secret: p.secret.clone(),
-            encoded: p.encoded.clone(),
-        },
-    );
-    let writer = Writer {
-        finding,
-        context,
-        texts,
-        redactor,
-    };
+    let writer = Writer::new(finding, context);
+    let texts = writer.texts;
 
     // In the order they happened; what a check found has no time and goes last.
     let mut clues: Vec<(&Clue, String)> = finding
@@ -125,7 +142,7 @@ pub fn explain(finding: &Finding, context: &Context) -> Explanation {
     Explanation {
         level: finding.level,
         title: level.clone(),
-        when: latest.map_or_else(|| texts.details.unknown.clone(), |at| writer.when(at)),
+        when: latest.map_or_else(|| texts.details.unknown.clone(), |at| when(at, context)),
         summary: writer.summary(&clues),
         timeline: writer.timeline(&clues, latest),
         details: writer.details(),
@@ -202,7 +219,30 @@ struct Writer<'a> {
     redactor: Redactor,
 }
 
-impl Writer<'_> {
+impl<'a> Writer<'a> {
+    fn new(finding: &'a Finding, context: &'a Context) -> Self {
+        let texts = texts(context.language);
+        let p = &texts.placeholders;
+        let redactor = Redactor::new(
+            &context.user_name,
+            &context.computer_name,
+            Placeholders {
+                user: p.user.clone(),
+                computer: p.computer.clone(),
+                email: p.email.clone(),
+                address: p.address.clone(),
+                secret: p.secret.clone(),
+                encoded: p.encoded.clone(),
+            },
+        );
+        Self {
+            finding,
+            context,
+            texts,
+            redactor,
+        }
+    }
+
     // Text that comes from events.
 
     fn name(&self, text: &str) -> String {
@@ -520,31 +560,6 @@ impl Writer<'_> {
 
     // Times.
 
-    fn date(&self, days: i64, time: &str) -> String {
-        let (year, month, day) = civil_date(days);
-        fill(
-            &self.texts.time.date,
-            &[
-                ("day", &format!("{day:02}")),
-                ("month", &format!("{month:02}")),
-                ("year", &year.to_string()),
-                ("time", time),
-            ],
-        )
-    }
-
-    fn when(&self, at: Timestamp) -> String {
-        let offset = self.context.utc_offset_minutes;
-        let (day, ms) = local(at, offset);
-        let (today, _) = local(self.context.now, offset);
-        let time = format!("{:02}:{:02}", ms / 3_600_000, ms / 60_000 % 60);
-        match today - day {
-            0 => fill(&self.texts.time.today, &[("time", &time)]),
-            1 => fill(&self.texts.time.yesterday, &[("time", &time)]),
-            _ => self.date(day, &time),
-        }
-    }
-
     fn timeline(&self, clues: &[(&Clue, String)], latest: Option<Timestamp>) -> Vec<Moment> {
         let offset = self.context.utc_offset_minutes;
         let latest_day = latest.map(|at| local(at, offset).0);
@@ -564,7 +579,7 @@ impl Writer<'_> {
                     time: if Some(day) == latest_day {
                         time
                     } else {
-                        self.date(day, &time)
+                        date(self.texts, day, &time)
                     },
                     text: sentence(clause),
                 }
