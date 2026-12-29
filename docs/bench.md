@@ -82,7 +82,18 @@ Prova di due ore del 2026-12-28, commit 4bf1514, con i limiti in byte del motore
 
 - CPU media 0,57% di un core, minuto peggiore 4,40%, nessun evento perso. Arresto in 2 s.
 - La memoria sale mentre altri programmi lavorano e resta ferma quando smettono (29,0 MB dal minuto 102 al 117). Che torni giù dopo una lunga calma si è visto solo nella prova del motore, non ancora nel servizio.
-- **Troppe scritture sul disco:** 3.329 salvataggi e 37 riscritture del registro in due ore, circa 300 MB stimati. Quasi tutti per una sola segnalazione informativa con 100 processi, salvata per intero (94 KB) a ogni avvio dello stesso programma. Da correggere: punto J7 del sesto giro.
+- **Troppe scritture sul disco:** 3.329 salvataggi e 37 riscritture del registro in due ore, circa 300 MB stimati. Quasi tutti per una sola segnalazione informativa con 100 processi, salvata per intero (94 KB) a ogni avvio dello stesso programma. Corretto con la richiesta 50.
+
+Ripetuta il 2026-12-29, commit a9ce5a3, dopo la richiesta 50. PC in uso ma più calmo: compilazioni in 23 minuti su 120, senza regole YARA:
+
+| Minuto | 1 | 24 | 48 | 72 | 96 | 112 | 120 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Memoria privata, MB | 14,1 | 16,8 | 18,1 | 17,7 | 21,9 | 22,3 | 27,2 |
+| Scritti dall'avvio, MB | 0,0 | 0,7 | 1,2 | 1,9 | 2,8 | 3,5 | 7,2 |
+
+- CPU media 0,42% di un core, minuto peggiore 1,25%, nessun evento perso. Arresto in 1 s.
+- **Scritti 7,2 MB in due ore**, contati da Windows, contro i circa 300 stimati prima. Il confronto non è alla pari, perché l'attività sul PC era diversa. Negli ultimi 8 minuti, con una compilazione in corso, circa 0,5 MB al minuto: una segnalazione grande (fino a 89 KB) salvata per intero.
+- La memoria è salita di 5 MB in quegli stessi 8 minuti. Il ritorno dopo una lunga calma resta da vedere nel servizio.
 
 ## Defender su richiesta
 
@@ -129,4 +140,4 @@ Un programma che si avvia di continuo cambia ogni volta la sua segnalazione. Le 
 | Informativa, 100 processi | 314,7 MB | 12,9 MB | 3.000, 136 |
 | Da rivedere, 100 processi che finiscono | 613,6 MB | 12,5 MB | 6.000, 136 |
 
-Da misurare di nuovo su Windows, nella prova di due ore.
+Su Windows: 7,2 MB in due ore di uso reale, nella prova del 2026-12-29 qui sopra.
