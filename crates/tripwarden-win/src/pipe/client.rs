@@ -13,7 +13,7 @@ use tripwarden_protocol::{
     Response, ServerMessage, read_frame, read_hello, write_frame, write_hello,
 };
 use windows_sys::Win32::Foundation::{
-    ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_NOT_CONNECTED, ERROR_SEM_TIMEOUT,
+    ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_NOT_CONNECTED, ERROR_SEM_TIMEOUT, HANDLE,
     INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
@@ -22,7 +22,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
 
-use super::io::{Arrived, Pipe};
+use super::io::{Arrived, Event, Pipe, wait};
 use super::security::{ADMINISTRATORS, SYSTEM, owner};
 use super::{CLIENT_ACCESS, wide_name};
 
@@ -101,6 +101,49 @@ impl From<FrameError> for ClientError {
     }
 }
 
+/// Ends the wait of a thread that listens to the service, from any other thread. A wake that
+/// finds nobody waiting ends the next wait; many of them count as one.
+#[derive(Clone)]
+pub struct Wake(Arc<Event>);
+
+impl Wake {
+    pub fn new() -> io::Result<Self> {
+        Ok(Self(Arc::new(Event::auto()?)))
+    }
+
+    pub fn wake(&self) {
+        self.0.set();
+    }
+
+    /// The same wait as [`Client::hear`] while there is no connection: whether it was woken
+    /// before `deadline`.
+    pub fn wait(&self, deadline: Option<Instant>) -> io::Result<bool> {
+        Ok(wait(&[self.0.raw()], deadline)?.is_some())
+    }
+}
+
+/// What ended a wait of [`Client::hear`].
+#[derive(Debug, PartialEq)]
+pub enum Heard {
+    /// The answer to the request that [`Client::send`] gave this number.
+    Reply {
+        id: u64,
+        response: Response,
+    },
+    News(News),
+    /// The [`Wake`] was used.
+    Woken,
+    /// The deadline passed.
+    Late,
+}
+
+/// What ended one wait on the pipe.
+enum Received {
+    Message(ServerMessage),
+    Woken,
+    Late,
+}
+
 /// A connection to the service.
 pub struct Client {
     /// `None` after a failure that leaves the start of the next message unknown.
@@ -141,6 +184,33 @@ impl Client {
     /// a message was cut halfway.
     pub fn call(&mut self, request: Request, limit: Duration) -> Result<Response, ClientError> {
         let deadline = Instant::now() + limit;
+        let call = self.send_by(request, deadline)?;
+        loop {
+            match self.receive(None, Some(deadline))? {
+                Received::Message(ServerMessage::Reply { id, response }) if id == call => {
+                    return Ok(response);
+                }
+                // The late answer to a call that gave up.
+                Received::Message(ServerMessage::Reply { .. }) => {}
+                Received::Message(ServerMessage::News(news)) => {
+                    if self.news.len() == NEWS_KEPT {
+                        self.pipe = None;
+                        return Err(ClientError::Closed);
+                    }
+                    self.news.push_back(news);
+                }
+                Received::Woken | Received::Late => return Err(ClientError::TimedOut),
+            }
+        }
+    }
+
+    /// Makes a request without waiting for its answer, which [`Client::hear`] gives with the
+    /// number returned here. `limit` is for the service to take the request.
+    pub fn send(&mut self, request: Request, limit: Duration) -> Result<u64, ClientError> {
+        self.send_by(request, Instant::now() + limit)
+    }
+
+    fn send_by(&mut self, request: Request, deadline: Instant) -> Result<u64, ClientError> {
         self.next_id += 1;
         let call = Call {
             id: self.next_id,
@@ -158,20 +228,23 @@ impl Client {
             self.pipe = None;
             return Err(why.map_or_else(|| error.into(), ClientError::Closing));
         }
-        loop {
-            match self.receive(deadline)?.ok_or(ClientError::TimedOut)? {
-                ServerMessage::Reply { id, response } if id == call.id => return Ok(response),
-                // The late answer to a call that gave up.
-                ServerMessage::Reply { .. } => {}
-                ServerMessage::News(news) => {
-                    if self.news.len() == NEWS_KEPT {
-                        self.pipe = None;
-                        return Err(ClientError::Closed);
-                    }
-                    self.news.push_back(news);
-                }
-            }
+        Ok(call.id)
+    }
+
+    /// The next answer or news, whichever comes first, in one wait that `wake` and `deadline`
+    /// also end. Nothing is lost when they do. After an error the connection is over.
+    pub fn hear(&mut self, wake: &Wake, deadline: Option<Instant>) -> Result<Heard, ClientError> {
+        if let Some(news) = self.news.pop_front() {
+            return Ok(Heard::News(news));
         }
+        Ok(match self.receive(Some(wake.0.raw()), deadline)? {
+            Received::Message(ServerMessage::Reply { id, response }) => {
+                Heard::Reply { id, response }
+            }
+            Received::Message(ServerMessage::News(news)) => Heard::News(news),
+            Received::Woken => Heard::Woken,
+            Received::Late => Heard::Late,
+        })
     }
 
     /// The next news, waiting at most `limit` for it; `None` when there is none.
@@ -181,10 +254,10 @@ impl Client {
         }
         let deadline = Instant::now() + limit;
         loop {
-            match self.receive(deadline)? {
-                None => return Ok(None),
-                Some(ServerMessage::News(news)) => return Ok(Some(news)),
-                Some(ServerMessage::Reply { .. }) => {}
+            match self.receive(None, Some(deadline))? {
+                Received::Message(ServerMessage::News(news)) => return Ok(Some(news)),
+                Received::Message(ServerMessage::Reply { .. }) => {}
+                Received::Woken | Received::Late => return Ok(None),
             }
         }
     }
@@ -192,26 +265,32 @@ impl Client {
     /// The reason among what has already arrived, keeping the news before it.
     fn closing_reason(&mut self) -> Option<ClosingReason> {
         while self.news.len() < NEWS_KEPT {
-            match self.receive(Instant::now()) {
-                Ok(Some(ServerMessage::News(news))) => self.news.push_back(news),
-                Ok(Some(ServerMessage::Reply { .. })) => {}
+            match self.receive(None, Some(Instant::now())) {
+                Ok(Received::Message(ServerMessage::News(news))) => self.news.push_back(news),
+                Ok(Received::Message(ServerMessage::Reply { .. })) => {}
                 Err(ClientError::Closing(reason)) => return Some(reason),
-                Ok(None) | Err(_) => return None,
+                Ok(Received::Woken | Received::Late) | Err(_) => return None,
             }
         }
         None
     }
 
-    /// `None` when nothing began to arrive by `deadline`. [`News::Closing`] is given as the
-    /// error that it announces.
-    fn receive(&mut self, deadline: Instant) -> Result<Option<ServerMessage>, ClientError> {
+    /// Late when nothing began to arrive by `deadline`. [`News::Closing`] is given as the error
+    /// that it announces.
+    fn receive(
+        &mut self,
+        wake: Option<HANDLE>,
+        deadline: Option<Instant>,
+    ) -> Result<Received, ClientError> {
         let pipe = self.pipe.as_mut().ok_or(ClientError::Closed)?;
-        let message = match pipe.receive(&[], None, Some(deadline)) {
-            Err(error) if error.kind() == io::ErrorKind::TimedOut => return Ok(None),
+        let message = match pipe.receive(&[], wake, deadline) {
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => return Ok(Received::Late),
+            Ok(Arrived::Woken) => return Ok(Received::Woken),
             Err(error) => Err(error.into()),
-            Ok(Arrived::Closed | Arrived::Woken) => Err(ClientError::Closed),
+            Ok(Arrived::Closed) => Err(ClientError::Closed),
             Ok(Arrived::Data) => {
-                let finish = deadline.max(Instant::now() + MESSAGE);
+                // Nothing wakes this thread meanwhile, so it cannot wait for a far deadline.
+                let finish = Instant::now() + MESSAGE;
                 read_frame(&mut pipe.within(&[], finish), MAX_RESPONSE_BYTES)
                     .map_err(ClientError::from)
                     .and_then(|message| match message {
@@ -226,7 +305,7 @@ impl Client {
         if message.is_err() {
             self.pipe = None;
         }
-        message.map(Some)
+        message.map(Received::Message)
     }
 }
 

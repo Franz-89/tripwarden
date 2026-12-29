@@ -1,7 +1,7 @@
 // From RustTaskManager, by the same author and under the same licence.
 //! The menu of the icon, the one Windows draws.
-use crate::{texts, view::Tone};
 use std::ptr::null;
+use tripwarden_view::{Labels, Tone};
 use windows_sys::Win32::{
     Foundation::{HWND, POINT},
     UI::WindowsAndMessaging::*,
@@ -23,29 +23,24 @@ enum Line {
     Gap,
 }
 
-fn lines(state: Tone) -> [Line; 6] {
-    let stopped = state == Tone::Off;
+fn lines(state: Tone, labels: &Labels) -> [Line; 6] {
     [
-        Line::Choice(texts::OPEN, Choice::Open),
-        if stopped {
-            Line::Grey(texts::CHECK_NOW)
+        Line::Choice(labels.menu_open, Choice::Open),
+        if state == Tone::Off {
+            Line::Grey(labels.menu_check)
         } else {
-            Line::Choice(texts::CHECK_NOW, Choice::CheckNow)
+            Line::Choice(labels.menu_check, Choice::CheckNow)
         },
-        Line::Choice(texts::SETTINGS, Choice::Settings),
+        Line::Choice(labels.menu_settings, Choice::Settings),
         Line::Gap,
-        Line::Choice(texts::CLOSE_ICON, Choice::Close),
-        Line::Grey(if stopped {
-            texts::PROTECTION_IS_OFF
-        } else {
-            texts::PROTECTION_GOES_ON
-        }),
+        Line::Choice(labels.menu_close, Choice::Close),
+        Line::Grey(labels.menu_protection),
     ]
 }
 
 /// Shows the menu and waits for the choice; messages go on arriving meanwhile.
-pub(super) fn choose(window: HWND, at: POINT, state: Tone) -> Option<Choice> {
-    let lines = lines(state);
+pub(super) fn choose(window: HWND, at: POINT, state: Tone, labels: &Labels) -> Option<Choice> {
+    let lines = lines(state, labels);
     // SAFETY: The menu is live until it is destroyed here, and the labels are terminated. The
     // window has to be in front or the menu would not close when the user clicks elsewhere; the
     // empty message completes that, as Windows asks.
@@ -79,39 +74,49 @@ pub(super) fn choose(window: HWND, at: POINT, state: Tone) -> Option<Choice> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tripwarden_view::{Context, Kind, Language, Model, Timestamp};
+
+    fn labels(language: Language) -> Labels {
+        let reader = Context {
+            user_name: String::new(),
+            computer_name: String::new(),
+            now: Timestamp(0),
+            utc_offset_minutes: 0,
+            language,
+        };
+        Model::new(Kind::Tray, reader).labels()
+    }
 
     #[test]
-    fn closing_the_icon_says_what_happens_to_the_protection() {
+    fn a_check_is_offered_only_when_something_answers() {
+        let labels = labels(Language::Italian);
         for state in [Tone::Good, Tone::Attention, Tone::Bad, Tone::Off] {
-            let lines = lines(state);
+            let lines = lines(state, &labels);
             let has = |choice| {
                 let mut lines = lines.iter();
                 lines.any(|line| matches!(line, Line::Choice(_, other) if *other == choice))
             };
             assert!([Choice::Open, Choice::Settings, Choice::Close].map(has) == [true; 3]);
             assert_eq!(has(Choice::CheckNow), state != Tone::Off);
-            let last = if state == Tone::Off {
-                texts::PROTECTION_IS_OFF
-            } else {
-                texts::PROTECTION_GOES_ON
-            };
-            assert_eq!(lines[5], Line::Grey(last));
+            assert_eq!(lines[5], Line::Grey(labels.menu_protection));
         }
     }
 
     #[test]
     fn every_line_has_its_own_letter() {
-        let letters: Vec<char> = lines(Tone::Good)
-            .iter()
-            .filter_map(|line| match line {
-                Line::Choice(label, _) => label.split_once('&')?.1.chars().next(),
-                _ => None,
-            })
-            .map(|letter| letter.to_ascii_lowercase())
-            .collect();
-        let mut once = letters.clone();
-        once.sort_unstable();
-        once.dedup();
-        assert_eq!((letters.len(), once.len()), (4, 4));
+        for language in [Language::Italian, Language::English] {
+            let mut letters: Vec<char> = lines(Tone::Good, &labels(language))
+                .iter()
+                .filter_map(|line| match line {
+                    Line::Choice(label, _) => label.split_once('&')?.1.chars().next(),
+                    _ => None,
+                })
+                .map(|letter| letter.to_ascii_lowercase())
+                .collect();
+            assert_eq!(letters.len(), 4);
+            letters.sort_unstable();
+            letters.dedup();
+            assert_eq!(letters.len(), 4, "{language:?}");
+        }
     }
 }

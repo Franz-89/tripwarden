@@ -1,33 +1,32 @@
 use super::*;
 use crate::{
     screen::tests::{Wide, card, centre, details, findings, settings},
-    theme::ThemePreference,
-    view::{CardView, ListView},
+    view::{CardView, ListView, Theme},
 };
 
 /// Shows what it holds and writes down what it is told.
 struct Fake {
     cards: Vec<CardView>,
     observe_only: bool,
-    acts: Vec<Act>,
+    acts: Vec<UserAct>,
 }
 
 impl Driver for Fake {
-    fn act(&mut self, act: Act) {
+    fn act(&mut self, act: UserAct) {
         self.acts.push(act);
         match act {
-            Act::Card { card, open, .. } => {
+            UserAct::Card { card, open, .. } => {
                 for view in self.cards.iter_mut().filter(|view| view.id == card) {
                     view.details = open.then(|| details("setup.exe"));
                 }
             }
-            Act::Find(card) => {
+            UserAct::Find(card) => {
                 for view in self.cards.iter_mut().filter(|view| view.id == card) {
                     view.details = Some(details("setup.exe"));
                 }
             }
-            Act::Press { card, .. } => self.cards.retain(|view| view.id != card),
-            Act::Switch { on, .. } => self.observe_only = on,
+            UserAct::Press { card, .. } => self.cards.retain(|view| view.id != card),
+            UserAct::Switch { on, .. } => self.observe_only = on,
             _ => {}
         }
     }
@@ -53,8 +52,8 @@ impl Driver for Fake {
         view
     }
 
-    fn theme(&self) -> ThemePreference {
-        ThemePreference::Light
+    fn theme(&self) -> Theme {
+        Theme::Light
     }
 }
 
@@ -131,7 +130,7 @@ impl Bench {
 }
 
 const FIRST: Target = Target::Button { card: 1, button: 1 };
-const PRESS_FIRST: Act = Act::Press {
+const PRESS_FIRST: UserAct = UserAct::Press {
     page: Page::Findings,
     card: 1,
     button: 1,
@@ -293,9 +292,9 @@ fn settings_are_changed_from_what_is_shown() {
         option: 2,
     });
     let expected = [
-        Act::Switch { setting, on: true },
-        Act::Switch { setting, on: false },
-        Act::Choose {
+        UserAct::Switch { setting, on: true },
+        UserAct::Switch { setting, on: false },
+        UserAct::Choose {
             setting: theme,
             option: 2,
         },
@@ -355,7 +354,7 @@ fn the_scrollbar_follows_the_mouse_from_where_it_is_held() {
 #[test]
 fn what_is_under_the_mouse_stays_there() {
     let mut bench = Bench::new(6);
-    bench.fake.act(Act::Card {
+    bench.fake.act(UserAct::Card {
         page: Page::Findings,
         card: 1,
         open: true,

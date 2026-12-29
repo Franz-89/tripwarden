@@ -2,10 +2,10 @@
 //! here can be tested.
 use crate::{
     args::Goal,
-    driver::{Act, Driver},
+    driver::Driver,
     metrics::{self as m, Point, Rect},
     screen::{Layout, Measure, Opening, State, Target},
-    view::{Page, PageView, ScreenView, Setting},
+    view::{Page, PageView, ScreenView, Setting, UserAct},
 };
 use std::time::{Duration, Instant};
 use windows_core::Result;
@@ -176,7 +176,7 @@ impl Ui {
             Goal::Finding(number) => {
                 self.show(Page::Findings, around)?;
                 self.wanted = Some(number.get());
-                self.act(Act::Find(number.get()), around)
+                self.act(UserAct::Find(number.get()), around)
             }
         }
     }
@@ -417,7 +417,7 @@ impl Ui {
         if let Some(card) = card {
             let page = self.page;
             let open = false;
-            self.act(Act::Card { page, card, open }, around)?;
+            self.act(UserAct::Card { page, card, open }, around)?;
             return Ok(true);
         }
         if matches!(self.page, Page::Settings | Page::Ignored) {
@@ -427,7 +427,7 @@ impl Ui {
         Ok(false)
     }
 
-    fn act(&mut self, act: Act, around: &mut Around<'_>) -> Result<()> {
+    fn act(&mut self, act: UserAct, around: &mut Around<'_>) -> Result<()> {
         around.driver.act(act);
         self.refresh(around)
     }
@@ -438,30 +438,34 @@ impl Ui {
             Target::Tab(page) | Target::Link(page) => return self.show(page, around),
             Target::Settings => return self.show(Page::Settings, around),
             Target::Back => return self.back(around),
-            Target::Scrollbar => return Ok(()),
-            Target::Check => Act::CheckNow,
-            Target::StopCheck => Act::StopCheck,
-            Target::More(list) => Act::LoadMore(list),
-            Target::Button { card, button } => Act::Press { page, card, button },
-            Target::Choice { setting, option } => Act::Choose { setting, option },
+            Target::Scrollbar | Target::Confirm | Target::Cancel => return Ok(()),
+            Target::Check => UserAct::CheckNow,
+            Target::StopCheck => UserAct::StopCheck,
+            Target::More(list) => UserAct::LoadMore(list),
+            Target::Button { card, button } => UserAct::Press { page, card, button },
+            Target::Choice { setting, option } => UserAct::Choose { setting, option },
             Target::Details(card) => {
                 let mut cards = self.view.page.cards();
                 let open = cards.any(|view| view.id == card && view.details.is_none());
-                Act::Card { page, card, open }
+                UserAct::Card { page, card, open }
             }
-            Target::Group => match &self.view.page {
-                PageView::Findings(view) => Act::Group {
-                    open: view
-                        .informative
-                        .as_ref()
-                        .is_some_and(|group| group.open.is_none()),
-                },
-                _ => return Ok(()),
-            },
+            Target::Group | Target::Closed => {
+                let PageView::Findings(view) = &self.view.page else {
+                    return Ok(());
+                };
+                let (group, closed) = (&view.informative, target == Target::Closed);
+                let group = if closed { &view.closed } else { group };
+                let open = group.as_ref().is_some_and(|group| group.open.is_none());
+                if closed {
+                    UserAct::Closed { open }
+                } else {
+                    UserAct::Group { open }
+                }
+            }
             Target::Switch(setting) => {
                 let mut switches = switches(&self.view);
                 match switches.find(|(other, _)| *other == setting) {
-                    Some((_, on)) => Act::Switch { setting, on: !on },
+                    Some((_, on)) => UserAct::Switch { setting, on: !on },
                     None => return Ok(()),
                 }
             }
@@ -500,7 +504,7 @@ impl Ui {
         let known = self.scrolls.iter().find(|(other, _)| *other == page);
         let scroll = known.filter(|_| !deeper).map_or(0.0, |(_, scroll)| *scroll);
 
-        around.driver.act(Act::Show(page));
+        around.driver.act(UserAct::Show(page));
         self.page = page;
         if !matches!(page, Page::Settings | Page::Ignored) {
             self.tab = page;

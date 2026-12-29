@@ -1,62 +1,25 @@
 //! Between the window and whoever knows the facts.
-use crate::{
-    theme::ThemePreference,
-    view::{List, Page, ScreenView, Setting},
-};
 use std::sync::{
     Arc, Mutex, PoisonError,
     atomic::{AtomicBool, AtomicIsize, Ordering},
 };
+use tripwarden_view::{Page, ScreenView, Theme, UserAct};
 use windows_sys::Win32::{
     Foundation::HWND,
     UI::WindowsAndMessaging::{PostMessageW, WM_APP},
 };
 
-/// What the user did.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Act {
-    Show(Page),
-    /// The window was opened on this finding: its card opens, and the group it is in.
-    Find(u64),
-    /// Opens or closes a card.
-    Card {
-        page: Page,
-        card: u64,
-        open: bool,
-    },
-    /// Opens or closes the informative findings.
-    Group {
-        open: bool,
-    },
-    CheckNow,
-    StopCheck,
-    LoadMore(List),
-    Press {
-        page: Page,
-        card: u64,
-        button: u32,
-    },
-    Choose {
-        setting: Setting,
-        option: usize,
-    },
-    Switch {
-        setting: Setting,
-        on: bool,
-    },
-}
-
 /// Who drives the window. Everything is called on the window's thread and must return at once:
 /// slow work belongs to another thread, which answers through a [`Mailbox`].
 pub trait Driver {
-    fn act(&mut self, act: Act);
+    fn act(&mut self, act: UserAct);
 
     /// Something woke the window. Returns whether the views may have changed.
     fn woken(&mut self) -> bool;
 
     fn view(&self, page: Page) -> ScreenView;
 
-    fn theme(&self) -> ThemePreference;
+    fn theme(&self) -> Theme;
 }
 
 pub(crate) const WAKE: u32 = WM_APP + 1;
@@ -93,6 +56,11 @@ impl Waker {
         if self.0.pending.load(Ordering::SeqCst) {
             self.post();
         }
+    }
+
+    /// Null while there is no window.
+    pub(crate) fn window(&self) -> HWND {
+        self.0.window.load(Ordering::SeqCst) as HWND
     }
 
     pub(crate) fn detach(&self) {

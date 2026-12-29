@@ -5,8 +5,9 @@ use crate::{
     driver::{Driver, Waker},
     metrics::{Dpi, Point},
     painter::Painter,
-    theme::{Theme, ThemePreference},
+    theme::Theme,
     ui::{Around, Key, Ui},
+    view::Theme as ThemePreference,
     window,
 };
 use std::time::Instant;
@@ -32,7 +33,7 @@ pub(crate) struct Geometry {
 }
 
 impl Geometry {
-    fn dips(&self) -> (f32, f32) {
+    pub(crate) fn dips(&self) -> (f32, f32) {
         let side = |pixels: u32| self.dpi.dips(i32::try_from(pixels).unwrap_or(i32::MAX));
         (side(self.size.0), side(self.size.1))
     }

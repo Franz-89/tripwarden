@@ -1,7 +1,7 @@
 //! What the pipe tests need of Windows: raw handles to the pipe, other tokens, a false server.
 
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -494,8 +494,7 @@ impl FakeServer {
         Self(pipe.unwrap())
     }
 
-    /// Everything a client sent before leaving.
-    pub fn received(mut self) -> Vec<u8> {
+    fn connected(&self) {
         // SAFETY: a synchronous handle, so no overlapped structure.
         let done = unsafe { ConnectNamedPipe(self.0.as_raw_handle(), ptr::null_mut()) };
         let error = io::Error::last_os_error().raw_os_error();
@@ -505,6 +504,19 @@ impl FakeServer {
                 || error == Some(ERROR_PIPE_CONNECTED as i32)
                 || error == Some(ERROR_NO_DATA as i32)
         );
+    }
+
+    /// A client connects, is greeted, and gets `bytes`.
+    pub fn send(&mut self, bytes: &[u8]) {
+        self.connected();
+        read_hello(&mut self.0).unwrap();
+        write_hello(&mut self.0).unwrap();
+        self.0.write_all(bytes).unwrap();
+    }
+
+    /// Everything a client sent before leaving.
+    pub fn received(mut self) -> Vec<u8> {
+        self.connected();
         let mut bytes = Vec::new();
         let _ = self.0.read_to_end(&mut bytes);
         bytes

@@ -1,6 +1,8 @@
-//! What the program is asked to do. A number is the only thing that is ever passed, on the
-//! command line and between two copies of the program.
+//! What the program is asked to do. Numbers and a few known words are the only things that are
+//! ever passed on the command line, and one number between two copies of the program.
+use crate::ask::DECIDE;
 use std::{ffi::OsString, num::NonZeroU64};
+use tripwarden_view::Decision;
 
 /// What to show when the window opens or comes back to the front.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -11,15 +13,19 @@ pub enum Goal {
     Finding(NonZeroU64),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Mode {
     Window(Goal),
     Tray,
+    /// Asks for this decision, as an administrator.
+    Decide(Decision),
 }
 
 const FINDING: &str = "--finding";
 /// Findings are counted one by one from 1: a greater number is not one of them.
 const LAST: u64 = i64::MAX as u64;
+/// No decision has more words than this.
+const WORDS: usize = 8;
 
 impl Goal {
     /// `None` when no finding can have this number.
@@ -54,21 +60,23 @@ impl Goal {
 
 /// `None` when the arguments, without the name of the program, are not exactly ones it knows.
 pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Option<Mode> {
-    let mut arguments = arguments.into_iter();
-    let given = [arguments.next(), arguments.next(), arguments.next()];
     // Text that is not Unicode is none of ours.
-    match given
-        .each_ref()
-        .map(|one| one.as_ref().map(|one| one.to_str()))
-    {
-        [None, ..] => Some(Mode::Window(Goal::Front)),
-        [Some(Some("--tray")), None, _] => Some(Mode::Tray),
-        [Some(Some(FINDING)), Some(Some(number)), None] => {
+    let given = arguments.into_iter().take(WORDS + 2);
+    let given: Vec<String> = given
+        .map(OsString::into_string)
+        .collect::<Result<_, _>>()
+        .ok()?;
+    let words: Vec<&str> = given.iter().map(String::as_str).collect();
+    match words[..] {
+        [] => Some(Mode::Window(Goal::Front)),
+        ["--tray"] => Some(Mode::Tray),
+        [FINDING, number] => {
             // `parse` alone also takes a plus sign.
             let digits = number.bytes().all(|byte| byte.is_ascii_digit());
             let number = number.parse().ok().filter(|_| digits)?;
             Goal::from_number(number).map(Mode::Window)
         }
+        [DECIDE, ..] => Decision::from_args(&given[1..]).map(Mode::Decide),
         _ => None,
     }
 }
@@ -109,12 +117,25 @@ mod tests {
             &["--tray", "--tray"],
             &["--TRAY"],
             &["--decide"],
-            &["--decide", "act", "12", "7", "1,2"],
+            &["--decide", "act"],
+            &["--decide", "act", "12", "7", ""],
+            &["--decide", "act", "12", "7", "1,2", "3"],
+            &["--decide", "act", "012", "7", "1,2"],
+            &["--decide", "restore", "1", "--pipe", "x"],
+            &["--tray", "--decide", "restore", "1"],
+            &["restore", "1"],
             &["--help"],
             &["7"],
         ] {
             assert_eq!(read(refused), None, "{refused:?}");
         }
+        let act = Decision::Act {
+            finding: 12,
+            revision: 7,
+            actions: vec![0, 1],
+        };
+        let words = ["--decide", "act", "12", "7", "1,2"];
+        assert_eq!(read(&words), Some(Mode::Decide(act)));
         let broken = OsString::from_wide(&[0xd800]);
         assert_eq!(parse([broken.clone()]), None);
         assert_eq!(parse(["--tray".into(), broken]), None);

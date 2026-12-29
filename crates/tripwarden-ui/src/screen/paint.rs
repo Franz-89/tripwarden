@@ -1,5 +1,5 @@
 //! Draws a [`Layout`]: the cards first, then the floating bars over them.
-use super::{Block, ControlPiece, Ink, Layout, Look, Opening, State, Target, TextPiece};
+use super::{Block, ControlPiece, Ink, Layout, Look, Opening, Sheet, State, Target, TextPiece};
 use crate::{
     TextStyle,
     gfx::Graphics,
@@ -39,6 +39,18 @@ impl Theme {
 
 impl Layout {
     pub(crate) fn paint(&self, gfx: &mut Graphics, theme: &Theme, state: &State) -> Result<()> {
+        self.paint_content(gfx, theme, state)?;
+        self.paint_top(gfx, theme, state)?;
+        self.veil(gfx, self.viewport.bottom, self.height, &[self.footer]);
+        gfx.glass(self.footer, self.footer.height() / 2.0);
+        match &self.footer_text {
+            Some(text) => text.paint(gfx, theme, 0.0),
+            None => Ok(()),
+        }
+    }
+
+    /// The cards and the scrollbar.
+    fn paint_content(&self, gfx: &mut Graphics, theme: &Theme, state: &State) -> Result<()> {
         // Whole pixels, or lines would jump apart by one while scrolling.
         let state = &State {
             scroll: gfx.snap(self.clamp_scroll(state.scroll)),
@@ -70,13 +82,7 @@ impl Layout {
             };
             gfx.fill(thumb, color);
         }
-        self.paint_top(gfx, theme, state)?;
-        self.veil(gfx, self.viewport.bottom, self.height, &[self.footer]);
-        gfx.glass(self.footer, self.footer.height() / 2.0);
-        match &self.footer_text {
-            Some(text) => text.paint(gfx, theme, 0.0),
-            None => Ok(()),
-        }
+        Ok(())
     }
 
     /// Clears a strip of the window around the floating shapes, which still show what is
@@ -133,6 +139,26 @@ impl Layout {
         }
         if state.focus == Some(Target::Settings) {
             gfx.focus_ring(self.gear, r);
+        }
+        Ok(())
+    }
+}
+
+impl Sheet {
+    pub(crate) fn paint(&self, gfx: &mut Graphics, theme: &Theme, state: &State) -> Result<()> {
+        self.page.paint_content(gfx, theme, state)?;
+        let (top, bottom) = (self.page.viewport.bottom, self.page.height);
+        self.page.veil(gfx, top, bottom, &[]);
+        gfx.hairline(Rect::new(0.0, top, self.page.width, bottom), theme.border);
+        if !self.at_the_end(state.scroll) {
+            // There is more to read before confirming.
+            let (left, middle) = (m::EDGE + m::CHEVRON, (top + bottom) / 2.0);
+            let side = 1.4 * m::CHEVRON;
+            let arrow = Rect::new(left, middle - side / 2.0, left + side, middle + side / 2.0);
+            chevron(gfx, arrow, true, theme.text)?;
+        }
+        for button in &self.buttons {
+            button.paint(gfx, theme, state, 0.0)?;
         }
         Ok(())
     }

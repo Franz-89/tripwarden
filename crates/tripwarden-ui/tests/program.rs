@@ -66,7 +66,9 @@ const SHORT: Duration = Duration::from_millis(1500);
 fn unknown_arguments_are_refused_before_anything_opens() {
     let place = Place::new("refused");
     for refused in [
-        &["--decide", "act", "12", "7", "1,2"][..],
+        // Never one with good words: it would ask the service of this PC.
+        &["--decide", "act", "12", "7", "x"][..],
+        &["--decide"],
         &["--finding"],
         &["--finding", "x"],
         &["--tray", "--finding", "1"],

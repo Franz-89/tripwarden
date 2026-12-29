@@ -3,7 +3,7 @@ use crate::{
     gfx::Graphics,
     image::Image,
     metrics::Dpi,
-    screen::{Layout, Measure, State},
+    screen::{Layout, Measure, Sheet, State},
     theme::Theme,
 };
 use windows::Win32::Graphics::Gdi::HDC;
@@ -21,6 +21,14 @@ impl Painter {
         })
     }
 
+    /// For a question whose words must be the ones that are meant: with no font but those of
+    /// Windows itself, that only administrators can change. Fails when they are not there.
+    pub fn with_fonts_of_windows() -> Result<Self> {
+        Ok(Self {
+            gfx: Graphics::with_fonts_of_windows((1, 1), Dpi::new(0))?,
+        })
+    }
+
     /// `size` is in physical pixels, as a window reports it.
     pub fn resize(&mut self, size: (u32, u32), dpi: Dpi) -> Result<()> {
         self.gfx.resize(size, dpi)
@@ -30,9 +38,20 @@ impl Painter {
         self.gfx.frame(theme, |gfx| layout.paint(gfx, theme, state))
     }
 
+    /// The window of a decision.
+    pub fn draw_sheet(&mut self, sheet: &Sheet, theme: &Theme, state: &State) -> Result<()> {
+        self.gfx.frame(theme, |gfx| sheet.paint(gfx, theme, state))
+    }
+
     /// Copies the last drawing to `dc`, the client area of a window.
     pub(crate) fn present(&self, dc: HDC) -> Result<()> {
         self.gfx.present(dc)
+    }
+
+    /// The names of the files whose fonts it drew with, which must all be of Windows.
+    #[cfg(test)]
+    pub(crate) fn font_files(&self) -> std::collections::BTreeSet<String> {
+        self.gfx.font_files()
     }
 
     /// The last drawing as a picture.

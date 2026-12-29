@@ -320,19 +320,7 @@ extern "system" fn window_proc(
             return 0;
         }
         WM_DPICHANGED => {
-            // SAFETY: Windows provides a readable RECT, the place it proposes.
-            unsafe {
-                let rect = &*(lparam as *const RECT);
-                SetWindowPos(
-                    window,
-                    null_mut(),
-                    rect.left,
-                    rect.top,
-                    rect.right - rect.left,
-                    rect.bottom - rect.top,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                );
-            }
+            take_proposed_place(window, lparam);
             or_later(window, AGAIN_GEOMETRY, App::on_geometry);
             return 0;
         }
@@ -393,8 +381,9 @@ extern "system" fn window_proc(
             return 0;
         }
         WM_KEYDOWN => {
-            let key = key(wparam, lparam & REPEATED != 0);
-            if key.and_then(|key| with_app(window, |app| app.key(key))) == Some(true) {
+            if key(wparam, lparam).and_then(|key| with_app(window, |app| app.key(key)))
+                == Some(true)
+            {
                 return 0;
             }
         }
@@ -412,6 +401,23 @@ extern "system" fn window_proc(
     }
     // SAFETY: All arguments are the ones Windows gave to this callback.
     unsafe { DefWindowProcW(window, message, wparam, lparam) }
+}
+
+/// Moves the window where Windows proposes with WM_DPICHANGED.
+pub(crate) fn take_proposed_place(window: HWND, lparam: LPARAM) {
+    // SAFETY: Windows provides a readable RECT for the duration of the message.
+    unsafe {
+        let rect = &*(lparam as *const RECT);
+        SetWindowPos(
+            window,
+            null_mut(),
+            rect.left,
+            rect.top,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
 }
 
 /// Another start of the program asks for this window. Returns false when the app is busy: then it
@@ -434,8 +440,9 @@ fn come_forward(window: HWND, goal: Goal) -> bool {
     }
 }
 
-/// What a key means; a key held down only repeats what moves.
-fn key(code: WPARAM, repeated: bool) -> Option<Key> {
+/// What a pressed key means; one held down only repeats what moves.
+pub(crate) fn key(code: WPARAM, lparam: LPARAM) -> Option<Key> {
+    let repeated = lparam & REPEATED != 0;
     // SAFETY: Both are valid virtual keys.
     let [ctrl, shift] =
         [VK_CONTROL, VK_SHIFT].map(|key| unsafe { GetKeyState(i32::from(key)) } < 0);
@@ -480,7 +487,7 @@ fn paint(window: HWND) {
     }
 }
 
-fn track_leaving(window: HWND) {
+pub(crate) fn track_leaving(window: HWND) {
     let mut track = TRACKMOUSEEVENT {
         cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
         dwFlags: TME_LEAVE,
@@ -492,19 +499,19 @@ fn track_leaving(window: HWND) {
 }
 
 /// Lines to scroll for each notch of the wheel; `None` for a page.
-fn wheel_lines() -> Option<u32> {
+pub(crate) fn wheel_lines() -> Option<u32> {
     let mut lines = 3_u32;
     // SAFETY: SPI_GETWHEELSCROLLLINES writes a UINT to the given buffer.
     unsafe { SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, (&raw mut lines).cast(), 0) };
     (lines != u32::MAX).then_some(lines)
 }
 
-fn dpi(window: HWND) -> Dpi {
+pub(crate) fn dpi(window: HWND) -> Dpi {
     // SAFETY: The window is live.
     Dpi::new(unsafe { GetDpiForWindow(window) })
 }
 
-fn point(window: HWND, lparam: LPARAM) -> Point {
+pub(crate) fn point(window: HWND, lparam: LPARAM) -> Point {
     let point = POINT {
         x: i32::from(lparam as i16),
         y: i32::from((lparam >> 16) as i16),

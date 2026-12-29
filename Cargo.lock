@@ -2322,6 +2322,11 @@ version = "0.1.0"
 dependencies = [
  "embed-manifest",
  "embed-resource",
+ "serde",
+ "tripwarden-core",
+ "tripwarden-protocol",
+ "tripwarden-view",
+ "tripwarden-win",
  "windows 0.101.0",
  "windows-core 0.101.0",
  "windows-sys 0.101.0",

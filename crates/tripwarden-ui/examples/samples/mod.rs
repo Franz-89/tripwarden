@@ -7,7 +7,7 @@ use std::{
     thread,
     time::Duration,
 };
-use tripwarden_ui::{Act, Driver, Mailbox, Waker, theme::ThemePreference, view::*};
+use tripwarden_ui::{Driver, Mailbox, Waker, view::*};
 
 mod texts;
 use texts::{Entry, button};
@@ -366,6 +366,7 @@ impl Demo {
                     ..ListView::default()
                 }),
             }),
+            closed: None,
         }
     }
 
@@ -443,39 +444,40 @@ fn header(title: &str) -> HeaderView {
 }
 
 impl Driver for Demo {
-    fn act(&mut self, act: Act) {
+    fn act(&mut self, act: UserAct) {
         match act {
-            Act::Show(_) => {}
-            Act::Find(card) => {
+            UserAct::Show(_) => {}
+            UserAct::Find(card) => {
                 self.group_open |= self.informative.iter().any(|entry| entry.id == card);
                 let mut all = self.findings.iter_mut().chain(&mut self.informative);
                 if let Some(entry) = all.find(|entry| entry.id == card) {
                     entry.open = true;
                 }
             }
-            Act::Card { page, card, open } => {
+            UserAct::Card { page, card, open } => {
                 let mut list = self.list(page, card).iter_mut();
                 if let Some(entry) = list.find(|entry| entry.id == card) {
                     entry.open = open;
                 }
             }
-            Act::Group { open } => self.group_open = open,
-            Act::CheckNow => self.check(),
-            Act::StopCheck => {
+            UserAct::Group { open } => self.group_open = open,
+            UserAct::Closed { .. } => {}
+            UserAct::CheckNow => self.check(),
+            UserAct::StopCheck => {
                 if let Some((_, stop)) = self.check.take() {
                     stop.store(true, Ordering::SeqCst);
                 }
             }
-            Act::LoadMore(_) => {
+            UserAct::LoadMore(_) => {
                 self.waiting = true;
                 self.later(Duration::from_millis(700), News::More);
             }
-            Act::Press { page, card, button } => self.press(page, card, button),
-            Act::Choose { setting, option } => match setting {
+            UserAct::Press { page, card, button } => self.press(page, card, button),
+            UserAct::Choose { setting, option } => match setting {
                 Setting::Theme => self.theme = option,
                 _ => self.language = option,
             },
-            Act::Switch { setting, on } => match setting {
+            UserAct::Switch { setting, on } => match setting {
                 Setting::ObserveOnly => self.observe_only = on,
                 Setting::HashLists => self.hash_lists = on,
                 Setting::YaraRules => self.yara_rules = on,
@@ -526,11 +528,11 @@ impl Driver for Demo {
         }
     }
 
-    fn theme(&self) -> ThemePreference {
+    fn theme(&self) -> Theme {
         match self.theme {
-            1 => ThemePreference::Light,
-            2 => ThemePreference::Dark,
-            _ => ThemePreference::System,
+            1 => Theme::Light,
+            2 => Theme::Dark,
+            _ => Theme::System,
         }
     }
 }

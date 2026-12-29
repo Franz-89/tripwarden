@@ -111,7 +111,7 @@ impl Cards<'_> {
         self.text_right().min(self.text_left() + TEXT_MAX)
     }
 
-    fn marked(&self, mark: Option<Mark>, first_line: f32) -> Block {
+    pub(super) fn marked(&self, mark: Option<Mark>, first_line: f32) -> Block {
         let left = self.left + PAD_X;
         let top = PAD_Y + (first_line - m::DOT) / 2.0;
         let dot = Rect::new(left, top, left + m::DOT, top + m::DOT);
@@ -288,7 +288,7 @@ impl Cards<'_> {
         })
     }
 
-    pub(super) fn group(&mut self, view: &GroupView) -> Result<Block> {
+    pub(super) fn group(&mut self, view: &GroupView, target: Target) -> Result<Block> {
         let left = self.text_left();
         let title = one_line(&view.title);
         let title_width = self.measure.width(&title, TextStyle::Header)?.ceil();
@@ -298,7 +298,7 @@ impl Cards<'_> {
         let arrow_top = (GROUP_HEIGHT - m::CHEVRON) / 2.0;
         Ok(Block {
             rect: Rect::new(self.left, 0.0, self.right, GROUP_HEIGHT),
-            target: Some(Target::Group),
+            target: Some(target),
             chevron: Some((
                 Rect::new(
                     arrow_left,
@@ -482,6 +482,8 @@ impl Cards<'_> {
             ink: Ink::Text,
         });
         y += TITLE + 2.0;
+        // Without labels there is no column for them.
+        let gap = if column > 0.0 { COLUMN_GAP } else { 0.0 };
         for (label, value) in rows {
             block.texts.push(TextPiece {
                 rect: Rect::new(left, y, left + column, y + m::LINE),
@@ -489,7 +491,7 @@ impl Cards<'_> {
                 style: TextStyle::TabularBody,
                 ink: Ink::Secondary,
             });
-            let columns = (left + column + COLUMN_GAP, right);
+            let columns = (left + column + gap, right);
             let end = self.paragraph(block, value, Ink::Text, columns, y, most)?;
             y = end.max(y + m::LINE) + ROW_GAP;
         }

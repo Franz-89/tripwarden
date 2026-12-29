@@ -24,11 +24,13 @@ use windows::{
 
 mod backdrop;
 mod edge;
+mod fonts;
 mod glass;
 mod shapes;
 mod surface;
 mod text;
 
+use fonts::Fonts;
 use surface::{Px, Surface, blend, pixel};
 pub use text::TextStyle;
 use text::{Recording, Text, ink_reach, outside_strips};
@@ -50,7 +52,15 @@ pub(crate) struct Graphics {
 impl Graphics {
     /// `size` is in physical pixels.
     pub(crate) fn new(size: (u32, u32), dpi: Dpi) -> Result<Self> {
-        let text = Text::new(dpi.scale())?;
+        Self::with(size, Text::new(dpi.scale(), Fonts::of_user()?)?, dpi)
+    }
+
+    /// With no font but those of Windows itself, or not at all.
+    pub(crate) fn with_fonts_of_windows(size: (u32, u32), dpi: Dpi) -> Result<Self> {
+        Self::with(size, Text::new(dpi.scale(), Fonts::of_windows()?)?, dpi)
+    }
+
+    fn with(size: (u32, u32), text: Text, dpi: Dpi) -> Result<Self> {
         // SAFETY: The factory is live. The bitmap target owns its memory DC and DIB section,
         // and the rendering parameters are system defaults.
         let (target, params) = unsafe {
@@ -128,7 +138,7 @@ impl Graphics {
 
     /// Whether the system has a symbol font for `TextStyle::Icon`.
     pub(crate) fn has_icon_font(&self) -> bool {
-        self.text.icon_family.is_some()
+        self.text.fonts.icons.is_some()
     }
 
     /// Paints one whole frame in memory, on the ambient backdrop.

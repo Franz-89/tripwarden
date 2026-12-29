@@ -1,6 +1,7 @@
 // From RustTaskManager, by the same author and under the same licence.
 //! Colours: the design's own, or the ones of Windows in high contrast.
 use std::{mem::size_of, ptr::null_mut, sync::OnceLock};
+use tripwarden_view::Theme as ThemePreference;
 use windows_sys::{
     Win32::{
         Foundation::{ERROR_SUCCESS, HWND},
@@ -88,15 +89,6 @@ pub struct Theme {
     pub good: Color,
 }
 
-/// The theme the user picked in the settings; `System` follows Windows.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ThemePreference {
-    #[default]
-    System,
-    Light,
-    Dark,
-}
-
 const PERSONALIZE: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
 
 /// `TRIPWARDEN_UI_THEME` wins over the user's choice, which wins over the system setting.
@@ -121,6 +113,15 @@ impl Theme {
                 std::env::var("TRIPWARDEN_UI_TRANSPARENCY").as_deref() == Ok("0"),
             )
         });
+        Self::with(preference, forced, opaque)
+    }
+
+    /// Like [`Theme::current`], without looking at the environment.
+    pub(crate) fn plain(preference: ThemePreference) -> Self {
+        Self::with(preference, None, false)
+    }
+
+    fn with(preference: ThemePreference, forced: Option<bool>, opaque: bool) -> Self {
         let system_dark = registry_dword(PERSONALIZE, w!("AppsUseLightTheme")) == Some(0);
         let dark = resolve_dark(forced, preference, system_dark);
         let accent = registry_dword(w!("Software\\Microsoft\\Windows\\DWM"), w!("AccentColor"))

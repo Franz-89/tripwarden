@@ -1,6 +1,6 @@
 // From RustTaskManager, by the same author and under the same licence.
 //! Text laid out by DirectWrite and kept as glyph runs.
-use super::surface::Px;
+use super::{fonts::Fonts, surface::Px};
 use crate::metrics;
 use std::{
     collections::HashMap,
@@ -9,7 +9,7 @@ use std::{
 };
 use windows::{
     Win32::{Foundation::E_FAIL, Graphics::DirectWrite::*},
-    core::{BOOL, IUnknown, IUnknownImpl, PCWSTR, Ref, Result, implement, w},
+    core::{BOOL, IUnknown, IUnknownImpl, Ref, Result, implement},
 };
 
 /// Recorded texts kept between frames; the cache grows to cover a frame's texts when more are
@@ -18,10 +18,6 @@ use windows::{
 const LAYOUT_CAPACITY: usize = 32;
 /// Widths kept between layouts: most words of the findings are the same few hundred.
 const WIDTH_CAPACITY: usize = 16_384;
-const VARIABLE_FONT: PCWSTR = w!("Segoe UI Variable Text");
-const STANDARD_FONT: PCWSTR = w!("Segoe UI");
-/// Symbol fonts, newest first: Windows 11 ships the first, Windows 10 the second.
-const ICON_FONTS: [PCWSTR; 2] = [w!("Segoe Fluent Icons"), w!("Segoe MDL2 Assets")];
 /// Size of a glyph of the icon font, in DIPs.
 const ICON_SIZE: f32 = 16.0;
 
@@ -259,8 +255,7 @@ impl IDWriteTextRenderer_Impl for RunRecorder_Impl {
 
 pub(super) struct Text {
     pub(super) factory: IDWriteFactory,
-    family: PCWSTR,
-    pub(super) icon_family: Option<PCWSTR>,
+    pub(super) fonts: Fonts,
     formats: Vec<IDWriteTextFormat>,
     tabular: IDWriteTypography,
     layouts: HashMap<LayoutShape, HashMap<String, CachedLayout>>,
@@ -272,44 +267,20 @@ pub(super) struct Text {
 }
 
 impl Text {
-    pub(super) fn new(pixels_per_dip: f32) -> Result<Self> {
-        // SAFETY: DirectWrite creates and owns its factory, collection, and typography
-        // objects. The font family is a static NUL-terminated string.
-        let (factory, family, icon_family, tabular) = unsafe {
-            let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let mut fonts = None;
-            factory.GetSystemFontCollection(&mut fonts, false)?;
-            let mut found = Default::default();
-            if let Some(fonts) = &fonts {
-                fonts.FindFamilyName(VARIABLE_FONT, &mut 0, &mut found)?;
-            }
-            let family = if found.as_bool() {
-                VARIABLE_FONT
-            } else {
-                STANDARD_FONT
-            };
-            let mut icon_family = None;
-            if let Some(fonts) = &fonts {
-                for name in ICON_FONTS {
-                    let mut present = Default::default();
-                    if fonts.FindFamilyName(name, &mut 0, &mut present).is_ok() && present.as_bool()
-                    {
-                        icon_family = Some(name);
-                        break;
-                    }
-                }
-            }
+    pub(super) fn new(pixels_per_dip: f32, fonts: Fonts) -> Result<Self> {
+        let factory = fonts.factory.clone();
+        // SAFETY: The factory is live, and DirectWrite owns the typography object.
+        let tabular = unsafe {
             let tabular = factory.CreateTypography()?;
             tabular.AddFontFeature(DWRITE_FONT_FEATURE {
                 nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
                 parameter: 1,
             })?;
-            (factory, family, icon_family, tabular)
+            tabular
         };
         let mut text = Self {
+            fonts,
             factory,
-            family,
-            icon_family,
             tabular,
             formats: Vec::new(),
             layouts: HashMap::new(),
@@ -341,22 +312,14 @@ impl Text {
                 } else {
                     DWRITE_TEXT_ALIGNMENT_LEADING
                 };
-                // SAFETY: Both strings are static and NUL terminated, and the trimming structure
-                // and its sign are valid for the duration of their calls.
+                let family = match (style, self.fonts.icons) {
+                    (TextStyle::Icon, Some(icons)) => icons,
+                    _ => self.fonts.text,
+                };
+                let format = self.fonts.format(family, weight, size)?;
+                // SAFETY: The format is live, and the trimming structure and its sign are valid
+                // for the duration of their calls.
                 unsafe {
-                    let family = match (style, self.icon_family) {
-                        (TextStyle::Icon, Some(icons)) => icons,
-                        _ => self.family,
-                    };
-                    let format = self.factory.CreateTextFormat(
-                        family,
-                        None,
-                        weight,
-                        DWRITE_FONT_STYLE_NORMAL,
-                        DWRITE_FONT_STRETCH_NORMAL,
-                        size,
-                        w!(""),
-                    )?;
                     format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
                     format.SetTextAlignment(alignment)?;
                     format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
@@ -480,6 +443,13 @@ impl Text {
         let entry = bucket.get_mut(text).ok_or(E_FAIL)?;
         entry.last_use = self.usage;
         Ok(entry)
+    }
+
+    /// The fonts of every run that is kept.
+    #[cfg(test)]
+    pub(super) fn faces(&self) -> impl Iterator<Item = &IDWriteFontFace> {
+        let layouts = self.layouts.values().flat_map(HashMap::values);
+        layouts.flat_map(|layout| layout.recording.runs.iter().map(|run| &run.face))
     }
 
     /// Drops the least recently used layouts beyond the capacity. The capacity covers one

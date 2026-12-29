@@ -4,8 +4,7 @@
 use crate::{
     args::Goal,
     driver::{Mailbox, WAKE, Waker},
-    instance, texts,
-    view::Tone,
+    instance,
     window::{self, Handle},
 };
 use std::{
@@ -15,6 +14,7 @@ use std::{
     sync::OnceLock,
     time::{Duration, Instant},
 };
+use tripwarden_view::{Alert, Labels, TrayView};
 use windows_core::Result;
 use windows_sys::{
     Win32::{
@@ -33,29 +33,17 @@ mod menu;
 use icon::NotifyIcon;
 use menu::Choice;
 
-/// What the icon shows: every string is final, cleaned and in the user's language.
-#[derive(Clone, Debug, PartialEq)]
-pub struct TrayView {
-    pub state: Tone,
-    /// Windows shows the first 127 units of it.
-    pub tooltip: String,
-}
-
-/// A notification.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Alert {
-    /// What a click opens; without one, just the window.
-    pub finding: Option<u64>,
-    /// At most 63 units are shown.
-    pub title: String,
-    /// At most 255 units are shown.
-    pub text: String,
-}
-
 /// Who drives the icon. It is called on the thread of the icon and must return at once; what it
 /// has to say goes through a [`TrayHandle`].
 pub trait TrayDriver {
     fn check_now(&mut self);
+
+    /// Something woke the icon: what the driver has to say about it goes through its
+    /// [`TrayHandle`] before this returns.
+    fn woken(&mut self);
+
+    /// The words of the menu, asked for each time it opens.
+    fn labels(&mut self) -> Labels;
 }
 
 enum News {
@@ -80,6 +68,11 @@ impl TrayHandle {
 
     pub fn alert(&self, alert: Alert) {
         self.0.send(News::Alert(alert));
+    }
+
+    /// Wakes the icon, for a driver with a [`Mailbox`] of its own.
+    pub fn waker(&self) -> Waker {
+        self.0.waker().clone()
     }
 }
 
@@ -173,6 +166,7 @@ impl App {
 
     fn news(&mut self) {
         self.handle.0.waker().answered();
+        self.driver.woken();
         for news in self.handle.0.take() {
             match news {
                 News::View(view) => {
@@ -206,11 +200,11 @@ impl App {
                 AllowSetForegroundWindow(window.id());
             },
             None => {
-                let (title, text) = texts::NO_WINDOW;
+                let labels = self.driver.labels();
                 self.alert(Alert {
                     finding: None,
-                    title: title.into(),
-                    text: text.into(),
+                    title: labels.no_window_title.into(),
+                    text: labels.no_window_text.into(),
                 });
             }
         }
@@ -329,10 +323,11 @@ fn again_if_busy(window: HWND, message: u32, done: Option<()>) {
 
 /// The app is free while the menu is open, so the icon goes on changing.
 fn open_menu(window: HWND, at: POINT) {
-    let Some(state) = with_app(window, |app| app.icon.state()) else {
+    let Some((state, labels)) = with_app(window, |app| (app.icon.state(), app.driver.labels()))
+    else {
         return;
     };
-    match menu::choose(window, at, state) {
+    match menu::choose(window, at, state, &labels) {
         Some(Choice::Open) => {
             with_app(window, |app| app.open(Goal::Front));
         }
@@ -353,6 +348,7 @@ fn open_menu(window: HWND, at: POINT) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tripwarden_view::Tone;
 
     #[test]
     fn a_message_of_the_icon_is_read_by_its_low_half() {

@@ -17,7 +17,7 @@ use tripwarden_protocol::{
     Call, Caller, ClosingReason, ErrorCode, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, News, PageLimit,
     Request, Response, ServerMessage, UndoResult, read_frame, read_hello, write_frame, write_hello,
 };
-use tripwarden_win::pipe::{Client, ClientError, Handler, Limits, NewsSender, Server};
+use tripwarden_win::pipe::{Client, ClientError, Handler, Heard, Limits, NewsSender, Server, Wake};
 
 #[test]
 fn a_request_gets_its_answer() {
@@ -435,6 +435,86 @@ fn a_call_that_takes_too_long_gives_up_and_the_late_answer_is_dropped() {
 }
 
 #[test]
+fn one_wait_ends_with_an_answer_with_news_with_a_wake_or_with_its_time() {
+    let name = unique("hear");
+    let (begun, has_begun) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let senders: Arc<Mutex<Vec<NewsSender>>> = Arc::default();
+    let handler = Slow {
+        begun,
+        release: Mutex::new(released),
+        senders: Arc::clone(&senders),
+    };
+    let mut server = Server::start(&name, handler, Limits::default()).unwrap();
+    let mut client = client(&name);
+    let wake = Wake::new().unwrap();
+    let by = || Some(Instant::now() + WAIT);
+
+    let done = |id| Heard::Reply {
+        id,
+        response: Response::Done,
+    };
+    let first = client.send(Request::Subscribe, WAIT).unwrap();
+    assert_eq!(client.hear(&wake, by()).unwrap(), done(first));
+
+    // News, a wake and more news while an answer is being prepared.
+    let slow = client.send(Request::StartCheck, WAIT).unwrap();
+    assert_ne!(slow, first);
+    has_begun.recv_timeout(WAIT).unwrap();
+    let news = senders.lock().unwrap()[0].clone();
+    assert!(news.send(progress(1)));
+    assert_eq!(client.hear(&wake, by()).unwrap(), Heard::News(progress(1)));
+    let other = wake.clone();
+    let waking = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(100));
+        other.wake();
+    });
+    // Without a deadline: only the wake can end it.
+    assert_eq!(client.hear(&wake, None).unwrap(), Heard::Woken);
+    waking.join().unwrap();
+    let soon = Instant::now() + Duration::from_millis(50);
+    assert_eq!(client.hear(&wake, Some(soon)).unwrap(), Heard::Late);
+    assert!(news.send(progress(2)));
+    assert_eq!(client.hear(&wake, by()).unwrap(), Heard::News(progress(2)));
+    release.send(()).unwrap();
+    assert_eq!(client.hear(&wake, by()).unwrap(), done(slow));
+
+    // Many wakes are one, kept for the next wait.
+    (0..3).for_each(|_| wake.wake());
+    assert_eq!(client.hear(&wake, by()).unwrap(), Heard::Woken);
+    assert_eq!(
+        client.hear(&wake, Some(Instant::now())).unwrap(),
+        Heard::Late
+    );
+
+    let leaving = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(100));
+        server.stop();
+    });
+    let error = client.hear(&wake, None).unwrap_err();
+    assert!(closing(&error, ClosingReason::ServiceStopping), "{error:?}");
+    leaving.join().unwrap();
+    assert!(matches!(client.hear(&wake, by()), Err(ClientError::Closed)));
+    assert!(matches!(
+        client.send(Request::Status, WAIT),
+        Err(ClientError::Closed)
+    ));
+}
+
+#[test]
+fn a_wake_also_ends_a_wait_without_a_connection() {
+    let wake = Wake::new().unwrap();
+    wake.wake();
+    assert!(wake.wait(None).unwrap());
+    let soon = Instant::now() + Duration::from_millis(30);
+    assert!(!wake.wait(Some(soon)).unwrap());
+    let other = wake.clone();
+    let waking = thread::spawn(move || other.wake());
+    assert!(wake.wait(Some(Instant::now() + WAIT)).unwrap());
+    waking.join().unwrap();
+}
+
+#[test]
 fn a_panic_or_an_oversized_answer_is_reported() {
     let name = unique("panic");
     let handler = |request: &Request, _: Caller| match request {
@@ -523,6 +603,23 @@ fn stop_ends_everything_quickly() {
     drop((silent, half, deaf, waiting));
     // Every instance is gone: the name is free.
     let _again = Server::start(&name, done, Limits::default()).unwrap();
+}
+
+#[test]
+fn half_an_answer_does_not_hold_the_client_until_its_deadline() {
+    let name = unique("half-answer");
+    let mut fake = FakeServer::new(&name);
+    let serving = thread::spawn(move || {
+        fake.send(&[20, 0, 0, 0, b'{']);
+        fake
+    });
+    let mut client = Client::connect_expecting(&name, &user_sid()).unwrap();
+    let _fake = serving.join().unwrap();
+    let begun = Instant::now();
+    let far = begun + Duration::from_secs(40);
+    assert!(client.hear(&Wake::new().unwrap(), Some(far)).is_err());
+    // A message that has begun gets 10 s.
+    assert!(begun.elapsed() < Duration::from_secs(20));
 }
 
 #[test]

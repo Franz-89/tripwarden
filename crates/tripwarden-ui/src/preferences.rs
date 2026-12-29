@@ -1,22 +1,24 @@
 //! What the window remembers, in `ui.ini`. The file belongs to the user and anything may be in
 //! it: what makes no sense is as if it were not there.
-use crate::{app::Placement, theme::ThemePreference};
+use crate::app::Placement;
 use std::{
-    fs::{self, File},
+    ffi::OsString,
+    fs::{self, File, OpenOptions},
     io::{self, Read, Write},
+    os::windows::{ffi::OsStringExt, fs::OpenOptionsExt},
     path::{Path, PathBuf},
+    ptr::null_mut,
 };
-
-/// The texts of the window and of the icon.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Language {
-    Italian,
-    English,
-}
+use tripwarden_view::{Language, Theme};
+use windows_sys::Win32::{
+    Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, SECURITY_IDENTIFICATION},
+    System::Com::CoTaskMemFree,
+    UI::Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath},
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Preferences {
-    pub theme: ThemePreference,
+    pub theme: Theme,
     /// `None` until the user chooses one.
     pub language: Option<Language>,
     pub placement: Option<Placement>,
@@ -28,10 +30,10 @@ const MOST: u64 = 4096;
 /// Beyond this no desktop goes.
 const FAR: i32 = 65_536;
 
-const THEMES: [(&str, ThemePreference); 3] = [
-    ("system", ThemePreference::System),
-    ("light", ThemePreference::Light),
-    ("dark", ThemePreference::Dark),
+const THEMES: [(&str, Theme); 3] = [
+    ("system", Theme::System),
+    ("light", Theme::Light),
+    ("dark", Theme::Dark),
 ];
 const LANGUAGES: [(&str, Language); 2] = [("it", Language::Italian), ("en", Language::English)];
 
@@ -41,11 +43,41 @@ pub fn folder() -> Option<PathBuf> {
     local.is_absolute().then(|| local.join("Tripwarden"))
 }
 
+/// The same without looking at the environment, which anything that the user runs can change.
+pub(crate) fn known_folder() -> Option<PathBuf> {
+    let mut path = null_mut();
+    // SAFETY: the identifier is static and `path` receives a string freed below, which may be
+    // null after a failure.
+    let local = unsafe {
+        let known = SHGetKnownFolderPath(&FOLDERID_LocalAppData, 0, null_mut(), &mut path);
+        let local = (known >= 0 && !path.is_null()).then(|| {
+            let length = (0..).take_while(|&at| *path.add(at) != 0).count();
+            PathBuf::from(OsString::from_wide(std::slice::from_raw_parts(
+                path, length,
+            )))
+        });
+        CoTaskMemFree(path.cast());
+        local
+    };
+    local.map(|local| local.join("Tripwarden"))
+}
+
 impl Preferences {
     pub fn read(folder: &Path) -> Self {
         let mut text = String::new();
-        let read = File::open(folder.join(FILE))
-            .and_then(|file| file.take(MOST + 1).read_to_string(&mut text));
+        // The process of a decision reads it too. A link could lead it to a pipe, whose owner
+        // must not get to act with its rights.
+        let read = OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .security_qos_flags(SECURITY_IDENTIFICATION)
+            .open(folder.join(FILE))
+            .and_then(|file| {
+                if !file.metadata()?.is_file() {
+                    return Err(io::ErrorKind::InvalidInput.into());
+                }
+                file.take(MOST + 1).read_to_string(&mut text)
+            });
         match read {
             Ok(length) if length as u64 <= MOST => Self::from_text(&text),
             _ => Self::default(),
@@ -232,10 +264,16 @@ mod tests {
     }
 
     #[test]
+    fn the_folder_is_known_without_the_environment() {
+        let known = known_folder().unwrap();
+        assert!(known.is_absolute() && known.ends_with("Tripwarden"));
+    }
+
+    #[test]
     fn a_wrong_line_does_not_spoil_the_others() {
         let text = "; note\r\n[ui]\r\n theme = dark \r\nwindow=1 2 3\r\nnew=7\r\nlanguage=en\r\n";
         let read = Preferences::from_text(text);
-        assert_eq!(read.theme, ThemePreference::Dark);
+        assert_eq!(read.theme, Theme::Dark);
         assert_eq!(read.language, Some(Language::English));
         assert_eq!(read.placement, None);
     }

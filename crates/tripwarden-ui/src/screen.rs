@@ -11,12 +11,14 @@ use windows_core::Result;
 mod card;
 mod paint;
 mod settings;
+mod sheet;
 mod tabs;
 #[cfg(test)]
 pub(crate) mod tests;
 mod wrap;
 
 pub use card::{Block, ControlPiece, Look};
+pub use sheet::{Content, Sheet};
 use wrap::one_line;
 
 /// Width of a text on one line, in DIPs.
@@ -42,6 +44,8 @@ pub enum Target {
     },
     /// Opens and closes the informative findings.
     Group,
+    /// Opens and closes the findings that are over.
+    Closed,
     More(List),
     Choice {
         setting: Setting,
@@ -50,6 +54,9 @@ pub enum Target {
     Switch(Setting),
     Link(Page),
     Scrollbar,
+    /// In the window of a decision.
+    Confirm,
+    Cancel,
 }
 
 impl Target {
@@ -245,11 +252,17 @@ impl Layout {
                 let block = stack.cards.status(&view.status)?;
                 stack.place(block);
                 stack.list(&view.list, List::Findings)?;
-                if let Some(group) = &view.informative {
-                    let block = stack.cards.group(group)?;
+                for (group, target, list) in [
+                    (&view.informative, Target::Group, List::Informative),
+                    (&view.closed, Target::Closed, List::Closed),
+                ] {
+                    let Some(group) = group else {
+                        continue;
+                    };
+                    let block = stack.cards.group(group, target)?;
                     stack.place(block);
-                    if let Some(list) = &group.open {
-                        stack.list(list, List::Informative)?;
+                    if let Some(open) = &group.open {
+                        stack.list(open, list)?;
                     }
                 }
             }

@@ -1,4 +1,5 @@
-//! `tripwarden-ui.exe`: the window, or with `--tray` the icon beside the clock.
+//! `tripwarden-ui.exe`: the window, with `--tray` the icon beside the clock, and with `--decide`
+//! the question before something is changed.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(not(windows))]
@@ -13,10 +14,12 @@ fn main() -> std::process::ExitCode {
 mod windows_only {
     use std::process::ExitCode;
     use tripwarden_ui::{
-        Stopped, Tray, TrayHandle, Waker, Window,
+        Asker, Live, Service, Tray, TrayHandle, Waker, Window,
         args::{self, Goal, Mode},
+        decide::{self, End, Look},
         instance,
         preferences::{self, Preferences},
+        view::Decision,
     };
     use windows_sys::Win32::System::LibraryLoader::{
         LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
@@ -32,6 +35,7 @@ mod windows_only {
         let done = match args::parse(std::env::args_os().skip(1)) {
             Some(Mode::Window(goal)) => window(goal),
             Some(Mode::Tray) => tray(),
+            Some(Mode::Decide(decision)) => return decide(decision),
             None => return ExitCode::from(2),
         };
         match done {
@@ -46,13 +50,20 @@ mod windows_only {
         };
         let folder = preferences::folder();
         let known = folder.as_deref().map(Preferences::read).unwrap_or_default();
+        let waker = Waker::default();
+        let live = Live::window(
+            Service::installed(),
+            waker.clone(),
+            folder.clone(),
+            Asker::installed(),
+        )?;
         let window = Window {
             title: "Tripwarden".into(),
             placement: known.placement,
-            waker: Waker::default(),
+            waker,
             goal,
         };
-        let last = window.run(Box::new(Stopped::new(folder.clone())))?;
+        let last = window.run(Box::new(live))?;
         if let (Some(folder), Some(_)) = (folder, last) {
             Preferences::change(&folder, |now| now.placement = last)?;
         }
@@ -63,12 +74,27 @@ mod windows_only {
         let Some(_first) = instance::only_tray() else {
             return Ok(());
         };
+        let handle = TrayHandle::default();
+        let live = Live::tray(Service::installed(), handle.clone(), preferences::folder())?;
         let tray = Tray {
-            view: Stopped::tray_view(),
-            handle: TrayHandle::default(),
+            view: live.tray_view(),
+            handle,
             program: std::env::current_exe()?,
         };
-        tray.run(Box::new(Stopped::new(None)))?;
+        tray.run(Box::new(live))?;
         Ok(())
+    }
+
+    /// In a process of its own, that the window starts as an administrator. 3 when the user did
+    /// not want it.
+    fn decide(decision: Decision) -> ExitCode {
+        if !decide::is_elevated() {
+            return ExitCode::FAILURE;
+        }
+        match decide::run(Service::installed(), decision, Look::chosen()) {
+            Ok(End::Done) => ExitCode::SUCCESS,
+            Ok(End::Cancelled) => ExitCode::from(3),
+            Ok(End::Failed) | Err(_) => ExitCode::FAILURE,
+        }
     }
 }

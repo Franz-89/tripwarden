@@ -22,11 +22,14 @@ mod windows_only {
     };
     use std::{error::Error, path::PathBuf};
     use tripwarden_ui::{
-        Act, Driver, Painter, Waker,
+        Driver,
+        Painter,
+        Waker,
         metrics::{DEFAULT_HEIGHT, DEFAULT_WIDTH, Dpi, MIN_WIDTH},
         screen::{Layout, State, Target},
         theme::{Color, Theme},
-        view::*,
+        // `Theme` is here the one that is drawn.
+        view::{CheckState, CheckView, Page, PageView, ScreenView, Setting, UserAct},
     };
 
     struct Shot {
@@ -87,9 +90,9 @@ mod windows_only {
         demo.view(Page::Findings)
     }
 
-    fn open(page: Page, card: u64) -> Act {
+    fn open(page: Page, card: u64) -> UserAct {
         let open = true;
-        Act::Card { page, card, open }
+        UserAct::Card { page, card, open }
     }
 
     fn shots() -> Vec<Shot> {
@@ -153,7 +156,7 @@ mod windows_only {
                 (Page::Quarantine, 31, 6),
                 (Page::Quarantine, 21, 6),
             ] {
-                demo.act(Act::Press { page, card, button });
+                demo.act(UserAct::Press { page, card, button });
             }
             demo.view(page)
         };
@@ -191,7 +194,7 @@ mod windows_only {
             },
             ..Shot::new(
                 "keyboard-and-mouse",
-                findings(|demo| demo.act(Act::Group { open: true })),
+                findings(|demo| demo.act(UserAct::Group { open: true })),
                 false,
             )
         });

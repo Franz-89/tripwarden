@@ -16,7 +16,7 @@ mod io;
 mod security;
 mod server;
 
-pub use client::{Client, ClientError};
+pub use client::{Client, ClientError, Heard, Wake};
 pub use server::{Handler, Leaving, Limits, NewsSender, Server};
 
 /// The name of the pipe of the service.

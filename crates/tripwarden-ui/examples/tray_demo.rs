@@ -8,7 +8,10 @@ fn main() {}
 #[cfg(windows)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use std::{thread, time::Duration};
-    use tripwarden_ui::{Alert, Tray, TrayDriver, TrayHandle, TrayView, instance, view::Tone};
+    use tripwarden_ui::{
+        Tray, TrayDriver, TrayHandle, instance,
+        view::{Alert, Context, Kind, Labels, Language, Model, Timestamp, Tone, TrayView},
+    };
 
     const STEP: Duration = Duration::from_secs(6);
 
@@ -25,6 +28,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         fn check_now(&mut self) {
             println!("check now");
             self.0.show(view(Tone::Good, "controllo in corso"));
+        }
+
+        fn woken(&mut self) {}
+
+        fn labels(&mut self) -> Labels {
+            let nobody = Context {
+                user_name: String::new(),
+                computer_name: String::new(),
+                now: Timestamp(0),
+                utc_offset_minutes: 0,
+                language: Language::Italian,
+            };
+            Model::new(Kind::Tray, nobody).labels()
         }
     }
 

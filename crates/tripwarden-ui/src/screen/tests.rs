@@ -126,6 +126,7 @@ pub(crate) fn findings(cards: Vec<CardView>) -> ScreenView {
             ..ListView::default()
         },
         informative: None,
+        closed: None,
     };
     screen(PageView::Findings(page), "")
 }
@@ -148,6 +149,11 @@ fn findings_page(name: &str) -> FindingsView {
             title: "Informative".into(),
             count: "1".into(),
             open: Some(list(vec![open_card(3, name)])),
+        }),
+        closed: Some(GroupView {
+            title: "Closed".into(),
+            count: "1".into(),
+            open: Some(list(vec![card(4, name)])),
         }),
     }
 }

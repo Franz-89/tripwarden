@@ -102,6 +102,10 @@ impl Dpi {
         Self(if value == 0 { DEFAULT_DPI } else { value })
     }
 
+    pub fn value(self) -> u32 {
+        self.0
+    }
+
     pub fn scale(self) -> f32 {
         self.0 as f32 / DEFAULT_DPI as f32
     }
