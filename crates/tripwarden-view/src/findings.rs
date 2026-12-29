@@ -391,6 +391,7 @@ impl Findings {
     }
 
     pub fn lost(&mut self) {
+        self.unread = true;
         self.pages = None;
     }
 

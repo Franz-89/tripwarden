@@ -60,6 +60,19 @@ fn a_connection_that_never_answers_is_not_a_good_one() {
         bench.wait(40 * SECOND);
         assert_eq!(bench.connects.last(), Some(&(lost_at + wait * SECOND)));
     }
+    // Nor is one where every answer fails.
+    let mut bench = Bench::new(Kind::Window);
+    bench.input(Input::Woken);
+    for wait in [1, 2, 4] {
+        bench.held = true;
+        bench.drop(Lost::Dropped);
+        let lost_at = bench.now;
+        for _ in 0..40 {
+            bench.wait(SECOND);
+            bench.no_answers();
+        }
+        assert_eq!(bench.connects.last(), Some(&(lost_at + wait * SECOND)));
+    }
 }
 
 #[test]
@@ -131,6 +144,39 @@ fn nothing_is_awaited_after_the_connection_is_lost() {
     });
     bench.answer_held();
     assert_eq!(bench.main().len(), 1);
+}
+
+#[test]
+fn a_connection_that_follows_another_without_a_word_begins_from_nothing() {
+    let mut service = Service::new();
+    service.add(Level::High, START);
+    let mut bench = Bench::with(Kind::Window, service);
+    bench.held = true;
+    bench.input(Input::Woken);
+    let old = std::mem::take(&mut bench.waiting);
+    bench.input(Input::Connected);
+    let before = screen(&bench.model);
+    for (ticket, _, response) in old {
+        let answer = Ok(response);
+        bench.input(Input::Answer { ticket, answer });
+    }
+    assert_eq!(screen(&bench.model), before);
+}
+
+#[test]
+fn a_clock_that_goes_back_does_not_stop_the_requests() {
+    let mut service = Service::new();
+    let ids: Vec<u64> = (0..20).map(|_| service.add(Level::Review, START)).collect();
+    let mut bench = Bench::window(service);
+    for &id in &ids {
+        bench.user(UserAct::OpenCard(id));
+    }
+    assert!(bench.details_read().len() <= 10);
+    bench.now -= 86_400 * SECOND;
+    bench.good_clock = false;
+    bench.wake();
+    bench.wait(3 * SECOND);
+    assert_eq!(bench.details_read().len(), 20);
 }
 
 #[test]

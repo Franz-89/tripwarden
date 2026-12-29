@@ -264,6 +264,62 @@ fn what_was_given_up_can_be_loaded_again_to_a_limit() {
 }
 
 #[test]
+fn loading_more_goes_on_until_there_is_more() {
+    let mut service = Service::new();
+    service.add(Level::High, START);
+    for number in 0..1_000 {
+        service.add(Level::Info, START + number);
+        let closed = service.add(Level::Info, START + number);
+        service.close(closed, State::Ignored);
+    }
+    let mut bench = Bench::window(service);
+    bench.compares = false;
+    let kept = |bench: &Bench| {
+        let view = bench.model.findings();
+        (view.information.count, view.closed.count)
+    };
+    // The closed ones gave their place, and half of the next page is there already.
+    assert_eq!(kept(&bench), (499, 0));
+    bench.user(UserAct::LoadMore(List::Findings));
+    bench.wait(SECOND);
+    let (information, closed) = kept(&bench);
+    assert_eq!(information + closed, 599);
+}
+
+#[test]
+fn a_card_being_read_does_not_give_its_place() {
+    let mut service = Service::new();
+    let id = service.add(Level::Info, START);
+    let mut bench = Bench::window(service);
+    bench.user(UserAct::OpenCard(id));
+    bench.compares = false;
+    for number in 0..1_000 {
+        let info = bench.service.add(Level::Info, START + number);
+        bench.input(Input::News(bench.service.news(info)));
+    }
+    assert!(bench.card(id).details.is_some());
+    assert_eq!(bench.model.findings().information.count, 500);
+}
+
+#[test]
+fn nothing_is_searched_while_it_is_not_known_what_there_is() {
+    let mut service = Service::new();
+    for number in 0..1_000 {
+        service.add(Level::Info, START + number);
+    }
+    let is_status: fn(&Request) -> bool = |request| *request == Request::Status;
+    let error = Response::Error(tripwarden_protocol::ErrorCode::Internal);
+    service.instead.push((is_status, error));
+    let mut bench = Bench::window(service);
+    assert_eq!(bench.count(is_page), 1);
+    assert_eq!(bench.model.findings().information.count, 100);
+    bench.service.instead.clear();
+    bench.wait(40 * SECOND);
+    assert_eq!(bench.count(is_page), 1);
+    assert!(!bench.model.findings().loading);
+}
+
+#[test]
 fn more_to_look_at_than_the_limit_keeps_the_high_risks() {
     let mut service = Service::new();
     let high = service.add(Level::High, START);
@@ -326,6 +382,9 @@ fn a_page_shown_before_it_is_read_again_is_in_order_once_it_is() {
 fn a_service_that_lost_its_findings_counts_again_from_the_start() {
     let (service, [_, _, _, open, ..]) = some();
     let mut bench = Bench::window(service);
+    // The same number is far ahead of where the new one begins.
+    let news = bench.service.change(1, |_| ());
+    bench.news(news);
     bench.drop(Lost::Dropped);
     let mut service = Service::new();
     let new = service.add(Level::Review, START);

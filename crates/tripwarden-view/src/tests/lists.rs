@@ -94,10 +94,11 @@ fn a_list_is_not_read_again_more_than_every_two_seconds_and_stays_meanwhile() {
         bench.input(Input::DecisionOver);
         bench.show(Tab::History);
     }
+    bench.wait(2 * SECOND - 1);
     assert_eq!(bench.count(is_history), 1);
     assert_eq!(runs(&bench), [3, 2, 1]);
     bench.held = true;
-    bench.wait(2 * SECOND);
+    bench.wait(1);
     assert_eq!(bench.count(is_history), 2);
     assert_eq!(
         runs(&bench),
@@ -265,6 +266,19 @@ fn a_run_says_how_each_step_ended_and_what_can_be_undone() {
         second.left_out.as_deref(),
         Some("30 more actions are not shown.")
     );
+    let many = second.undo.as_ref().unwrap();
+    let press = undo(2, (0..150).collect());
+    assert_eq!((&*many.text, &many.press), ("Undo the first 150", &press));
+
+    // Once those are undone the others can be, also where they are not shown.
+    let run = &mut bench.service.runs[1];
+    run.steps[..179]
+        .iter_mut()
+        .for_each(|step| step.undone = true);
+    bench.wait(5 * SECOND);
+    bench.input(Input::DecisionOver);
+    let rows = bench.model.history().rows;
+    assert_eq!(rows[0].undo.as_ref().unwrap().press, undo(2, vec![179]));
 }
 
 #[test]

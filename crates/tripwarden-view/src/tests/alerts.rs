@@ -175,13 +175,49 @@ fn a_finding_closed_while_its_details_are_read_is_not_told() {
 fn a_list_that_cannot_be_read_does_not_hold_back_the_news() {
     let mut service = Service::new();
     service.add(Level::High, START);
+    service.add(Level::High, START);
     let is_page: fn(&Request) -> bool = is_page;
     let error = Response::Error(ErrorCode::Internal);
     service.instead.push((is_page, error));
     let mut icon = Bench::ready(Kind::Tray, service);
     assert!(icon.alerts.is_empty());
     new_high(&mut icon);
-    assert_eq!(told(&icon), [("High risk", Some(2))]);
+    assert_eq!(told(&icon), [("High risk", Some(3))]);
+}
+
+#[test]
+fn one_that_waits_is_told_although_the_service_went_away() {
+    let mut icon = Bench::ready(Kind::Tray, Service::new());
+    new_high(&mut icon);
+    let second = new_high(&mut icon);
+    icon.reachable = Err(Lost::Stopped);
+    icon.drop(Lost::Dropped);
+    icon.wait(MINUTE);
+    assert_eq!(told(&icon)[1..], [("High risk", Some(second))]);
+    // The absence comes in its turn.
+    icon.wait(MINUTE);
+    assert_eq!(told(&icon)[2..], [("Tripwarden is not running", None)]);
+}
+
+#[test]
+fn one_closed_while_away_is_told_if_it_opens_again() {
+    let mut service = Service::new();
+    let closed = service.add(Level::High, START);
+    let open = service.add(Level::High, START);
+    let mut icon = Bench::ready(Kind::Tray, service);
+    assert_eq!(icon.alerts.len(), 1);
+    icon.drop(Lost::Dropped);
+    // Too far down to be read: the search ends with the open one.
+    icon.service.close(closed, State::Resolved);
+    for number in 0..150 {
+        icon.service.add(Level::Info, START + number);
+    }
+    icon.service.change(open, |_| ());
+    icon.wait(2 * MINUTE);
+    assert_eq!(icon.alerts.len(), 1);
+    let news = icon.service.close(closed, State::Open);
+    icon.news(news);
+    assert_eq!(told(&icon)[1..], [("High risk", Some(closed))]);
 }
 
 #[test]
