@@ -7,8 +7,20 @@
 
 #![forbid(unsafe_code)]
 
+mod confirm;
 mod decision;
+#[cfg(test)]
+mod decision_tests;
+mod fresh;
 mod input;
+pub mod lines;
+mod outcome;
+mod show;
+mod words;
 
+pub use confirm::{Confirmation, Item, confirmation, request};
 pub use decision::Decision;
+pub use fresh::{Fresh, read_fresh};
 pub use input::{Alert, Effect, Failed, Input, Kind, List, Lost, Tab, UserAct};
+pub use outcome::{Ended, Outcome, Tone, not_shown, outcome};
+pub use tripwarden_explain::Line;
