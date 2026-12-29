@@ -79,7 +79,7 @@ pub(crate) enum FactsJob {
     Background(String),
     /// A file whose facts are old: read again even if it has not changed.
     Refresh(String),
-    /// A file that was held, read again; the worker gives it to itself.
+    /// A file that was held or missing, read again; the worker gives it to itself.
     Retry(String),
     /// Every file of a full check, to be read again when nothing else is waiting.
     Check {
@@ -437,16 +437,20 @@ const RETRY_AFTER: [Duration; 4] = [
 ];
 /// Most held files waiting to be tried again.
 const MAX_HELD: usize = 64;
+/// Most missing files waiting to be looked for again. Their places are their own: whoever starts
+/// programs and deletes them must not take those of the held ones.
+const MAX_MISSING: usize = 32;
 
-/// A file another program kept from being read.
+/// A file another program kept from being read, or one that was not there.
 struct Held {
     path: String,
+    missing: bool,
     since: Instant,
     tries: usize,
 }
 
-/// The held files to try again. A try can wait long for whoever holds the file, so they are
-/// given out one at a time, with a job of another kind between two of them.
+/// The held and the missing files to try again. A try can wait long for whoever holds the file, so
+/// they are given out one at a time, with a job of another kind between two of them.
 #[derive(Default)]
 struct Retries {
     held: Vec<Held>,
@@ -458,13 +462,48 @@ impl Retries {
     /// Remembers a file found held at `now`; when full, the newest is left out.
     #[cfg_attr(not(windows), allow(dead_code))]
     fn add(&mut self, path: &str, now: Instant) {
-        if self.held.len() < MAX_HELD && self.position(path).is_none() {
+        self.add_as(path, now, false);
+    }
+
+    fn add_as(&mut self, path: &str, now: Instant, missing: bool) {
+        let most = if missing { MAX_MISSING } else { MAX_HELD };
+        let alike = self.held.iter().filter(|held| held.missing == missing);
+        if alike.count() < most && self.position(path).is_none() {
             self.held.push(Held {
                 path: path.to_owned(),
+                missing,
                 since: now,
                 tries: 0,
             });
         }
+    }
+
+    /// A file that was not there at `now`, `retry` when it was its turn to be tried. Returns
+    /// whether to tell it: a program can put its file away for a moment, so it is looked for
+    /// again, and one still missing is told once more at the last try.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn missing(&mut self, path: &str, now: Instant, retry: bool) -> bool {
+        let known = self.position(path).is_some_and(|at| self.held[at].missing);
+        if known && retry {
+            let last = self.is_last(path);
+            self.still_held(path);
+            return last;
+        }
+        if !known {
+            self.forget(path);
+            self.add_as(path, now, true);
+        }
+        true
+    }
+
+    /// Whether a file that is there now was missing. It is not any more: what is found is news.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn came_back(&mut self, path: &str) -> bool {
+        let missing = self.position(path).is_some_and(|at| self.held[at].missing);
+        if missing {
+            self.forget(path);
+        }
+        missing
     }
 
     fn position(&self, path: &str) -> Option<usize> {
@@ -487,7 +526,7 @@ impl Retries {
             .is_some_and(|at| self.held[at].tries + 1 >= RETRY_AFTER.len())
     }
 
-    /// A retry found the file still held: it is forgotten after the last one.
+    /// A retry found the file as before: it is forgotten after the last one.
     #[cfg_attr(not(windows), allow(dead_code))]
     fn still_held(&mut self, path: &str) {
         if let Some(at) = self.position(path) {
@@ -847,7 +886,7 @@ impl<N: Fn() -> Instant> Worker<'_, N> {
     /// Does one job. While the content of anything but a started program is read, `urgent`
     /// gives the started programs waiting, which are done first.
     fn examine(&mut self, job: FactsJob, urgent: &mut dyn FnMut() -> Option<FactsJob>) {
-        // The facts of an autostart target are wanted even when they were just sent.
+        let counted = matches!(job, FactsJob::Background(_));
         let (path, started, refresh, retry) = match job {
             FactsJob::Started(path) => (path, true, false, false),
             FactsJob::Background(path) => (path, false, false, false),
@@ -876,12 +915,21 @@ impl<N: Fn() -> Instant> Worker<'_, N> {
         // Junctions are followed here, never to the network, and what they lead to is held:
         // every reading by name below reaches that same file. It is told by the path it came with.
         let reached = open_followed(&path, false);
+        let gone = reached.as_ref().is_err_and(is_gone);
+        let back = !gone && self.retries.came_back(&path);
+        let retry = retry && !back;
         if let Err(error) = &reached {
             // What cannot be looked at must not pass for a file that is not there: Windows may
             // still run it.
-            let why = (!is_gone(error)).then(|| why_refused(error));
+            let why = (!gone).then(|| why_refused(error));
             let held = why == Some(Unexamined::Held);
-            if retry && held {
+            let mut told = !(retry && held);
+            if gone {
+                // Refreshing old facts takes no file away from those to look for again.
+                if !refresh {
+                    told = self.retries.missing(&path, (self.now)(), retry);
+                }
+            } else if retry && held {
                 self.retries.still_held(&path);
             } else if !held {
                 self.retries.forget(&path);
@@ -894,7 +942,7 @@ impl<N: Fn() -> Instant> Worker<'_, N> {
                 if why.is_none() {
                     self.cache.forget(&path.to_ascii_lowercase());
                 }
-            } else if !(retry && held) {
+            } else if told {
                 send(&FileFacts {
                     real_path: None,
                     path: event_path(path.clone()),
@@ -913,8 +961,10 @@ impl<N: Fn() -> Instant> Worker<'_, N> {
             let mut known = if refresh || retry {
                 Lookup::Examine
             } else {
+                // The facts of an autostart target are wanted even when they were just sent, and
+                // so are those of a file told as missing since then.
                 let now = (self.now)();
-                self.cache.lookup(&key, stamp, now, !started)
+                self.cache.lookup(&key, stamp, now, !started || back)
             };
             // A mapping made to write the file since then may not show in the journal yet.
             if matches!(known, Lookup::Resend(_)) {
@@ -1013,7 +1063,7 @@ impl<N: Fn() -> Instant> Worker<'_, N> {
                 }
             }
         }
-        if !started && !refresh && !retry {
+        if counted {
             self.progress.done();
         }
     }
@@ -1411,6 +1461,51 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_file_is_looked_for_again_and_told_the_last_time() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let none = Queues::default();
+        let mut retries = Retries::default();
+        // Every time a program of it starts, or somebody asks for it, it is told.
+        assert!(retries.missing("a", start, false));
+        assert!(retries.missing("A", at(4), false));
+        for (due, told) in [(5, false), (30, false), (90, false), (600, true)] {
+            assert_eq!(retries.turn(at(due - 1), &none), None, "{due}");
+            assert_eq!(retries.turn(at(due), &none), Some("a".to_owned()));
+            assert_eq!(retries.missing("a", at(due), true), told, "{due}");
+        }
+        assert!(retries.held.is_empty());
+
+        // It was held, and is gone at the next try: that is news, and it is waited for anew.
+        retries.add("b", start);
+        assert!(!retries.came_back("b"));
+        assert!(retries.missing("b", at(5), true));
+        assert_eq!(retries.turn(at(9), &none), None);
+        assert_eq!(retries.turn(at(10), &none), Some("b".to_owned()));
+        // It is there again: whatever is found is told, once.
+        assert!(retries.came_back("B"));
+        assert!(retries.held.is_empty() && !retries.came_back("b"));
+    }
+
+    #[test]
+    fn missing_files_leave_the_held_ones_their_places() {
+        let start = Instant::now();
+        let mut retries = Retries::default();
+        for n in 0..1_000 {
+            // Told all the same: only nobody looks for the others again.
+            assert!(retries.missing(&format!("m{n}"), start, false));
+        }
+        assert_eq!(retries.held.len(), MAX_MISSING);
+        for n in 0..1_000 {
+            retries.add(&format!("h{n}"), start);
+        }
+        assert_eq!(retries.held.len(), MAX_MISSING + MAX_HELD);
+        retries.forget("m0");
+        retries.add("h2000", start);
+        assert_eq!(retries.held.len(), MAX_MISSING + MAX_HELD - 1);
+    }
+
+    #[test]
     fn a_retry_waits_for_started_programs_and_leaves_room_for_the_rest() {
         let start = Instant::now();
         let later = start + RETRY_AFTER[0];
@@ -1800,7 +1895,11 @@ mod tests {
             // Gone meanwhile: the reason no longer stands.
             assert_eq!((sent[1].sha256, sent[1].unexamined), (None, None));
 
-            // Both are forgotten.
+            // One is forgotten, and the other is told once more when it is still not there.
+            later.store(600 + 30, Ordering::SeqCst);
+            let last = next();
+            assert!(last.path.text.ends_with(&text[1]));
+            assert_eq!((last.sha256, last.unexamined), (None, None));
             later.store(3600, Ordering::SeqCst);
             assert!(writer_rx.recv_timeout(IDLE_TICK * 2).is_err());
             drop(sender);
@@ -2111,6 +2210,106 @@ mod tests {
                 .map(|event| facts_of(event).unexamined)
                 .collect();
             assert_eq!(why, [Some(Unexamined::Unreadable), None]);
+        }
+
+        #[test]
+        fn a_file_put_back_after_it_was_missed_is_told() {
+            let path = temp("put-back");
+            let text = path.to_string_lossy().into_owned();
+            let (writer_tx, writer_rx) = mpsc::sync_channel(8);
+            let outbox = Outbox::new(writer_tx);
+            let (stopping, progress) = (AtomicBool::new(false), Progress::default());
+            let mut worker = Worker {
+                cache: FactsCache::default(),
+                outbox: &outbox,
+                now: Instant::now,
+                stopping: &stopping,
+                progress: &progress,
+                close_by: OnceCell::new(),
+                retries: Retries::default(),
+            };
+            worker.examine(FactsJob::Background(text.clone()), &mut || None);
+            // Still missing: not a word.
+            worker.examine(FactsJob::Retry(text.clone()), &mut || None);
+            std::fs::write(&path, b"back").expect("write");
+            worker.examine(FactsJob::Retry(text), &mut || None);
+            let waiting = worker.retries.held.len();
+            let _ = std::fs::remove_file(&path);
+            drop(worker);
+            drop(outbox);
+            let told = writer_rx.iter().map(|event| facts_of(event).sha256);
+            let told: Vec<bool> = told.map(|content| content.is_some()).collect();
+            assert_eq!((told, waiting), (vec![false, true], 0));
+        }
+
+        /// A worker with nothing remembered, for one test.
+        fn idle<'a>(
+            outbox: &'a Outbox,
+            stopping: &'a AtomicBool,
+            progress: &'a Progress,
+        ) -> Worker<'a, fn() -> Instant> {
+            Worker {
+                cache: FactsCache::default(),
+                outbox,
+                now: Instant::now,
+                stopping,
+                progress,
+                close_by: OnceCell::new(),
+                retries: Retries::default(),
+            }
+        }
+
+        #[test]
+        fn a_known_file_whose_folder_comes_back_is_told_when_it_starts_again() {
+            let (folder, aside) = (temp("folder-back"), temp("folder-aside"));
+            std::fs::create_dir(&folder).expect("folder");
+            std::fs::write(folder.join("a.exe"), b"content").expect("write");
+            let text = folder.join("a.exe").to_string_lossy().into_owned();
+            let (writer_tx, writer_rx) = mpsc::sync_channel(8);
+            let outbox = Outbox::new(writer_tx);
+            let (stopping, progress) = (AtomicBool::new(false), Progress::default());
+            let mut worker = idle(&outbox, &stopping, &progress);
+            // The file itself does not change: its stamp stays the one remembered.
+            worker.examine(FactsJob::Started(text.clone()), &mut || None);
+            std::fs::rename(&folder, &aside).expect("away");
+            worker.examine(FactsJob::Started(text.clone()), &mut || None);
+            std::fs::rename(&aside, &folder).expect("back");
+            worker.examine(FactsJob::Started(text), &mut || None);
+            let _ = std::fs::remove_dir_all(&folder);
+            drop(worker);
+            drop(outbox);
+            let told = writer_rx.iter().map(|event| facts_of(event).sha256);
+            let told: Vec<bool> = told.map(|content| content.is_some()).collect();
+            assert_eq!(told, [true, false, true]);
+        }
+
+        #[test]
+        fn a_file_found_again_is_not_counted_as_a_waiting_job() {
+            let path = temp("not-counted");
+            let text = path.to_string_lossy().into_owned();
+            let (writer_tx, _writer_rx) = mpsc::sync_channel(8);
+            let outbox = Outbox::new(writer_tx);
+            let (stopping, progress) = (AtomicBool::new(false), Progress::default());
+            // One is the job below, the other is still in the queue.
+            progress.waiting.store(2, Ordering::SeqCst);
+            let mut worker = idle(&outbox, &stopping, &progress);
+            worker.examine(FactsJob::Background(text.clone()), &mut || None);
+            std::fs::write(&path, b"back").expect("write");
+            worker.examine(FactsJob::Retry(text), &mut || None);
+            let _ = std::fs::remove_file(&path);
+            assert_eq!(progress.waiting.load(Ordering::SeqCst), 1);
+        }
+
+        #[test]
+        fn refreshing_a_missing_file_keeps_its_place_among_those_to_look_for() {
+            let text = temp("refreshed").to_string_lossy().into_owned();
+            let (writer_tx, _writer_rx) = mpsc::sync_channel(8);
+            let outbox = Outbox::new(writer_tx);
+            let (stopping, progress) = (AtomicBool::new(false), Progress::default());
+            let mut worker = idle(&outbox, &stopping, &progress);
+            worker.examine(FactsJob::Background(text.clone()), &mut || None);
+            worker.examine(FactsJob::Refresh(text), &mut || None);
+            assert_eq!(worker.retries.held.len(), 1);
         }
 
         #[test]
