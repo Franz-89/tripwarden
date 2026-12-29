@@ -28,6 +28,7 @@ pub struct Style<'a> {
     words: &'static Lines,
     name: Show<'a>,
     command: Show<'a>,
+    path: Show<'a>,
 }
 
 /// Something said in a few words, and what it is about.
@@ -68,14 +69,21 @@ impl<'a> Style<'a> {
     /// The words of the terminal. `name` shows names and paths, `command` command lines and
     /// other long values.
     pub fn terminal(name: Show<'a>, command: Show<'a>) -> Self {
-        Self::new(terminal(), name, command)
+        Self::new(terminal(), name, command, name)
     }
 
-    pub(crate) fn new(words: &'static Lines, name: Show<'a>, command: Show<'a>) -> Self {
+    /// `path` shows what is surely a path; `name` every other name.
+    pub(crate) fn new(
+        words: &'static Lines,
+        name: Show<'a>,
+        command: Show<'a>,
+        path: Show<'a>,
+    ) -> Self {
         Self {
             words,
             name,
             command,
+            path,
         }
     }
 
@@ -179,7 +187,7 @@ impl<'a> Style<'a> {
     }
 
     pub fn path(&self, path: &WinPath) -> String {
-        let shown = (self.name)(&path.text);
+        let shown = (self.path)(&path.text);
         if path.lossy {
             return fill(&self.words.lossy, &[("path", &shown)]);
         }
@@ -194,12 +202,12 @@ impl<'a> Style<'a> {
     }
 
     pub fn exclusion(&self, kind: ExclusionKind, value: &str) -> Vec<Line> {
-        let label = match kind {
-            ExclusionKind::Path => &self.words.excluded_path,
-            ExclusionKind::Extension => &self.words.excluded_extension,
-            ExclusionKind::Process => &self.words.excluded_process,
+        let (label, show) = match kind {
+            ExclusionKind::Path => (&self.words.excluded_path, self.path),
+            ExclusionKind::Extension => (&self.words.excluded_extension, self.name),
+            ExclusionKind::Process => (&self.words.excluded_process, self.path),
         };
-        vec![line(label, (self.name)(value))]
+        vec![line(label, show(value))]
     }
 
     pub fn autostart(&self, entry: &AutostartEntry) -> Vec<Line> {

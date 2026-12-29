@@ -1,5 +1,6 @@
 //! What is asked before a decision is carried out, and the request that carries it out.
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 
 use tripwarden_core::{
@@ -14,7 +15,8 @@ use tripwarden_protocol::{
 use crate::decision::{Decision, in_order};
 use crate::fresh::Fresh;
 use crate::lines::{Style, line, scope};
-use crate::show::{COMMAND_CHARS, showable};
+use crate::names::warning;
+use crate::show;
 use crate::words::{Words, fill, words};
 
 /// What to show before a decision is carried out. Paths are whole: they may take many lines.
@@ -279,11 +281,21 @@ pub fn confirmation(decision: &Decision, fresh: &Fresh, language: Language) -> C
             };
         }
     };
-    let name = |text: &str| showable(text, usize::MAX, &words.marks);
-    let command = |text: &str| showable(text, COMMAND_CHARS, &words.marks);
+    let name = |text: &str| show::name(text, usize::MAX, &words.marks);
+    let command = |text: &str| show::command(text, &words.marks);
+    // Whatever path is shown, what is odd in it is said.
+    let odd = RefCell::new(Vec::new());
+    let path = |text: &str| {
+        if let Some(warning) = warning(text, words)
+            && !odd.borrow().contains(&warning)
+        {
+            odd.borrow_mut().push(warning);
+        }
+        name(text)
+    };
     let asking = Asking {
         words,
-        style: Style::new(&words.lines, &name, &command),
+        style: Style::new(&words.lines, &name, &command, &path),
         language,
     };
     let Question {
@@ -292,11 +304,13 @@ pub fn confirmation(decision: &Decision, fresh: &Fresh, language: Language) -> C
         warnings,
         confirm,
     } = asking.question(&checked);
+    let mut all = odd.take();
+    all.extend(warnings);
     Confirmation {
         changed,
         title,
         items,
-        warnings,
+        warnings: all,
         confirm: Some(confirm),
         refused: None,
         cancel: words.buttons.cancel.clone(),
