@@ -26,6 +26,8 @@ mod collector;
 #[cfg(any(windows, test))]
 mod device_path;
 #[cfg(any(windows, test))]
+mod digest;
+#[cfg(any(windows, test))]
 mod event;
 #[cfg(any(windows, test))]
 mod facts_worker;

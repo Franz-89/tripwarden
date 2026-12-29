@@ -4,7 +4,6 @@
 mod checking;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
@@ -22,6 +21,7 @@ use crate::changes::{Baseline, Known, KnownExclusions, under};
 use crate::check::CheckRun;
 use crate::collector::{FactsQueue, Outbox, SourceStatus, now_timestamp};
 use crate::defender::{self, SeenDetections, defender_state, read_exclusions};
+use crate::digest::digest;
 use crate::event_log::{LogRecord, LogStatus, LogSubscription};
 use crate::facts_worker::FactsJob;
 use crate::places::{
@@ -1982,11 +1982,8 @@ fn changed(item: Item, at: Timestamp) -> Message {
 
 /// Stands for a startup entry as it was told.
 fn digest_of(entry: &AutostartEntry) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    entry.location.to_lowercase().hash(&mut hasher);
-    entry.name.to_lowercase().hash(&mut hasher);
-    entry.command.hash(&mut hasher);
-    hasher.finish()
+    let (location, name) = (entry.location.to_lowercase(), entry.name.to_lowercase());
+    digest(&(location, name, &entry.command))
 }
 
 /// Adds those of `names` not in `list` while it holds fewer than `kept`, and says whether
@@ -2148,6 +2145,22 @@ fn log_gaps(status: &LogStatus) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_startup_entry_is_told_apart_with_a_key_nobody_knows() {
+        let entry = AutostartEntry {
+            kind: AutostartKind::StartupFolder,
+            name: "a.lnk".to_owned(),
+            location: r"C:\Users\user\Startup".to_owned(),
+            command: r"C:\Users\user\a.exe".to_owned(),
+            target: None,
+        };
+        let mut plain = std::hash::DefaultHasher::new();
+        std::hash::Hash::hash(&entry.location.to_lowercase(), &mut plain);
+        std::hash::Hash::hash(&entry.name.to_lowercase(), &mut plain);
+        std::hash::Hash::hash(&entry.command, &mut plain);
+        assert_ne!(digest_of(&entry), std::hash::Hasher::finish(&plain));
+    }
 
     #[test]
     fn a_folder_that_changes_for_other_things_is_not_read_again() {

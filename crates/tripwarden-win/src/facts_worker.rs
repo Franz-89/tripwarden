@@ -2167,13 +2167,12 @@ mod tests {
                 outbox.lost()
             });
             thread::sleep(Duration::from_millis(100));
-            let asked = Instant::now();
             stopping.store(true, Ordering::Release);
             drop(sender);
             assert_eq!(handle.join().expect("join"), 0);
-            let took = asked.elapsed();
             let _ = std::fs::remove_file(path);
-            assert!(took < Duration::from_secs(2), "{took:?}");
+            // No clock: the thread may run late on a busy PC. That nothing more is read once
+            // given up is for `file_facts` to show; here, that the stop gives it up.
             assert_eq!(progress.counts().waiting, 1);
             assert_eq!(writer_rx.iter().count(), 0);
         }

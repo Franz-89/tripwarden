@@ -570,7 +570,11 @@ enum Hashed {
     GivenUp,
 }
 
-fn compute_sha256(file: &mut File, limit: Duration, give_up: &mut dyn FnMut() -> bool) -> Hashed {
+fn compute_sha256(
+    file: &mut impl Read,
+    limit: Duration,
+    give_up: &mut dyn FnMut() -> bool,
+) -> Hashed {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; HASH_BUFFER_SIZE];
     let mut length = 0u64;
@@ -1063,6 +1067,7 @@ pub(crate) fn sparse(path: &Path, len: u64) {
 mod tests {
     use super::*;
     use crate::actions::open_followed;
+    use std::cell::Cell;
     use windows_sys::Win32::Storage::FileSystem::{
         DELETE, FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
     };
@@ -1136,6 +1141,24 @@ mod tests {
         let hashed = compute_sha256(&mut file, Duration::ZERO, &mut || false);
         std::fs::remove_file(&path).expect("remove");
         assert!(matches!(hashed, Hashed::TooSlow));
+    }
+
+    #[test]
+    fn nothing_more_is_read_once_the_reading_is_given_up() {
+        /// A file without end that counts the parts read of it.
+        struct Parts<'a>(&'a Cell<u32>);
+        impl Read for Parts<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.0.set(self.0.get() + 1);
+                Ok(buf.len())
+            }
+        }
+        let read = Cell::new(0);
+        // As a stop asked while the third part is read.
+        let mut asked = || read.get() == 3;
+        let hashed = compute_sha256(&mut Parts(&read), Duration::from_secs(600), &mut asked);
+        assert!(matches!(hashed, Hashed::GivenUp));
+        assert_eq!(read.get(), 3);
     }
 
     #[test]

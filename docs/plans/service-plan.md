@@ -101,7 +101,7 @@ Limiti noti: un file con più nomi (collegamenti fisici) non va in quarantena; c
 - [ ] Provare le nuove posizioni con il servizio come sistema: cartelle e registro degli altri utenti, collegati e scollegati, chiavi negate, disconnessione durante una lettura.
 - [x] La messa in ascolto delle cartelle e la lettura di quelle di avvio non fermano più il thread che sorveglia.
 - [ ] Falsi allarmi di Defender sui nostri programmi: il 28 dicembre 2026 ha messo in quarantena un programma dei test (`Bearfoos.A!ml`, giudizio automatico su un file senza firma). Prima di pubblicare: firma del codice, prova dei programmi finali con Defender e segnalazione a Microsoft dei falsi allarmi.
-- [ ] `tripwarden-win`: dare una chiave segreta alle impronte tenute in memoria (`monitor.rs` `digest_of`, `places/hosts.rs` `said`, `places/reader.rs` `digest`), come ha fatto il Mac nel servizio.
+- [x] `tripwarden-win`: dare una chiave segreta alle impronte tenute in memoria (`monitor.rs` `digest_of`, `places/hosts.rs` `said`, `places/reader.rs` `digest`), come ha fatto il Mac nel servizio.
 - [ ] Provare a mano: rinominare per pochi secondi, poi per più di dieci minuti, il file di un programma segnalato che gira, e guardare `show` (file spariti riletti dopo 5, 30, 90 secondi e 10 minuti).
 - [ ] Provare a mano `--yes --revision N` su un programma che riparte ogni secondo, e un file tenuto bloccato e poi cancellato mentre il suo programma gira.
 - [ ] Riconoscere il programma delle attività pianificate che avviano un oggetto COM (124 su questo PC).
@@ -120,7 +120,7 @@ Limiti noti: un file con più nomi (collegamenti fisici) non va in quarantena; c
 - [ ] Unire l'[ottavo giro](../handoff/eighth-round.md) del Mac: meno pulsanti, testi mancanti (tre sono scritti in `decide.rs`), punti minori della revisione.
 - [x] `--decide`: rilettura, conferma con percorsi interi, esito; rifiuto se la cartella del programma è modificabile da altri. Disegna solo con i caratteri della cartella di Windows. Provato con il servizio finto, senza la conferma di Windows.
 - [ ] `--decide`: se il disegno fallisce sempre, la finestra si ridisegna di continuo (non conferma mai). Fermarsi con un messaggio dopo qualche tentativo.
-- [ ] `analyzer.rs`, `run`: un programma di analisi che sta finendo può far segnare come fallito il file successivo finché non cambia. Riprovare una volta con un programma nuovo.
+- [x] `analyzer.rs`, `run`: un programma di analisi che sta finendo può far segnare come fallito il file successivo finché non cambia. Riprovare una volta con un programma nuovo.
 - [ ] Accessibilità (UI Automation); contrasto elevato e cambio di DPI provati in una finestra vera.
 - [x] Misure con il servizio vero: icona 1,6 MB, finestra 9,1 MB, CPU nulla in 30 secondi a riposo.
 - [ ] Nella macchina virtuale: decisioni con la conferma di Windows, più utenti, avvio con Windows.

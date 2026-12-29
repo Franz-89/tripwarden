@@ -99,6 +99,27 @@ fn a_program_that_ended_is_started_again() {
     thread::sleep(Duration::from_millis(500));
     let second = analyzer.analyze(&file);
     assert_ne!(matched(&first), matched(&second));
+
+    // Still running when it is chosen for the next file, and gone without a word of it.
+    let kept = analyzer.analyze(&setup.file("good.bin", b"x"));
+    let next = setup.file("ending.bin", &vec![1; 1 << 20]);
+    let third = analyzer.analyze(&next);
+    assert_eq!(third.sha256.unwrap().to_string(), digest(&vec![1; 1 << 20]));
+    assert_ne!(matched(&kept), matched(&third));
+}
+
+#[test]
+fn a_file_that_ends_a_kept_program_counts_as_one_failure() {
+    let setup = Setup::new();
+    let mut analyzer = setup.analyzer();
+    matched(&analyzer.analyze(&setup.file("good.bin", b"x")));
+    for number in 0..2 {
+        let file = setup.file(&format!("crash.{number}"), b"x");
+        assert!(!reason(&analyzer.analyze(&file)).contains("later"));
+        assert!(reason(&analyzer.analyze(&file)).contains("before"));
+    }
+    // Two failures: with each counted twice the program would now be left alone.
+    matched(&analyzer.analyze(&setup.file("good.other", b"y")));
 }
 
 #[test]

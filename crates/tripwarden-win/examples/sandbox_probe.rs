@@ -152,6 +152,7 @@ mod probe {
         }
         let mut input = io::stdin().lock();
         let mut output = io::stdout().lock();
+        let mut served = 0;
         loop {
             let mut line = String::new();
             if input.read_line(&mut line).unwrap_or(0) == 0 {
@@ -165,6 +166,11 @@ mod probe {
             let size = request["size"].as_u64().unwrap_or(0);
             let name = path.rsplit('\\').next().unwrap_or("");
             let behaviour = name.split('.').next().unwrap_or("");
+            // As one that ends for want of work just when a file is sent to it.
+            if behaviour == "ending" && served > 0 {
+                return ExitCode::SUCCESS;
+            }
+            served += 1;
             match behaviour {
                 "never-read" => thread::sleep(FOREVER),
                 "crash" => {

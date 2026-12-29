@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -82,6 +82,8 @@ pub fn open(path: &WinPath) -> Result<File, String> {
 enum Fault {
     /// The file is not what it was when it was opened.
     Changed,
+    /// The program ended or closed its output, within the time limit, before a byte of an answer.
+    Silent,
     Program(&'static str),
 }
 
@@ -178,28 +180,25 @@ impl Analyzer {
             );
         }
 
-        let child = match self.child.take() {
-            Some((child, used))
-                if used.elapsed() < REUSE_LIMIT && child.wait(Duration::ZERO).is_none() =>
-            {
-                child
-            }
-            _ => {
-                let args = [OsStr::new("--rules"), self.rules.as_os_str()];
-                sandbox::start(&self.program, &args).map_err(|error| {
-                    self.program_failures = self.program_failures.saturating_add(1);
-                    self.count_failure();
-                    format!("The analysis program could not be started: {error}")
-                })?
-            }
+        let kept = self.child.take().and_then(|(child, used)| {
+            (used.elapsed() < REUSE_LIMIT && child.wait(Duration::ZERO).is_none()).then_some(child)
+        });
+        let reused = kept.is_some();
+        let mut child = match kept {
+            Some(child) => child,
+            None => self.start()?,
         };
 
-        self.last_id += 1;
-        let id = self.last_id;
-        let header = serde_json::json!({"id": id, "path": path.text, "size": stamp.size});
-        let header = format!("{header}\n");
-        let answer = exchange(&child, header.as_bytes(), &file, stamp.size, deadline);
-        self.peak_memory = child.peak_memory();
+        let (mut id, mut answer) = self.ask(&child, path, &file, stamp.size, deadline);
+        // A kept program may have been ending as the file was sent: that says nothing of the
+        // file, which a new one gets in the time that is left.
+        if reused && matches!(answer, Err(Fault::Silent)) && Instant::now() < deadline {
+            (&file)
+                .seek(SeekFrom::Start(0))
+                .map_err(|_| "The file cannot be read.")?;
+            child = self.start()?;
+            (id, answer) = self.ask(&child, path, &file, stamp.size, deadline);
+        }
         let answer = answer.and_then(|(line, sha256)| {
             if stamp_of(&file) != Some(stamp) {
                 return Err(Fault::Changed);
@@ -223,7 +222,11 @@ impl Analyzer {
                 Ok((Some(sha256), outcome))
             }
             Err(Fault::Changed) => Err("The file changed while it was read.".into()),
-            Err(Fault::Program(reason)) => {
+            Err(fault) => {
+                let reason = match fault {
+                    Fault::Program(reason) => reason,
+                    _ => "The analysis program stopped without an answer.",
+                };
                 let code = child.wait(Duration::from_secs(1));
                 if code.is_some_and(|code| NOT_THE_FILE.contains(&code)) {
                     self.program_failures = self.program_failures.saturating_add(1);
@@ -239,6 +242,33 @@ impl Analyzer {
                 Err(reason.into())
             }
         }
+    }
+
+    fn start(&mut self) -> Result<Sandboxed, String> {
+        let args = [OsStr::new("--rules"), self.rules.as_os_str()];
+        sandbox::start(&self.program, &args).map_err(|error| {
+            self.program_failures = self.program_failures.saturating_add(1);
+            self.count_failure();
+            format!("The analysis program could not be started: {error}")
+        })
+    }
+
+    /// Sends one file to `child`: the number of the request and what came back.
+    fn ask(
+        &mut self,
+        child: &Sandboxed,
+        path: &WinPath,
+        file: &File,
+        size: u64,
+        deadline: Instant,
+    ) -> (u64, Result<(Vec<u8>, Sha256), Fault>) {
+        self.last_id += 1;
+        let id = self.last_id;
+        let header = serde_json::json!({"id": id, "path": path.text, "size": size});
+        let header = format!("{header}\n");
+        let answer = exchange(child, header.as_bytes(), file, size, deadline);
+        self.peak_memory = child.peak_memory();
+        (id, answer)
     }
 
     fn remember(&mut self, path: &WinPath, stamp: FileStamp) {
@@ -366,6 +396,7 @@ fn receive(mut from: &File) -> Result<Vec<u8>, Fault> {
     let mut buffer = vec![0; 64 << 10];
     loop {
         let read = match from.read(&mut buffer) {
+            Ok(0) | Err(_) if line.is_empty() => return Err(Fault::Silent),
             Ok(0) | Err(_) => {
                 return Err(Fault::Program(
                     "The analysis program stopped without an answer.",

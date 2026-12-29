@@ -1,7 +1,6 @@
 //! The lines of the `hosts` file, read in a stream: the file can be as long as anyone likes.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Read};
 use std::time::{Duration, Instant};
 
@@ -10,6 +9,7 @@ use tripwarden_rules::hosts_entry_site;
 
 use super::proxy::loose_ipv4;
 use super::{Found, Known};
+use crate::digest::digest;
 
 /// The longest file read.
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
@@ -104,11 +104,9 @@ pub(super) fn scan(
 /// Stands for what a line says, as the service tells lines apart: whatever the case and the
 /// final dot of the name.
 fn said(line: &HostsEntry) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    line.address.trim().to_ascii_lowercase().hash(&mut hasher);
     let host = line.host.trim().trim_end_matches('.');
-    host.to_ascii_lowercase().hash(&mut hasher);
-    hasher.finish()
+    let address = line.address.trim().to_ascii_lowercase();
+    digest(&(address, host.to_ascii_lowercase()))
 }
 
 /// What earlier readings leave to the next one, as [`said`] digests.
@@ -520,5 +518,14 @@ mod tests {
                 HostsChange::Line(Change::Removed, a)
             ]
         );
+    }
+
+    #[test]
+    fn a_line_is_told_apart_with_a_key_nobody_knows() {
+        let mut plain = std::hash::DefaultHasher::new();
+        std::hash::Hash::hash("0.0.0.0", &mut plain);
+        std::hash::Hash::hash("a.invalid", &mut plain);
+        let known = std::hash::Hasher::finish(&plain);
+        assert_ne!(said(&line("0.0.0.0", "a.invalid")), known);
     }
 }

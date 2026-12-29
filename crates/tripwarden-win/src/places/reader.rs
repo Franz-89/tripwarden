@@ -11,7 +11,6 @@ mod proxy;
 mod shortcuts;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Read};
 use std::panic::{self, AssertUnwindSafe};
 use std::time::{Duration, Instant};
@@ -38,11 +37,8 @@ const MAX_KNOWN_SHORTCUTS: usize = 1000;
 const MAX_FORGOTTEN: usize = 100_000;
 /// Stands for a shortcut as it was told.
 fn digest(item: &BrowserShortcut) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    item.path.text.to_lowercase().hash(&mut hasher);
-    item.target.text.hash(&mut hasher);
-    item.arguments.hash(&mut hasher);
-    hasher.finish()
+    let path = item.path.text.to_lowercase();
+    crate::digest::digest(&(path, &item.target.text, &item.arguments))
 }
 
 /// Whether `path` is one of the files `changed` names below a folder.
@@ -1339,6 +1335,21 @@ mod tests {
         let mut read = in_turns(Vec::new(), true);
         read.missing = vec![numbered(0).path.text];
         assert_eq!(changes(places.apply(read).events), [Change::Removed]);
+    }
+
+    #[test]
+    fn a_shortcut_is_told_apart_with_a_key_nobody_knows() {
+        let item = BrowserShortcut {
+            scope: UserScope::Machine,
+            path: WinPath::new(r"C:\Users\user\a.lnk"),
+            target: WinPath::new(r"C:\Users\user\a.exe"),
+            arguments: "--a".to_owned(),
+        };
+        let mut plain = std::hash::DefaultHasher::new();
+        std::hash::Hash::hash(&item.path.text.to_lowercase(), &mut plain);
+        std::hash::Hash::hash(&item.target.text, &mut plain);
+        std::hash::Hash::hash(&item.arguments, &mut plain);
+        assert_ne!(digest(&item), std::hash::Hasher::finish(&plain));
     }
 
     #[test]
