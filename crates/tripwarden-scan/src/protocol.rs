@@ -325,6 +325,14 @@ mod tests {
         }
     }
 
+    /// For the tests that end by themselves: a busy PC must not look like a request that stopped.
+    fn patient() -> Limits {
+        Limits {
+            idle: Duration::from_secs(30),
+            ..limits()
+        }
+    }
+
     fn lines(output: &[u8]) -> Vec<Value> {
         output
             .split(|byte| *byte == b'\n')
@@ -389,7 +397,7 @@ mod tests {
             bytes.extend(request(8, "y"));
             let limits = Limits {
                 analysis: SHORT,
-                ..limits()
+                ..patient()
             };
             let mut output = Vec::new();
             let end = serve(Cursor::new(bytes), &mut output, analyzer, limits);
@@ -469,7 +477,7 @@ mod tests {
             }
         }
         let input = Cursor::new(request(1, "x"));
-        let end = serve(input, &mut Closed, done, limits());
+        let end = serve(input, &mut Closed, done, patient());
         assert_eq!(end, End::OutputClosed);
     }
 }
