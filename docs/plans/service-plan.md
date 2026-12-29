@@ -113,7 +113,7 @@ Limiti noti: un file con più nomi (collegamenti fisici) non va in quarantena; c
 - [x] Crate `tripwarden-ui` con le basi grafiche di RustTaskManager e una schermata disegnata in memoria con dati inventati. Mostrare le immagini all'utente.
 - [x] Finestra vera: barra in alto, schede, segnalazioni con altezza variabile, scorrimento, tastiera, tema, DPI.
 - [x] Unire `tripwarden-view` e collegare la finestra e l'icona, con riconnessione. Provato con un servizio finto sulla pipe.
-- [ ] Finestra e icona con il servizio vero in sola osservazione.
+- [x] Finestra e icona con il servizio vero in sola osservazione, non installato: lettura, arresto e riavvio del servizio con riconnessione.
 - [x] Icona vicino all'orologio, notifiche, una sola finestra per sessione, con dati inventati. Misurata: 1,4 MB, CPU nulla.
 - [ ] Icona: clic veri del mouse, notifica vista sullo schermo, barra delle applicazioni chiara.
 - [x] Testi inglesi della finestra e dell'icona, da `tripwarden-view`.
@@ -122,7 +122,7 @@ Limiti noti: un file con più nomi (collegamenti fisici) non va in quarantena; c
 - [ ] `--decide`: se il disegno fallisce sempre, la finestra si ridisegna di continuo (non conferma mai). Fermarsi con un messaggio dopo qualche tentativo.
 - [ ] `analyzer.rs`, `run`: un programma di analisi che sta finendo può far segnare come fallito il file successivo finché non cambia. Riprovare una volta con un programma nuovo.
 - [ ] Accessibilità (UI Automation); contrasto elevato e cambio di DPI provati in una finestra vera.
-- [ ] Misure: icona sotto 10 MB e CPU nulla a riposo, finestra sotto 40 MB.
+- [x] Misure con il servizio vero: icona 1,6 MB, finestra 9,1 MB, CPU nulla in 30 secondi a riposo.
 - [ ] Nella macchina virtuale: decisioni con la conferma di Windows, più utenti, avvio con Windows.
 
 ## Compito 7: verifica
