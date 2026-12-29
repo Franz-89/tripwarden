@@ -1,13 +1,14 @@
 //! Versions of a finding that add only details wait for a minute; the others do not.
 
 use tripwarden_core::{
-    Action, AutostartEntry, AutostartKind, Change, Clue, EventKind, FileFacts, Finding, Level,
-    ProcessKey, Program, RuleId, Sha256, Signature, Subject, Unexamined, Weight, WinPath,
+    Action, AutostartEntry, AutostartKind, Change, Clue, Event, EventKind, FileFacts, Finding,
+    Level, ProcessKey, Program, ProxyKind, ProxySetting, RuleId, Sha256, Signature, Subject,
+    Timestamp, Unexamined, UserScope, Weight, WinPath,
 };
-use tripwarden_protocol::{Caller, Outcome, Request, Response};
+use tripwarden_protocol::{Caller, ErrorCode, Outcome, Request, Response};
 use tripwarden_store::State;
 
-use crate::action_tests::{allow, ask, finding, infected, run_some};
+use crate::action_tests::{Pc, allow, ask, finding, infected, run_some};
 use crate::room_tests::accept;
 use crate::tests::{
     answer, asked, at, exclusion, ids_in, news, notified, open, process, see, unsigned,
@@ -757,4 +758,176 @@ fn a_setting_that_comes_back_opens_its_finding_at_once() {
     );
     see(&mut core, at(12), exclusion(Change::Added, r"C:\"));
     assert_eq!(core.findings.state(1), Some(State::Open));
+}
+
+#[test]
+fn a_version_that_waits_never_has_a_warning_that_is_not_shown() {
+    // A fixed sequence of numbers that look like chance.
+    let mut random = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = |below: u64| {
+        random ^= random << 13;
+        random ^= random >> 7;
+        random ^= random << 17;
+        random % below
+    };
+    let mut warned = 0;
+    for _ in 0..30 {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut core, _) = infected(dir.path());
+        let image = finding(&core, 1).1.programs[0].image.clone();
+        let (mut now, mut pid, mut running) = (10_000, 20, vec![10]);
+        for _ in 0..40 {
+            now += [10, 500, 5_000, 30_000, 61_000][usize::try_from(next(5)).unwrap()];
+            let time = Timestamp(at(0).0 + now);
+            let kind = match next(6) {
+                0 | 1 => {
+                    pid += 1;
+                    running.push(pid);
+                    again(pid)
+                }
+                2 if !running.is_empty() => {
+                    let at = usize::try_from(next(running.len() as u64)).unwrap();
+                    EventKind::ProcessEnded {
+                        process: process(running.remove(at)),
+                    }
+                }
+                3 | 4 => EventKind::Proxy {
+                    change: [Change::Added, Change::Present, Change::Removed]
+                        [usize::try_from(next(3)).unwrap()],
+                    proxy: ProxySetting {
+                        kind: [ProxyKind::Server, ProxyKind::Script]
+                            [usize::try_from(next(2)).unwrap()],
+                        value: format!("127.0.0.1:{}", next(2)),
+                        local_program: image.clone().filter(|_| next(4) > 0),
+                        scope: UserScope::Machine,
+                    },
+                    suspects: Vec::new(),
+                },
+                _ => {
+                    core.tick(time);
+                    continue;
+                }
+            };
+            core.observe(&Event { at: time, kind }, time);
+            let ids: Vec<u64> = core.findings.known.keys().copied().collect();
+            for id in ids {
+                let Some(waiting) = core.pace.waiting(id) else {
+                    continue;
+                };
+                let saved = finding(&core, id).1;
+                warned += usize::from(!waiting.proxy_programs.is_empty());
+                for program in &waiting.proxy_programs {
+                    assert!(saved.proxy_programs.contains(program), "{program:?}");
+                }
+            }
+        }
+    }
+    assert!(warned > 100, "{warned} versions that warn have waited");
+}
+
+#[test]
+fn an_action_does_not_start_when_what_waits_warns_of_a_proxy_it_would_leave() {
+    // The same program, and one that says something else too.
+    for others in [&[1][..], &[1, 2]] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = open(dir.path(), at(0));
+        allow(&mut core);
+        accept(&mut core, started(1, &[1]), 1);
+        let revision = finding(&core, 1).0;
+        let mut waiting = started(1, others);
+        waiting.proxy_programs = vec![WinPath::new(TOOL)];
+        // It never waits by itself.
+        core.pace.hold(waiting);
+
+        let mut pc = Pc::running(process(1));
+        let run = |core: &mut Core, pc: &mut Pc, revision| {
+            let request = Request::RunActions {
+                finding: 1,
+                revision,
+                actions: vec![0],
+            };
+            ask(core, pc, at(2), request).0
+        };
+        let refused = run(&mut core, &mut pc, revision);
+        assert_eq!(refused, Response::Error(ErrorCode::Changed));
+        assert!(pc.is_running(process(1)), "nothing was run");
+        assert!(core.jobs.work.is_none());
+        // It is what is shown next, and then it can be decided about.
+        let (view, _) = shown(&mut core, 3);
+        assert_eq!(view.finding.proxy_programs, [WinPath::new(TOOL)]);
+        assert!(view.revision > revision);
+        let ran = run(&mut core, &mut pc, view.revision);
+        assert!(matches!(ran, Response::Ran(_)), "{ran:?}");
+        assert!(!pc.is_running(process(1)));
+    }
+}
+
+#[test]
+fn a_warning_that_was_read_or_is_about_another_program_stops_nothing() {
+    let other = r"C:\x\other.exe";
+    for (last, next) in [(None, other), (Some(TOOL), TOOL)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = open(dir.path(), at(0));
+        allow(&mut core);
+        let warning = |program: Option<&str>| {
+            let mut finding = started(1, &[1]);
+            finding.proxy_programs = program.map(WinPath::new).into_iter().collect();
+            finding
+        };
+        accept(&mut core, warning(last), 1);
+        // The last revision, which was only listed.
+        let revision = finding(&core, 1).0;
+        core.pace.hold(warning(Some(next)));
+        let mut pc = Pc::running(process(1));
+        let request = Request::RunActions {
+            finding: 1,
+            revision,
+            actions: vec![0],
+        };
+        let (response, _) = ask(&mut core, &mut pc, at(2), request);
+        assert!(matches!(response, Response::Ran(_)), "{response:?}");
+        assert!(!pc.is_running(process(1)));
+    }
+}
+
+#[test]
+fn a_file_put_away_and_back_over_and_over_is_not_written_each_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path(), at(0));
+    for kind in unsigned(1, "tool.exe", 1) {
+        see(&mut core, at(1), kind);
+    }
+    let analysis = tripwarden_core::FileAnalysis {
+        path: WinPath::new(TOOL),
+        sha256: Some(Sha256([1; 32])),
+        outcome: tripwarden_core::AnalysisOutcome::Completed { yara: Vec::new() },
+        known: Some(tripwarden_core::KnownMalware {
+            name: None,
+            source: tripwarden_core::MalwareSource::HashList,
+        }),
+    };
+    see(&mut core, at(3), EventKind::FileAnalysis { analysis });
+    let quarantine = |core: &Core| {
+        let (_, finding) = finding(core, 1);
+        let actions = finding.actions.iter();
+        let quarantine = actions.filter(|action| matches!(action, Action::Quarantine { .. }));
+        quarantine.count()
+    };
+    assert_eq!(quarantine(&core), 1);
+    let (mut written, mut last) = (0, finding(&core, 1).0);
+    for second in 10..610 {
+        let mut facts = facts(TOOL);
+        if second % 2 == 0 {
+            facts.sha256 = None;
+            facts.signature = None;
+        }
+        see(&mut core, at(second), EventKind::FileFacts { facts });
+        core.tick(at(second));
+        let now = finding(&core, 1).0;
+        written += u32::from(now != last);
+        last = now;
+        assert_eq!(quarantine(&core), 1, "{second}");
+    }
+    // Two a minute at most: the one that waited, and the next when that was as the saved one.
+    assert!((2..=21).contains(&written), "{written}");
 }

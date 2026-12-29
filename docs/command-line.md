@@ -122,7 +122,8 @@ then 5 minutes while it is read.
   `remove_autostart`, from the next start of Windows) until that proxy setting is removed by hand (Settings > Network & internet > Proxy).
 - `not_examined` in the facts of a file says why it cannot be read: `too_large`, `held` or
   `unreadable`. Next to both a `sha256` and a `signature` it means that the file was read before
-  and cannot be read now: every other fact, `real_path` too, is from the last reading. A
+  and cannot be read now (`unreadable` also when it was not found, while its program runs): every
+  other fact, `real_path` too, is from the last reading. A
   `quarantine` that goes by such facts has the same `not_examined` next to its `sha256`; the file
   is moved only if its content is still that one.
 - `act` and `undo` can run only in part: `all_done` is `false` and the exit code 1. When the
@@ -184,9 +185,11 @@ answers `changed` when it is not sure.
 - For `ignore` the number must mean the same clue.
 - Anything else is a change: a new clue, command line, content, file, entry or action, a proxy
   that nobody was warned about, a finding that was closed or opened since.
-- Only revisions that somebody asked for with `show` count, not those that `findings` or `watch`
-  only name. The last 32 of a finding are remembered at most, fewer when very many are shown, and
-  none after it is closed or opened, or after the service starts again.
+- Only revisions that were asked for with `show` count, not those that `findings` or `watch` only
+  name. The last 32 of a finding are remembered at most, fewer when very many are shown, and none
+  after it is closed or opened, or after the service starts again.
+- Run `show` as administrator too: any program can ask for a finding, so what a normal user reads
+  is not remembered, and its number is good only until the finding changes again.
 
 ### Files behind a link
 

@@ -742,6 +742,13 @@ impl Hidden {
         self.bench.send(gone).pop()
     }
 
+    /// Looked for twice, minutes apart, and not there.
+    fn gone_for_good(&mut self) {
+        self.gone();
+        self.bench.at += 5 * MINUTES;
+        self.gone();
+    }
+
     fn ends(&self) -> Vec<u32> {
         let engine = &self.bench.engine;
         let id = *engine.groups.keys().next().expect("a finding");
@@ -789,7 +796,12 @@ fn a_file_that_was_hidden_and_then_deleted_is_not_put_in_quarantine() {
                 running.push(2);
             }
             assert_eq!(hidden.quarantines().len(), 1, "{case}");
-            hidden.gone();
+            if running.is_empty() {
+                // Nothing runs that could have put it away for a moment.
+                hidden.gone();
+            } else {
+                hidden.gone_for_good();
+            }
             let content = Sha256([1; 32]);
             let real = if link {
                 r"C:\Users\u\Other\s.exe"
@@ -877,6 +889,8 @@ fn a_finding_about_a_program_is_told_what_becomes_of_its_file() {
     assert!(half.facts().all(|facts| facts.unreadable_now().is_none()));
     bench.send(read(None, Some(Unexamined::Held)));
 
+    bench.send(read(None, None));
+    bench.at += 5 * MINUTES;
     let gone = bench
         .send(read(None, None))
         .pop()
@@ -908,7 +922,7 @@ fn deleted(link: bool) -> (Hidden, i64, (String, Sha256)) {
     let before = hidden.bench.at;
     let bad = hidden.quarantines().pop().expect("offered");
     hidden.bench.at += 60_000;
-    hidden.gone();
+    hidden.gone_for_good();
     hidden.bench.at += 60_000;
     (hidden, before, bad)
 }
@@ -943,7 +957,7 @@ fn facts_of_before_a_deletion_that_come_after_it_close_nothing() {
             assert_eq!(hidden.quarantines(), [bad], "{link} {content:?}");
             still_open_and_running(&hidden);
             hidden.bench.at = now;
-            hidden.gone();
+            hidden.gone_for_good();
             assert_eq!(hidden.quarantines().is_empty(), !link, "{link} {content:?}");
             still_open_and_running(&hidden);
         }
@@ -966,4 +980,134 @@ fn a_program_nobody_could_read_is_not_ended_for_what_was_found_in_another_file()
     hidden.bench.start(2, Some(1), other, "");
     assert_eq!(hidden.bench.engine.groups.len(), 1);
     assert_eq!(hidden.ends(), [1]);
+}
+
+const MINUTES: i64 = 60_000;
+
+/// Malware with this many programs that run, and a file that was read.
+fn running(link: bool, programs: u32) -> (Hidden, (String, Sha256)) {
+    let mut hidden = Hidden::new(link);
+    for pid in 1..=programs {
+        hidden.bench.start(pid, None, SUSPECT, "");
+    }
+    hidden.found_bad(false);
+    hidden.bench.at += 3 * MINUTES;
+    let bad = hidden.quarantines().pop().expect("offered");
+    (hidden, bad)
+}
+
+fn all_from_before(hidden: &Hidden) -> bool {
+    let shown = shown(hidden);
+    !shown.is_empty() && shown.iter().all(|facts| facts.unreadable_now().is_some())
+}
+
+#[test]
+fn a_file_away_for_a_moment_keeps_its_quarantine_while_its_program_runs() {
+    let (mut hidden, bad) = running(false, 1);
+    for round in 0..3 {
+        // The same finding says that its data are from before.
+        assert!(hidden.gone().is_some(), "{round}");
+        assert_eq!(hidden.quarantines(), std::slice::from_ref(&bad), "{round}");
+        assert!(all_from_before(&hidden), "{round}");
+        still_open_and_running(&hidden);
+        // However often it is not there meanwhile, nothing more is told.
+        for _ in 0..20 {
+            hidden.bench.at += 10_000;
+            assert!(hidden.gone().is_none(), "{round}");
+        }
+        assert_eq!(hidden.quarantines(), std::slice::from_ref(&bad), "{round}");
+        // It is seen again: what is told is of now.
+        assert!(hidden.reads(Some(1), Some(Signature::Unsigned)).is_some());
+        assert_eq!(hidden.quarantines(), std::slice::from_ref(&bad), "{round}");
+        assert!(!all_from_before(&hidden), "{round}");
+        still_open_and_running(&hidden);
+        // The next absence is a new one, however late it comes.
+        hidden.bench.at += 4 * MINUTES;
+    }
+}
+
+#[test]
+fn a_file_still_away_some_minutes_later_loses_its_quarantine() {
+    let (mut hidden, bad) = running(false, 1);
+    hidden.gone();
+    // Each event comes a moment after the last.
+    hidden.bench.at += 5 * MINUTES - 2;
+    assert!(hidden.gone().is_none());
+    assert_eq!(hidden.quarantines(), std::slice::from_ref(&bad));
+    hidden.bench.counted_right();
+    assert!(hidden.gone().is_some());
+    assert!(hidden.quarantines().is_empty());
+    assert!(!all_from_before(&hidden));
+    still_open_and_running(&hidden);
+    // It comes back at once when the file does.
+    hidden.reads(Some(1), Some(Signature::Unsigned));
+    assert_eq!(hidden.quarantines(), [bad]);
+    still_open_and_running(&hidden);
+}
+
+#[test]
+fn a_file_that_is_away_when_its_last_program_ends_loses_its_quarantine_at_once() {
+    let (mut hidden, bad) = running(false, 2);
+    hidden.gone();
+    hidden.bench.at += 1_000;
+    hidden.bench.end(1);
+    assert_eq!(hidden.quarantines(), [bad]);
+    hidden.bench.end(2);
+    assert!(hidden.quarantines().is_empty());
+    assert!(!all_from_before(&hidden));
+    hidden.bench.counted_right();
+}
+
+#[test]
+fn a_clock_that_goes_back_does_not_take_a_quarantine_away() {
+    let (mut hidden, bad) = running(false, 1);
+    hidden.gone();
+    hidden.bench.at -= 60 * MINUTES;
+    assert!(hidden.gone().is_none());
+    hidden.bench.at += 4 * MINUTES;
+    hidden.gone();
+    assert_eq!(hidden.quarantines(), [bad]);
+    hidden.bench.at += MINUTES;
+    hidden.gone();
+    assert!(hidden.quarantines().is_empty());
+}
+
+#[test]
+fn a_file_behind_a_link_that_is_away_keeps_its_quarantine_while_its_program_is_known() {
+    let (mut hidden, bad) = running(true, 1);
+    for _ in 0..3 {
+        hidden.gone();
+        assert_eq!(hidden.quarantines(), std::slice::from_ref(&bad));
+        hidden.bench.at += 6 * MINUTES;
+    }
+    still_open_and_running(&hidden);
+}
+
+#[test]
+fn the_end_of_a_program_is_not_a_second_look_at_its_file() {
+    let (mut hidden, bad) = running(false, 2);
+    hidden.gone();
+    hidden.bench.at += 6 * MINUTES;
+    hidden.bench.end(1);
+    assert_eq!(hidden.quarantines(), [bad]);
+}
+
+#[test]
+fn a_file_that_is_missing_takes_room_only_meanwhile() {
+    let mut bench = Bench::new();
+    bench.send(facts(SUSPECT));
+    bench.start(1, None, SUSPECT, "");
+    let bytes = bench.engine.memory.files.bytes;
+    let mut gone = facts(SUSPECT);
+    if let EventKind::FileFacts { facts } = &mut gone {
+        facts.sha256 = None;
+        facts.signature = None;
+    }
+    bench.send(gone);
+    assert!(bench.engine.memory.files.bytes >= bytes + size_of::<crate::engine::Past>());
+    bench.counted_right();
+    bench.send(facts(SUSPECT));
+    assert_eq!(bench.engine.memory.files.bytes, bytes);
+    assert!(bench.engine.files[&WinPath::new(SUSPECT)].past.is_none());
+    bench.counted_right();
 }

@@ -76,6 +76,17 @@ struct Log {
     error: Option<ErrorCode>,
 }
 
+/// Whether a version of a finding warns, and the last one does not, of a proxy that one of the
+/// actions at these positions of the last one leaves without its program.
+fn warns_of_more(waiting: &Finding, last: &Finding, chosen: &[u32]) -> bool {
+    let chosen = chosen.iter().filter_map(|&position| {
+        let action = last.actions.get(usize::try_from(position).ok()?)?;
+        last.program_of(action)
+    });
+    let mut programs = chosen.filter(|program| !last.proxy_programs.contains(program));
+    programs.any(|program| waiting.proxy_programs.contains(program))
+}
+
 impl Work {
     /// The number of the finding when the run was asked for. What it is called now is for
     /// [`Findings::current`](crate::findings::Findings::current) to say.
@@ -240,8 +251,14 @@ impl Core {
         if !self.still_holds(&stored, revision, decision) {
             return Err(ErrorCode::Changed);
         }
-        // The process to end is the one that runs now, when it is another run of the same.
         let waiting = self.pace.waiting(id);
+        // What waits is accepted before anything is done. A version with a warning never waits,
+        // but here one that nobody has read would cost them the internet.
+        if waiting.is_some_and(|waiting| warns_of_more(waiting, &stored.finding, chosen)) {
+            self.accept_held(id, now, out);
+            return Err(ErrorCode::Changed);
+        }
+        // The process to end is the one that runs now, when it is another run of the same.
         if waiting.is_some_and(|waiting| self.runs_the_same(waiting, &stored.finding)) {
             self.accept_held(id, now, out);
             stored = last(self)?;

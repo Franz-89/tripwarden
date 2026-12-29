@@ -6,8 +6,9 @@
 //! or one run of a program took the place of another that nothing tells apart. Whoever starts
 //! programs chooses what changes, so what is not known is never taken for the same.
 //!
-//! Only what somebody asked for is remembered: a revision that was only listed or told as news
-//! was read by nobody. So findings that change, however many, take nothing from these.
+//! Only what an administrator asked for is remembered, because only they decide. A revision that
+//! was only listed or told as news was read by nobody, so findings that change, however many,
+//! take nothing from these; and neither does a program that asks for them all the time.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::num::NonZeroU64;
@@ -410,10 +411,13 @@ mod tests {
         let mut core = crate::tests::open(dir.path(), crate::tests::at(0));
         crate::room_tests::accept(&mut core, clues(1), 1);
         let now = crate::tests::at(2);
-        let show = |core: &mut Core| {
-            core.handle(&Request::Finding { id: 1 }, Caller::User, now);
+        let show_to = |core: &mut Core, caller| {
+            core.handle(&Request::Finding { id: 1 }, caller, now);
             core.shown.count
         };
+        // Nor of what is shown to who cannot decide.
+        assert_eq!(show_to(&mut core, Caller::User), 0);
+        let show = |core: &mut Core| show_to(core, Caller::Administrator);
         assert_eq!(show(&mut core), 1);
         for state in [State::Dismissed, State::Open, State::SetAside] {
             core.set_state(1, state, now, &mut Vec::new()).unwrap();

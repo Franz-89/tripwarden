@@ -131,7 +131,7 @@ impl Pace {
     }
 
     /// Holds back a version, in the place of the one of the same finding that waited.
-    fn hold(&mut self, finding: Finding) {
+    pub fn hold(&mut self, finding: Finding) {
         let Some(recent) = self.recent.get_mut(&finding.id) else {
             return;
         };
