@@ -62,6 +62,10 @@ impl Pc {
         pc
     }
 
+    pub(crate) fn is_running(&self, process: ProcessKey) -> bool {
+        self.things.processes.contains(&process)
+    }
+
     /// A PC with one file.
     pub(crate) fn holding(path: &str, content: Sha256) -> Self {
         let mut pc = Self::default();
