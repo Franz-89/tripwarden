@@ -36,7 +36,8 @@ use windows::Win32::{
 use windows_core::{BSTR, Interface, Ref, Result, implement};
 use windows_sys::Win32::Foundation::RECT;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    HWND_MESSAGE, PostMessageW, SendMessageW, SetParent, WM_CLOSE, WM_DPICHANGED,
+    GetSystemMetrics, HWND_MESSAGE, PostMessageW, SM_CXMAXTRACK, SM_CYMAXTRACK, SendMessageW,
+    SetParent, WM_CLOSE, WM_DPICHANGED,
 };
 
 pub(crate) fn labels() -> Labels {
@@ -121,9 +122,13 @@ impl Client {
             let mut waiting: Vec<_> = first.into_iter().collect();
             while let Some(element) = waiting.pop() {
                 waiting.extend(walker.GetNextSiblingElement(&element).ok());
+                let role = element.CurrentControlType();
+                // It belongs to Windows, and its buttons can have the names of ours.
+                if role == Ok(UIA_TitleBarControlTypeId) {
+                    continue;
+                }
                 waiting.extend(walker.GetFirstChildElement(&element).ok());
-                let (Ok(role), Ok(name)) = (element.CurrentControlType(), element.CurrentName())
-                else {
+                let (Ok(role), Ok(name)) = (role, element.CurrentName()) else {
                     continue;
                 };
                 found.push(Found {
@@ -513,7 +518,20 @@ fn on_another_screen_the_window_takes_the_proposed_place_and_everything_its_size
         };
         assert_eq!(rect.right - rect.left, 34 * dpi / 96, "{dpi}");
         let edges = [around.left, around.top, around.right, around.bottom];
-        let expected = [proposed.left, proposed.top, proposed.right, proposed.bottom];
+        // Windows makes no window much larger than the screen, which can be a small one.
+        // SAFETY: The calls only read two numbers of the system.
+        let (across, down) = unsafe {
+            (
+                GetSystemMetrics(SM_CXMAXTRACK),
+                GetSystemMetrics(SM_CYMAXTRACK),
+            )
+        };
+        let expected = [
+            proposed.left,
+            proposed.top,
+            proposed.right.min(proposed.left + across),
+            proposed.bottom.min(proposed.top + down),
+        ];
         assert_eq!(edges, expected);
         assert!(rect.right <= around.right && rect.top >= around.top);
     }
