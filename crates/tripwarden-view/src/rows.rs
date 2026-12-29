@@ -11,10 +11,11 @@ use crate::detail::{left_out, row, scope_name, telling};
 use crate::lines::Style;
 use crate::names::path_text;
 use crate::offers::{MOST_ALONE, Offer, Rights, buttons, number};
+use crate::outcome::failure_words;
 use crate::show;
 use crate::views::{CardView, DetailsView, Mark, MomentView, RowView, SectionView, Tone};
 use crate::window_texts::{History, Rule, Texts, texts};
-use crate::words::{Marks, fill, words};
+use crate::words::{Marks, Words, fill, words};
 
 const NAME_CHARS: usize = 60;
 /// Among the details, the middle of a value that is enormous is cut.
@@ -92,6 +93,8 @@ pub(crate) struct RunRow {
 #[derive(Clone, Copy, PartialEq)]
 enum Stands {
     Done,
+    /// There was nothing left to do.
+    Gone,
     Failed,
     Open,
 }
@@ -99,9 +102,8 @@ enum Stands {
 fn stands(step: &Step) -> Stands {
     match step.outcome {
         None => Stands::Open,
-        Some(Outcome::Done | Outcome::AlreadyGone | Outcome::Failed(Failure::AlreadyGone)) => {
-            Stands::Done
-        }
+        Some(Outcome::Done) => Stands::Done,
+        Some(Outcome::AlreadyGone | Outcome::Failed(Failure::AlreadyGone)) => Stands::Gone,
         Some(Outcome::Failed(_)) => Stands::Failed,
     }
 }
@@ -113,7 +115,7 @@ impl RunRow {
         let can_undo = |step: &Step| step.can_undo && !step.undone;
         let undoable = steps.iter().zip(0..).filter(|(step, _)| can_undo(step));
         let undoable: Vec<(&Step, u32)> = undoable.collect();
-        let (tone, summary) = sum_up(steps, t);
+        let (tone, summary) = sum_up(steps, t, words(language));
         let main = steps.iter().min_by_key(|step| telling(&step.action));
         let mut timeline: Vec<MomentView> = steps
             .iter()
@@ -155,9 +157,11 @@ impl RunRow {
 }
 
 /// How a run went, all together.
-fn sum_up(steps: &[Step], t: &History) -> (Tone, String) {
+fn sum_up(steps: &[Step], t: &History, words: &Words) -> (Tone, String) {
     let count = |wanted: fn(&Step) -> bool| steps.iter().filter(|step| wanted(step)).count();
-    let done = count(|step| stands(step) == Stands::Done);
+    let gone = count(|step| stands(step) == Stands::Gone);
+    // Whoever wanted it gone has what they wanted.
+    let done = count(|step| stands(step) == Stands::Done) + gone;
     let undone = count(|step| step.undone);
     let part = |text: &str, part: usize, whole: usize| {
         let values = [("done", &*part.to_string()), ("count", &whole.to_string())];
@@ -173,6 +177,9 @@ fn sum_up(steps: &[Step], t: &History) -> (Tone, String) {
             (Tone::Attention, part(&t.partly_undone, undone, done))
         };
     }
+    if gone == steps.len() {
+        return (Tone::Good, words.ended.step_already_gone.clone());
+    }
     if done == steps.len() {
         return (Tone::Good, t.all_done.clone());
     }
@@ -182,7 +189,10 @@ fn sum_up(steps: &[Step], t: &History) -> (Tone, String) {
     if done > 0 {
         return (Tone::Attention, part(&t.partly_done, done, steps.len()));
     }
-    let why = steps.iter().map(|step| why(step, t)).next();
+    let why = steps.iter().find_map(|step| match step.outcome {
+        Some(Outcome::Failed(failure)) => Some(failure_words(failure, Some(&step.action), words)),
+        _ => None,
+    });
     let why = why.unwrap_or_default();
     (Tone::Bad, fill(&t.none_done, &[("why", &why)]))
 }
@@ -243,41 +253,28 @@ fn title(step: &Step, t: &History, language: Language) -> String {
     let text = match stands(step) {
         Stands::Done => texts.0,
         Stands::Failed => texts.1,
-        Stands::Open => texts.2,
+        // Nothing was done, and nothing went wrong.
+        Stands::Gone | Stands::Open => texts.2,
     };
     let name = quoted(&target(&step.action), language);
     fill(text, &[("name", &name), ("pid", &name)])
 }
 
+/// A step, and how it ended when its title does not say it all: in the words of who asked for it.
 fn told(step: &Step, t: &History, language: Language) -> String {
+    let words = words(language);
     let what = title(step, t, language);
-    let how = if step.undone {
-        t.undone.clone()
-    } else if step.outcome == Some(Outcome::Done) {
-        return fill(&t.told_done, &[("what", &what)]);
-    } else {
-        why(step, t)
+    let more = match step.outcome {
+        _ if step.undone => &words.ended.step_undone,
+        None => &words.ended.step_not_known,
+        Some(Outcome::Done) => return format!("{what}."),
+        Some(Outcome::AlreadyGone) => &words.ended.step_already_gone,
+        Some(Outcome::Failed(failure)) => {
+            let why = failure_words(failure, Some(&step.action), words);
+            return format!("{what}: {why}");
+        }
     };
-    fill(&t.told, &[("what", &what), ("how", &how)])
-}
-
-/// Why a step ended as it did.
-fn why(step: &Step, t: &History) -> String {
-    let text = match step.outcome {
-        None => &t.running,
-        Some(Outcome::Done) => return String::new(),
-        Some(Outcome::AlreadyGone) => &t.already_gone,
-        Some(Outcome::Failed(failure)) => match failure {
-            Failure::AlreadyGone => &t.already_gone,
-            Failure::Changed => &t.changed,
-            Failure::Refused => &t.refused,
-            Failure::Redirected => &t.redirected,
-            Failure::Managed => &t.managed,
-            Failure::NotAllowed => &t.not_allowed,
-            Failure::Other(number) => return fill(&t.other, &[("number", &number.to_string())]),
-        },
-    };
-    text.clone()
+    format!("{what}. {more}")
 }
 
 /// The files of a run, and the finding it was for.

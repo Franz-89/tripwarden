@@ -212,6 +212,7 @@ declare_texts! {
         already_gone: String,
         changed: String,
         refused: String,
+        refused_by_defender: String,
         redirected: String,
         managed: String,
         not_allowed: String,

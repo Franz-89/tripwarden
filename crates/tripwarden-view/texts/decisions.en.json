@@ -178,6 +178,7 @@
     "already_gone": "it was already gone.",
     "changed": "it has changed since it was seen.",
     "refused": "it was not safe to do.",
+    "refused_by_defender": "Microsoft Defender did not accept it: this may be its tamper protection.",
     "redirected": "a folder on its path is a link that leads elsewhere. When the file has been read again, the finding will say where it really is.",
     "managed": "it is managed by the organisation of this PC.",
     "not_allowed": "Windows did not allow it.",

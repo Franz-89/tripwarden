@@ -3,7 +3,7 @@
 use tripwarden_core::Action;
 use tripwarden_explain::{Language, Line};
 use tripwarden_protocol::{
-    ErrorCode, Failure, Outcome as Ending, Response, Run, Setting, UndoResult,
+    ErrorCode, Failure, Outcome as Ending, Response, Run, Setting, Step, UndoResult,
 };
 
 use crate::confirm::{error_words, undo_line};
@@ -69,7 +69,7 @@ pub fn outcome(
                     ..
                 },
             ] if !is_unknown(*failure) => {
-                let why = failure_words(*failure, words);
+                let why = failure_words(*failure, None, words);
                 Outcome {
                     tone: Tone::Bad,
                     title: ended.not_restored.clone(),
@@ -173,7 +173,7 @@ fn ran(actions: &[u32], run: &Run, words: &'static Words) -> Outcome {
             let details = &words.details;
             lines.push(line(&details.can_undo, &*details.undo_never));
         }
-        let (tone, ended) = ending(step.outcome, words);
+        let (tone, ended) = ending(step, words);
         Ended {
             tone,
             what: told.what,
@@ -191,14 +191,14 @@ fn never_undone(action: &Action) -> bool {
     matches!(action, Action::TerminateProcess(_) | Action::EnableDefender)
 }
 
-fn ending(outcome: Option<Ending>, words: &Words) -> (Tone, String) {
+fn ending(step: &Step, words: &Words) -> (Tone, String) {
     let ended = &words.ended;
-    match outcome {
+    match step.outcome {
         None => (Tone::Attention, ended.step_not_known.clone()),
         Some(Ending::Done) => (Tone::Good, ended.step_done.clone()),
         Some(Ending::AlreadyGone) => (Tone::Good, ended.step_already_gone.clone()),
         Some(Ending::Failed(failure)) => {
-            let why = failure_words(failure, words);
+            let why = failure_words(failure, Some(&step.action), words);
             (Tone::Bad, fill(&ended.step_failed, &[("why", &why)]))
         }
     }
@@ -211,7 +211,7 @@ fn undone(steps: &[u32], results: &[UndoResult], words: &Words) -> Outcome {
         let (tone, how) = match result.map(|result| result.failed) {
             Some(None) => (Tone::Good, ended.step_undone.clone()),
             Some(Some(failure)) if !is_unknown(failure) => {
-                let why = failure_words(failure, words);
+                let why = failure_words(failure, None, words);
                 (Tone::Bad, fill(&ended.step_not_undone, &[("why", &why)]))
             }
             _ => (Tone::Attention, ended.step_not_known.clone()),
@@ -255,11 +255,23 @@ fn sum_up(steps: Vec<Ended>, missing: usize, words: &Words) -> Outcome {
     }
 }
 
-fn failure_words(failure: Failure, words: &Words) -> String {
+/// Why something was not done, as the end of a sentence. `action` is what was to be done, when it
+/// is known.
+pub(crate) fn failure_words(failure: Failure, action: Option<&Action>, words: &Words) -> String {
     let failures = &words.failures;
     match failure {
         Failure::AlreadyGone => failures.already_gone.clone(),
         Failure::Changed => failures.changed.clone(),
+        // Defender was asked, and is still as it was. Everywhere else it is Tripwarden that does
+        // not do what could break Windows or something of another program.
+        Failure::Refused
+            if matches!(
+                action,
+                Some(Action::RemoveExclusion { .. } | Action::EnableDefender)
+            ) =>
+        {
+            failures.refused_by_defender.clone()
+        }
         Failure::Refused => failures.refused.clone(),
         Failure::Redirected => failures.redirected.clone(),
         Failure::Managed => failures.managed.clone(),

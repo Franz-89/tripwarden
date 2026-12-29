@@ -163,7 +163,7 @@
     "away": "Si può fare quando il servizio riparte.",
     "not_allowed": "Per decidere serve Tripwarden installato: questa copia potrebbe essere cambiata da altri programmi.",
     "observe_only": "In sola osservazione le azioni sono spente. Si cambia nelle impostazioni.",
-    "store": "Tripwarden adesso non riesce a salvare sul disco: prima libera un po' di spazio."
+    "store": "Tripwarden adesso non riesce a salvare sul disco. Può mancare spazio: liberane un po' e riprova."
   },
   "alerts": {
     "many": {
@@ -292,21 +292,10 @@
     "enable_defender_open": "Riattivazione di Microsoft Defender",
     "all_done": "Fatto.",
     "partly_done": "Fatto solo in parte: {done} di {count}. Nei dettagli c'è che cosa manca.",
-    "none_done": "Non riuscito: {why}.",
+    "none_done": "Non riuscito: {why}",
     "not_known": "Non si sa com'è finita: è in corso, o si è interrotta a metà.",
     "all_undone": "Tutto è tornato com'era.",
     "partly_undone": "Solo una parte è tornata com'era: {done} di {count}.",
-    "running": "non si sa com'è finita",
-    "already_gone": "non c'era più niente da fare",
-    "changed": "nel frattempo era cambiato",
-    "refused": "Windows ha rifiutato",
-    "redirected": "un collegamento porta altrove",
-    "managed": "questo PC è gestito da un'organizzazione",
-    "not_allowed": "non è permesso",
-    "other": "errore di Windows {number}",
-    "undone": "riportato com'era",
-    "told": "{what}: {how}.",
-    "told_done": "{what}.",
     "undo": "Riporta com'era",
     "undo_first": "Riporta com'erano le prime {count}",
     "undo_one": "Riporta com'era “{name}”",

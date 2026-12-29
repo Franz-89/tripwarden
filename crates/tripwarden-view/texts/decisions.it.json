@@ -178,6 +178,7 @@
     "already_gone": "non c'era già più.",
     "changed": "è cambiato da quando è stato visto.",
     "refused": "non era sicuro farlo.",
+    "refused_by_defender": "Microsoft Defender non l'ha accettato: può essere la sua protezione dalle manomissioni.",
     "redirected": "una cartella del suo percorso è un collegamento che porta altrove. Quando il file sarà stato riletto, la segnalazione dirà dove si trova davvero.",
     "managed": "lo gestisce l'organizzazione di questo PC.",
     "not_allowed": "Windows non l'ha permesso.",

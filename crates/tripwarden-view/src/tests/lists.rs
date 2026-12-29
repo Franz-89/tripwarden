@@ -265,10 +265,7 @@ fn a_run_says_how_each_step_ended_and_what_can_be_put_back() {
     let (mut bench, card) = history(whole);
     assert_eq!(card.title, "Moved to quarantine “demo.exe”");
     assert_eq!(card.mark, Some(Mark::Tone(Tone::Attention)));
-    assert_eq!(
-        card.summary,
-        "Only a part of it is as it was before: 1 of 3."
-    );
+    assert_eq!(card.summary, "Only a part was undone: 1 of 3.");
     let told: Vec<String> = card
         .details
         .clone()
@@ -278,8 +275,8 @@ fn a_run_says_how_each_step_ended_and_what_can_be_put_back() {
         .map(|one| one.text)
         .collect();
     let wanted = [
-        "Removed the Defender exclusion “.exe”: put back as it was.",
-        "Removing the Defender exclusion “.exe”: it is not known how it ended.",
+        "Removed the Defender exclusion “.exe”. Undone.",
+        "Removing the Defender exclusion “.exe”. It is not known how it ended.",
         "The Defender exclusion “.exe” was not removed: Windows error -5.",
         "Removed the automatic start “Demo”.",
         "Moved to quarantine “demo.exe”.",
@@ -288,16 +285,10 @@ fn a_run_says_how_each_step_ended_and_what_can_be_put_back() {
     let text = details_text(&card);
     assert!(text.contains("characters left out") && text.chars().count() < 1_500);
     let page = Page::History;
-    let all = "Put back as it was";
+    let all = "Undo";
     assert_eq!(bench.press(page, 1, all), undo(1, [3, 4]));
-    assert_eq!(
-        bench.press(page, 1, "Put “demo.exe” back as it was"),
-        undo(1, [4])
-    );
-    assert_eq!(
-        bench.press(page, 1, "Put “Demo” back as it was"),
-        undo(1, [3])
-    );
+    assert_eq!(bench.press(page, 1, "Undo “demo.exe”"), undo(1, [4]));
+    assert_eq!(bench.press(page, 1, "Undo “Demo”"), undo(1, [3]));
     // Closed, it has only the choice about the whole.
     bench.open_on(page, 1, false);
     let card = bench.model.history().cards.remove(0);
@@ -313,6 +304,11 @@ fn how_a_run_went_is_told_in_a_few_words() {
         (vec![done, done], Tone::Good, "Done."),
         (vec![done, Some(Outcome::AlreadyGone)], Tone::Good, "Done."),
         (
+            vec![Some(Outcome::AlreadyGone)],
+            Tone::Good,
+            "It was already gone: there was nothing to do.",
+        ),
+        (
             vec![done, failed],
             Tone::Attention,
             "Done only in part: 1 of 2. The details say what is missing.",
@@ -320,7 +316,7 @@ fn how_a_run_went_is_told_in_a_few_words() {
         (
             vec![failed, failed],
             Tone::Bad,
-            "It did not work: an organisation manages this PC.",
+            "It did not work: it is managed by the organisation of this PC.",
         ),
         (
             vec![done, None],
@@ -342,7 +338,7 @@ fn how_a_run_went_is_told_in_a_few_words() {
     undone.steps.iter_mut().for_each(|step| step.undone = true);
     let (_, card) = history(undone);
     assert_eq!(card.mark, Some(Mark::Tone(Tone::Off)));
-    assert_eq!(card.summary, "Everything is as it was before.");
+    assert_eq!(card.summary, "Everything was undone.");
 }
 
 #[test]
@@ -352,8 +348,8 @@ fn why_nothing_can_be_put_back_is_said() {
         one.steps[0].can_undo = false;
         change(&mut one.steps[0]);
         let (mut bench, card) = history(one);
-        assert_eq!(bench.press(Page::History, 1, "Put back as it was"), None);
-        button(&card, "Put back as it was").off.clone().unwrap()
+        assert_eq!(bench.press(Page::History, 1, "Undo"), None);
+        button(&card, "Undo").off.clone().unwrap()
     };
     assert!(off(|step| step.undone = true).contains("already"));
     assert_eq!(
@@ -367,7 +363,7 @@ fn why_nothing_can_be_put_back_is_said() {
         });
     });
     assert!(closed.contains("cannot open again"));
-    assert!(off(|_| ()).contains("cannot be put back"));
+    assert!(off(|_| ()).contains("cannot be undone"));
 }
 
 #[test]
@@ -375,13 +371,13 @@ fn a_long_run_is_put_back_in_lots_that_fit_in_one_decision() {
     let (mut bench, card) = history(run(2, 180));
     let text = details_text(&card);
     assert!(text.contains("130 more actions are not shown."));
-    let first = "Put back the first 150 as they were";
+    let first = "Undo the first 150";
     assert_eq!(labels(&card), [first, "Hide details"]);
     assert_eq!(bench.press(Page::History, 2, first), undo(2, 0..150));
 
     // Of a run with one thing to put back there is one button.
     let (_, card) = history(run(3, 1));
-    assert_eq!(labels(&card), ["Put back as it was", "Hide details"]);
+    assert_eq!(labels(&card), ["Undo", "Hide details"]);
 
     // Once those are back the others can be, also where they are not shown.
     let run = &mut bench.service.runs[0];
@@ -390,7 +386,7 @@ fn a_long_run_is_put_back_in_lots_that_fit_in_one_decision() {
         .for_each(|step| step.undone = true);
     bench.wait(5 * SECOND);
     bench.input(Input::DecisionOver);
-    let last = bench.press(Page::History, 2, "Put back as it was");
+    let last = bench.press(Page::History, 2, "Undo");
     assert_eq!(last, undo(2, [179]));
 }
 
@@ -623,4 +619,54 @@ fn around_every_page_there_is_what_waits_for_the_user() {
     let empty = Bench::window(Service::new());
     let line = "Nothing to look at · 0 for information · no event lost";
     assert_eq!(footer(&empty), line);
+}
+
+/// Tripwarden does not do what is not safe; only Defender is somebody else who says no.
+#[test]
+fn who_refused_is_said() {
+    let refused = Some(Outcome::Failed(Failure::Refused));
+    for (action, why) in [
+        (
+            Action::RemoveAutostart(autostart("Demo")),
+            "it was not safe to do.",
+        ),
+        (quarantine(r"C:\Demo\demo.exe"), "it was not safe to do."),
+        (
+            remove_exclusion(".exe"),
+            "Microsoft Defender did not accept it",
+        ),
+        (
+            Action::EnableDefender,
+            "Microsoft Defender did not accept it",
+        ),
+    ] {
+        let mut one = run(1, 1);
+        one.steps[0].action = action.clone();
+        one.steps[0].outcome = refused;
+        let answer = Ok(Response::Ran(one.clone()));
+        let (_, card) = history(one);
+        assert!(card.summary.contains(why), "{}", card.summary);
+        assert!(details_text(&card).contains(why));
+        // The program that asked says the same.
+        let act = Decision::Act {
+            finding: 7,
+            revision: 1,
+            actions: vec![0],
+        };
+        let told = crate::outcome(&act, &answer, Language::English);
+        assert!(told.steps[0].ended.contains(why), "{}", told.steps[0].ended);
+    }
+}
+
+#[test]
+fn what_was_already_gone_is_not_said_to_have_been_done() {
+    let mut one = run(1, 1);
+    one.steps[0].action = quarantine(r"C:\Demo\demo.exe");
+    one.steps[0].outcome = Some(Outcome::AlreadyGone);
+    let (_, card) = history(one);
+    assert_eq!(card.title, "Moving “demo.exe” to quarantine");
+    assert_eq!(
+        card.summary,
+        "It was already gone: there was nothing to do."
+    );
 }
